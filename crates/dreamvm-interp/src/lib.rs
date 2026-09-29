@@ -49610,6 +49610,40 @@ impl From<RegionSetFunMetadata> for SelectedFunDispatchMetadata {
     }
 }
 
+/// Observe the installed local-fun name without acquiring callable authority.
+///
+/// OTP's `erl_fun.c::erts_get_fun_mfa` follows the active fun entry address.
+/// Purge preparation withdraws that address before execution leases retire.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_local_fun_info_name(
+    metadata: &RegionSetFunMetadata,
+    code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
+) -> Option<erly_symbols::Atom> {
+    let digest = metadata.new_uniq().copied()?;
+    let server = code_server?.lock().expect("code server lock poisoned");
+    let entry = server.entry(metadata.module().atom())?;
+    let resolve = |module: &ActivatedExecutionModule| {
+        let resolution =
+            module
+                .module()
+                .resolve_wire_lambda(metadata.index(), metadata.arity(), digest)?;
+        module
+            .atom(resolution.function)
+            .map(|name| name.atom().clone())
+    };
+    if let Some(name) = entry.current_module().and_then(resolve) {
+        return Some(name);
+    }
+    let old = server.callable_generation_snapshot(
+        metadata.module().atom(),
+        dreamvm_code_server::ModuleGeneration::Old,
+    )?;
+    if old.lifecycle != dreamvm_code_server::CallableGenerationLifecycle::Old {
+        return None;
+    }
+    entry.old_module().and_then(resolve)
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectedApplyListShape {
@@ -72983,8 +73017,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 None
             };
+            let code_server = ctx.code_server.as_deref();
+            let local_fun_name_lookup = |metadata: &RegionSetFunMetadata| {
+                selected_local_fun_info_name(metadata, code_server)
+            };
             let mut process =
-                dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops);
+                dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops)
+                    .with_local_fun_name_lookup(&local_fun_name_lookup);
             if let Some(source) = loader_file_source {
                 process = process.with_loader_file_source(source);
             }

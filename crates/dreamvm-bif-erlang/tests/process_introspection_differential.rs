@@ -1,14 +1,10 @@
-//! Differential sweep of the process / spawn / fun introspection BIFs against
+//! Differential sweep of the process / spawn introspection BIFs against
 //! OTP 29.0.5 (`mise exec erlang -- escript`, the `mise.toml`-pinned oracle).
 //!
 //! The runtime VALUES of these BIFs are environment-dependent (heap sizes,
 //! reduction counts, pids), so this battery pins the SHAPES and INVARIANTS the
 //! OTP probe established, not the exact numbers:
 //!
-//!   - `erlang:fun_info/1` -- the exact key SET + ORDER per fun type (local vs
-//!     external `fun M:F/A`), and the `undefined`-drop rule. OTP builds the
-//!     proplist in `erts/preloaded/src/erlang.erl::fun_info/1` by folding a
-//!     fixed key list through `fun_info/2` and PREPENDING each surviving pair.
 //!   - `erlang:process_flag/2` -- the PRIOR-value-return contract, plus the
 //!     `max_heap_size` integer-and-map forms (prior value is always the 4-key
 //!     map `#{error_logger, include_shared_binaries, kill, size}`).
@@ -27,7 +23,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{ProcessBifTable, process_info_single_key};
 use dreamvm_process::{ProcessStatus, ProcessTable, SpawnOpts};
-use dreamvm_term::{FunClosure, FunKind, Pid, ReprOwned, ReprView, Term};
+use dreamvm_term::{Pid, ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -78,13 +74,6 @@ fn call_proc(
         .into_sync_result()
 }
 
-fn call_fun_info(arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    let bif_table = ProcessBifTable::new();
-    let mut table = make_table();
-    let caller = spawn_in(&mut table);
-    call_proc(&bif_table, "fun_info", arity, &caller, args, &mut table)
-}
-
 /// Collect a proper list of `{Key, Value}` 2-tuples into a `Vec<(key_name, value)>`.
 fn proplist_pairs(term: &Term) -> Vec<(String, Term)> {
     let mut out = Vec::new();
@@ -111,200 +100,6 @@ fn proplist_pairs(term: &Term) -> Vec<(String, Term)> {
 
 fn keys(pairs: &[(String, Term)]) -> Vec<&str> {
     pairs.iter().map(|(k, _)| k.as_str()).collect()
-}
-
-// ---------------------------------------------------------------------------
-// Fun fixtures (local closure + external `fun M:F/A`)
-// ---------------------------------------------------------------------------
-
-fn local_fun() -> Term {
-    Term::fun(FunClosure {
-        module: atom_idx("mymod"),
-        function: atom_idx("-fun-0-"),
-        arity: 1,
-        fun_label: 7,
-        env: vec![],
-        index: 3,
-        old_index: 3,
-        old_uniq: 99,
-        new_uniq: None,
-        kind: FunKind::Local,
-        creator: None,
-    })
-}
-
-fn external_fun() -> Term {
-    Term::fun(FunClosure {
-        module: atom_idx("lists"),
-        function: atom_idx("map"),
-        arity: 2,
-        fun_label: u32::MAX,
-        env: vec![],
-        index: 0,
-        old_index: 0,
-        old_uniq: 0,
-        new_uniq: None,
-        kind: FunKind::External,
-        creator: None,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// erlang:fun_info/1 -- key set + order per fun type
-// ---------------------------------------------------------------------------
-
-// OTP 29.0.5 probe (local fun, no resolvable md5):
-//   erlang:fun_info(fun(X) -> X+1 end) ->
-//     [{pid,<0.0.0>},{module,_},{new_index,0},{new_uniq,<<...>>},
-//      {index,0},{uniq,_},{name,_},{arity,1},{env,[]},{type,local}]
-//
-// OTP builds this by folding [type,env,arity,name,uniq,index,new_uniq,
-// new_index,module,pid] and PREPENDING each non-undefined pair, so the
-// observable order is the reverse of that list (with undefined entries
-// dropped).
-//
-// `pid` is ALWAYS defined for local funs (OTP `erl_bif_info.c` returns
-// `erts_init_process_id` == <0.0.0>), so it always appears.
-// `new_uniq` is the module MD5 -- our unit-test fixture has `None` so it
-// drops. The surviving local order is therefore:
-// [pid, module, new_index, index, uniq, name, arity, env, type].
-#[test]
-fn fun_info_1_local_key_order_drops_undefined() {
-    use dreamvm_term::ReprView;
-
-    let pairs = proplist_pairs(&call_fun_info(1, &[local_fun()]).expect("fun_info/1 local"));
-    assert_eq!(
-        keys(&pairs),
-        vec![
-            "pid",
-            "module",
-            "new_index",
-            "index",
-            "uniq",
-            "name",
-            "arity",
-            "env",
-            "type",
-        ],
-        "fun_info/1 local: prepend-fold order with undefined (new_uniq) dropped; pid always <0.0.0>"
-    );
-
-    // Spot-check the values that are load-bearing.
-    let map: std::collections::HashMap<_, _> = pairs.into_iter().collect();
-    assert_eq!(map["type"], atom_term("local"));
-    assert_eq!(map["module"], atom_term("mymod"));
-    assert_eq!(map["name"], atom_term("-fun-0-"));
-    assert_eq!(map["arity"], int(1));
-    assert_eq!(map["index"], int(3));
-    assert_eq!(map["new_index"], int(3));
-    assert_eq!(map["uniq"], int(99));
-    assert_eq!(map["env"], Term::nil());
-    // `pid` must be the init PID <0.0.0> (OTP erts_init_process_id).
-    let pid_inner = match map["pid"].view() {
-        ReprView::Pid(p) => p.to_erly().clone(),
-        other => panic!("pid must be a Pid term, got {other:?}"),
-    };
-    assert_eq!(pid_inner.id(), 0, "init pid id");
-    assert_eq!(pid_inner.serial(), 0, "init pid serial");
-    assert_eq!(pid_inner.node().as_str(), "nonode@nohost", "init pid node");
-    // `refc` is NOT in OTP's fun_info/1 key list even though fun_info/2 answers it.
-    assert!(
-        !map.contains_key("refc"),
-        "fun_info/1 must not include refc (absent from OTP's /1 key list)"
-    );
-}
-
-// OTP 29.0.5 probe (external `fun lists:map/2`):
-//   erlang:fun_info(fun lists:map/2) ->
-//     [{module,lists},{name,map},{arity,2},{env,[]},{type,external}]
-//
-// Every local-only key (pid/index/uniq/new_index/new_uniq) is `undefined`
-// for an external fun and drops out.
-#[test]
-fn fun_info_1_external_key_order_is_five_keys() {
-    let pairs = proplist_pairs(&call_fun_info(1, &[external_fun()]).expect("fun_info/1 external"));
-    assert_eq!(
-        keys(&pairs),
-        vec!["module", "name", "arity", "env", "type"],
-        "fun_info/1 external: only the always-defined keys survive"
-    );
-    let map: std::collections::HashMap<_, _> = pairs.into_iter().collect();
-    assert_eq!(map["type"], atom_term("external"));
-    assert_eq!(map["module"], atom_term("lists"));
-    assert_eq!(map["name"], atom_term("map"));
-    assert_eq!(map["arity"], int(2));
-    assert_eq!(map["env"], Term::nil());
-}
-
-// fun_info/1 on a non-fun is badarg (OTP `fun_info(Fun) -> badarg_with_info`).
-#[test]
-fn fun_info_1_non_fun_is_badarg() {
-    let err = call_fun_info(1, &[int(42)]).unwrap_err();
-    assert_eq!(err.value, atom_term("badarg"));
-}
-
-// ---------------------------------------------------------------------------
-// erlang:fun_info/2 pid -- OTP always returns <0.0.0> for local funs
-// ---------------------------------------------------------------------------
-
-// OTP 29.0.5 probe:
-//   F = fun() -> ok end,
-//   erlang:fun_info(F, pid) -> {pid, <0.0.0>}
-//
-// OTP `erl_bif_info.c` line 3943-3946:
-//   case am_pid:
-//     val = is_local_fun(funp) ? erts_init_process_id : am_undefined;
-//
-// `erts_init_process_id` is the PID of the OTP `init` process, always
-// `<0.0.0>` (nonode@nohost, num=0, serial=0, creation=0) in standard OTP.
-// DREAM must return the same constant for ALL local funs regardless of which
-// process created the fun, and regardless of whether `creator` is populated.
-// Returning the actual creating process PID is the wrong behaviour.
-#[test]
-fn fun_info_2_pid_is_always_init_pid_for_local_funs() {
-    use dreamvm_term::ReprView;
-
-    // Local fun with no creator -- still must return <0.0.0>.
-    let result = call_fun_info(2, &[local_fun(), atom_term("pid")]).expect("fun_info/2 pid");
-    // Shape: {pid, <0.0.0>}
-    let elems = match result.view() {
-        ReprView::Tuple(e) if e.len() == 2 => e.to_vec(),
-        other => panic!("expected {{pid, PidTerm}}, got {other:?}"),
-    };
-    assert_eq!(
-        elems[0],
-        atom_term("pid"),
-        "first element must be the key atom `pid`"
-    );
-    let pid_val = match elems[1].view() {
-        ReprView::Pid(p) => p,
-        other => panic!("fun_info/2 pid must return a Pid term, got {other:?}"),
-    };
-    // OTP <0.0.0>: nonode@nohost, id=0, serial=0, creation=0.
-    let inner = pid_val.to_erly();
-    assert_eq!(inner.id(), 0, "init pid id must be 0");
-    assert_eq!(inner.serial(), 0, "init pid serial must be 0");
-    assert_eq!(
-        inner.node().as_str(),
-        "nonode@nohost",
-        "init pid node must be nonode@nohost"
-    );
-}
-
-// External funs return `undefined` for the pid key -- not the init pid.
-#[test]
-fn fun_info_2_pid_is_undefined_for_external_funs() {
-    let result = call_fun_info(2, &[external_fun(), atom_term("pid")]).expect("fun_info/2 pid ext");
-    let elems = match result.view() {
-        ReprView::Tuple(e) if e.len() == 2 => e.to_vec(),
-        other => panic!("expected {{pid, _}}, got {other:?}"),
-    };
-    assert_eq!(elems[0], atom_term("pid"));
-    assert_eq!(
-        elems[1],
-        atom_term("undefined"),
-        "external fun pid must be undefined"
-    );
 }
 
 // ---------------------------------------------------------------------------

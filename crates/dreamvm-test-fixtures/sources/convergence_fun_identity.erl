@@ -26,7 +26,7 @@
 %%   erts/emulator/beam/erl_bif_info.c fun_info_2 -- per-item values
 %%   erts/emulator/beam/erl_fun.c                 -- ErlFunEntry identity
 -module(convergence_fun_identity).
--export([run/0, exported/1, make_local/1, make_received_fun/1]).
+-export([run/0, exported/1, make_local/1, make_received_fun/1, metadata_probe/2]).
 
 run() ->
     Captured = {captured, 7},
@@ -78,6 +78,28 @@ exported(N) ->
 %% build one with the identical code path.
 make_local(Captured) ->
     fun(N) -> {local_result, Captured, N} end.
+
+%% Observe imported fun metadata through the ordinary BIF and BEAM wrapper.
+%% Keep /1 order and normalize only its node-specific init pid.
+metadata_probe({wire, Binary}, Item) ->
+    metadata_probe(binary_to_term(Binary), Item);
+metadata_probe(Fun, {purge, Module, Replacement}) ->
+    Before = metadata_probe(Fun, all),
+    {module, Module} = code:load_binary(Module, "metadata_generation.beam", Replacement),
+    Old = metadata_probe(Fun, all),
+    Purged = code:purge(Module),
+    {Before, Old, Purged, metadata_probe(Fun, all)};
+metadata_probe(Fun, all) ->
+    try
+        Info = [case Pair of {pid, Pid} when is_pid(Pid) -> {pid, init_pid};
+                             _ -> Pair end || Pair <- erlang:fun_info(Fun)],
+        {Info, erlang:fun_info(Fun, refc), erlang:fun_info_mfa(Fun)}
+    catch Class:Reason -> {Class, Reason}
+    end;
+metadata_probe(Fun, Item) ->
+    try {erlang:fun_info(Fun, Item), erlang:fun_info_mfa(Fun)}
+    catch Class:Reason -> {Class, Reason}
+    end.
 
 make_received_fun(To) ->
     To ! {received_fun, make_local({captured_in_child, 7})}.

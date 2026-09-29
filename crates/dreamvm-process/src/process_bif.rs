@@ -817,6 +817,8 @@ impl SelectedLoaderFileSource {
 /// boundary through closed staged recipes.
 pub struct ProcessBifContext<'resident> {
     residents: &'resident mut dyn SelectedProcessBifResidents,
+    local_fun_name_lookup:
+        Option<&'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>>,
     effect: Option<SelectedProcessBifEffect>,
     #[cfg(feature = "term-heap-kernel-migration")]
     loader_file_source: Option<SelectedLoaderFileSource>,
@@ -849,6 +851,7 @@ impl<'resident> ProcessBifContext<'resident> {
     pub fn from_resident_ops(residents: &'resident mut ResidentOps<'_>) -> Self {
         Self {
             residents,
+            local_fun_name_lookup: None,
             effect: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             loader_file_source: None,
@@ -942,6 +945,39 @@ impl<'resident> ProcessBifContext<'resident> {
     ) -> bool {
         self.residents
             .current_module_exports(module, function, arity)
+    }
+
+    /// Bind a call-scoped observation of the exact local fun generation.
+    ///
+    /// The lookup returns only canonical function identity. It cannot retain
+    /// a code owner, admit execution, or replace the resident fun metadata.
+    #[must_use]
+    pub fn with_local_fun_name_lookup(
+        mut self,
+        lookup: &'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>,
+    ) -> Self {
+        self.local_fun_name_lookup = Some(lookup);
+        self
+    }
+
+    /// Resolve a local fun's name from its currently installed generation.
+    ///
+    /// Unloaded identities and generations withdrawn for purge have no name.
+    #[must_use]
+    pub fn local_fun_name(
+        &self,
+        metadata: &dreamvm_term::RegionSetFunMetadata,
+    ) -> Option<erly_symbols::Atom> {
+        self.local_fun_name_lookup.and_then(|lookup| lookup(metadata))
+    }
+
+    /// Canonical local init identity reported by OTP's fun metadata BIF.
+    #[must_use]
+    pub fn fun_info_init_pid(&self) -> Pid {
+        self.residents
+            .identity_domain()
+            .mint_pid(0, 0)
+            .expect("the init pid fields are valid")
     }
 
     /// Whether one PID belongs to this VM's canonical identity domain.
@@ -1588,6 +1624,7 @@ mod selected_atom_intern_tests {
         let mut residents = TestResidents::new(1);
         let mut process = ProcessBifContext {
             residents: &mut residents,
+            local_fun_name_lookup: None,
             effect: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             loader_file_source: None,

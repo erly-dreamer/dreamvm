@@ -4792,72 +4792,88 @@ impl YieldingBifContinuation for UniqueIntegerContinuation {
     }
 }
 
-/// Used by `proc_lib:init_p/5` to record the initial call in the process
-/// dictionary (`$initial_call`).
+/// Return `{Module, Name, Arity}` for a local or external fun.
+///
+/// `proc_lib:init_p/5` uses this value as the process dictionary's initial
+/// call. A local fun whose generation is unloaded or withdrawn for purge
+/// reports `[]` for its name. External funs report their stored target MFA.
 ///
 /// OTP source: `erl_bif_info.c` `fun_info_mfa_1`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "fun_info_mfa", arity = 1, cost = 1)]
-pub fn bif_fun_info_mfa_1(fun_term: Term) -> Result<Term, Exception> {
-    match fun_term.view() {
-        ReprView::Fun(closure) => {
-            let m = Term::atom_indexed(closure.module.clone());
-            let f = Term::atom_indexed(closure.function.clone());
-            let a = Term::int(i64::from(closure.callable_arity()));
-            Ok(Term::tuple(vec![m, f, a]))
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "fun_info_mfa",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_fun_info_mfa_1_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let parsed = (|| {
+        let metadata = args
+            .with_term_ref(0, |value| value.with_joined(|joined| joined.fun_metadata()))
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        let arity = args
+            .with_term_ref(0, |value| value.callable_arity())
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        let function = match metadata.kind() {
+            dreamvm_term::FunKind::External => Some(metadata.function().atom().clone()),
+            dreamvm_term::FunKind::Local => process.local_fun_name(&metadata),
+        };
+        Ok::<_, ExceptionSpec>((metadata.module().atom().clone(), function, arity))
+    })();
+    let (module, function, arity) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => return selected_fun_info_exception(call, error),
+    };
+    match call.return_built(args, &[], move |builder| {
+        let module = builder.atom(module)?;
+        let function = match function {
+            Some(function) => builder.atom(function)?,
+            None => builder.nil()?,
+        };
+        let arity = builder.small(i64::from(arity))?;
+        let mfa = builder.tuple(&[module, function, arity])?;
+        builder.select(mfa)
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            selected_fun_info_exception(call, crate::arith::selected_install_exception(error))
         }
-        _ => Err(Exception::badarg_no_interner()),
     }
 }
 
-/// Build a `Term` for a FIXED, compiler-known result atom (e.g. `undefined`,
-/// `local`, `external`) without an injected interner.
-///
-/// Atoms are globally interned in `erly-symbols`, so a name resolved through a
-/// throwaway `AtomTable` carries the same canonical `AtomId` as the same name
-/// resolved anywhere else. `AtomIndex` equality (`crates/dreamvm-term/src/
-/// atom_index.rs:121-128`) compares canonical atoms, NOT the per-table packed
-/// index bits, so a `Term` produced here compares equal to one produced by the
-/// node atom table for the same name. This is the right idiom for a BIF whose
-/// result is a constant atom the program already knows about.
-///
-/// **Not for user-supplied atom creation.** `list_to_atom`/`binary_to_atom`
-/// and their `*_existing_atom` counterparts must instead feed/observe the
-/// node-global atom table (DREAM's `erts_atom_table` analogue) so the
-/// observed-set is complete and `*_existing_atom` can raise `badarg` for an
-/// absent atom; they are handled in the interp runtime intercept
-/// (`dreamvm-interp::dispatch::runtime_atom`), NOT here. The throwaway table
-/// this helper mints into is dropped on return -- fine for a fixed result atom
-/// the runtime already references elsewhere, wrong for recording membership.
-fn atom_term(name: &str) -> Term {
-    let tmp = dreamvm_atom_table::AtomTable::default();
-    Term::atom_indexed(tmp.intern(name).expect("static atom intern"))
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_fun_info_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("rejected fun metadata leaves the exception terminal available")
 }
 
-/// `erlang:fun_info/2` -- introspect a single property of a fun.
+/// Return `{Item, Value}` for one fun property.
 ///
-/// Returns `{Item, Info}` for the requested `Item`. Matches OTP's
-/// `erl_bif_info.c` `fun_info_2`:
-///   - `type`      -> `local` | `external` (from `FunKind`).
-///   - `module`    -> the defining/target module atom.
-///   - `name`      -> the function-name atom (the compiler-generated
-///                    `-fun-N-` name for local funs; the target function for
-///                    external `fun M:F/A`).
-///   - `arity`     -> the callable arity (excludes captured free vars).
-///   - `env`       -> the captured free-variable list (`[]` for external funs).
-///   - `index`     -> `old_index` (small integer); `undefined` for external.
-///   - `uniq`      -> `old_uniq` (small integer); `undefined` for external.
-///   - `new_index` -> the chunk `fun_index`; `undefined` for external.
-///   - `pid`       -> the creating process pid; `undefined` for external.
-///   - `refc`      -> a constant `1` for local funs; `undefined` for external
-///                    (OTP returns a fixed placeholder, not the live refcount).
+/// Local funs expose their loaded name, callable arity, captured environment,
+/// fun-table indices, module digest, and the local init PID. Unloaded local
+/// names are `[]`; external funs expose their target MFA and empty environment,
+/// with `undefined` for local-only properties. An unknown item or a non-fun
+/// raises `badarg`. `refc` is OTP's fixed local placeholder `1`.
 ///
-/// `new_uniq` is the only key DREAM cannot answer faithfully: OTP returns the
-/// 16-byte MD5 of the compiled fun body (`ErlFunEntry.uniq`), which DREAM does
-/// not compute (it is not needed for Display or ordering). Requesting it
-/// raises `badarg` rather than fabricating a binary.
+/// Captured values remain in the resident root inventory while a bounded
+/// continuation constructs the environment list. The pinned `erlang.beam`
+/// wrapper owns `fun_info/1` and its property ordering.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_info.c` `fun_info_2` (line ~3912).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// OTP source: `erts/emulator/beam/erl_bif_info.c::fun_info_2`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "fun_info",
@@ -4865,200 +4881,223 @@ fn atom_term(name: &str) -> Term {
     cost = 1,
     wants_process = true
 )]
-pub fn bif_fun_info_2(
+pub fn bif_fun_info_2_selected<'call>(
     _caller: &dreamvm_term::Pid,
-    fun_term: Term,
-    item: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let closure = match fun_term.view() {
-        ReprView::Fun(c) => c,
-        _ => return Err(Exception::badarg_no_interner()),
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let parsed = (|| {
+        let metadata = args
+            .with_term_ref(0, |value| value.with_joined(|joined| joined.fun_metadata()))
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        let item = args
+            .with_term_ref(1, |value| value.as_atom())
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        let local = metadata.kind() == dreamvm_term::FunKind::Local;
+        let undefined = SelectedFunInfoValue::Atom(erly_symbols::Atom::known("undefined"));
+        let value = match item.as_str() {
+            "type" => SelectedFunInfoValue::Atom(erly_symbols::Atom::known(if local {
+                "local"
+            } else {
+                "external"
+            })),
+            "module" => SelectedFunInfoValue::Atom(metadata.module().atom().clone()),
+            "name" => match if local {
+                process.local_fun_name(&metadata)
+            } else {
+                Some(metadata.function().atom().clone())
+            } {
+                Some(name) => SelectedFunInfoValue::Atom(name),
+                None => SelectedFunInfoValue::Nil,
+            },
+            "arity" => {
+                let arity = args
+                    .with_term_ref(0, |value| value.callable_arity())
+                    .map_err(crate::arith::selected_access_exception)?
+                    .map_err(crate::arith::selected_projection_exception)?
+                    .ok_or(ExceptionSpec::Badarg)?;
+                SelectedFunInfoValue::Small(i64::from(arity))
+            }
+            "env" => SelectedFunInfoValue::Environment(if local {
+                metadata.environment_len()
+            } else {
+                0
+            }),
+            "index" if local => SelectedFunInfoValue::Small(i64::from(metadata.old_index())),
+            "uniq" if local => SelectedFunInfoValue::Small(i64::from(metadata.old_uniq())),
+            "new_index" if local => SelectedFunInfoValue::Small(i64::from(metadata.index())),
+            "pid" if local => SelectedFunInfoValue::Pid(process.fun_info_init_pid()),
+            "refc" if local => SelectedFunInfoValue::Small(1),
+            "new_uniq" if local => match metadata.new_uniq().copied() {
+                Some(digest) => SelectedFunInfoValue::Digest(digest),
+                None => undefined,
+            },
+            "index" | "uniq" | "new_index" | "pid" | "refc" | "new_uniq" => undefined,
+            _ => return Err(ExceptionSpec::Badarg),
+        };
+        Ok::<_, ExceptionSpec>((item, value))
+    })();
+    let (item, value) = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => return selected_fun_info_exception(call, error),
     };
-    let key = match item.view() {
-        ReprView::Atom(idx) => idx.atom().as_str().to_owned(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    match fun_info_value(closure, key.as_str(), table) {
-        Some(val) => Ok(Term::tuple(vec![item, val])),
-        None => Err(Exception::badarg_no_interner()),
+    if let SelectedFunInfoValue::Environment(environment_len) = value
+        && environment_len != 0
+    {
+        return dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(
+            SelectedFunInfoEnvironmentSeed { environment_len },
+        ));
+    }
+    match call.return_built(args, &[], move |builder| {
+        let item = builder.atom(item)?;
+        let value = match value {
+            SelectedFunInfoValue::Atom(atom) => builder.atom(atom)?,
+            SelectedFunInfoValue::Small(value) => builder.small(value)?,
+            SelectedFunInfoValue::Pid(pid) => builder.pid(pid)?,
+            SelectedFunInfoValue::Digest(digest) => builder.binary(digest.to_vec())?,
+            SelectedFunInfoValue::Nil | SelectedFunInfoValue::Environment(_) => builder.nil()?,
+        };
+        let result = builder.tuple(&[item, value])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            selected_fun_info_exception(call, crate::arith::selected_install_exception(error))
+        }
     }
 }
 
-/// Compute the `fun_info/2` value Term for a single `Item`, or `None` if the
-/// item is not a recognised fun_info key (the caller raises `badarg`).
-///
-/// Keys that have no answer for the given fun type return `Some(undefined)` --
-/// e.g. `index`/`uniq`/`pid`/`new_uniq` on an external `fun M:F/A` -- mirroring
-/// OTP's `fun_info_2`, which always returns a `{Item, undefined}` 2-tuple for
-/// those rather than raising. (Only an unknown *item atom* raises `badarg`.)
-///
-/// Shared by `fun_info/2` and `fun_info/1`; the `/1` form folds over the OTP
-/// key list and drops the `undefined`-valued entries.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_info.c` `fun_info_2`.
-fn fun_info_value(
-    closure: &dreamvm_term::FunClosure,
-    key: &str,
-    table: &dreamvm_process::ResidentOps<'_>,
-) -> Option<Term> {
-    use dreamvm_term::FunKind;
-
-    let is_local = matches!(closure.kind, FunKind::Local);
-    let undefined = || atom_term("undefined");
-
-    let val = match key {
-        "type" => atom_term(if is_local { "local" } else { "external" }),
-        "module" => Term::atom_indexed(closure.module.clone()),
-        "name" => Term::atom_indexed(closure.function.clone()),
-        "arity" => Term::int(i64::from(closure.callable_arity())),
-        "env" => {
-            // Build a proper list from the env vector (external funs have none).
-            let mut list = Term::nil();
-            for v in closure.env.iter().rev() {
-                list = Term::cons(v.clone(), list);
-            }
-            list
-        }
-        "index" => {
-            if is_local {
-                Term::int(i64::from(closure.old_index))
-            } else {
-                undefined()
-            }
-        }
-        "uniq" => {
-            if is_local {
-                Term::int(i64::from(closure.old_uniq))
-            } else {
-                undefined()
-            }
-        }
-        "new_index" => {
-            if is_local {
-                Term::int(i64::from(closure.index))
-            } else {
-                undefined()
-            }
-        }
-        "pid" => {
-            if is_local {
-                // OTP `erl_bif_info.c` line 3943-3946:
-                //   case am_pid:
-                //     val = is_local_fun(funp) ? erts_init_process_id : am_undefined;
-                // `erts_init_process_id` is the PID of the OTP `init` process,
-                // always <0.0.0> (nonode@nohost, id=0, serial=0, creation=0).
-                // DREAM returns the same constant regardless of which process
-                // created the fun; the actual `creator` field is for ETF
-                // encoding (NEW_FUN_EXT) only, not for fun_info/2.
-                Term::pid(
-                    table
-                        .identity_domain()
-                        .mint_pid(0, 0)
-                        .expect("the init pid fields are valid"),
-                )
-            } else {
-                undefined()
-            }
-        }
-        // OTP `fun_info_2` case `am_refc`: a local fun reports a constant
-        // refcount of 1 (`make_small(1)`); external funs report `undefined`.
-        // The value is a fixed placeholder in OTP -- it does not expose the
-        // live `ErlFunEntry` refcount -- so DREAM returns the same constant.
-        "refc" => {
-            if is_local {
-                Term::int(1)
-            } else {
-                undefined()
-            }
-        }
-        // `new_uniq` is the 16-byte module MD5 checksum (OTP `ErlFunEntry.uniq`,
-        // set from `stp->beam.checksum` at load time). DREAM populates it in
-        // `op_make_fun3` from `DreamModule::metadata.md5`. For external funs or
-        // funs constructed without a loaded module the field is `None`; OTP
-        // returns `undefined` for external funs, so we do the same.
-        "new_uniq" => match (is_local, &closure.new_uniq) {
-            (true, Some(md5)) => Term::binary(md5.to_vec()),
-            _ => undefined(),
-        },
-        _ => return None,
-    };
-    Some(val)
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedFunInfoValue {
+    Atom(erly_symbols::Atom),
+    Small(i64),
+    Pid(dreamvm_term::Pid),
+    Digest([u8; 16]),
+    Nil,
+    Environment(usize),
 }
 
-/// `erlang:fun_info/1` -- retrieve the full property list of a fun.
-///
-/// In OTP this is a pure-Erlang wrapper (`erts/preloaded/src/erlang.erl`):
-///
-/// ```erlang
-/// fun_info(Fun) when is_function(Fun) ->
-///     Keys = [type,env,arity,name,uniq,index,new_uniq,new_index,module,pid],
-///     fun_info_1(Keys, Fun, []);   %% prepend each {K,V}, drop undefined
-/// ```
-///
-/// It folds the fixed key list, calls `fun_info/2` for each, DROPS any entry
-/// whose value is `undefined`, and PREPENDS the surviving `{Key, Value}` pairs
-/// onto the accumulator. The prepend reverses the iteration order, so the
-/// observable proplist is `[pid, module, new_index, new_uniq, index, uniq,
-/// name, arity, env, type]` for a local fun and `[module, name, arity, env,
-/// type]` for an external `fun M:F/A` (the local-only keys drop out as
-/// `undefined`). Verified differentially against OTP 29.0.5.
-///
-/// `refc` is deliberately NOT in OTP's `/1` key list, so it never appears here
-/// even though `fun_info/2` answers it.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl::fun_info/1` + `fun_info_1/3`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "fun_info",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_fun_info_1(
-    _caller: &dreamvm_term::Pid,
-    fun_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let closure = match fun_term.view() {
-        ReprView::Fun(c) => c,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedFunInfoEnvironmentSeed {
+    environment_len: usize,
+}
 
-    // OTP's iteration order. The fold prepends, so the final list is the
-    // reverse of this, with `undefined`-valued entries dropped.
-    const KEYS: [&str; 10] = [
-        "type",
-        "env",
-        "arity",
-        "name",
-        "uniq",
-        "index",
-        "new_uniq",
-        "new_index",
-        "module",
-        "pid",
-    ];
-
-    let mut acc = Term::nil();
-    for key in KEYS {
-        let val = fun_info_value(closure, key, table)
-            .expect("fun_info/1 iterates only known keys, fun_info_value must answer");
-        if is_atom_named_val(&val, "undefined") {
-            continue;
-        }
-        let pair = Term::tuple(vec![atom_term(key), val]);
-        acc = Term::cons(pair, acc);
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedFunInfoEnvironmentSeed {
+    fn root_seed_count(&self) -> usize {
+        2
     }
-    Ok(acc)
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Nil]
+            .get(index)
+            .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        maps: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [fun, list] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !maps.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedFunInfoEnvironmentContinuation {
+            fun: *fun,
+            list: *list,
+            remaining: self.environment_len,
+            child: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedFunInfoEnvironmentContinuation {
+    fun: YieldingRootId,
+    list: YieldingRootId,
+    remaining: usize,
+    child: Option<YieldingRootId>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedFunInfoEnvironmentContinuation {
+    fn advance(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut copied = 0;
+        while self.remaining != 0 && copied < 32 {
+            let child = match self.child {
+                Some(child) => child,
+                None => {
+                    let child = context.retain_etf_fun_environment(self.fun, self.remaining - 1)?;
+                    self.child = Some(child);
+                    child
+                }
+            };
+            context.replace_root(self.list, &[child, self.list], |builder, roots| {
+                let head = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let tail = builder.existing(
+                    roots
+                        .get(1)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let list = builder.cons(head, tail)?;
+                builder.select_result(list)
+            })?;
+            context.release_root(child)?;
+            self.child = None;
+            self.remaining -= 1;
+            copied += 1;
+        }
+        if self.remaining != 0 {
+            return Ok(YieldingBifStep::Yielded { reductions: 1 });
+        }
+        context.return_term(&[self.list], |builder, roots| {
+            let item = builder.atom(erly_symbols::Atom::known("env"))?;
+            let list = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let pair = builder.tuple(&[item, list])?;
+            builder.select_result(pair)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions: 1 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedFunInfoEnvironmentContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.advance(context) {
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            result => result,
+        }
+    }
 }
 
 /// `true` if `term` is the atom with the given name. Local helper for the
-/// `fun_info/1` `undefined`-drop test (the BIF crate has several `is_atom_named`
-/// variants; this one is a self-contained value check that does not depend on
-/// the `process.rs` cache).
+/// SSL option value checks use this helper without the process atom cache.
 fn is_atom_named_val(term: &Term, name: &str) -> bool {
     matches!(term.view(), ReprView::Atom(idx) if idx.atom().as_str() == name)
 }

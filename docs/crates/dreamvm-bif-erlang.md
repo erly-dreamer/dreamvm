@@ -112,6 +112,14 @@ The selected `records` accessors read module, name, export status, and field
 names from the resident record descriptor. `records:get/2` lends the field
 value through the same owner and installs it directly as the call result;
 invalid records and missing fields raise `badarg`.
+Selected `erlang:fun_info_mfa/1` and `fun_info/2` project canonical fun
+identity and scalar metadata without constructing an owning closure. Local
+names resolve through a borrowed CodeServer observation of the exact digest,
+index, and arity in current or callable old code; unloaded or purge-withdrawn
+names are `[]`. Captured environments build through the existing resident
+yielding root inventory, retaining each child across destination retry. The
+local `pid` property reports this VM's init identity, preserving the fun's
+stored creator for ETF. The pinned `erlang.beam` wrapper owns `fun_info/1`.
 Selected `erlang:+/1` returns the original numeric argument, and selected
 `erlang:'/2` converts both numbers with OTP's word-at-a-time bignum rounding
 before building a finite float. A non-number, conversion overflow, zero

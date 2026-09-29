@@ -1724,6 +1724,12 @@ or mutable loader state. The process-aware BIF takes the snapshot once before
 its cancellable worker starts; retry cannot resample paths or reorder a host
 directory and an archive candidate.
 
+Fun metadata calls borrow a local-name lookup for the duration of that lexical
+context. It observes the exact installed fun identity and returns only a
+canonical name atom or absence; it admits no executable generation and
+retains no code owner. The context also supplies the canonical local init PID
+required by OTP's fun metadata, without changing the stored creator identity.
+
 One selected process-BIF effect may request synchronous self-GC. It owns only
 the `major` or `minor` scalar mode and can pair only with a synchronous return;
 it carries no resident word, root, process handle, or default-runtime

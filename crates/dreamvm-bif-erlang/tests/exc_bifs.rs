@@ -1,18 +1,13 @@
-//! Tests for inverse raw `erlang:raise/3` and `fun_info/2` paths.
+//! Tests for inverse raw `erlang:raise/3`.
 //!
 //! Coverage:
 //! - `raise/3` validates supplied stacktraces.
-//! - `fun_info/2` reports closure metadata.
 
 mod mock_interner;
 
-use std::sync::Arc;
-
-use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::{BIF_REGISTRY, ProcessBifKind, ProcessBifTable};
+use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::{ReprOwned, ReprView, Term};
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -33,23 +28,6 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
         .iter()
         .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
         .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"))
-}
-
-fn call_process_bif(function: &str, arity: u32, args: &[Term]) -> dreamvm_error::NativeOutcome {
-    let bifs = ProcessBifTable::new();
-    let idx = bifs
-        .lookup("erlang", function, arity)
-        .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in ProcessBifTable"));
-    assert_eq!(bifs.kind(idx), Some(ProcessBifKind::Table));
-
-    let mut processes = ProcessTable::new(Arc::new(AtomTable::default()));
-    let caller = processes.spawn(SpawnOpts::default());
-    bifs.dispatch(
-        idx,
-        &caller,
-        args,
-        &mut dreamvm_process::ResidentOps::bind(&mut processes, None),
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -184,179 +162,4 @@ fn raise_3_accepts_fun_args_entry() {
     let ex = call_raise_3(atom_term("error"), atom_term("oops"), st);
     assert_eq!(ex.class, Class::Error);
     assert_eq!(ex.value, atom_term("oops"));
-}
-
-// ---------------------------------------------------------------------------
-// erlang:fun_info/2
-// ---------------------------------------------------------------------------
-
-fn local_fun(env: Vec<Term>) -> Term {
-    Term::fun(dreamvm_term::FunClosure {
-        module: mfa_atom_idx("mymod"),
-        function: mfa_atom_idx("-fun-0-"),
-        arity: 2,
-        fun_label: 7,
-        env,
-        index: 3,
-        old_index: -17,
-        old_uniq: 99,
-        new_uniq: None,
-        kind: dreamvm_term::FunKind::Local,
-        creator: None,
-    })
-}
-
-fn external_fun() -> Term {
-    external_fun_of_arity(2)
-}
-
-fn external_fun_of_arity(arity: u32) -> Term {
-    Term::fun(dreamvm_term::FunClosure {
-        module: mfa_atom_idx("lists"),
-        function: mfa_atom_idx("map"),
-        arity,
-        fun_label: u32::MAX,
-        env: vec![],
-        index: 0,
-        old_index: 0,
-        old_uniq: 0,
-        new_uniq: None,
-        kind: dreamvm_term::FunKind::External,
-        creator: None,
-    })
-}
-
-fn fun_info(fun: &Term, key: &str) -> Term {
-    let br = call_process_bif("fun_info", 2, &[fun.clone(), atom_term(key)]);
-    let res = match br {
-        dreamvm_error::NativeOutcome::Return(t) => t,
-        dreamvm_error::NativeOutcome::Except(e) => {
-            panic!("fun_info/2 must succeed for a fun + known key: {e:?}")
-        }
-        dreamvm_error::NativeOutcome::Trap(_) => {
-            unreachable!(
-                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
-            )
-        }
-        dreamvm_error::NativeOutcome::Yielding(_) => {
-            unreachable!("fun_info does not yield CPU continuations")
-        }
-        dreamvm_error::NativeOutcome::AwaitMailbox(_) => {
-            unreachable!("AwaitMailbox unexpected in this test helper")
-        }
-        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
-            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
-        }
-    };
-    // Result is `{Key, Val}`; return Val.
-    match res.into_repr_owned() {
-        ReprOwned::Tuple(elems) if elems.len() == 2 => {
-            assert_eq!(elems[0], atom_term(key), "fun_info tuple tag must echo key");
-            elems[1].clone()
-        }
-        other => panic!("fun_info/2 must return a 2-tuple, got {other:?}"),
-    }
-}
-
-#[test]
-fn fun_info_type_local_vs_external() {
-    assert_eq!(fun_info(&local_fun(vec![]), "type"), atom_term("local"));
-    assert_eq!(fun_info(&external_fun(), "type"), atom_term("external"));
-}
-
-#[test]
-fn fun_info_local_index_uniq_arity() {
-    let f = local_fun(vec![]);
-    assert_eq!(fun_info(&f, "index"), int(-17));
-    assert_eq!(fun_info(&f, "uniq"), int(99));
-    assert_eq!(fun_info(&f, "new_index"), int(3));
-    assert_eq!(fun_info(&f, "arity"), int(2));
-    assert_eq!(fun_info(&f, "module"), atom_term("mymod"));
-}
-
-#[test]
-fn fun_info_external_index_and_uniq_are_undefined() {
-    let f = external_fun();
-    assert_eq!(fun_info(&f, "index"), atom_term("undefined"));
-    assert_eq!(fun_info(&f, "uniq"), atom_term("undefined"));
-    assert_eq!(fun_info(&f, "pid"), atom_term("undefined"));
-    // arity and module are defined for external funs too.
-    assert_eq!(fun_info(&f, "arity"), int(2));
-    assert_eq!(fun_info(&f, "module"), atom_term("lists"));
-}
-
-#[test]
-fn external_etf_arity_256_introspection_uses_callable_low_byte() {
-    let f = external_fun_of_arity(256);
-    assert_eq!(fun_info(&f, "arity"), int(0));
-
-    let result = (find_bif("fun_info_mfa", 1).func)(&[f]);
-    let dreamvm_error::NativeOutcome::Return(mfa) = result else {
-        panic!("fun_info_mfa/1 must return directly")
-    };
-    let ReprView::Tuple(parts) = mfa.view() else {
-        panic!("fun_info_mfa/1 must return an MFA tuple")
-    };
-    assert_eq!(parts[0], atom_term("lists"));
-    assert_eq!(parts[1], atom_term("map"));
-    assert_eq!(parts[2], int(0));
-}
-
-#[test]
-fn fun_info_env_returns_captured_vars() {
-    let f = local_fun(vec![int(10), int(20)]);
-    assert_eq!(fun_info(&f, "env"), list(vec![int(10), int(20)]));
-    // External funs carry no env.
-    assert_eq!(fun_info(&external_fun(), "env"), nil());
-}
-
-#[test]
-fn fun_info_new_uniq_returns_undefined_for_unknown_md5() {
-    // Test fixtures construct closures without populating `new_uniq` (the
-    // 16-byte module MD5 is only attached when `op_make_fun3` runs against a
-    // loaded `DreamModule`). With no MD5 available, OTP returns
-    // `{new_uniq, undefined}`; we do the same.
-    let val = call_process_bif("fun_info", 2, &[local_fun(vec![]), atom_term("new_uniq")]);
-    let t = match val {
-        dreamvm_error::NativeOutcome::Return(t) => t,
-        other => panic!("fun_info(new_uniq) must return a Term, got {other:?}"),
-    };
-    // Expect {new_uniq, undefined} tuple shape.
-    let ReprView::Tuple(elems) = t.view() else {
-        panic!("expected {{new_uniq, undefined}} tuple, got {:?}", t);
-    };
-    assert_eq!(elems.len(), 2);
-    assert!(
-        matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"),
-        "expected undefined value, got {:?}",
-        elems[1]
-    );
-}
-
-#[test]
-fn fun_info_non_fun_is_badarg() {
-    let res = call_process_bif("fun_info", 2, &[int(42), atom_term("type")]);
-    assert!(
-        res.into_sync_result().is_err(),
-        "fun_info/2 on a non-fun must raise badarg"
-    );
-}
-
-#[test]
-fn fun_info_refc_local_is_one_external_is_undefined() {
-    // OTP `erl_bif_info.c` `fun_info_2` case `am_refc`:
-    //   local fun  -> make_small(1)   => {refc, 1}
-    //   external   -> am_undefined    => {refc, undefined}
-    // Verified against OTP 29.0.5 oracle (funrefc:main/0).
-    assert_eq!(fun_info(&local_fun(vec![]), "refc"), int(1));
-    assert_eq!(fun_info(&external_fun(), "refc"), atom_term("undefined"));
-}
-
-#[test]
-fn fun_info_name_local_and_external() {
-    // OTP returns the MFA function atom for `name` (the compiler-generated
-    // `-fun-N-` name for a local fun; the captured target for an external
-    // `fun M:F/A`). `erl_bif_info.c` `fun_info_2` case `am_name`.
-    assert_eq!(fun_info(&local_fun(vec![]), "name"), atom_term("-fun-0-"));
-    assert_eq!(fun_info(&external_fun(), "name"), atom_term("map"));
 }

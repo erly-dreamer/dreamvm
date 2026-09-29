@@ -314,6 +314,172 @@ fn fun_identity_matches_pinned_otp() {
     );
 }
 
+fn metadata_atom(name: &str) -> EtfTerm {
+    EtfTerm::Atom(erly_etf::Atom::from_utf8(name.as_bytes()).expect("metadata atom"))
+}
+
+fn metadata_binary_literal(bytes: &[u8]) -> String {
+    format!(
+        "<<{}>>",
+        bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+fn metadata_input_literal(input: &EtfTerm) -> String {
+    format!(
+        "binary_to_term({})",
+        metadata_binary_literal(&erly_etf::encode_with_prefix(input))
+    )
+}
+
+fn metadata_vm() -> Vm {
+    let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
+    let mut vm = Vm::new();
+    vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().expect("OTP code path")));
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+        "convergence_fun_identity",
+    ))
+    .expect("fun metadata fixture loads");
+    vm
+}
+
+fn metadata_result(vm: &Vm, fun: &EtfTerm, item: &EtfTerm) -> EtfTerm {
+    selected_value::into_etf(
+        selected_value::run_etf(
+            vm,
+            "convergence_fun_identity",
+            "metadata_probe",
+            &[fun.clone(), item.clone()],
+        )
+        .expect("fun metadata probe completes"),
+    )
+}
+
+/// Import real local fun headers without acquiring a callable lease. Exact
+/// metadata and /1 key order must survive wire decoding; unresolved code has
+/// no function name while its digest, indices and captured values remain.
+#[test]
+fn fun_metadata_wire_local_matches_pinned_otp() {
+    let vm = metadata_vm();
+    let local = otp_oracle("convergence_fun_identity:make_local({captured,7})");
+    let EtfTerm::NewFun(header) = &local else {
+        panic!("fixture must return a local fun")
+    };
+    let mut unresolved = (**header).clone();
+    unresolved.module = erly_etf::Atom::from_utf8(b"missing_metadata_module").unwrap();
+    unresolved.uniq = [0; 16];
+    unresolved.index = 3;
+    unresolved.old_index = -17;
+    unresolved.old_uniq = 99;
+    // More than one continuation slice, with distinguishable ordered values.
+    unresolved.free_vars = (0..70).map(EtfTerm::SmallInteger).collect();
+    let unresolved = EtfTerm::new_fun(unresolved);
+    let external = otp_oracle("fun lists:map/2");
+    let all = metadata_atom("all");
+    for fun in [&local, &unresolved, &external] {
+        let call = format!(
+            "convergence_fun_identity:metadata_probe({},all)",
+            metadata_input_literal(fun)
+        );
+        assert_eq!(metadata_result(&vm, fun, &all), otp_oracle(&call));
+    }
+    for (fun, item) in [
+        (&local, metadata_atom("not_a_fun_info_item")),
+        (&local, EtfTerm::SmallInteger(42)),
+        (&EtfTerm::SmallInteger(42), metadata_atom("type")),
+        (&EtfTerm::SmallInteger(42), all),
+    ] {
+        let call = format!(
+            "convergence_fun_identity:metadata_probe({},{})",
+            metadata_input_literal(fun),
+            metadata_input_literal(&item)
+        );
+        assert_eq!(metadata_result(&vm, fun, &item), otp_oracle(&call));
+    }
+}
+
+/// EXPORT_EXT accepts a nonnegative small arity wider than the runtime's
+/// callable arity byte. Run the actual binary decoder so 256 is not narrowed
+/// by the portable ETF Export input type before either metadata BIF sees it.
+#[test]
+fn fun_metadata_external_wide_arity_matches_pinned_otp() {
+    let vm = metadata_vm();
+    let bytes = vec![
+        131, 113, 119, 5, b'l', b'i', b's', b't', b's', 119, 3, b'm', b'a', b'p', 98, 0, 0, 1, 0,
+    ];
+    let input = EtfTerm::Tuple(vec![metadata_atom("wire"), EtfTerm::Binary(bytes.clone())]);
+    let expected = otp_oracle(&format!(
+        "convergence_fun_identity:metadata_probe(binary_to_term({}),arity)",
+        metadata_binary_literal(&bytes)
+    ));
+    let actual = metadata_result(&vm, &input, &metadata_atom("arity"));
+    assert_eq!(actual, expected);
+    assert_eq!(
+        actual,
+        EtfTerm::Tuple(vec![
+            EtfTerm::Tuple(vec![metadata_atom("arity"), EtfTerm::SmallInteger(0)]),
+            EtfTerm::Tuple(vec![
+                metadata_atom("lists"),
+                metadata_atom("map"),
+                EtfTerm::SmallInteger(0)
+            ]),
+        ])
+    );
+}
+
+/// Reload makes the imported generation old without changing its name.
+/// Purging that exact generation removes its name, while all header fields
+/// and the captured environment remain observable from the retained fun.
+#[test]
+fn fun_metadata_purged_generation_matches_pinned_otp() {
+    let mut vm = metadata_vm();
+    let gen1 = dreamvm_test_fixtures::fixture_bytes("convergence_fun_gen_v1");
+    let gen2 = dreamvm_test_fixtures::fixture_bytes("convergence_fun_gen_v2");
+    vm.load_bytes(gen1).expect("metadata generation 1 loads");
+    let load_gen1 = format!(
+        r#"{{module,convergence_fun_gen}}=code:load_binary(convergence_fun_gen,"metadata_generation.beam",{})"#,
+        metadata_binary_literal(gen1)
+    );
+    let fun = otp_oracle(&format!(
+        "begin {load_gen1}, convergence_fun_gen:make_local() end"
+    ));
+    let item = EtfTerm::Tuple(vec![
+        metadata_atom("purge"),
+        metadata_atom("convergence_fun_gen"),
+        EtfTerm::Binary(gen2.to_vec()),
+    ]);
+    let expected = otp_oracle(&format!(
+        "begin {load_gen1}, convergence_fun_identity:metadata_probe({},{}) end",
+        metadata_input_literal(&fun),
+        metadata_input_literal(&item)
+    ));
+    let actual = metadata_result(&vm, &fun, &item);
+    assert_eq!(actual, expected);
+    let EtfTerm::Tuple(stages) = actual else {
+        panic!("metadata stages")
+    };
+    assert_eq!(
+        stages[0], stages[1],
+        "old generation retains exact metadata"
+    );
+    assert_eq!(stages[2], metadata_atom("true"), "old generation is purged");
+    let EtfTerm::Tuple(purged) = &stages[3] else {
+        panic!("purged metadata")
+    };
+    assert_eq!(
+        purged[2],
+        EtfTerm::Tuple(vec![
+            metadata_atom("convergence_fun_gen"),
+            EtfTerm::Nil,
+            EtfTerm::SmallInteger(0)
+        ])
+    );
+}
+
 /// Semantic evidence row: the PRIORITY half of "Selective receive and
 /// priority".
 ///

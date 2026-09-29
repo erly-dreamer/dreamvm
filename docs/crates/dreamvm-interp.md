@@ -592,6 +592,14 @@ identical-byte reload therefore selects current. Old is consulted only when a
 distinct current generation does not own that identity. An external
 `fun M:F/A` always admits the exact current record.
 
+Fun metadata reads use a separate borrowed observation of those installed
+identities. The interpreter resolves digest, index, and callable arity in
+current or callable old code and returns only the canonical function atom.
+Purge preparation already makes the old name unavailable, matching OTP's
+withdrawn active fun address, even while admitted execution leases remain.
+The read never acquires a callable lease or treats a module snapshot as
+execution authority.
+
 Admission returns a move-only `CallableGenerationLease`, never a raw module
 owner. The interpreter places it inside one private `ExecutionModuleOwner`
 record shared only by typed active, return, higher-order, catch, and bottom

@@ -67702,7 +67702,21 @@ mod tests {
                 Some([0xa5; 16]),
                 &[captured],
             )?;
-            let result = builder.tuple(&[external, local, loaded])?;
+            // A DREAM constructed input can omit the digest. Standard OTP
+            // NEW_FUN headers always carry it, and removed FUN_EXT is rejected.
+            let missing_digest = builder.loaded_local_fun(
+                Atom::from_utf8(b"loaded_fun").unwrap(),
+                Atom::from_utf8(b"-run/1-fun-0-").unwrap(),
+                creator.clone(),
+                1,
+                24,
+                12,
+                -17,
+                99,
+                None,
+                &[captured],
+            )?;
+            let result = builder.tuple(&[external, local, loaded, missing_digest])?;
             builder.select_result(result)
         })
         .unwrap()
@@ -67752,6 +67766,24 @@ mod tests {
                         assert_eq!(metadata.new_uniq(), Some(&[0xa5; 16]));
                         assert_eq!(metadata.environment_len(), 1);
                         assert_eq!(metadata.kind(), FunKind::Local);
+                    })
+                    .unwrap()
+                    .unwrap();
+                tuple
+                    .with_tuple_element(3, |missing_digest| {
+                        let metadata = missing_digest.fun_metadata().unwrap().unwrap();
+                        assert_eq!(metadata.new_uniq(), None);
+                        assert_eq!(metadata.module().atom().as_str(), "loaded_fun");
+                        assert_eq!(metadata.function().atom().as_str(), "-run/1-fun-0-");
+                        assert_eq!(metadata.creator(), Some(&creator));
+                        assert_eq!(metadata.arity(), 1);
+                        assert_eq!(metadata.fun_label(), 24);
+                        assert_eq!(metadata.index(), 12);
+                        assert_eq!(metadata.old_index(), -17);
+                        assert_eq!(metadata.old_uniq(), 99);
+                        assert_eq!(metadata.environment_len(), 1);
+                        assert_eq!(metadata.kind(), FunKind::Local);
+                        assert_eq!(missing_digest.callable_arity().unwrap(), Some(1));
                     })
                     .unwrap()
                     .unwrap();
