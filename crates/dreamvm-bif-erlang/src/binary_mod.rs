@@ -3992,64 +3992,273 @@ fn decode_unsigned_inner(bin: &Term, big_endian: bool) -> Result<Term, Exception
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_decode_unsigned<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+struct DecodeUnsignedSeed {
     has_endianness: bool,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let prepared = (|| {
-        let big_endian = if has_endianness {
-            let endian = args
-                .with_term_ref(1, |value| value.as_atom())
-                .map_err(crate::arith::selected_access_exception)?
-                .map_err(crate::arith::selected_projection_exception)?
-                .ok_or(ExceptionSpec::Badarg)?;
-            match endian.as_str() {
-                "big" => true,
-                "little" => false,
-                _ => return Err(ExceptionSpec::Badarg),
-            }
-        } else {
-            true
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for DecodeUnsignedSeed {
+    fn root_seed_count(&self) -> usize {
+        if self.has_endianness { 2 } else { 1 }
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < self.root_seed_count()).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        maps: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if roots.len() != self.root_seed_count() || !maps.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(DecodeUnsignedContinuation {
+            binary: roots[0],
+            endianness: roots.get(1).copied(),
+            big_endian: true,
+            phase: DecodeUnsignedPhase::Init,
+            length: 0,
+            cursor: 0,
+            bound: 0,
+            current_limb: 0,
+            bytes_in_limb: 0,
+            limbs: Vec::new(),
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum DecodeUnsignedPhase {
+    Init,
+    Scan,
+    Reserve,
+    Assemble,
+    Return,
+    Badarg,
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct DecodeUnsignedContinuation {
+    binary: YieldingRootId,
+    endianness: Option<YieldingRootId>,
+    big_endian: bool,
+    phase: DecodeUnsignedPhase,
+    length: usize,
+    cursor: usize,
+    bound: usize,
+    current_limb: u64,
+    bytes_in_limb: usize,
+    limbs: Vec<u64>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DecodeUnsignedContinuation {
+    const BYTES_PER_SLICE: usize = 512;
+
+    fn yielded() -> YieldingBifStep {
+        YieldingBifStep::Yielded { reductions: 1 }
+    }
+
+    fn retry(error: YieldingResumeFailure) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match error {
+            YieldingResumeFailure::Allocation
+            | YieldingResumeFailure::Build
+            | YieldingResumeFailure::RootInventory => Ok(Self::yielded()),
+            other => Err(other),
+        }
+    }
+
+    fn initialize(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if let Some(root) = self.endianness {
+            self.big_endian = match context
+                .atom_identity(root)?
+                .as_ref()
+                .map(|atom| atom.as_str())
+            {
+                Some("big") => true,
+                Some("little") => false,
+                _ => {
+                    self.phase = DecodeUnsignedPhase::Badarg;
+                    return self.finish(context);
+                }
+            };
+        }
+        let Some(length) = context.binary_len(self.binary)? else {
+            self.phase = DecodeUnsignedPhase::Badarg;
+            return self.finish(context);
         };
-        let number = args
-            .with_term_ref(0, |value| {
-                value.with_binary_bytes(|bytes| {
-                    if big_endian {
-                        let first = bytes
-                            .iter()
-                            .position(|byte| *byte != 0)
-                            .unwrap_or(bytes.len());
-                        let significant = &bytes[first..];
-                        NumBigInt::from_bytes_be(Sign::Plus, significant)
-                    } else {
-                        let end = bytes
-                            .iter()
-                            .rposition(|byte| *byte != 0)
-                            .map_or(0, |index| index + 1);
-                        let significant = &bytes[..end];
-                        NumBigInt::from_bytes_le(Sign::Plus, significant)
-                    }
-                })
-            })
-            .map_err(crate::arith::selected_access_exception)?
-            .map_err(crate::arith::selected_projection_exception)?
-            .ok_or(ExceptionSpec::Badarg)?;
-        Ok::<_, ExceptionSpec>(number)
-    })();
-    match prepared {
-        Ok(number) => match call.return_built(args, &[], move |builder| {
-            let integer = builder.bigint(number)?;
-            builder.select(integer)
-        }) {
-            Ok(result) => result,
-            Err(rejection) => call
-                .raise(crate::arith::selected_install_exception(rejection))
-                .expect("rejected unsigned decoding leaves the exception terminal available"),
-        },
-        Err(exception) => call
-            .raise(exception)
-            .expect("invalid unsigned decoding leaves the exception terminal available"),
+        self.length = length;
+        self.cursor = if self.big_endian { 0 } else { length };
+        self.phase = if length == 0 {
+            DecodeUnsignedPhase::Return
+        } else {
+            DecodeUnsignedPhase::Scan
+        };
+        Ok(Self::yielded())
+    }
+
+    fn scan(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let (start, width) = if self.big_endian {
+            (
+                self.cursor,
+                (self.length - self.cursor).min(Self::BYTES_PER_SLICE),
+            )
+        } else {
+            let start = self.cursor.saturating_sub(Self::BYTES_PER_SLICE);
+            (start, self.cursor - start)
+        };
+        let mut bytes = [0_u8; Self::BYTES_PER_SLICE];
+        if !context.copy_binary_window(self.binary, start, &mut bytes[..width])? {
+            return Err(YieldingResumeFailure::Projection);
+        }
+        let significant = if self.big_endian {
+            bytes[..width].iter().position(|byte| *byte != 0)
+        } else {
+            bytes[..width].iter().rposition(|byte| *byte != 0)
+        };
+        if let Some(offset) = significant {
+            self.bound = if self.big_endian {
+                start + offset
+            } else {
+                start + offset + 1
+            };
+            self.phase = DecodeUnsignedPhase::Reserve;
+        } else {
+            self.cursor = if self.big_endian {
+                start + width
+            } else {
+                start
+            };
+            if self.cursor == if self.big_endian { self.length } else { 0 } {
+                self.phase = DecodeUnsignedPhase::Return;
+            }
+        }
+        Ok(Self::yielded())
+    }
+
+    fn reserve(&mut self) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let significant_bytes = if self.big_endian {
+            self.length - self.bound
+        } else {
+            self.bound
+        };
+        let limbs = significant_bytes / 8 + usize::from(significant_bytes % 8 != 0);
+        if limbs > (crate::numeric::MAX_BIGNUM_BITS / 64) as usize {
+            self.phase = DecodeUnsignedPhase::SystemLimit;
+            return Ok(Self::yielded());
+        }
+        self.limbs
+            .try_reserve_exact(limbs)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        self.cursor = if self.big_endian { self.length } else { 0 };
+        self.phase = DecodeUnsignedPhase::Assemble;
+        Ok(Self::yielded())
+    }
+
+    fn assemble(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let (start, width) = if self.big_endian {
+            let start = self
+                .cursor
+                .saturating_sub(Self::BYTES_PER_SLICE)
+                .max(self.bound);
+            (start, self.cursor - start)
+        } else {
+            (
+                self.cursor,
+                (self.bound - self.cursor).min(Self::BYTES_PER_SLICE),
+            )
+        };
+        let mut bytes = [0_u8; Self::BYTES_PER_SLICE];
+        if !context.copy_binary_window(self.binary, start, &mut bytes[..width])? {
+            return Err(YieldingResumeFailure::Projection);
+        }
+        if self.big_endian {
+            for byte in bytes[..width].iter().rev() {
+                self.push_byte(*byte);
+            }
+            self.cursor = start;
+        } else {
+            for byte in &bytes[..width] {
+                self.push_byte(*byte);
+            }
+            self.cursor += width;
+        }
+        if self.cursor == self.bound {
+            if self.bytes_in_limb != 0 {
+                self.limbs.push(self.current_limb);
+                self.current_limb = 0;
+                self.bytes_in_limb = 0;
+            }
+            self.phase = DecodeUnsignedPhase::Return;
+        }
+        Ok(Self::yielded())
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        self.current_limb |= u64::from(byte) << (self.bytes_in_limb * 8);
+        self.bytes_in_limb += 1;
+        if self.bytes_in_limb == 8 {
+            self.limbs.push(self.current_limb);
+            self.current_limb = 0;
+            self.bytes_in_limb = 0;
+        }
+    }
+
+    fn finish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.phase {
+            DecodeUnsignedPhase::Badarg => context.raise_badarg()?,
+            DecodeUnsignedPhase::SystemLimit => context.raise_system_limit()?,
+            DecodeUnsignedPhase::Return => {
+                context.return_term(&[], |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let value = builder.integer_from_magnitude(false, &self.limbs)?;
+                    builder.select_result(value)
+                })?;
+            }
+            DecodeUnsignedPhase::Init
+            | DecodeUnsignedPhase::Scan
+            | DecodeUnsignedPhase::Reserve
+            | DecodeUnsignedPhase::Assemble => return Err(YieldingResumeFailure::BackendInvariant),
+        }
+        Ok(YieldingBifStep::Complete { reductions: 1 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for DecodeUnsignedContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let result = match self.phase {
+            DecodeUnsignedPhase::Init => self.initialize(context),
+            DecodeUnsignedPhase::Scan => self.scan(context),
+            DecodeUnsignedPhase::Reserve => self.reserve(),
+            DecodeUnsignedPhase::Assemble => self.assemble(context),
+            DecodeUnsignedPhase::Return
+            | DecodeUnsignedPhase::Badarg
+            | DecodeUnsignedPhase::SystemLimit => self.finish(context),
+        };
+        match result {
+            Err(error) => Self::retry(error),
+            step => step,
+        }
     }
 }
 
@@ -4057,20 +4266,24 @@ fn selected_decode_unsigned<'call>(
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 1, cost = 1)]
 pub fn bif_binary_decode_unsigned_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_decode_unsigned(call, args, false)
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(DecodeUnsignedSeed {
+        has_endianness: false,
+    }))
 }
 
 /// Decode a whole-byte binary using the requested big or little byte order.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 2, cost = 1)]
 pub fn bif_binary_decode_unsigned_2_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_decode_unsigned(call, args, true)
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(DecodeUnsignedSeed {
+        has_endianness: true,
+    }))
 }
 
 /// Parse the `big` / `little` endianness atom argument.
