@@ -3,7 +3,7 @@
 //! Selected calls retain the original resident reason and unwind from the
 //! caller's frame. `error/2,3` may also replace that frame's arity with the
 //! supplied argument list. The inverse composition still has owning-term
-//! callbacks for `error/3` and `exit/1`.
+//! callback for `error/3`.
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
@@ -99,23 +99,6 @@ fn extract_error_info(options: &Term) -> Option<Term> {
     }
 
     result
-}
-
-// ---------------------------------------------------------------------------
-// erlang:exit/1
-// ---------------------------------------------------------------------------
-
-/// `erlang:exit/1` -- raises `exit:Reason`.
-///
-/// Always returns `Err`. This is the in-process exit; it does not send exit
-/// signals to linked processes (that is the scheduler's concern at v0.2+).
-///
-/// OTP source: `bif.c` line 1526 (`exit_1`). Sets `fvalue = BIF_ARG_1`
-/// and raises `EXC_EXIT` (class Exit, flags `EXF_SAVETRACE`; no `EXF_LOG`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "exit", arity = 1, cost = 1)]
-pub fn bif_exit(reason: Term) -> Result<Term, Exception> {
-    Err(Exception::exit(reason))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

@@ -1,8 +1,6 @@
-//! Tests for inverse raw `erlang:exit/1`, `raise/3`, and `fun_info/2` paths.
+//! Tests for inverse raw `erlang:raise/3` and `fun_info/2` paths.
 //!
 //! Coverage:
-//! - `exit/1`: class is Exit, value matches the argument.
-//! - Exit exception flags match OTP's `EXC_EXIT`.
 //! - `raise/3` validates supplied stacktraces.
 //! - `fun_info/2` reports closure metadata.
 
@@ -37,12 +35,6 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
         .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"))
 }
 
-fn call_err(function: &str, args: &[Term]) -> dreamvm_error::Exception {
-    (find_bif(function, 1).func)(args)
-        .into_sync_result()
-        .unwrap_err()
-}
-
 fn call_process_bif(function: &str, arity: u32, args: &[Term]) -> dreamvm_error::NativeOutcome {
     let bifs = ProcessBifTable::new();
     let idx = bifs
@@ -58,40 +50,6 @@ fn call_process_bif(function: &str, arity: u32, args: &[Term]) -> dreamvm_error:
         args,
         &mut dreamvm_process::ResidentOps::bind(&mut processes, None),
     )
-}
-
-// ---------------------------------------------------------------------------
-// erlang:exit/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn exit_1_always_raises() {
-    let result = (find_bif("exit", 1).func)(&[int(42)]);
-    assert!(
-        result.into_sync_result().is_err(),
-        "erlang:exit/1 must always return Err"
-    );
-}
-
-#[test]
-fn exit_1_class_is_exit() {
-    let ex = call_err("exit", &[int(7)]);
-    assert_eq!(ex.class, Class::Exit);
-}
-
-#[test]
-fn exit_1_value_is_the_exit_reason() {
-    let ex = call_err("exit", &[int(42)]);
-    assert_eq!(ex.value, int(42));
-}
-
-#[test]
-fn exit_1_has_savetrace_no_log_flag() {
-    // Matches OTP's EXC_EXIT: EXF_SAVETRACE but NOT EXF_LOG.
-    // OTP source: bif.c line 1529: BIF_ERROR(BIF_P, EXC_EXIT).
-    let ex = call_err("exit", &[int(0)]);
-    assert!(ex.flags.is_savetrace(), "exit/1 must have SAVETRACE flag");
-    assert!(!ex.flags.is_log(), "exit/1 must NOT have LOG flag");
 }
 
 // ---------------------------------------------------------------------------
@@ -226,11 +184,6 @@ fn raise_3_accepts_fun_args_entry() {
     let ex = call_raise_3(atom_term("error"), atom_term("oops"), st);
     assert_eq!(ex.class, Class::Error);
     assert_eq!(ex.value, atom_term("oops"));
-}
-
-#[test]
-fn exit_1_cost_is_1() {
-    assert_eq!(find_bif("exit", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------

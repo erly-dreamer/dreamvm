@@ -10,7 +10,7 @@
 mod mock_interner;
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
-use dreamvm_error::{BifCostMetadata, BifRegistration, Class, NativeOutcome};
+use dreamvm_error::{BifCostMetadata, BifRegistration, NativeOutcome};
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -44,7 +44,6 @@ fn lookup_core_bifs_returns_some() {
         ("erlang", "=/=", 2),
         ("erlang", "is_integer", 1),
         ("erlang", "is_atom", 1),
-        ("erlang", "exit", 1),
     ];
     for (module, function, arity) in expected_mfas {
         assert!(
@@ -194,17 +193,6 @@ fn dispatch_sub_returns_correct_result() {
         }
     };
     assert_eq!(result, int(7));
-}
-
-#[test]
-fn dispatch_exit_raises_exit_class() {
-    let table = BifTable::new();
-    let bif_ref = table.lookup("erlang", "exit", 1).unwrap();
-    let err = table
-        .dispatch(bif_ref, &[int(99)])
-        .into_sync_result()
-        .unwrap_err();
-    assert_eq!(err.class, Class::Exit);
 }
 
 // ---------------------------------------------------------------------------

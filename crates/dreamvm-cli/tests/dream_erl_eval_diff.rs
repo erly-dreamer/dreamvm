@@ -171,6 +171,8 @@ const VALUE_CASES: &[&str] = &[
     // try / catch / after
     "try 1 + 1 catch _:_ -> err end.",
     "try throw(boom) catch throw:X -> {caught, X} end.",
+    // OTP 29.0.5: {caught,exit,myexit}, preserving class and original reason.
+    "erlang:exit(myexit).",
     "try 1 div 0 catch error:badarith -> div0 end.",
     "try error(myerr) catch error:R -> R end.",
     "try X = 1, X catch _:_ -> err after ok end.",
