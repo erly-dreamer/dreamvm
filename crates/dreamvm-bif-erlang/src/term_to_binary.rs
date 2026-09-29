@@ -2250,7 +2250,13 @@ impl SelectedEtfContinuation {
                 let domain = context.etf_identity_domain()?;
                 let options =
                     dreamvm_etf::SelectedEtfDecodeOptions::new(self.decode.safe, self.decode.used);
-                let limits = dreamvm_etf::SelectedEtfTermBuildLimits::new(65_536, 32 * 1024 * 1024);
+                // Every decoded term consumes at least one ETF byte. Bound
+                // term count by the same first-term byte envelope instead of
+                // rejecting valid, compact lists at an unrelated node count.
+                let limits = dreamvm_etf::SelectedEtfTermBuildLimits::new(
+                    self.decode.max_term_size,
+                    32 * 1024 * 1024,
+                );
                 let decode_limits = dreamvm_etf::DecodeLimits {
                     max_depth: self.decode.max_term_depth,
                     max_size_bytes: self.decode.max_term_size,

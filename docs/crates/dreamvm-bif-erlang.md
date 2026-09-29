@@ -456,6 +456,9 @@ publish through the typed yielding destination without replaying the BIF.
 The decode input copy initializes and reads bounded byte windows. Recoverable
 source or destination refusal consumes a reduction while retaining the same
 cursor and recipe for retry.
+The selected decoder derives its term-count envelope from the first term's
+byte limit. This admits compact graphs beyond 65,536 terms while keeping
+checked allocation and the scalar-byte limit.
 The pinned-OTP real-BEAM oracle covers both ordinary and tail calls, every
 supported option and normalized error family, both counters backends,
 cross-owner live aliases, expired fallback, large interleaved work, and forced
