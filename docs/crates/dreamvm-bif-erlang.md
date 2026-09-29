@@ -784,9 +784,32 @@ OTP's file layout exactly:
   raises: `function_clause` for the `rand` and `io` heads, which carry no
   fall-through clause, never a synthesised `badarg`.
   Standard-stream writes retain OTP's two distinct failure contracts.
-  `erlang:display/1` discards a failed stdout write and returns `true`, while
-  `erlang:display_string/2` retries interrupted or temporarily blocked writes
-  and otherwise raises `badarg` with the POSIX cause in EEP-54 `error_info`.
+  Selected `erlang:display/1` shares the rooted ERTS byte renderer with
+  `erts_internal:term_to_string/2`, appends one newline, and submits one lazy
+  request to the existing host worker. Host failures and unavailable workers
+  preserve its `true` result. Only the completed rootless terminal recipe
+  retries after an output effect, so result publication cannot repeat the
+  write. The raw owning-Term formatter callback is removed.
+  `erlang:display_string/2` validates the device before the string, accepts
+  proper flat Unicode scalar lists and exact whole-byte bitstrings, including
+  unaligned slices, and preserves arbitrary binary bytes. Its stdout/stderr
+  writes retry interrupted or temporarily blocked syscalls and otherwise raise
+  `badarg` with the POSIX cause in EEP-54 `error_info`. On hosts exposing
+  TIOCSTI, stdin opens `/dev/tty` before string validation and injects one byte
+  per ioctl, preserving OTP's open and injection diagnostics. Selected bounded
+  validation precedes a prepared `true`, a reserved register destination, and
+  one blocking-worker request. The same yielding holder keeps the original BIF
+  arguments in the canonical root inventory through worker completion and
+  terminal retries. A failed write builds its exception directly from those
+  resident roots, without copying an arbitrary source graph. Only committed
+  return or exception publication retires the holder; caller exit retires it
+  through the ordinary execution owner. An unpolled worker future writes
+  nothing, while a started blocking syscall may finish under the existing host
+  worker's cancellation contract. Standalone dispatch without a host runtime
+  reports `no_runtime` after argument validation and before output. The raw stringifier,
+  callback, and callback-only exception test are removed; the existing real
+  escript differential covers flat strings, binary byte identity, invalid
+  inputs, original exception arguments, stdin ordering, and broken pipes.
 - `process` owns process operations such as spawn, send, links, monitors,
   timers, registration, process flags, and process introspection. Every local
   BEAM spawn form constructs its detached execution intent before calling the
@@ -1673,6 +1696,12 @@ necessary FFI under ADR 0021:
   output pointers after every call.
 - `wcwidth_ffi` calls the host libc `wcwidth(3)` and locale setup used by OTP's
   terminal code. Pure Unicode width tables do not match the host libc contract.
+- `display_string_ffi` lends one initialized byte to the host TIOCSTI ioctl.
+  std, socket2, rustix 1.1, and the existing nix dependency expose no safe
+  wrapper for this exact operation. The safe `File` owner opens and closes the
+  terminal; the isolated FFI loan lasts only until the syscall returns. This
+  reproduces OTP `bif.c::display_string_2`, not a swappable algorithm or speed
+  optimization.
 
 The crate uses `unsafe_code = "deny"`; only those audited modules may open a
 local `allow(unsafe_code)`. The optional `unsafe-arena` feature forwards the

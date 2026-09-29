@@ -444,6 +444,12 @@ impl ResidentExceptionInstallMetadata {
     /// EEP-54 `badopt` extended information.
     #[must_use]
     pub fn bif_badopt_with_synthetic_frame() -> Self {
+        Self::bif_badarg_with_error_info()
+    }
+
+    /// Prepare a BIF `badarg` with its original arguments and EEP-54 cause.
+    #[must_use]
+    pub fn bif_badarg_with_error_info() -> Self {
         let flags = ExceptionFlags::generic_error()
             .with_reason_code(3)
             .with_bits(ExceptionFlags::FLAG_HAS_EXT_INFO);
@@ -453,7 +459,7 @@ impl ResidentExceptionInstallMetadata {
             stack_trace: StackTrace::empty(),
             omit_raise_site_frame: false,
             layout: OwnedExceptionTermLayout::new(false, true, false, false, true, false)
-                .expect("a synthetic badopt frame cannot conflict with extended information"),
+                .expect("a synthetic BIF frame cannot conflict with extended information"),
         }
     }
 

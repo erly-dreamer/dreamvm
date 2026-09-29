@@ -68,6 +68,8 @@ libz-sys = { version = "1", default-features = false }
 # `dreamvm-bif-inet`'s `raw_sockopt.rs` libc pattern.
 # Also supplies host mktime/gmtime_r for OTP-compatible local calendar
 # conversion in the isolated time_calendar_ffi module.
+# Also supplies TIOCSTI in display_string_ffi, the isolated ADR 0021 terminal
+# input operation for which std/rustix and existing safe dependencies have no wrapper.
 libc = "0.2"
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }

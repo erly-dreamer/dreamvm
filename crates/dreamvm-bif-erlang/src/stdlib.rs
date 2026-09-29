@@ -9117,49 +9117,400 @@ pub(crate) fn collect_iolist_counted(
 // erlang:display/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:display/1` -- write a term's print representation to stdout.
+/// Write a term's ERTS diagnostic bytes followed by a newline to stdout.
 ///
-/// Writes the term followed by a newline and returns `true`. Uses DREAM's
-/// existing `Display` impl for `Term`, which mirrors OTP's `erl_printf_term.c`
-/// output format: atoms unquoted, integers decimal, lists in `[H|T]` notation
-/// (or `"string"` when all elements are printable ASCII), tuples as `{...}`,
-/// maps as `#{...}`.
+/// Rendering uses the same term, atom, string, binary, and map rules as
+/// `erts_internal:term_to_string/1`. Map association order follows this VM's
+/// diagnostic traversal and can differ between VM instances. Native DREAM
+/// resources use the additive `#Resource<type>` spelling.
 ///
-/// Host output is best-effort. OTP does not inspect the result of
-/// `erts_printf`, so a failed stdout write does not change the `true` result.
+/// Output runs on the host worker. Host write failures, an unavailable worker,
+/// and contained worker panics preserve the best-effort `true` result. Result
+/// publication can retry without repeating the write.
 ///
-/// OTP source: `erts/emulator/beam/bif.c:4134` (`display_1`):
-/// `erts_printf("%.*T\n", INT_MAX, BIF_ARG_1); BIF_RET(am_true);`
-#[dreamvm_bif_macro::bif(module = "erlang", name = "display", arity = 1, cost = 1)]
-pub fn bif_display(term: Term) -> Result<Term, Exception> {
-    let _ = writeln!(io::stdout(), "{term}");
-    Ok(atom_true())
+/// OTP source: `bif.c::display_1` calls `erts_printf("%.*T\n", INT_MAX, Term)`
+/// without inspecting its result, then returns `true`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "display",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_display_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(crate::term_printer::display(
+        tokio::runtime::Handle::try_current().ok(),
+    ))
 }
 
-/// `erlang:display_string/2` -- write a string to a standard I/O device.
+/// Write a flat Unicode string or whole-byte bitstring to a standard device.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `display_string_2`. The `Device`
-/// argument is `stdout` or `stderr`. Successful writes return `true`.
-/// Interrupted and temporarily blocked writes are retried. Other host write
-/// failures raise `badarg` with the POSIX reason in EEP-54 `error_info`.
-/// This BIF is called by `logger_simple_h` and `logger:internal_log` during
-/// kernel boot; without it the `logger_simple_h` handler crashes on the first
-/// log event, cascading to `logger_sup` exit and a failing kernel start.
+/// The device is validated before the string. `stdout` and `stderr` write
+/// exact bytes; `stdin` uses `/dev/tty` on hosts with TIOCSTI. Lists must be
+/// proper and contain only Unicode scalar integers. Nested iolists, invalid
+/// scalars, and bitstrings with a partial final byte raise `badarg`.
+/// Unaligned whole-byte bitstrings are accepted without UTF-8 conversion.
 ///
-/// OTP signature: `erlang:display_string(Device :: atom(), IoList :: iolist()) -> true`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "display_string", arity = 2, cost = 1)]
-pub fn bif_display_string_2(device: Term, string: Term) -> Result<Term, Exception> {
-    let text = term_to_display_string(&string);
-    // Route to stderr if Device is the atom `stderr`; everything else (including
-    // `stdout`) goes to stdout to match OTP's default terminal output path.
-    let is_stderr = matches!(device.view(), ReprView::Atom(a) if a.atom().as_str() == "stderr");
-    let result = if is_stderr {
-        write_display_string(io::stderr(), text.as_bytes())
-    } else {
-        write_display_string(io::stdout(), text.as_bytes())
+/// Success returns `true`. Interrupted and temporarily blocked output writes
+/// are retried. Other host failures raise `badarg` with their POSIX cause in
+/// EEP-54 metadata and the original BIF arguments in the top stack frame.
+/// Terminal input failures also print OTP's diagnostic to stderr.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "display_string",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_display_string_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let device = match selected_binary_part_access(args.with_term_ref(0, |value| value.as_atom())) {
+        Ok(Some(atom)) if atom.as_str() == "stdout" => DisplayStringDevice::Stdout,
+        Ok(Some(atom)) if atom.as_str() == "stderr" => DisplayStringDevice::Stderr,
+        Ok(Some(atom)) if atom.as_str() == "stdin" && crate::display_string_ffi::SUPPORTED => {
+            DisplayStringDevice::Stdin
+        }
+        Ok(_) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("invalid display device terminal");
+        }
+        Err(error) => {
+            return call
+                .raise(error)
+                .expect("display device projection terminal");
+        }
     };
-    result.map_err(|error| display_string_write_exception(&error))?;
-    Ok(atom_true())
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(DisplayStringSeed {
+        device,
+        runtime,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum DisplayStringDevice {
+    Stdout,
+    Stderr,
+    Stdin,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct DisplayStringSeed {
+    device: DisplayStringDevice,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for DisplayStringSeed {
+    fn root_seed_count(&self) -> usize {
+        4
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match index {
+            0 => Some(YieldingRootSeed::Argument(0)),
+            1 | 2 => Some(YieldingRootSeed::Argument(1)),
+            3 => Some(YieldingRootSeed::Nil),
+            _ => None,
+        }
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        maps: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [device_arg, string_arg, cursor, result] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !maps.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(DisplayStringContinuation {
+            device: self.device,
+            runtime: self.runtime,
+            arguments: [*device_arg, *string_arg],
+            cursor: *cursor,
+            result: *result,
+            opened: false,
+            terminal: None,
+            open_error: None,
+            classified: false,
+            binary_length: None,
+            offset: 0,
+            head: None,
+            validated: false,
+            result_prepared: false,
+            bytes: Vec::new(),
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct DisplayStringContinuation {
+    device: DisplayStringDevice,
+    runtime: Option<tokio::runtime::Handle>,
+    arguments: [YieldingRootId; 2],
+    cursor: YieldingRootId,
+    result: YieldingRootId,
+    opened: bool,
+    terminal: Option<std::fs::File>,
+    open_error: Option<io::Error>,
+    classified: bool,
+    binary_length: Option<u64>,
+    offset: u64,
+    head: Option<YieldingRootId>,
+    validated: bool,
+    result_prepared: bool,
+    bytes: Vec<u8>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DisplayStringContinuation {
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        work: &mut u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        // OTP opens the terminal before inspecting String, including malformed
+        // values. Keep its descriptor through retries; cancellation closes it.
+        if !self.opened {
+            self.opened = true;
+            if matches!(self.device, DisplayStringDevice::Stdin) {
+                match std::fs::File::open("/dev/tty") {
+                    Ok(file) => self.terminal = Some(file),
+                    Err(error) => {
+                        self.open_error = Some(error);
+                        self.validated = true;
+                    }
+                }
+            }
+        }
+        if !self.classified && !self.validated {
+            self.binary_length = context.etf_bitstring_len(self.arguments[1])?;
+            if self
+                .binary_length
+                .is_some_and(|length| !length.is_multiple_of(8))
+            {
+                context.raise_badarg()?;
+                return Ok(YieldingBifStep::Complete { reductions: 1 });
+            }
+            self.classified = true;
+        }
+        while !self.validated && *work < 4096 {
+            if let Some(length) = self.binary_length {
+                if self.offset == length {
+                    self.validated = true;
+                    break;
+                }
+                let width =
+                    u8::try_from((length - self.offset).min(64)).expect("bounded binary chunk");
+                let byte_count = usize::from(width / 8);
+                self.bytes
+                    .try_reserve(byte_count)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                let bits = context
+                    .etf_bitstring_chunk(self.arguments[1], self.offset, width)?
+                    .ok_or(YieldingResumeFailure::Projection)?;
+                self.bytes
+                    .extend_from_slice(&bits.to_be_bytes()[8 - byte_count..]);
+                self.offset += u64::from(width);
+                *work += u32::from(width / 8);
+                continue;
+            }
+            // Reserve before cursor advancement. A retained head survives any
+            // later prepublication refusal, so a character cannot be skipped.
+            self.bytes
+                .try_reserve(4)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            let head = match self.head {
+                Some(head) => head,
+                None => match context.pop_list_root(self.cursor)? {
+                    YieldingListCell::Nil => {
+                        self.validated = true;
+                        break;
+                    }
+                    YieldingListCell::Improper => {
+                        context.raise_badarg()?;
+                        return Ok(YieldingBifStep::Complete {
+                            reductions: (*work).max(1),
+                        });
+                    }
+                    YieldingListCell::Cons { head } => {
+                        self.head = Some(head);
+                        head
+                    }
+                },
+            };
+            let scalar = context
+                .small_integer(head)?
+                .and_then(|value| u32::try_from(value).ok())
+                .and_then(char::from_u32);
+            let Some(scalar) = scalar else {
+                context.raise_badarg()?;
+                return Ok(YieldingBifStep::Complete {
+                    reductions: (*work).max(1),
+                });
+            };
+            context.release_root(head)?;
+            self.head = None;
+            let mut encoded = [0_u8; 4];
+            self.bytes
+                .extend_from_slice(scalar.encode_utf8(&mut encoded).as_bytes());
+            *work += 8;
+        }
+        if !self.validated {
+            return Ok(YieldingBifStep::Yielded {
+                reductions: work.div_ceil(8).max(1),
+            });
+        }
+        if !self.result_prepared {
+            // Prepare true under the existing root inventory before any write
+            // or diagnostic can become visible. Refusal leaves the request inert.
+            context.replace_root(self.result, &[], |builder, _| {
+                let result = builder.atom(erly_symbols::Atom::known("true"))?;
+                builder.select_result(result)
+            })?;
+            self.result_prepared = true;
+        }
+        let Some(runtime) = self.runtime.as_ref().cloned() else {
+            context.raise_error(&[], |builder, _| {
+                let reason = builder.atom(erly_symbols::Atom::known("no_runtime"))?;
+                builder.select_result(reason)
+            })?;
+            return Ok(YieldingBifStep::Complete {
+                reductions: work.div_ceil(8).max(1),
+            });
+        };
+        let output = DisplayStringOutput {
+            device: self.device,
+            terminal: self.terminal.take(),
+            open_error: self.open_error.take(),
+            bytes: std::mem::take(&mut self.bytes),
+        };
+        let future = Box::pin(async move {
+            // The existing blocking-worker owner executes this request once.
+            // Dropping an unpolled future writes nothing; cancelling a running
+            // syscall may let it finish, but never republishes the request.
+            let completion = match runtime.spawn_blocking(move || output.write()).await {
+                Ok(Ok(())) => dreamvm_error::DisplayStringCompletion::Written,
+                Ok(Err(error)) => dreamvm_error::DisplayStringCompletion::PosixFailure(
+                    erly_symbols::Atom::from_utf8(
+                        io_error_to_posix(&error).to_atom_str().as_bytes(),
+                    )
+                    .expect("POSIX error names are valid atoms"),
+                ),
+                Err(_) => dreamvm_error::DisplayStringCompletion::WorkerUnavailable,
+            };
+            dreamvm_error::TrapCompletion::Resume(Box::new(DisplayStringResumeRecipe {
+                completion,
+            }))
+        });
+        Ok(YieldingBifStep::DisplayStringTrap {
+            future,
+            prepared_true: self.result,
+            reductions: work.div_ceil(8).max(1),
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for DisplayStringContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0_u32;
+        match self.resume_inner(context, &mut work) {
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => Ok(YieldingBifStep::Yielded {
+                reductions: work.div_ceil(8).max(1),
+            }),
+            other => other,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct DisplayStringOutput {
+    device: DisplayStringDevice,
+    terminal: Option<std::fs::File>,
+    open_error: Option<io::Error>,
+    bytes: Vec<u8>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DisplayStringOutput {
+    fn write(self) -> io::Result<()> {
+        if let Some(error) = self.open_error {
+            let _ = write!(
+                io::stderr(),
+                "failed to open /dev/tty ({})\r\n",
+                display_string_error_text(&error)
+            );
+            return Err(error);
+        }
+        match self.device {
+            DisplayStringDevice::Stdout => write_display_string(io::stdout(), &self.bytes),
+            DisplayStringDevice::Stderr => write_display_string(io::stderr(), &self.bytes),
+            DisplayStringDevice::Stdin => {
+                let terminal = self
+                    .terminal
+                    .expect("stdin was opened before string validation");
+                let result = crate::display_string_ffi::inject(&terminal, &self.bytes);
+                if let Err(error) = &result {
+                    let _ = write!(
+                        io::stderr(),
+                        "failed to write to /proc/self/fd/0 ({})\r\n\
+to solve this you may need to enable legacy tiocsti\r\n\
+  sudo sysctl -w dev.tty.legacy_tiocsti=1\r\n",
+                        display_string_error_text(error)
+                    );
+                }
+                result
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn display_string_error_text(error: &io::Error) -> String {
+    let mut text = error.to_string();
+    if let Some(errno) = error.raw_os_error() {
+        let suffix = format!(" (os error {errno})");
+        if text.ends_with(&suffix) {
+            text.truncate(text.len() - suffix.len());
+        }
+    }
+    text
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct DisplayStringResumeRecipe {
+    completion: dreamvm_error::DisplayStringCompletion,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for DisplayStringResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let completion = self.completion.clone();
+        context.settle_display_string_or_retry(self, completion)
+    }
 }
 
 /// Write the complete string and make buffered standard output observable.
@@ -9167,7 +9518,10 @@ pub fn bif_display_string_2(device: Term, string: Term) -> Result<Term, Exceptio
 /// OTP retries `EINTR` and `EAGAIN` in `display_string_2`. Rust exposes those
 /// as `Interrupted` and `WouldBlock`. Flushing matters for short stdout
 /// strings because a buffered success must not hide a later host write error.
-fn write_display_string(mut output: impl Write, mut remaining: &[u8]) -> Result<(), io::Error> {
+pub(crate) fn write_display_string(
+    mut output: impl Write,
+    mut remaining: &[u8],
+) -> Result<(), io::Error> {
     while !remaining.is_empty() {
         match output.write(remaining) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -9191,18 +9545,6 @@ fn write_display_string(mut output: impl Write, mut remaining: &[u8]) -> Result<
             Err(error) => return Err(error),
         }
     }
-}
-
-/// Build OTP's `badarg` plus `#{module => erl_erts_errors, cause => Posix}`.
-fn display_string_write_exception(error: &io::Error) -> Exception {
-    let posix = io_error_to_posix(error);
-    let atom = |name: &str| {
-        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid POSIX atom"))
-    };
-    Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
-        (atom("module"), atom("erl_erts_errors")),
-        (atom("cause"), atom(posix.to_atom_str())),
-    ]))
 }
 
 #[cfg(test)]
@@ -9249,64 +9591,6 @@ mod display_write_tests {
         assert_eq!(writer.flush_attempts, 3);
     }
 
-    #[test]
-    fn display_string_broken_pipe_carries_otp_error_info() {
-        let exception = display_string_write_exception(&io::ErrorKind::BrokenPipe.into());
-        let atom = |name: &str| {
-            Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
-        };
-        let expected = Term::map_from_pairs(vec![
-            (atom("module"), atom("erl_erts_errors")),
-            (atom("cause"), atom("epipe")),
-        ]);
-        assert_eq!(
-            exception,
-            Exception::badarg_no_interner().with_top_frame_error_info(expected)
-        );
-    }
-}
-
-/// Render a term as a display string for `erlang:display_string/2`.
-/// Handles the common cases: binary (UTF-8), list of chars.
-/// Falls back to the term's `Display` impl for everything else.
-fn term_to_display_string(t: &Term) -> String {
-    match t.view() {
-        ReprView::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        ReprView::Cons(_, _) | ReprView::Nil => {
-            // Collect a character list or binary list into a string.
-            // This handles the common `io_lib:format`-style iolist output.
-            let mut buf = String::new();
-            let mut cur = t;
-            loop {
-                match cur.view() {
-                    ReprView::Cons(cell_h, cell_t) => {
-                        match cell_h.view() {
-                            ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
-                                if let Some(c) = char::from_u32(n as u32) {
-                                    buf.push(c);
-                                }
-                            }
-                            ReprView::Binary(bytes) => {
-                                buf.push_str(&String::from_utf8_lossy(bytes));
-                            }
-                            _ => {
-                                // Nested iolist element: recurse.
-                                buf.push_str(&term_to_display_string(cell_h));
-                            }
-                        }
-                        cur = cell_t;
-                    }
-                    ReprView::Nil => break,
-                    _ => {
-                        buf.push_str(&format!("{cur}"));
-                        break;
-                    }
-                }
-            }
-            buf
-        }
-        _ => format!("{t}"),
-    }
 }
 
 // ---------------------------------------------------------------------------

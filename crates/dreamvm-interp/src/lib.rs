@@ -12668,6 +12668,7 @@ mod selected_resident_yielding_root_tests {
                 session: Some(session),
                 semantic_root_admission: false,
             },
+            parked_display_string: None,
             _thread_bound: core::marker::PhantomData,
         };
         let mut visited = 0;
@@ -12984,6 +12985,7 @@ mod selected_resident_yielding_snapshot_tests {
             },
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
+            parked_display_string: None,
             _thread_bound: core::marker::PhantomData,
         };
         let mut visited = 0_usize;
@@ -13348,6 +13350,8 @@ struct ResidentYieldingBif {
     map_snapshots: ResidentYieldingMapSnapshotSlab,
     semantic_pair: ResidentYieldingSemanticPair,
     portable_hash: ResidentYieldingPortableHash,
+    // Scalar publication coordinates; all values remain in the same root slab.
+    parked_display_string: Option<(dreamvm_error::YieldingRootId, PreparedYieldingBuildTarget)>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -13380,6 +13384,7 @@ impl ResidentYieldingBif {
             map_snapshots,
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
+            parked_display_string: None,
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -44610,6 +44615,92 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[must_use]
     pub fn resident_yielding_trap_is_unguarded(&self) -> bool {
         self.yielding_bif.is_some() && self.yielding_bif_fail == Label::NO_FAIL
+    }
+
+    /// Reserve the display-string destination and keep the sole yielding
+    /// origin/root holder live while its host worker waits.
+    ///
+    /// Every value, including prepared `true`, already occupies this holder's
+    /// ordinary root slab. The added state contains scalar coordinates only.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn park_resident_display_string_trap(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        prepared_true: dreamvm_error::YieldingRootId,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        if !self.resident_yielding_trap_is_unguarded() {
+            return Err(Failure::InvalidRoot);
+        }
+        let wrapper = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
+        let origin = wrapper.origin.as_ref().ok_or(Failure::InvalidRoot)?;
+        let entry = self
+            .bif_table
+            .as_deref()
+            .and_then(|table| table.entry_view(origin.bif))
+            .ok_or(Failure::BackendInvariant)?;
+        if wrapper.continuation.is_some()
+            || wrapper.parked_display_string.is_some()
+            || origin.arguments.len() != 2
+            || entry.module != "erlang"
+            || entry.function != "display_string"
+            || entry.arity != 2
+        {
+            return Err(Failure::InvalidRoot);
+        }
+        let word = wrapper.roots.word(prepared_true)?;
+        let valid = scope
+            .with_term_ref(word, |term| term.as_atom())
+            .map_err(|_| Failure::Projection)?
+            .map_err(|_| Failure::Projection)?
+            .is_some_and(|atom| atom.as_str() == "true");
+        if !valid {
+            return Err(Failure::InvalidRoot);
+        }
+        let target = self
+            .prepare_resident_yielding_build_target(dreamvm_error::YieldingBuildTarget::Return)?;
+        self.yielding_bif
+            .as_mut()
+            .expect("display holder remains live")
+            .parked_display_string = Some((prepared_true, target));
+        Ok(())
+    }
+
+    /// Select the two original BIF argument roots of one parked display write.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_parked_display_string_arguments(
+        &self,
+    ) -> Result<[dreamvm_error::YieldingRootId; 2], dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let wrapper = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
+        if wrapper.parked_display_string.is_none() || wrapper.continuation.is_some() {
+            return Err(Failure::InvalidRoot);
+        }
+        let origin = wrapper.origin.as_ref().ok_or(Failure::InvalidRoot)?;
+        let [first, second] = origin.arguments.as_ref() else {
+            return Err(Failure::InvalidRoot);
+        };
+        wrapper.roots.validate(*first)?;
+        wrapper.roots.validate(*second)?;
+        Ok([*first, *second])
+    }
+
+    /// Publish the pre-reserved display return and retire its original holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_parked_display_string_return(&mut self) {
+        let (source, target) = self
+            .yielding_bif
+            .as_mut()
+            .expect("parked display holder")
+            .parked_display_string
+            .take()
+            .expect("prepared display return");
+        self.publish_resident_yielding_return_root(target, source);
+        self.complete_direct_yielding_tail_return();
+        self.retire_resident_yielding_bif();
     }
 
     /// Detach and release one exact ordered yielding-root cohort.

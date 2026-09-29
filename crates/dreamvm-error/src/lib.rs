@@ -816,6 +816,21 @@ impl LoaderFileResumeRejection {
     }
 }
 
+/// Completed host outcome for one parked `display_string/2` request.
+///
+/// Its existing yielding holder retains the original arguments and prepared
+/// `true`. This value carries no term owner and cannot repeat host output.
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum DisplayStringCompletion {
+    /// Every requested byte was written or injected successfully.
+    Written,
+    /// The host operation failed with the exact POSIX cause.
+    PosixFailure(erly_symbols::Atom),
+    /// The existing blocking worker could not complete its request.
+    WorkerUnavailable,
+}
+
 /// Scheduler-owned destination operations for one native resume.
 ///
 /// Implementations join the exact current resident, its complete root
@@ -905,6 +920,15 @@ pub trait ResumeDestination {
         _class: Class,
         _values: Vec<dreamvm_term::OwnedTerm>,
         _plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
+    /// Settle one display-string host outcome against its retained yielding
+    /// holder, retiring that holder only after the destination commits.
+    fn install_display_string_completion(
+        &mut self,
+        _completion: DisplayStringCompletion,
     ) -> Result<(), ResumeFailure> {
         Err(ResumeFailure::new(ResumeFailureKind::Install, false))
     }
@@ -1076,6 +1100,57 @@ impl<'resume> ResumeContext<'resume> {
                     ResumeDisposition::committed_raise()
                 } else {
                     ResumeDisposition::committed_return()
+                })
+            }
+            Err(failure)
+                if !failure.retirement_incident()
+                    && matches!(
+                        failure.kind(),
+                        ResumeFailureKind::RootInventory
+                            | ResumeFailureKind::AtomResolution
+                            | ResumeFailureKind::Build
+                            | ResumeFailureKind::Install
+                    ) =>
+            {
+                self.terminal = ResumeContextTerminal::Unattempted;
+                Ok(ResumeDisposition::retry(recipe))
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// Settle completed display-string output without repeating its host
+    /// effect when terminal preparation refuses resources.
+    ///
+    /// The existing yielding holder keeps the original arguments and prepared
+    /// `true` through a retry. A successful destination retires it atomically
+    /// with return or exception publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns a settled failure for an unavailable destination, contained
+    /// retirement incident, or invalid retained holder.
+    pub fn settle_display_string_or_retry(
+        &mut self,
+        recipe: Box<dyn ResumeRecipe + Send>,
+        completion: DisplayStringCompletion,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        let written = matches!(completion, DisplayStringCompletion::Written);
+        match self
+            .destination
+            .install_display_string_completion(completion)
+        {
+            Ok(()) => {
+                self.terminal = if written {
+                    ResumeContextTerminal::Returned
+                } else {
+                    ResumeContextTerminal::Raised
+                };
+                Ok(if written {
+                    ResumeDisposition::committed_return()
+                } else {
+                    ResumeDisposition::committed_raise()
                 })
             }
             Err(failure)
@@ -1923,6 +1998,13 @@ pub enum YieldingBifStep {
     /// The selected continuation completed every process-root projection and
     /// transferred plain host sources into one cancellable async trap.
     Trap { future: TrapFuture, reductions: u32 },
+    /// Park one display-string worker while the existing yielding holder
+    /// retains its original BIF arguments and prepared success atom.
+    DisplayStringTrap {
+        future: TrapFuture,
+        reductions: u32,
+        prepared_true: YieldingRootId,
+    },
 }
 
 /// Opaque identity of one process-resident root retained by a yielding BIF.

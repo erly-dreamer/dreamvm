@@ -1,4 +1,4 @@
-//! Rooted ERTS `%T` rendering for the internal byte-charlist boundary.
+//! Rooted ERTS `%T` rendering for diagnostic byte sinks.
 //!
 //! Precision is the shared signed counter in OTP's `erl_printf_term.c`, not
 //! a character cap or a nesting depth. Control punctuation consumes no units.
@@ -17,11 +17,29 @@ const WORK_PER_SLICE: usize = 32;
 const RESULT_BYTES_PER_SLICE: usize = 128;
 
 pub(crate) fn start(precision: i64) -> YieldingBifStart {
-    YieldingBifStart::new(PrinterSeed { precision })
+    YieldingBifStart::new(PrinterSeed {
+        precision,
+        destination: PrinterDestination::ByteCharlist,
+    })
+}
+
+pub(crate) fn display(runtime: Option<tokio::runtime::Handle>) -> YieldingBifStart {
+    YieldingBifStart::new(PrinterSeed {
+        precision: i64::from(i32::MAX),
+        destination: PrinterDestination::Stdout { runtime },
+    })
+}
+
+enum PrinterDestination {
+    ByteCharlist,
+    Stdout {
+        runtime: Option<tokio::runtime::Handle>,
+    },
 }
 
 struct PrinterSeed {
     precision: i64,
+    destination: PrinterDestination,
 }
 
 impl YieldingBifSeed for PrinterSeed {
@@ -59,6 +77,7 @@ impl YieldingBifSeed for PrinterSeed {
             accumulator: *accumulator,
             system_limit: false,
             slice_reductions: 0,
+            destination: self.destination,
         }))
     }
 }
@@ -163,6 +182,7 @@ struct Printer {
     accumulator: YieldingRootId,
     system_limit: bool,
     slice_reductions: u32,
+    destination: PrinterDestination,
 }
 
 impl Printer {
@@ -898,6 +918,31 @@ impl Printer {
             self.suffix_added = true;
             self.remaining = Some(self.bytes.len());
         }
+        if let PrinterDestination::Stdout { runtime } = &self.destination {
+            let Some(runtime) = runtime.clone() else {
+                // No host worker means no output attempt. The diagnostic
+                // BIF still has its best-effort true result.
+                context.return_term(&[], display_true)?;
+                return Ok(YieldingBifStep::Complete { reductions });
+            };
+            self.append(b"\n")?;
+            let bytes = std::mem::take(&mut self.bytes);
+            let future = Box::pin(async move {
+                // The request starts only when the canonical trap owner polls
+                // this future. Host errors, worker cancellation, and contained
+                // worker panics all preserve display/1's best-effort result.
+                let worker = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.spawn_blocking(move || {
+                        let _ = crate::stdlib::write_display_string(std::io::stdout(), &bytes);
+                    })
+                }));
+                if let Ok(worker) = worker {
+                    let _ = worker.await;
+                }
+                dreamvm_error::TrapCompletion::Resume(Box::new(DisplayTrueCompletion))
+            });
+            return Ok(YieldingBifStep::Trap { future, reductions });
+        }
         let remaining = self
             .remaining
             .expect("rendering fixes the result byte count");
@@ -922,6 +967,28 @@ impl Printer {
             reductions: reductions.saturating_add(1),
         })
     }
+}
+
+struct DisplayTrueCompletion;
+
+impl dreamvm_error::ResumeRecipe for DisplayTrueCompletion {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        // Only this terminal recipe is retried after a completed host effect.
+        // It retains no output bytes and cannot submit another write.
+        context.return_term_or_retry(self, display_true)
+    }
+}
+
+fn display_true(
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+    roots: dreamvm_term::TermBuildRootCohort<'_>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    debug_assert!(roots.is_empty());
+    let result = builder.atom(Atom::known("true"))?;
+    builder.select_result(result)
 }
 
 impl YieldingBifContinuation for Printer {

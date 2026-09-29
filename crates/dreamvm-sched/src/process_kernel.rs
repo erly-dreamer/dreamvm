@@ -13123,6 +13123,41 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.interp.retire_resident_yielding_bif();
                 Ok(RunningYieldingSlice::TrapInstalled)
             }
+            (
+                Ok(dreamvm_error::YieldingBifStep::DisplayStringTrap {
+                    future,
+                    reductions,
+                    prepared_true,
+                }),
+                dreamvm_error::YieldingResumeTerminal::Active,
+            ) => {
+                // The future is still unpolled. Reserve its destination before
+                // the existing pending-trap owner can start any host effect.
+                task.interp.charge_resident_yielding_reductions(reductions);
+                if task.pending_selected_dist_spawn.is_some() {
+                    drop(future);
+                    task.interp.retire_resident_yielding_bif();
+                    drop(task.pending_selected_dist_spawn.take());
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                if let Err(failure) = task
+                    .interp
+                    .park_resident_display_string_trap(heap_scope, prepared_true)
+                {
+                    drop(future);
+                    task.interp.retire_resident_yielding_bif();
+                    return Err(failure);
+                }
+                let pid = self.process().pid.clone();
+                if !ResidentOwner::install_pending_trap(&mut self.context, &pid, future) {
+                    task.interp.retire_resident_yielding_bif();
+                    return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                }
+                // Keep this same holder in the canonical root inventory until
+                // the parked terminal commits or the process exits. No body is
+                // restored and no second source owner is introduced.
+                Ok(RunningYieldingSlice::TrapInstalled)
+            }
             (Err(error), dreamvm_error::YieldingResumeTerminal::Active)
             | (Err(error), dreamvm_error::YieldingResumeTerminal::Failed) => {
                 task.interp.retire_resident_yielding_bif();
@@ -44283,13 +44318,88 @@ impl ProcessKernel {
         class: dreamvm_error::Class,
         plan: PreparedTermBuildPlan,
     ) -> Result<(), dreamvm_error::ResumeFailure> {
+        self.install_parked_trap_term_build(pid, class, Some(plan), None)
+    }
+
+    /// Settle one completed display-string worker against its sole resident
+    /// argument and prepared-result holder, without detaching its source graph.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_display_string_completion(
+        &mut self,
+        pid: &DreamPid,
+        completion: dreamvm_error::DisplayStringCompletion,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{
+            DisplayStringCompletion as Completion, ResumeFailure, ResumeFailureKind,
+        };
+        let plan = match &completion {
+            Completion::Written => None,
+            Completion::PosixFailure(_) | Completion::WorkerUnavailable => {
+                let (reason, cause) = match &completion {
+                    Completion::PosixFailure(cause) => ("badarg", Some(cause.clone())),
+                    Completion::WorkerUnavailable => ("system_limit", None),
+                    Completion::Written => unreachable!("written display has no exception plan"),
+                };
+                Some(
+                    PreparedTermBuildPlan::build(2, |builder, roots| {
+                        let device = selected_existing_build_root(builder, roots, 0)?;
+                        let string = selected_existing_build_root(builder, roots, 1)?;
+                        let nil = builder.nil()?;
+                        let tail = builder.cons(string, nil)?;
+                        let args = builder.cons(device, tail)?;
+                        let reason = builder.atom(erly_symbols::Atom::known(reason))?;
+                        let module = builder.atom(erly_symbols::Atom::known("erlang"))?;
+                        let function = builder.atom(erly_symbols::Atom::known("display_string"))?;
+                        let error_module =
+                            builder.atom(erly_symbols::Atom::known("erl_erts_errors"))?;
+                        let info = if let Some(cause) = cause {
+                            let cause = builder.atom(cause)?;
+                            builder.ordered_atom_map(&[
+                                (erly_symbols::Atom::known("cause"), cause),
+                                (erly_symbols::Atom::known("module"), error_module),
+                            ])?
+                        } else {
+                            let key = builder.atom(erly_symbols::Atom::known("module"))?;
+                            builder.singleton_map(key, error_module)?
+                        };
+                        let roles = builder.tuple(&[reason, module, function, args, info])?;
+                        builder.select_result(roles)
+                    })
+                    .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?,
+                )
+            }
+        };
+        self.install_parked_trap_term_build(
+            pid,
+            dreamvm_error::Class::Error,
+            plan,
+            Some(completion),
+        )
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn install_parked_trap_term_build(
+        &mut self,
+        pid: &DreamPid,
+        class: dreamvm_error::Class,
+        plan: Option<PreparedTermBuildPlan>,
+        display: Option<dreamvm_error::DisplayStringCompletion>,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
         use dreamvm_error::{
             RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata, ResumeFailure,
             ResumeFailureKind,
         };
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
 
-        let metadata = ResidentExceptionInstallMetadata::fresh_reason(class);
+        let metadata = match &display {
+            Some(dreamvm_error::DisplayStringCompletion::PosixFailure(_)) => {
+                ResidentExceptionInstallMetadata::bif_badarg_with_error_info()
+            }
+            Some(dreamvm_error::DisplayStringCompletion::WorkerUnavailable) => {
+                ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(15)
+            }
+            _ => ResidentExceptionInstallMetadata::fresh_reason(class),
+        };
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = self
             .split_resident_gc_owner(pid)
@@ -44317,12 +44427,43 @@ impl ProcessKernel {
                     false,
                 ));
             }
+            let display_arguments = if display.is_some() {
+                Some(
+                    task.interp
+                        .resident_parked_display_string_arguments()
+                        .map_err(|_| {
+                            ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false)
+                        })?,
+                )
+            } else {
+                None
+            };
+            if matches!(
+                display,
+                Some(dreamvm_error::DisplayStringCompletion::Written)
+            ) {
+                // Both the scalar true and the exact register destination were
+                // reserved before the pending-trap owner could start output.
+                task.interp.publish_parked_display_string_return();
+                return Ok(());
+            }
+            let plan = plan.ok_or_else(|| ResumeFailure::new(ResumeFailureKind::Build, false))?;
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
-            let root_map = root_plan
-                .terminal_term_build_root_map()
-                .map_err(|_| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
+            let root_map = if let Some(arguments) = display_arguments {
+                let ordinals = task
+                    .interp
+                    .resident_yielding_root_category_ordinals(&arguments)
+                    .map_err(|_| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
+                root_plan
+                    .yielding_bif_term_build_root_map(ordinals)
+                    .map_err(|_| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?
+            } else {
+                root_plan
+                    .terminal_term_build_root_map()
+                    .map_err(|_| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?
+            };
             let authorities = BeamResidentRootAuthorities {
                 state: state_roots,
                 store,
@@ -44378,10 +44519,21 @@ impl ProcessKernel {
             let (built, _objects, _words, retirement_incident) = commit.into_parts();
             let owner_nil = heap_scope.nil();
             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
-            built.publish_into(&mut installed[0]);
+            if display.is_some() {
+                let mut roles = [owner_nil; 5];
+                heap_scope
+                    .unpack_built_tuple_into(built, &mut roles)
+                    .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+                installed[..5].copy_from_slice(&roles);
+            } else {
+                built.publish_into(&mut installed[0]);
+            }
             drop(retained_zero_roots);
             task.interp
                 .publish_parked_trap_exception(metadata.finish_installed(installed, owner_nil));
+            if display.is_some() {
+                task.interp.retire_resident_yielding_bif();
+            }
             if retirement_incident {
                 tracing::error!(
                     target: "dreamvm_sched::trap_resume",

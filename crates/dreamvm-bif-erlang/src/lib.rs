@@ -66,14 +66,18 @@
 //! libc `wcwidth(3)` used by OTP's terminal code. `math_libm_ffi` calls the host
 //! `erf` and `erfc` functions that OTP uses. `time_calendar_ffi` calls the
 //! host `mktime` and `gmtime_r` for OTP-compatible local-time conversion.
+//! `display_string_ffi` injects terminal input with the host TIOCSTI ioctl.
 //! The optional `c-pcre2`
 //! feature selects PCRE2 (via its safe Rust wrapper) for regex constructs the
 //! default backend cannot represent.
 //!
 //! Standard-stream failures follow OTP's BIF-specific contracts.
 //! `erlang:display/1` treats stdout as best-effort and still returns `true`.
-//! `erlang:display_string/2` reports a failed stdout or stderr write as
-//! `badarg`, with the POSIX cause in the top frame's EEP-54 metadata.
+//! `erlang:display_string/2` validates its device first, then accepts a flat
+//! Unicode scalar list or a whole-byte bitstring without altering binary bytes.
+//! Devices are `stdout`, `stderr`, and, on hosts with TIOCSTI, `stdin` through
+//! `/dev/tty`. Host failures raise `badarg` with the POSIX cause in the top
+//! frame's EEP-54 metadata.
 //!
 //! The pinned `os.erl` BEAM bodies own `os:cmd/1,2`. Their command validation
 //! and output framing run through selected port open, command, monitor, and
@@ -102,6 +106,8 @@ pub use canonical_bifs::CANONICAL_BIFS;
 mod checksum;
 mod cmp;
 mod counters;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod display_string_ffi;
 #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
 #[doc(hidden)]
 pub use counters::test_selected_fixed_ok_mutation_admission;

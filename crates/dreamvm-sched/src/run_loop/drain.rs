@@ -602,6 +602,14 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
             .install_parked_trap_owned_fresh_exception(self.pid, class, values, plan)
     }
 
+    fn install_display_string_completion(
+        &mut self,
+        completion: dreamvm_error::DisplayStringCompletion,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_display_string_completion(self.pid, completion)
+    }
+
     fn install_raise_owned_exception(
         &mut self,
         exception: dreamvm_error::OwnedException,
