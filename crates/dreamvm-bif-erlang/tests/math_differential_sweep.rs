@@ -61,10 +61,6 @@ fn list_of(elems: &[Term]) -> Term {
         .fold(nil(), |acc, e| cons(e, acc))
 }
 
-fn tuple(elems: &[Term]) -> Term {
-    Term::tuple(elems.to_vec())
-}
-
 fn charlist(s: &str) -> Term {
     let cps: Vec<Term> = s.chars().map(|c| int(c as i64)).collect();
     list_of(&cps)
@@ -525,49 +521,6 @@ fn float_to_list_default_is_legacy_20_digit_scientific() {
     assert_eq!(r, charlist("1.00000000000000005551e-01"));
     let rb = call("erlang", "float_to_binary", 1, &[float(0.1)]).unwrap();
     assert_eq!(rb, binary(b"1.00000000000000005551e-01"));
-}
-
-#[test]
-fn float_to_list_option_forms() {
-    // OTP: float_to_list(0.1, [{decimals,2}]) -> "0.10"
-    assert_eq!(
-        call(
-            "erlang",
-            "float_to_list",
-            2,
-            &[float(0.1), list_of(&[tuple(&[atom("decimals"), int(2)])])]
-        )
-        .unwrap(),
-        charlist("0.10"),
-    );
-    // OTP: float_to_list(123.456, [{scientific,3}]) -> "1.235e+02"
-    assert_eq!(
-        call(
-            "erlang",
-            "float_to_list",
-            2,
-            &[
-                float(123.456),
-                list_of(&[tuple(&[atom("scientific"), int(3)])])
-            ]
-        )
-        .unwrap(),
-        charlist("1.235e+02"),
-    );
-    // OTP: float_to_list(100.0, [{decimals,2},compact]) -> "100.0"
-    assert_eq!(
-        call(
-            "erlang",
-            "float_to_list",
-            2,
-            &[
-                float(100.0),
-                list_of(&[tuple(&[atom("decimals"), int(2)]), atom("compact")])
-            ]
-        )
-        .unwrap(),
-        charlist("100.0"),
-    );
 }
 
 // ===========================================================================

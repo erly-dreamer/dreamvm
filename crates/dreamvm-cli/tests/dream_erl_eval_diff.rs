@@ -239,6 +239,11 @@ const VALUE_CASES: &[&str] = &[
     "$z - $a.",
     "float_to_list(1.5, [{decimals,2}]).",
     "{float_to_binary(0.1), float_to_list(0.1), try float_to_binary(1) catch error:badarg -> badarg end, try float_to_list(1) catch error:badarg -> badarg end}.",
+    // Pinned OTP bif.c::do_float_to_charbuf: last format option wins, compact
+    // trims fixed output, and short uses round-to-even for a shortest tie.
+    "{float_to_binary(7.12,[{decimals,4},compact]),float_to_list(100.0,[{decimals,2},compact]),float_to_binary(-2.5,[{decimals,0}]),float_to_list(1.0,[{scientific,-1}]),float_to_binary(33634736149693.3125,[short]),float_to_binary(7.12,[{decimals,4},short]),float_to_binary(7.12,[short,{decimals,4}])}.",
+    // The complete proper option list is checked before either result builds.
+    "begin F=fun(G)->try G() catch error:badarg->badarg end end,{byte_size(float_to_binary(1.0,[{decimals,253}])),length(float_to_list(1.0,[{scientific,249}])),F(fun()->float_to_binary(1.0,[{decimals,254}]) end),F(fun()->float_to_list(1.0,[{scientific,250}]) end),F(fun()->float_to_list(1.0,[short|bad]) end),F(fun()->float_to_binary(1.0,[{scientific,1 bsl 64}]) end),F(fun()->float_to_binary(1,[short]) end)} end.",
     // binary_to_float/1 uses OTP's C-string prefix and accepts either radix.
     "begin F = fun(B) -> try <<(binary_to_float(B)):64/float>> catch error:badarg -> badarg end end, [F(<<\"1.5\">>), F(<<\"1,5\">>), F(<<\"-0,0\">>), F(<<\"1.5\",0,\"junk\">>), F(<<\"1\">>), F(<<\"1.5\",1:1>>), F(<<>>), F(3)] end.",
     // list_to_float/1 validates the full byte list before parsing its prefix.

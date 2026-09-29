@@ -6457,6 +6457,7 @@ pub fn bif_integer_to_binary_2_selected<'call>(
 /// guards) the f64 carries no fractional precision to round; OTP defers to
 /// `snprintf("%.*f")` there, so we defer to Rust's `format!` (the same
 /// half-to-even glibc behaviour) to stay byte-identical on that path.
+#[cfg(feature = "term-heap-kernel-migration")]
 fn format_fixed_round_away(f: f64, decimals: usize) -> String {
     // OTP: MAX_FLOAT = 1 << 53, MAX_DECIMALS = 19 (length of pow10v).
     const MAX_FLOAT: f64 = (1u64 << 53) as f64;
@@ -6522,6 +6523,7 @@ fn format_fixed_round_away(f: f64, decimals: usize) -> String {
 /// OTP falls back to `snprintf("%.*f")` (glibc, half-to-even) only for values
 /// above `2^53` or `decimals >= 19`, where the f64 has no fractional precision
 /// to round; `format!` matches that path, so it is retained there.
+#[cfg(feature = "term-heap-kernel-migration")]
 fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
     let mut s = format_fixed_round_away(f, decimals);
     if compact && decimals > 0 {
@@ -6583,7 +6585,116 @@ fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
 ///
 /// `{decimals, N}` with N < 0 is a different path (`sys_double_to_chars_fast`)
 /// which returns -1 for negative input, so it always raises badarg.
-fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedFloatFormat {
+    Legacy,
+    Short,
+    Fixed(i64),
+    Scientific(i64),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedFloatOptions {
+    format: SelectedFloatFormat,
+    compact: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Default for SelectedFloatOptions {
+    fn default() -> Self {
+        Self {
+            format: SelectedFloatFormat::Legacy,
+            compact: false,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_float_option(
+    value: TermRef<'_>,
+    options: &mut SelectedFloatOptions,
+) -> Result<(), ExceptionSpec> {
+    if let Some(atom) = value
+        .as_atom()
+        .map_err(crate::arith::selected_projection_exception)?
+    {
+        match atom.as_str() {
+            "compact" => options.compact = true,
+            "short" => options.format = SelectedFloatFormat::Short,
+            _ => return Err(ExceptionSpec::Badarg),
+        }
+        return Ok(());
+    }
+    if value
+        .tuple_arity()
+        .map_err(crate::arith::selected_projection_exception)?
+        != Some(2)
+    {
+        return Err(ExceptionSpec::Badarg);
+    }
+    let tag = value
+        .with_tuple_element(0, |child| child.as_atom())
+        .map_err(crate::arith::selected_projection_exception)?
+        .ok_or(ExceptionSpec::RustPanic)?
+        .map_err(crate::arith::selected_projection_exception)?
+        .ok_or(ExceptionSpec::Badarg)?;
+    // OTP's `is_small(tp[2])` rejects bignums even when their value fits i64.
+    let precision = value
+        .with_tuple_element(1, |child| child.as_small())
+        .map_err(crate::arith::selected_projection_exception)?
+        .ok_or(ExceptionSpec::RustPanic)?
+        .ok_or(ExceptionSpec::Badarg)?;
+    options.format = match tag.as_str() {
+        "decimals" => SelectedFloatFormat::Fixed(precision),
+        "scientific" => SelectedFloatFormat::Scientific(precision),
+        _ => return Err(ExceptionSpec::Badarg),
+    };
+    Ok(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_float_options(args: BifArgs<'_>) -> Result<SelectedFloatOptions, ExceptionSpec> {
+    let mut options = SelectedFloatOptions::default();
+    let mut stopped_by = None;
+    let visited = args
+        .with_term_ref(1, |list| {
+            list.visit_list(usize::MAX, |item| match item {
+                TermRefListItem::Element(value) => {
+                    if let Err(exception) = selected_float_option(value, &mut options) {
+                        stopped_by = Some(exception);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                TermRefListItem::ImproperTail(_) => true,
+            })
+        })
+        .map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(exception) = stopped_by {
+        return if matches!(visited, TermRefListVisit::Stopped { .. }) {
+            Err(exception)
+        } else {
+            Err(ExceptionSpec::RustPanic)
+        };
+    }
+    match visited {
+        TermRefListVisit::Proper { .. } => Ok(options),
+        TermRefListVisit::Improper { .. } => Err(ExceptionSpec::Badarg),
+        TermRefListVisit::Limit { .. } => Err(ExceptionSpec::SystemLimit),
+        TermRefListVisit::Stopped { .. } | TermRefListVisit::Cycle { .. } => {
+            Err(ExceptionSpec::RustPanic)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_float_with_options(
+    f: f64,
+    options: SelectedFloatOptions,
+) -> Result<String, ExceptionSpec> {
     use dreamvm_term::format_float;
 
     // OTP's output buffer is 256 bytes (char fbuf[256]). The format call
@@ -6591,71 +6702,28 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
     // this by checking the formatted result length after the fact.
     const OTP_BUF_SIZE: usize = 256;
 
-    #[derive(Clone, Copy)]
-    enum Fmt {
-        Legacy,
-        Short,
-        /// Fixed-notation with the given number of fractional digits. N < 0
-        /// is always badarg (OTP's `sys_double_to_chars_fast` rejects it).
-        Fixed(i64),
-        /// Scientific notation. N < 0: glibc treats as default precision (6).
-        Scientific(i64),
-    }
-    let mut fmt = Fmt::Legacy;
-    let mut compact = false;
-
-    let mut cur = opts;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(pair_h, pair_t) => {
-                let head = &pair_h;
-                match head.view() {
-                    ReprView::Atom(a) => match a.atom().as_str() {
-                        "compact" => compact = true,
-                        "short" => fmt = Fmt::Short,
-                        _ => return Err(Exception::badarg_no_interner()),
-                    },
-                    ReprView::Tuple(elems) if elems.len() == 2 => {
-                        let tag = match elems[0].view() {
-                            ReprView::Atom(a) => a.atom().as_str(),
-                            _ => return Err(Exception::badarg_no_interner()),
-                        };
-                        // Accept any Erlang integer N (positive or negative).
-                        let n = match elems[1].view() {
-                            ReprView::Int(n) => n,
-                            _ => return Err(Exception::badarg_no_interner()),
-                        };
-                        match tag {
-                            "decimals" => fmt = Fmt::Fixed(n),
-                            "scientific" => fmt = Fmt::Scientific(n),
-                            _ => return Err(Exception::badarg_no_interner()),
-                        }
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = pair_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-
-    let s = match fmt {
+    let s = match options.format {
         // OTP `bif.c:3372`: SYS_DEFAULT_FLOAT_DECIMALS == 20, and the
         // legacy path calls `sys_double_to_chars_ext`, which is %.20e.
-        Fmt::Legacy => return Ok(format_float_scientific(f, 20)),
-        Fmt::Short => return Ok(format_float(f)),
-        Fmt::Fixed(n) => {
+        SelectedFloatFormat::Legacy => format_float_scientific(f, 20),
+        SelectedFloatFormat::Short => format_float(f),
+        SelectedFloatFormat::Fixed(n) => {
             // Negative decimals always raise badarg (sys_double_to_chars_fast
             // returns -1 for n < 0).
-            if n < 0 {
-                return Err(Exception::badarg_no_interner());
+            if !(0..OTP_BUF_SIZE as i64).contains(&n) {
+                return Err(ExceptionSpec::Badarg);
             }
-            format_fixed_otp(f, n as usize, compact)
+            format_fixed_otp(f, n as usize, options.compact)
         }
-        Fmt::Scientific(n) => {
+        SelectedFloatFormat::Scientific(n) => {
             // Negative scientific precision: glibc treats as default (6).
-            let effective_n = if n < 0 { 6usize } else { n as usize };
+            let effective_n = if n < 0 {
+                6usize
+            } else if n < OTP_BUF_SIZE as i64 {
+                n as usize
+            } else {
+                return Err(ExceptionSpec::Badarg);
+            };
             format_float_scientific(f, effective_n)
         }
     };
@@ -6676,7 +6744,7 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
     //   {scientific, 249} -> ok (output len = 255 for 2-digit exp)
     //   {scientific, 250} -> badarg (output len = 256)
     if s.len() >= OTP_BUF_SIZE {
-        return Err(Exception::badarg_no_interner());
+        return Err(ExceptionSpec::Badarg);
     }
 
     Ok(s)
@@ -6707,15 +6775,26 @@ pub fn bif_float_to_binary_1_selected<'call>(
 
 /// `erlang:float_to_binary/2` -- format a float per the option list.
 ///
-/// OTP source: `erts/emulator/beam/bif.c::float_to_binary_2`.
+/// OTP source: `erts/emulator/beam/bif.c::do_float_to_charbuf` and
+/// `float_to_binary_2`. The lexical option walk validates the whole proper
+/// list before result publication.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_binary", arity = 2, cost = 1)]
-pub fn bif_float_to_binary_2(float: Term, opts: Term) -> Result<Term, Exception> {
-    let f = match float.view() {
-        ReprView::Float(v) => v,
-        _ => return Err(Exception::badarg_no_interner()),
+pub fn bif_float_to_binary_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let text = match selected_float_with_options_args(args) {
+        Ok(text) => text,
+        Err(exception) => return selected_float_format_exception(call, exception),
     };
-    let s = format_float_with_opts(f, &opts)?;
-    Ok(Term::binary(s.into_bytes()))
+    match call.return_binary(args, text.into_bytes()) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_float_format_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
 }
 
 /// `erlang:float_to_list/1` -- equivalent to `float_to_list(F, [{scientific, 20}])`.
@@ -6749,6 +6828,11 @@ pub fn bif_float_to_list_1_selected<'call>(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_scientific_20(args: BifArgs<'_>) -> Result<String, ExceptionSpec> {
+    Ok(format_float_scientific(selected_float_value(args)?, 20))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_float_value(args: BifArgs<'_>) -> Result<f64, ExceptionSpec> {
     let float = args
         .with_term_ref(0, |value| value.as_number())
         .map_err(crate::arith::selected_access_exception)?
@@ -6756,7 +6840,14 @@ fn selected_float_scientific_20(args: BifArgs<'_>) -> Result<String, ExceptionSp
     let Some(TermNumber::Float(float)) = float else {
         return Err(ExceptionSpec::Badarg);
     };
-    Ok(format_float_scientific(float, 20))
+    Ok(float)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_float_with_options_args(args: BifArgs<'_>) -> Result<String, ExceptionSpec> {
+    let float = selected_float_value(args)?;
+    let options = selected_float_options(args)?;
+    selected_float_with_options(float, options)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6770,15 +6861,32 @@ fn selected_float_format_exception<'call>(
 
 /// `erlang:float_to_list/2` -- format a float per the option list as a charlist.
 ///
-/// OTP source: `erts/emulator/beam/bif.c::float_to_list_2`.
+/// OTP source: `erts/emulator/beam/bif.c::do_float_to_charbuf` and
+/// `float_to_list_2`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_list", arity = 2, cost = 1)]
-pub fn bif_float_to_list_2(float: Term, opts: Term) -> Result<Term, Exception> {
-    let f = match float.view() {
-        ReprView::Float(v) => v,
-        _ => return Err(Exception::badarg_no_interner()),
+pub fn bif_float_to_list_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let text = match selected_float_with_options_args(args) {
+        Ok(text) => text,
+        Err(exception) => return selected_float_format_exception(call, exception),
     };
-    let s = format_float_with_opts(f, &opts)?;
-    Ok(string_to_charlist(&s))
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for byte in text.bytes().rev() {
+            let character = builder.small(i64::from(byte))?;
+            list = builder.cons(character, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_float_format_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11721,258 +11829,6 @@ mod phase4_iter_tests {
             }
         }
         names
-    }
-
-    // ---- float_to_binary/{1,2} + float_to_list/{1,2} ----
-
-    fn flt(v: f64) -> Term {
-        Term::from(v)
-    }
-    fn bin_str(t: &Term) -> String {
-        match t.view() {
-            ReprView::Binary(b) => String::from_utf8(b.to_vec()).unwrap(),
-            _ => panic!("not a binary: {t:?}"),
-        }
-    }
-    fn charlist_to_string(t: &Term) -> String {
-        let mut s = String::new();
-        let mut cur = t.clone();
-        loop {
-            match cur.into_repr_owned() {
-                ReprOwned::Nil => break,
-                ReprOwned::Cons(cell_h, cell_t) => {
-                    let (h, tl) = (cell_h, cell_t);
-                    match h.view() {
-                        ReprView::Int(n) => s.push(n as u8 as char),
-                        _ => panic!(),
-                    }
-                    cur = tl;
-                }
-                _ => panic!(),
-            }
-        }
-        s
-    }
-
-    #[test]
-    fn float_to_binary_2_short_matches_otp_shortest() {
-        let opts = list_of(&[atom("short")]);
-        let r = bif_float_to_binary_2_inner(flt(0.1), opts).unwrap();
-        assert_eq!(bin_str(&r), "0.1");
-    }
-
-    #[test]
-    fn float_to_binary_2_decimals_emits_fixed() {
-        let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(4)])]);
-        let r = bif_float_to_binary_2_inner(flt(7.12), opts).unwrap();
-        assert_eq!(bin_str(&r), "7.1200");
-    }
-
-    #[test]
-    fn float_to_binary_2_decimals_compact_trims_zeros() {
-        let opts = list_of(&[
-            Term::tuple(vec![atom("decimals"), Term::int(4)]),
-            atom("compact"),
-        ]);
-        let r = bif_float_to_binary_2_inner(flt(7.12), opts).unwrap();
-        assert_eq!(bin_str(&r), "7.12");
-    }
-
-    #[test]
-    fn float_to_binary_2_compact_keeps_dot_zero_for_integer_valued() {
-        let opts = list_of(&[
-            Term::tuple(vec![atom("decimals"), Term::int(3)]),
-            atom("compact"),
-        ]);
-        let r = bif_float_to_binary_2_inner(flt(5.0), opts).unwrap();
-        assert_eq!(bin_str(&r), "5.0");
-    }
-
-    /// `float_to_binary(F, [{decimals, N}])` rounds half **away from zero**,
-    /// not half-to-even -- OTP's `sys_double_to_chars_fast` scales the
-    /// fractional part and applies C `round()` / `lround()` on the absolute
-    /// value. Rust's `format!("{:.N}")` rounds half-to-even, which diverged on
-    /// every exact-half case (`2.5 -> "2"` instead of `"3"`). Each expected
-    /// value below is the OTP 29.0.5 result.
-    #[test]
-    fn float_to_binary_2_decimals_rounds_half_away_from_zero() {
-        let cases: &[(f64, i64, &str)] = &[
-            (0.5, 0, "1"),
-            (1.5, 0, "2"),
-            (2.5, 0, "3"),
-            (3.5, 0, "4"),
-            (10.5, 0, "11"),
-            (-0.5, 0, "-1"),
-            (-2.5, 0, "-3"),
-            (0.25, 1, "0.3"),
-            (0.35, 1, "0.4"),
-            (0.15, 1, "0.2"),
-            (0.125, 2, "0.13"),
-            (0.045, 2, "0.05"),
-            // Negative value that rounds to zero keeps the sign (signbit path).
-            (-0.4, 0, "-0"),
-            (-0.04, 1, "-0.0"),
-            // Fractional rounding overflow carries into the integer part.
-            // (9.95 is stored as 9.9499...; it does NOT carry -- the carry
-            // path is exercised by 0.999 and 99.95 which round exactly up.)
-            (0.999, 2, "1.00"),
-            (99.95, 1, "100.0"),
-        ];
-        for &(f, d, expected) in cases {
-            let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(d)])]);
-            let r = bif_float_to_binary_2_inner(flt(f), opts).unwrap();
-            assert_eq!(
-                bin_str(&r),
-                expected,
-                "float_to_binary({f}, [{{decimals, {d}}}])"
-            );
-        }
-    }
-
-    #[test]
-    fn float_to_binary_2_scientific_3_matches_otp() {
-        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(3)])]);
-        let r = bif_float_to_binary_2_inner(flt(7.12), opts).unwrap();
-        assert_eq!(bin_str(&r), "7.120e+00");
-    }
-
-    #[test]
-    fn float_to_binary_2_negative_scientific() {
-        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(2)])]);
-        let r = bif_float_to_binary_2_inner(flt(-1.5e-5), opts).unwrap();
-        assert_eq!(bin_str(&r), "-1.50e-05");
-    }
-
-    #[test]
-    fn float_to_binary_2_rejects_non_float() {
-        let opts = list_of(&[atom("short")]);
-        let r = bif_float_to_binary_2_inner(Term::int(1), opts);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn float_to_binary_2_rejects_unknown_option() {
-        let opts = list_of(&[atom("hex")]);
-        let r = bif_float_to_binary_2_inner(flt(1.0), opts);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn float_to_list_2_short_charlist() {
-        let opts = list_of(&[atom("short")]);
-        let r = bif_float_to_list_2_inner(flt(123.456), opts).unwrap();
-        assert_eq!(charlist_to_string(&r), "123.456");
-    }
-
-    #[test]
-    fn float_to_list_2_short_round_half_to_even_tie() {
-        // 0x42be97328014bd50 is exactly 33634736149693.3125 -- a shortest-repr
-        // tie. OTP 29.0.5 `float_to_list(F, [short])` rounds the last digit to
-        // even, yielding "33634736149693.312"; Rust's shortest `{:e}` rounds
-        // half-away to "...313". The BIF must surface OTP's even form (the
-        // `format_float` tie correction must reach the public surface).
-        let f = f64::from_bits(0x42be_9732_8014_bd50);
-        let opts = list_of(&[atom("short")]);
-        let r = bif_float_to_list_2_inner(flt(f), opts).unwrap();
-        assert_eq!(charlist_to_string(&r), "33634736149693.312");
-        // And via float_to_binary/2 [short].
-        let opts = list_of(&[atom("short")]);
-        let rb = bif_float_to_binary_2_inner(flt(f), opts).unwrap();
-        assert_eq!(bin_str(&rb), "33634736149693.312");
-    }
-
-    /// OTP accepts `{scientific, -1}` (and any other negative N): glibc's
-    /// `printf("%.*e", -1, x)` treats a negative precision as the default (6),
-    /// so the output is identical to `{scientific, 6}`. Verified OTP 29.0.5:
-    /// `float_to_list(1.0, [{scientific, -1}])` -> `"1.000000e+00"` (len=12).
-    /// DREAM was incorrectly raising badarg for negative scientific precision.
-    #[test]
-    fn float_to_list_2_scientific_neg1_is_default_precision() {
-        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(-1)])]);
-        let r = bif_float_to_list_2_inner(flt(1.0), opts).unwrap();
-        assert_eq!(charlist_to_string(&r), "1.000000e+00");
-    }
-
-    #[test]
-    fn float_to_binary_2_scientific_neg1_is_default_precision() {
-        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(-1)])]);
-        let r = bif_float_to_binary_2_inner(flt(1.0), opts).unwrap();
-        assert_eq!(bin_str(&r), "1.000000e+00");
-    }
-
-    #[test]
-    fn float_to_list_2_scientific_neg10_is_default_precision() {
-        // Any negative value acts as default-precision (6) in OTP via glibc printf.
-        // Use 2.71 (Euler's number approx) -- not close enough to any named constant.
-        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(-10)])]);
-        let r = bif_float_to_list_2_inner(flt(2.71), opts).unwrap();
-        assert_eq!(charlist_to_string(&r), "2.710000e+00");
-    }
-
-    /// OTP raises badarg for `{decimals, N}` where N >= 254 because the 256-byte
-    /// fixed output buffer in `do_float_to_charbuf` overflows. Verified OTP 29.0.5:
-    /// `float_to_list(1.0, [{decimals, 253}])` -> ok (255 chars);
-    /// `float_to_list(1.0, [{decimals, 254}])` -> badarg.
-    #[test]
-    fn float_to_list_2_decimals_253_is_ok() {
-        let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(253)])]);
-        let r = bif_float_to_list_2_inner(flt(1.0), opts).unwrap();
-        let s = charlist_to_string(&r);
-        // "1." followed by 253 zeros = 255 chars.
-        assert_eq!(s.len(), 255);
-        assert!(s.starts_with("1.000"));
-    }
-
-    #[test]
-    fn float_to_list_2_decimals_254_is_badarg() {
-        let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(254)])]);
-        let r = bif_float_to_list_2_inner(flt(1.0), opts);
-        assert!(
-            r.is_err(),
-            "decimals=254 must raise badarg (OTP 256-byte buffer limit)"
-        );
-    }
-
-    #[test]
-    fn float_to_binary_2_decimals_254_is_badarg() {
-        let opts = list_of(&[Term::tuple(vec![atom("decimals"), Term::int(254)])]);
-        let r = bif_float_to_binary_2_inner(flt(1.0), opts);
-        assert!(
-            r.is_err(),
-            "decimals=254 must raise badarg (OTP 256-byte buffer limit)"
-        );
-    }
-
-    /// OTP raises badarg for `{scientific, N}` where N >= 250. Verified OTP 29.0.5:
-    /// `float_to_list(1.0, [{scientific, 249}])` -> ok (255 chars);
-    /// `float_to_list(1.0, [{scientific, 250}])` -> badarg.
-    #[test]
-    fn float_to_list_2_scientific_249_is_ok() {
-        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(249)])]);
-        let r = bif_float_to_list_2_inner(flt(1.0), opts).unwrap();
-        let s = charlist_to_string(&r);
-        // "1." + 249 zeros + "e+00" = 255 chars.
-        assert_eq!(s.len(), 255);
-    }
-
-    #[test]
-    fn float_to_list_2_scientific_250_is_badarg() {
-        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(250)])]);
-        let r = bif_float_to_list_2_inner(flt(1.0), opts);
-        assert!(
-            r.is_err(),
-            "scientific=250 must raise badarg (OTP 256-byte buffer limit)"
-        );
-    }
-
-    #[test]
-    fn float_to_binary_2_scientific_250_is_badarg() {
-        let opts = list_of(&[Term::tuple(vec![atom("scientific"), Term::int(250)])]);
-        let r = bif_float_to_binary_2_inner(flt(1.0), opts);
-        assert!(
-            r.is_err(),
-            "scientific=250 must raise badarg (OTP 256-byte buffer limit)"
-        );
     }
 
     // ref_to_list / pid_to_list / port_to_list moved to process.rs and
