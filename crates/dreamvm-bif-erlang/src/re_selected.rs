@@ -492,9 +492,13 @@ impl OptionParser {
                                         bytes.extend_from_slice(atom.as_str().as_bytes());
                                         keys.push(InputCaptureKey::Name(bytes));
                                     } else if let Some(index) = context.small_integer(element)? {
-                                        keys.push(InputCaptureKey::Index(
-                                            usize::try_from(index).unwrap_or(usize::MAX),
-                                        ));
+                                        let Some(index) = i32::try_from(index)
+                                            .ok()
+                                            .and_then(|index| usize::try_from(index).ok())
+                                        else {
+                                            return Ok(Some(false));
+                                        };
+                                        keys.push(InputCaptureKey::Index(index));
                                     } else {
                                         self.capture_name =
                                             Some(ByteInput::new(context, element, false)?);
@@ -514,6 +518,7 @@ impl OptionParser {
                     "offset" if !operation.compiles() && arity == 2 => {
                         let Some(offset) = context
                             .small_integer(value)?
+                            .and_then(|value| i32::try_from(value).ok())
                             .and_then(|value| usize::try_from(value).ok())
                         else {
                             return Ok(Some(false));
@@ -525,7 +530,7 @@ impl OptionParser {
                     {
                         if !context
                             .small_integer(value)?
-                            .is_some_and(|value| value >= 0)
+                            .is_some_and(|value| (0..=i64::from(i32::MAX)).contains(&value))
                         {
                             return Ok(Some(false));
                         }
@@ -1122,6 +1127,8 @@ impl RegexJob {
                 })
             }
             Ok(engine) => execute(&engine, engine.unicode(flags.unicode), None),
+            #[cfg(feature = "c-pcre2")]
+            Err(RegexError::Allocation) => Err(WorkerFailure::SystemLimit),
             Err(_) if matches!(self.operation, Operation::Import) => Err(WorkerFailure::Badarg),
             Err(error) if self.operation.compiles() || self.options.run.report_errors => {
                 let (message, position) = error_message(&error);
@@ -1179,6 +1186,10 @@ fn decode_pattern(bytes: &[u8], unicode: bool) -> Result<String, WorkerFailure> 
 }
 fn error_message(error: &RegexError) -> (String, i64) {
     match error {
+        #[cfg(feature = "c-pcre2")]
+        RegexError::Allocation => {
+            unreachable!("allocation failures settle before compile error formatting")
+        }
         RegexError::Fancy(fancy_regex::Error::ParseError(position, error)) => {
             (error.to_string(), *position as i64)
         }
@@ -1306,7 +1317,9 @@ fn run_fancy(
                                 CaptureKey::Name(name) => {
                                     super::resolve_named_capture(&caps, &names, name)
                                 }
-                                CaptureKey::Index(index) => caps.get(*index),
+                                CaptureKey::Index(index) => {
+                                    (*index < caps.len()).then(|| caps.get(*index)).flatten()
+                                }
                             };
                             captures.push(capture(matched));
                         }
@@ -1773,4 +1786,201 @@ fn return_match(
         let result = builder.tuple(&[tag, captures])?;
         builder.select_result(result)
     })
+}
+
+#[cfg(test)]
+mod oracle_tests {
+    use super::*;
+
+    #[derive(serde::Deserialize)]
+    struct Oracle {
+        provenance: Provenance,
+        entries: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Provenance {
+        otp_version: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        name: String,
+        subject: String,
+        pattern: String,
+        capture: Selection,
+        capture_type: String,
+        #[serde(default)]
+        global: bool,
+        expected: Expected,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Selection {
+        Keyword(String),
+        Names(Vec<String>),
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind")]
+    enum Expected {
+        #[serde(rename = "nomatch")]
+        Nomatch,
+        #[serde(rename = "match_groups")]
+        Groups { groups: Vec<Span> },
+        #[serde(rename = "match_binaries")]
+        Binaries { binaries: Vec<String> },
+        #[serde(rename = "match_lists")]
+        Lists { lists: Vec<String> },
+        #[serde(rename = "match_global_index")]
+        Global { matches: Vec<Vec<Span>> },
+    }
+    #[derive(Debug, serde::Deserialize)]
+    struct Span {
+        start: i64,
+        len: i64,
+    }
+
+    fn spans(captures: &[Capture]) -> Vec<(i64, i64)> {
+        captures
+            .iter()
+            .map(|capture| {
+                capture
+                    .span
+                    .map_or((-1, 0), |(start, end)| (start as i64, (end - start) as i64))
+            })
+            .collect()
+    }
+    fn expected_spans(captures: &[Span]) -> Vec<(i64, i64)> {
+        captures
+            .iter()
+            .map(|capture| (capture.start, capture.len))
+            .collect()
+    }
+
+    /// Preserve the committed OTP engine oracle independently of resident
+    /// terms. Actual compile/run/wrapper authority uses the real CLI fixture.
+    #[test]
+    fn re_run_matches_c_beam_pcre2_oracle() {
+        let oracle: Oracle = toml::from_str(include_str!("../tests/oracles/re_oracle.toml"))
+            .expect("committed oracle parses");
+        assert_eq!(oracle.provenance.otp_version, "29.0.5");
+        assert!(!oracle.entries.is_empty());
+        for entry in oracle.entries {
+            let capture_spec = match entry.capture {
+                Selection::Names(names) => {
+                    CaptureSpec::Named(names.into_iter().map(CaptureKey::Name).collect())
+                }
+                Selection::Keyword(keyword) => match keyword.as_str() {
+                    "all" => CaptureSpec::All,
+                    "first" => CaptureSpec::First,
+                    "none" => CaptureSpec::None,
+                    "all_but_first" => CaptureSpec::AllButFirst,
+                    "all_names" => CaptureSpec::AllNames,
+                    other => panic!("unknown oracle capture {other}"),
+                },
+            };
+            let capture_type = match entry.capture_type.as_str() {
+                "index" => CaptureType::Index,
+                "binary" => CaptureType::Binary,
+                "list" => CaptureType::List,
+                other => panic!("unknown oracle type {other}"),
+            };
+            let options = RunOptions {
+                capture_spec,
+                capture_type,
+                global: entry.global,
+                ..RunOptions::default()
+            };
+            let flags = CompileFlags::default();
+            let pattern =
+                decode_pattern(entry.pattern.as_bytes(), false).expect("oracle source projects");
+            let engine = super::super::compile_engine(&pattern, &flags)
+                .unwrap_or_else(|_| panic!("{} failed to compile", entry.name));
+            let subject: Arc<[u8]> = entry.subject.into_bytes().into();
+            let result = run_engine(&engine, &subject, false, &options, None)
+                .expect("oracle matching completes");
+            match (entry.expected, result) {
+                (Expected::Nomatch, RunResult::Nomatch) => {}
+                (
+                    Expected::Groups { groups },
+                    RunResult::Captures {
+                        global: false,
+                        matches,
+                    },
+                ) => {
+                    assert_eq!(
+                        spans(&matches[0]),
+                        expected_spans(&groups),
+                        "{}",
+                        entry.name
+                    );
+                }
+                (
+                    Expected::Global { matches: expected },
+                    RunResult::Captures {
+                        global: true,
+                        matches,
+                    },
+                ) => {
+                    assert_eq!(
+                        matches
+                            .iter()
+                            .map(|captures| spans(captures))
+                            .collect::<Vec<_>>(),
+                        expected
+                            .iter()
+                            .map(|captures| expected_spans(captures))
+                            .collect::<Vec<_>>(),
+                        "{}",
+                        entry.name
+                    );
+                }
+                (
+                    Expected::Binaries { binaries },
+                    RunResult::Captures {
+                        global: false,
+                        matches,
+                    },
+                ) => {
+                    let actual: Vec<_> = matches[0]
+                        .iter()
+                        .map(|capture| {
+                            capture
+                                .span
+                                .map_or_else(Vec::new, |(start, end)| subject[start..end].to_vec())
+                        })
+                        .collect();
+                    assert_eq!(
+                        actual,
+                        binaries
+                            .into_iter()
+                            .map(String::into_bytes)
+                            .collect::<Vec<_>>(),
+                        "{}",
+                        entry.name
+                    );
+                }
+                (
+                    Expected::Lists { lists },
+                    RunResult::Captures {
+                        global: false,
+                        matches,
+                    },
+                ) => {
+                    let actual: Vec<String> = matches[0]
+                        .iter()
+                        .map(|capture| {
+                            capture.span.map_or_else(String::new, |(start, end)| {
+                                subject[start..end]
+                                    .iter()
+                                    .copied()
+                                    .map(char::from)
+                                    .collect()
+                            })
+                        })
+                        .collect();
+                    assert_eq!(actual, lists, "{}", entry.name);
+                }
+                _ => panic!("{} produced a different oracle result shape", entry.name),
+            }
+        }
+    }
 }

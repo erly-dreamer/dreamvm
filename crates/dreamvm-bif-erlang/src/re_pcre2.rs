@@ -135,7 +135,8 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         ));
     }
 
-    let prepared = prepare_pattern(pattern_str, flags);
+    let native_pattern = native_pattern(pattern_str, flags)?;
+    let prepared = prepare_pattern(&native_pattern, flags);
     let (unicode, newline) = leading_metadata(&prepared, flags);
     let mut builder = RegexBuilder::new();
     builder
@@ -169,6 +170,79 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         unicode,
         newline,
     })
+}
+
+/// The selected byte scanner represents each original byte as Latin-1 for
+/// the Rust engine. Restore those bytes before PCRE2's UTF-8 `str` builder;
+/// non-UTF8 byte patterns use explicit byte escapes, including inside quotes.
+fn native_pattern<'a>(
+    source: &'a str,
+    flags: &CompileFlags,
+) -> Result<std::borrow::Cow<'a, str>, RegexError> {
+    if flags.unicode {
+        return Ok(std::borrow::Cow::Borrowed(source));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(source.len())
+        .map_err(|_| RegexError::Allocation)?;
+    for scalar in source.chars() {
+        bytes.push(u8::try_from(scalar as u32).map_err(|_| {
+            RegexError::Unsupported("byte pattern contains a non-Latin-1 scalar", 0)
+        })?);
+    }
+    match String::from_utf8(bytes) {
+        Ok(source) => Ok(std::borrow::Cow::Owned(source)),
+        Err(error) => {
+            if leading_metadata(source, flags).0 {
+                return Err(RegexError::Pcre2(
+                    "UTF-8 error in pattern".to_owned(),
+                    error.utf8_error().valid_up_to(),
+                ));
+            }
+            let bytes = error.into_bytes();
+            let mut escaped = String::new();
+            escaped
+                .try_reserve(bytes.len().checked_mul(16).ok_or(RegexError::Allocation)?)
+                .map_err(|_| RegexError::Allocation)?;
+            let mut quoted = false;
+            let mut position = 0;
+            while position < bytes.len() {
+                let byte = bytes[position];
+                if byte >= 128 {
+                    if quoted {
+                        escaped.push_str(r"\E");
+                    }
+                    escaped.push_str(r"\x{");
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    escaped.push(char::from(HEX[usize::from(byte >> 4)]));
+                    escaped.push(char::from(HEX[usize::from(byte & 15)]));
+                    escaped.push('}');
+                    if quoted {
+                        escaped.push_str(r"\Q");
+                    }
+                } else if byte == b'\\' && position + 1 < bytes.len() {
+                    let next = bytes[position + 1];
+                    if (!quoted && next == b'Q') || (quoted && next == b'E') {
+                        quoted = !quoted;
+                        escaped.push('\\');
+                        escaped.push(char::from(next));
+                        position += 1;
+                    } else if !quoted && next < 128 {
+                        escaped.push('\\');
+                        escaped.push(char::from(next));
+                        position += 1;
+                    } else if quoted {
+                        escaped.push('\\');
+                    }
+                } else {
+                    escaped.push(char::from(byte));
+                }
+                position += 1;
+            }
+            Ok(std::borrow::Cow::Owned(escaped))
+        }
+    }
 }
 
 /// Read only the accepted leading settings that affect subject decoding or
@@ -479,4 +553,237 @@ fn build_captures(
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::CaptureType;
+    use super::*;
+
+    fn check(
+        source: &str,
+        subject: &[u8],
+        flags: CompileFlags,
+        options: RunOptions,
+        expected: &str,
+    ) {
+        let program = compile(source, &flags)
+            .unwrap_or_else(|_| panic!("fixture compilation failed: {source}"));
+        let result =
+            run_selected(&program, &Arc::from(subject), &options, None).expect("engine result");
+        let capture = |capture: &Capture| {
+            let span = capture.span.unwrap_or((0, 0));
+            match capture.ty {
+                CaptureType::Index => capture.span.map_or_else(
+                    || "{-1,0}".to_owned(),
+                    |(start, end)| format!("{{{start},{}}}", end - start),
+                ),
+                CaptureType::Binary => format!(
+                    "<<{}>>",
+                    subject[span.0..span.1]
+                        .iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                CaptureType::List => {
+                    panic!("list construction is covered by the selected real fixture")
+                }
+            }
+        };
+        let actual = match result {
+            RunResult::Nomatch => "nomatch".to_owned(),
+            RunResult::Match => "match".to_owned(),
+            RunResult::Captures { global, matches } => {
+                let mut lists = matches
+                    .iter()
+                    .map(|captures| {
+                        format!(
+                            "[{}]",
+                            captures.iter().map(capture).collect::<Vec<_>>().join(",")
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let captures = if global {
+                    format!("[{}]", lists.join(","))
+                } else {
+                    lists.remove(0)
+                };
+                format!("{{match,{captures}}}")
+            }
+        };
+        assert_eq!(actual, expected, "{source}");
+    }
+
+    /// Preserve the existing optional engine evidence without raw BIF terms.
+    /// Grapheme split and recursive replace use the real CLI wrapper fixture.
+    #[test]
+    fn optional_engine_matches_pinned_otp() {
+        check(
+            "^b",
+            b"a\rb",
+            CompileFlags {
+                multi_line: true,
+                newline: NewlineConvention::Cr,
+                ..CompileFlags::default()
+            },
+            RunOptions::default(),
+            "{match,[{2,1}]}",
+        );
+        check(
+            ".",
+            b"a\rb",
+            CompileFlags {
+                newline: NewlineConvention::Cr,
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                global: true,
+                ..RunOptions::default()
+            },
+            "{match,[[{0,1}],[{2,1}]]}",
+        );
+        check(
+            ".",
+            b"a\xe2\x80\xa8b",
+            CompileFlags {
+                unicode: true,
+                newline: NewlineConvention::Any,
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                global: true,
+                ..RunOptions::default()
+            },
+            "{match,[[{0,1}],[{4,1}]]}",
+        );
+        check(
+            "^b",
+            b"a\xe2\x80\xa8b",
+            CompileFlags {
+                unicode: true,
+                multi_line: true,
+                newline: NewlineConvention::Any,
+                ..CompileFlags::default()
+            },
+            RunOptions::default(),
+            "{match,[{4,1}]}",
+        );
+        check(
+            ".",
+            b"a\nb",
+            CompileFlags {
+                newline: NewlineConvention::CrLf,
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                global: true,
+                ..RunOptions::default()
+            },
+            "{match,[[{0,1}],[{1,1}],[{2,1}]]}",
+        );
+        check(
+            r"\X",
+            b"e\xcc\x81x",
+            CompileFlags {
+                unicode: true,
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                global: true,
+                ..RunOptions::default()
+            },
+            "{match,[[{0,3}],[{3,1}]]}",
+        );
+        check(
+            r"\X",
+            b"e\xcc\x81x",
+            CompileFlags {
+                unicode: true,
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                capture_type: CaptureType::Binary,
+                ..RunOptions::default()
+            },
+            "{match,[<<101,204,129>>]}",
+        );
+        for source in [r"\((?:[^()]|(?R))*\)", r"\((?:[^()]|(?0))*\)"] {
+            check(
+                source,
+                b"(a(b)c)",
+                CompileFlags::default(),
+                RunOptions::default(),
+                "{match,[{0,7}]}",
+            );
+        }
+        check(
+            "(abc)(?1)",
+            b"abcabc",
+            CompileFlags::default(),
+            RunOptions::default(),
+            "{match,[{0,6},{0,3}]}",
+        );
+        check(
+            r"(?(DEFINE)(?<y>[0-9]{4}))(?&y)",
+            b"2024",
+            CompileFlags::default(),
+            RunOptions::default(),
+            "{match,[{0,4}]}",
+        );
+        check(
+            "(?<d>[a-z])|(?<d>[0-9])",
+            b"Z9",
+            CompileFlags {
+                dupnames: true,
+                ..CompileFlags::default()
+            },
+            RunOptions {
+                capture_type: CaptureType::Binary,
+                capture_spec: CaptureSpec::Named(vec![CaptureKey::Name("d".to_owned())]),
+                ..RunOptions::default()
+            },
+            "{match,[<<57>>]}",
+        );
+    }
+
+    #[test]
+    fn selected_byte_pattern_restores_original_bytes_and_quotes() {
+        let literal: String = [195, 169].into_iter().map(char::from).collect();
+        check(
+            &literal,
+            &[195, 169],
+            CompileFlags {
+                newline: NewlineConvention::CrLf,
+                ..CompileFlags::default()
+            },
+            RunOptions::default(),
+            "{match,[{0,2}]}",
+        );
+        let quoted: String = b"\\Q\xff.\\E".iter().copied().map(char::from).collect();
+        check(
+            &quoted,
+            &[255, b'.'],
+            CompileFlags {
+                newline: NewlineConvention::CrLf,
+                ..CompileFlags::default()
+            },
+            RunOptions::default(),
+            "{match,[{0,2}]}",
+        );
+    }
+
+    #[test]
+    fn source_directives_preserve_actual_engine_metadata() {
+        let flags = CompileFlags::default();
+        let utf = compile(r"(*UTF)(*CRLF)\X", &flags)
+            .unwrap_or_else(|_| panic!("pinned directive compiles"));
+        assert!(utf.unicode());
+        assert_eq!(utf.newline(), Some(NewlineConvention::CrLf));
+        assert_eq!(
+            leading_metadata("(*LF)(*ANYCRLF).", &flags),
+            (false, Some(NewlineConvention::AnyCrLf))
+        );
+        assert_eq!(leading_metadata("(*NUL).", &flags), (false, None));
+    }
 }

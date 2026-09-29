@@ -208,7 +208,7 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
-use fancy_regex::{Captures, Match, Regex};
+use fancy_regex::{Captures, Regex};
 
 /// Opt-in libpcre2 backend for the C-only `re` tail (`c-pcre2` feature, default
 /// OFF). See `re_pcre2.rs`. A submodule of `re` so it can reuse the private
@@ -356,17 +356,23 @@ impl CompiledRegex {
                     .try_reserve(1)
                     .map_err(|_| selected::WorkerFailure::SystemLimit)?;
             }
-            table
-                .entry((notbol, noteol))
-                .or_insert_with(|| {
-                    let mut flags = self.flags.clone();
-                    flags.notbol = notbol;
-                    flags.noteol = noteol;
-                    compile_engine(&self.source, &flags)
-                        .map(Arc::new)
-                        .map_err(|_| ())
-                })
-                .clone()
+            if let Some(cached) = table.get(&(notbol, noteol)) {
+                cached.clone()
+            } else {
+                let mut flags = self.flags.clone();
+                flags.notbol = notbol;
+                flags.noteol = noteol;
+                let compiled = match compile_engine(&self.source, &flags) {
+                    Ok(engine) => Ok(Arc::new(engine)),
+                    #[cfg(feature = "c-pcre2")]
+                    Err(RegexError::Allocation) => {
+                        return Err(selected::WorkerFailure::SystemLimit);
+                    }
+                    Err(_) => Err(()),
+                };
+                table.insert((notbol, noteol), compiled.clone());
+                compiled
+            }
         };
         cached
             .map(|engine| f(&engine))
@@ -1089,6 +1095,8 @@ fn ascii_class_for(esc: u8, in_class: bool) -> String {
 /// regex answer). The selected result continuation renders both as OTP's
 /// `{MessageCharlist, Position}` shape.
 enum RegexError {
+    #[cfg(feature = "c-pcre2")]
+    Allocation,
     Fancy(fancy_regex::Error),
     /// An unsupported PCRE2 construct: `(message, byte_offset_in_pattern)`.
     Unsupported(&'static str, usize),

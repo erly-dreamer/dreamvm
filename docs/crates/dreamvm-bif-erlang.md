@@ -1717,7 +1717,15 @@ Input projections advance bounded retained cursors in the existing yielding
 holder. Nested iodata grows the holder's root slab fallibly rather than imposing
 a depth cap. Byte mode maps each original byte to a Latin-1 scalar even when
 the bytes form UTF-8; Unicode mode accepts Unicode scalars and valid UTF-8
-binary segments. Captured indexes remain offsets into the original bytes.
+binary segments. Captured indexes remain offsets into the original bytes. Subject conversion follows the
+MP Unicode metadata independently of the compiled program's actual mode.
+Unicode list captures preserve OTP's valid-prefix and unconverted-suffix
+`error` or `incomplete` tuples when an edited MP captures partial scalars.
+The optional PCRE2 adapter restores original pattern bytes from the selected
+Latin-1 projection, and accepted leading UTF/newline directives retain their
+compiled metadata. Directives unsupported by the default backend continue to
+produce its explicit compile error or `badarg`.
+
 The host worker retains the whole typed payload and returns plain capture
 spans, names, or compile errors. The same parked holder resumes bounded list
 and fixed-shape result construction. Resource retries preserve its cursor,
@@ -2194,8 +2202,11 @@ The most useful focused suites are:
 - `dream_compression_pkg_diff` and the other real BEAM zlib differentials for
   selected stream compatibility, dictionary recovery, MemLevel, and byte-identical
   compressed output against pinned OTP;
-- `re_oracle`, `re_differential_sweep`, and
-  `re_c_pcre2_differential` for regex behavior;
+- `re::selected::oracle_tests` preserves the committed regex engine oracle;
+  `re::re_pcre2::tests` exercises optional engine modes with plain capture DTOs.
+  CLI `dream_re_capture_none_diff`, `dream_logger_formatter_regex_split_diff`,
+  and `dream_elixir_stdlib_diff` exercise selected capabilities, retained output,
+  and actual OTP wrappers through real bytecode;
 - `process_introspection_differential`, `erts_internal_bifs`,
   `trace_session_smoke_oracle`, the other tracing fixtures, and CLI
   differential suites for scheduler-observable behavior;
