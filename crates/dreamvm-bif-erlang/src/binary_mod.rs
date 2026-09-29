@@ -3529,6 +3529,7 @@ mod selected_binary_join_tests {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_encode_unsigned_1` (~line 2818).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 1, cost = 1)]
 pub fn bif_binary_encode_unsigned_1(unsigned: Term) -> Result<Term, Exception> {
     encode_unsigned_inner(&unsigned, true)
@@ -3538,6 +3539,7 @@ pub fn bif_binary_encode_unsigned_1(unsigned: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_encode_unsigned_2` (~line 2823).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 2, cost = 1)]
 pub fn bif_binary_encode_unsigned_2(unsigned: Term, endianness: Term) -> Result<Term, Exception> {
     let big = parse_endianness(&endianness)?;
@@ -3548,6 +3550,7 @@ pub fn bif_binary_encode_unsigned_2(unsigned: Term, endianness: Term) -> Result<
 ///
 /// Accepts `Repr::Int` (non-negative) or `Repr::BigInt` (positive).
 /// Returns a minimum-width big- or little-endian binary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn encode_unsigned_inner(unsigned: &Term, big_endian: bool) -> Result<Term, Exception> {
     let magnitude: NumBigInt = match unsigned.view() {
         ReprView::Int(n) if n >= 0 => NumBigInt::from(n),
@@ -3566,6 +3569,91 @@ fn encode_unsigned_inner(unsigned: &Term, big_endian: bool) -> Result<Term, Exce
         bytes.reverse();
     }
     Ok(Term::binary(bytes))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_encode_unsigned<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    has_endianness: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let prepared = (|| {
+        let big_endian = if has_endianness {
+            let endian = args
+                .with_term_ref(1, |value| value.as_atom())
+                .map_err(crate::arith::selected_access_exception)?
+                .map_err(crate::arith::selected_projection_exception)?
+                .ok_or(ExceptionSpec::Badarg)?;
+            match endian.as_str() {
+                "big" => true,
+                "little" => false,
+                _ => return Err(ExceptionSpec::Badarg),
+            }
+        } else {
+            true
+        };
+        let number = args
+            .with_term_ref(0, |value| value.as_number())
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        let dreamvm_bif_traits::TermNumber::Integer(integer) = number else {
+            return Err(ExceptionSpec::Badarg);
+        };
+        if integer.sign() == Sign::Minus {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let (_, mut bytes) = integer.to_bytes_be();
+        if bytes.is_empty() {
+            bytes.push(0);
+        }
+        if !big_endian {
+            bytes.reverse();
+        }
+        let bits = bytes
+            .len()
+            .checked_mul(8)
+            .ok_or(ExceptionSpec::SystemLimit)?;
+        let bits = u64::try_from(bits).map_err(|_| ExceptionSpec::SystemLimit)?;
+        if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+            return Err(ExceptionSpec::SystemLimit);
+        }
+        Ok::<_, ExceptionSpec>(bytes)
+    })();
+    match prepared {
+        Ok(bytes) => match call.return_built(args, &[], move |builder| {
+            let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+            builder.select(binary)
+        }) {
+            Ok(result) => result,
+            Err(rejection) => call
+                .raise(crate::arith::selected_install_exception(rejection))
+                .expect("rejected unsigned encoding leaves the exception terminal available"),
+        },
+        Err(exception) => call
+            .raise(exception)
+            .expect("invalid unsigned encoding leaves the exception terminal available"),
+    }
+}
+
+/// Encode a nonnegative integer using OTP's default big-endian byte order.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 1, cost = 1)]
+pub fn bif_binary_encode_unsigned_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_encode_unsigned(call, args, false)
+}
+
+/// Encode a nonnegative integer using the requested big or little byte order.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 2, cost = 1)]
+pub fn bif_binary_encode_unsigned_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_encode_unsigned(call, args, true)
 }
 
 // ---------------------------------------------------------------------------

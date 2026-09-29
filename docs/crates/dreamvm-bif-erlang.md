@@ -888,6 +888,13 @@ first buys nothing and costs the whole payload. `binary:split/2,3`,
 borrow. Where an owned value is genuinely the result (`binary:copy/1`), the
 copy stays on that arm alone.
 
+Selected `binary:encode_unsigned/1,2` projects the source integer through a
+lexical argument, validates the optional `big` or `little` atom, and installs
+the minimal byte sequence in the caller's destination. Zero produces `<<0>>`;
+negative integers and other terms raise `badarg`. The pinned binary differential
+covers byte order, zero, bignums, and invalid arguments. The old owning-term
+encoder is isolated to the inverse profile while the selected provider is live.
+
 Selected `binary:copy/1,2` retains only its source binary as a resident root.
 The unsigned `/2` count and result bit extent are checked before allocating.
 Its continuation borrows bounded source windows, appends into a host-owned
