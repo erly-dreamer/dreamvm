@@ -11565,59 +11565,6 @@ pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exceptio
 /// OTP source: `erts/preloaded/src/erlang.erl` `binary_part/3` (NIF stub),
 /// `erts/emulator/beam/erl_bif_guard.c::binary_part_3`, and
 /// `erts/emulator/beam/erl_bif_binary.c::erts_binary_part`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 3, cost = 1)]
-pub fn bif_binary_part_3(subject: Term, start: Term, length: Term) -> Result<Term, Exception> {
-    let byte_len = subject
-        .as_binary()
-        .map(|bytes| bytes.len())
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let start_i = match start.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let length_i = match length.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let len = i64::try_from(byte_len).map_err(|_| Exception::badarg_no_interner())?;
-    if start_i < 0 || start_i > len {
-        return Err(Exception::badarg_no_interner());
-    }
-    let (begin, end) = if length_i >= 0 {
-        let end = start_i
-            .checked_add(length_i)
-            .ok_or_else(Exception::badarg_no_interner)?;
-        if end > len {
-            return Err(Exception::badarg_no_interner());
-        }
-        (start_i, end)
-    } else {
-        let begin = start_i
-            .checked_add(length_i)
-            .ok_or_else(Exception::badarg_no_interner)?;
-        if begin < 0 {
-            return Err(Exception::badarg_no_interner());
-        }
-        (begin, start_i)
-    };
-    subject
-        .binary_subrange(begin as usize, (end - begin) as usize)
-        .ok_or_else(Exception::badarg_no_interner)
-}
-
-/// `erlang:binary_part(Subject, {Start, Length})` -- the `{Start, Length}`
-/// tuple form. Delegates to the 3-arg path.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 2, cost = 1)]
-pub fn bif_binary_part_2(subject: Term, pos_len: Term) -> Result<Term, Exception> {
-    let (start, length) = match pos_len.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    bif_binary_part_3_inner(subject, start, length)
-}
-
 /// Selected lexical `erlang:binary_part/3` implementation.
 ///
 /// Scalar validation follows `erts_binary_part`: classify the bitstring
@@ -13134,55 +13081,6 @@ mod phase4_iter_tests {
             .iter()
             .rev()
             .fold(Term::nil(), |acc, &n| Term::cons(Term::int(n), acc))
-    }
-
-    // ---- binary_part/{2,3} ----
-
-    #[test]
-    fn binary_part_3_extracts_positive_length() {
-        let r = bif_binary_part_3_inner(bin("hello world"), Term::int(6), Term::int(5)).unwrap();
-        assert_eq!(r, bin("world"));
-    }
-
-    #[test]
-    fn binary_part_3_extracts_negative_length() {
-        // Start=11, Length=-5 -> bytes [6..11] = "world"
-        let r = bif_binary_part_3_inner(bin("hello world"), Term::int(11), Term::int(-5)).unwrap();
-        assert_eq!(r, bin("world"));
-    }
-
-    #[test]
-    fn binary_part_3_out_of_range_raises_badarg() {
-        let r = bif_binary_part_3_inner(bin("hi"), Term::int(0), Term::int(10));
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn binary_part_2_tuple_form() {
-        let pos_len = Term::tuple(vec![Term::int(0), Term::int(3)]);
-        let r = bif_binary_part_2_inner(bin("abcdef"), pos_len).unwrap();
-        assert_eq!(r, bin("abc"));
-    }
-
-    #[test]
-    fn binary_part_applies_otp_small_copy_threshold() {
-        let parent = Term::binary(vec![0xA5; 1024]);
-        let small = bif_binary_part_3_inner(parent.clone(), Term::int(100), Term::int(64)).unwrap();
-        let large = bif_binary_part_3_inner(parent, Term::int(100), Term::int(65)).unwrap();
-
-        assert_eq!(small.as_binary(), Some(&[0xA5; 64][..]));
-        assert_eq!(large.as_binary(), Some(&[0xA5; 65][..]));
-        assert_eq!(small.binary_referenced_byte_size(), Some(64));
-        assert_eq!(large.binary_referenced_byte_size(), Some(1024));
-    }
-
-    #[test]
-    fn binary_part_keeps_rejecting_partial_bitstrings() {
-        let partial = Term::bitstring(std::sync::Arc::from([0xA0].as_slice()), 0, 3);
-        assert!(
-            bif_binary_part_3_inner(partial, Term::int(0), Term::int(0)).is_err(),
-            "binary_part accepts only whole-byte binaries"
-        );
     }
 
     // ---- atom_to_binary ----
