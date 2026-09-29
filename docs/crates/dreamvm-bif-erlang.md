@@ -251,6 +251,9 @@ former owning-Term callbacks and their raw-only unit test are removed.
 Selected `erlang:whereis/1` observes the VM-local name registry through the
 heapless process capability and returns the exact registered PID or port
 identity, or `undefined` when the name is absent. A non-atom raises `badarg`.
+Its lexical row is the only native provider; the old owning-Term callback is
+removed. Register and unregister unit tests inspect the shared registry
+directly, while real BEAM differentials exercise the `whereis/1` result.
 Selected `erlang:function_exported/3` combines the public builtin inventory
 with the current module export projection and never loads an absent module.
 Module and function must be atoms, while every small arity follows the pinned

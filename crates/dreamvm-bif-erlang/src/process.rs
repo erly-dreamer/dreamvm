@@ -8407,33 +8407,7 @@ fn bif_unregister_name(
 /// then `erts_whereis_name_to_id`, which returns either `rp->p->common.id`
 /// (a pid) or `rp->pt->common.id` (a port), or `am_undefined` when not found
 /// (`register.c::erts_whereis_name_to_id` initialises `res = am_undefined`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "whereis",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_whereis(
-    _caller: &Pid,
-    name: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let name_idx = match name.view() {
-        ReprView::Atom(a) => a.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    // OTP `erts_whereis_name_to_id` returns either a pid (`rp->p->common.id`)
-    // or a port (`rp->pt->common.id`); `am_undefined` when not registered.
-    match table.whereis_name(&name_idx) {
-        Some(RegName::Pid(pid)) => Ok(Term::pid(pid)),
-        Some(RegName::Port(port)) => Ok(Term::port(port)),
-        None => Ok(cached_atom!("undefined")),
-    }
-}
-
-/// Selected lexical `erlang:whereis/1` implementation.
+/// The selected lexical row is the native provider for this MFA.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
@@ -19267,7 +19241,7 @@ mod tests {
     // erlang:registered/0  (B.4)
     // -----------------------------------------------------------------------
 
-    /// Register a live process, then look it up via whereis.
+    /// Register a live process, then observe the shared name registry.
     #[test]
     fn register_whereis_roundtrip() {
         let at = Arc::new(AtomTable::default());
@@ -19275,7 +19249,8 @@ mod tests {
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
         let target_term = Term::pid(target_erl.clone());
-        let name = Term::atom_indexed(at.intern("my_server").unwrap());
+        let name_idx = at.intern("my_server").unwrap();
+        let name = Term::atom_indexed(name_idx.clone());
 
         // register/2 returns true.
         let reg_result = bif_register_inner(
@@ -19290,16 +19265,10 @@ mod tests {
             "register/2 must return true"
         );
 
-        // whereis/1 returns the pid.
-        let where_result = bif_whereis_inner(
-            &caller,
-            name,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
+        // The selected whereis/1 row reads this same registry.
         assert!(
-            matches!(where_result.view(), ReprView::Pid(p) if p == &target_erl),
-            "whereis/1 must return the registered pid"
+            matches!(pt.whereis_name(&name_idx), Some(RegName::Pid(p)) if p == target_erl),
+            "registered pid must be visible in the name registry"
         );
     }
 
@@ -19314,7 +19283,8 @@ mod tests {
         let node = "nonode@nohost".parse::<Atom>().unwrap();
         let erl_port = ErlPort::new(node, 42, 0);
         let port_term = Term::port(internal_port(erl_port.clone()));
-        let name = Term::atom_indexed(at.intern("my_port").unwrap());
+        let name_idx = at.intern("my_port").unwrap();
+        let name = Term::atom_indexed(name_idx.clone());
 
         // register/2 with a port returns true.
         let reg_result = bif_register_inner(
@@ -19329,16 +19299,10 @@ mod tests {
             "register/2 must accept a port and return true"
         );
 
-        // whereis/1 returns the port.
-        let where_result = bif_whereis_inner(
-            &caller,
-            name,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
+        // The selected whereis/1 row reads this same registry.
         assert!(
-            matches!(where_result.view(), ReprView::Port(p) if p.to_erly() == erl_port),
-            "whereis/1 must return the registered port"
+            matches!(pt.whereis_name(&name_idx), Some(RegName::Port(p)) if p.to_erly() == erl_port),
+            "registered port must be visible in the name registry"
         );
     }
 
@@ -19371,15 +19335,9 @@ mod tests {
             "unregister/1 must return true"
         );
 
-        let where_result = bif_whereis_inner(
-            &caller,
-            name,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
         assert!(
-            is_atom_named(&where_result, "undefined"),
-            "whereis after unregister must return undefined"
+            pt.whereis_name(&name_atom).is_none(),
+            "name must be absent after unregister"
         );
     }
 
@@ -19616,43 +19574,6 @@ mod tests {
         );
     }
 
-    /// whereis of an unregistered name returns the atom `undefined`.
-    ///
-    /// OTP bif.c::whereis_1: `erts_whereis_name_to_id` returns `am_undefined`
-    /// when the name is not found.
-    #[test]
-    fn whereis_unregistered_returns_undefined() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let name = Term::atom_indexed(at.intern("nobody_home").unwrap());
-
-        let result = bif_whereis_inner(
-            &caller,
-            name,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            is_atom_named(&result, "undefined"),
-            "whereis of unregistered name must return the atom `undefined`"
-        );
-    }
-
-    /// whereis of a non-atom raises badarg.
-    #[test]
-    fn whereis_non_atom_raises_badarg() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let err = bif_whereis_inner(
-            &caller,
-            Term::from(1i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
     /// unregister of an unregistered name raises badarg.
     ///
     /// OTP bif.c::unregister_1: `res == 0 -> BIF_ERROR(BADARG)`.
@@ -19786,7 +19707,8 @@ mod tests {
         let caller = make_pid();
         let target_erl = pt.spawn(SpawnOpts::default());
         let target_term = Term::pid(target_erl.clone());
-        let name = Term::atom_indexed(at.intern("dying_server").unwrap());
+        let name_idx = at.intern("dying_server").unwrap();
+        let name = Term::atom_indexed(name_idx.clone());
 
         bif_register_inner(
             &caller,
@@ -19796,15 +19718,9 @@ mod tests {
         )
         .unwrap();
 
-        // Verify it is registered.
-        let w1 = bif_whereis_inner(
-            &caller,
-            name.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
+        // Verify the selected whereis/1 row can observe this registry entry.
         assert!(
-            matches!(w1.view(), ReprView::Pid(_)),
+            matches!(pt.whereis_name(&name_idx), Some(RegName::Pid(_))),
             "name must be visible before process exits"
         );
 
@@ -19812,16 +19728,10 @@ mod tests {
         use dreamvm_process::ExitReason;
         pt.exit_process(&target_erl, ExitReason::Normal);
 
-        // After exit, whereis must return undefined.
-        let w2 = bif_whereis_inner(
-            &caller,
-            name,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
+        // After exit, the selected whereis/1 row sees no registry entry.
         assert!(
-            is_atom_named(&w2, "undefined"),
-            "whereis must return undefined after the registered process exits"
+            pt.whereis_name(&name_idx).is_none(),
+            "name must be absent after the registered process exits"
         );
     }
 
@@ -19877,47 +19787,36 @@ mod tests {
     }
 
     /// OTP invariant: after `erlang:register/2` returns `true`, the name is
-    /// immediately visible to any subsequent `erlang:whereis/1` call on the same
-    /// node, regardless of which process context calls `whereis`.
+    /// immediately visible in the shared registry used by `erlang:whereis/1`.
     ///
     /// OTP source: `erts/emulator/beam/register.c::erts_register_name` acquires
     /// `reg_safe_write_lock` (the `regtab_rwmtx` write lock), performs
     /// `hash_put(&process_reg, ...)`, then calls `reg_write_unlock()` before
-    /// returning -- the write is committed under the lock before the BIF
-    /// returns.  Any subsequent `erts_whereis_name_to_id` acquires the read
+    /// returning. The write is committed under the lock before the BIF
+    /// returns. Any subsequent `erts_whereis_name_to_id` acquires the read
     /// lock and observes the committed entry.
     ///
     /// DREAM equivalent: `bif_register_inner` -> `ProcessTable::register_name`
     /// -> `register_id` -> `name_to_id.insert(...)` is fully synchronous.
-    /// Because the scheduler is single-threaded the insert IS the write commit;
-    /// no lock needed.  The name is visible to the next `whereis_name` call on
-    /// the same `ProcessTable` without any intervening tick or drain.
+    /// The name is visible to the next registry read without an intervening
+    /// tick or drain.
     ///
     /// Regression guard: if someone changes `bif_register` to use a deferred
     /// or batched write (e.g. a pending-write buffer drained at slot
-    /// boundaries), the `whereis` calls below would return `undefined` and
-    /// this test would fail -- catching the BEAM-compat regression before it
-    /// reaches the scheduler.
+    /// boundaries), this registry read would miss the name and the test would
+    /// fail before the change reached the scheduler.
     ///
     /// This test is the unit-level companion to the Phoenix.Tracker.Shard
     /// noproc race investigation.
     /// The investigation confirmed that DREAM's `bif_register` IS synchronous;
     /// this test encodes that invariant as a durable executable oracle.
     #[test]
-    fn register_write_immediately_visible_to_all_process_contexts() {
+    fn register_write_immediately_visible_in_shared_registry() {
         let at = Arc::new(AtomTable::default());
         let mut pt = make_table_with_atoms(Arc::clone(&at));
-
-        // Spawn several processes to simulate a multi-process node where any
-        // of them could call whereis immediately after the registrar returns
-        // from erlang:register/2.  On C BEAM, all these processes share the
-        // same global `process_reg` hash table protected by `regtab_rwmtx`;
-        // a whereis call from any of them sees the committed entry.  DREAM
-        // must provide the same guarantee.
         let registrar_erl = pt.spawn(SpawnOpts::default());
-        let observers: Vec<_> = (0..8).map(|_| pt.spawn(SpawnOpts::default())).collect();
-
-        let name = Term::atom_indexed(at.intern("shard_server").unwrap());
+        let name_idx = at.intern("shard_server").unwrap();
+        let name = Term::atom_indexed(name_idx.clone());
         let registrar_pid = registrar_erl.clone();
         let target_term = Term::pid(registrar_erl.clone());
 
@@ -19934,24 +19833,10 @@ mod tests {
             "register/2 must return true (OTP bif.c::register_2)"
         );
 
-        // OTP guarantee: the name is visible immediately -- no subsequent
-        // scheduler slot or drain step required.  Each observer simulates a
-        // different BEAM process calling whereis.
-        for (i, observer_erl) in observers.iter().enumerate() {
-            let observer_pid = observer_erl.clone();
-            let result = bif_whereis_inner(
-                &observer_pid,
-                name.clone(),
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-            )
-            .expect("whereis/1 must not raise for an atom name");
-            assert!(
-                matches!(result.view(), ReprView::Pid(p) if p == &registrar_erl),
-                "observer {i}: whereis must return the registered pid immediately after \
-                 register/2 returns (OTP register.c::erts_register_name commits under \
-                 reg_safe_write_lock before returning)"
-            );
-        }
+        assert!(
+            matches!(pt.whereis_name(&name_idx), Some(RegName::Pid(pid)) if pid == registrar_erl),
+            "registered pid must be visible immediately after register/2 returns"
+        );
     }
 
     // B.4 registry BIFs registered in PROCESS_BIF_REGISTRY.
@@ -19960,6 +19845,7 @@ mod tests {
         let t = ProcessBifTable::new();
         assert!(t.lookup("erlang", "register", 2).is_some());
         assert!(t.lookup("erlang", "unregister", 1).is_some());
+        #[cfg(feature = "term-heap-kernel-migration")]
         assert!(t.lookup("erlang", "whereis", 1).is_some());
         assert!(t.lookup("erlang", "registered", 0).is_some());
     }
