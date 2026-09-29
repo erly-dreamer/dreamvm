@@ -420,6 +420,7 @@ pub struct PreparedPortUnlink<'table> {
     table: &'table mut PortTable,
     port_id: u64,
     remove: bool,
+    profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
 /// Allocation-complete selected port-owner replacement.
@@ -910,12 +911,17 @@ pub enum SelectedPortCommandPreparation<'table> {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortUnlink<'_> {
     /// Remove the exact owner link without allocation or failure.
-    pub fn commit(self) {
+    /// Returns whether the committed callback captured a profile edge.
+    pub fn commit(self) -> bool {
         let Self {
             table,
             port_id,
             remove,
+            profile_activity,
         } = self;
+        let captured = profile_activity
+            .as_ref()
+            .is_some_and(|activity| activity.activate());
         if remove {
             let inserted = table.owner_unlinked.insert(port_id);
             debug_assert!(
@@ -923,6 +929,7 @@ impl PreparedPortUnlink<'_> {
                 "a prepared port unlink removes one live link once"
             );
         }
+        captured
     }
 }
 
@@ -4236,10 +4243,23 @@ impl PortTable {
                 .try_reserve(1)
                 .map_err(|_| PortIdentityError::Storage)?;
         }
+        let profile_activity = if remove {
+            Some(
+                self.profile_activity
+                    .reserve(
+                        port.clone(),
+                        self.selected_profile_workers_for_port(port_id),
+                    )
+                    .map_err(|()| PortIdentityError::Storage)?,
+            )
+        } else {
+            None
+        };
         Ok(PreparedPortUnlink {
             table: self,
             port_id,
             remove,
+            profile_activity,
         })
     }
 
@@ -7026,6 +7046,65 @@ mod tests {
             .expect("selected port remains live")
             .retire_port_data()
             .expect("selected port data retires contained");
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_owner_unlink_profiles_only_first_committed_removal() {
+        use std::sync::atomic::AtomicU64;
+
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let sequence = Arc::new(AtomicU64::new(0));
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(move || {
+                Some((
+                    sequence.fetch_add(1, Ordering::Relaxed),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ))
+            }),
+            Arc::new(|_| {}),
+        );
+        let owner = make_pid(&table, 1);
+        let other = make_pid(&table, 2);
+        let port = table
+            .register_ram_file(true, owner.clone())
+            .expect("open selected RAM port");
+
+        drop(
+            table
+                .prepare_port_unlink(&port, &owner)
+                .expect("local identities"),
+        );
+        assert!(table.owner_linked(&port).expect("live port"));
+        assert!(table.selected_port_profile_front().is_none());
+        assert!(
+            !table
+                .prepare_port_unlink(&port, &other)
+                .expect("local identities")
+                .commit()
+        );
+        assert!(table.selected_port_profile_front().is_none());
+
+        assert!(
+            table
+                .prepare_port_unlink(&port, &owner)
+                .expect("local identities")
+                .commit()
+        );
+        assert!(!table.owner_linked(&port).expect("live port"));
+        for expected in [true, false] {
+            let edge = table.selected_port_profile_front().expect("unlink edge");
+            assert_eq!(edge.port, port);
+            assert_eq!(edge.active, expected);
+            table.selected_port_profile_pop();
+        }
+        assert!(
+            !table
+                .prepare_port_unlink(&port, &owner)
+                .expect("local identities")
+                .commit()
+        );
+        assert!(table.selected_port_profile_front().is_none());
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

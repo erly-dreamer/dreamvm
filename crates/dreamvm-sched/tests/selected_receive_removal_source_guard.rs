@@ -681,11 +681,7 @@ fn selected_fiber_resume_excludes_the_legacy_mailbox_accumulator() {
     let root = workspace_root();
     let process = read(root.join("crates/dreamvm-process/src/process.rs"));
     let park = rust_item(&process, "pub enum FiberPark");
-    let multi_call = position(park, "MultiCall {");
-    let cfg = park[..multi_call]
-        .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
-        .expect("the legacy parked multi-call accumulator is default-only");
-    assert!(multi_call - cfg < 96);
+    assert!(!park.contains("MultiCall {"));
 
     let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
     for declaration in [
@@ -696,8 +692,6 @@ fn selected_fiber_resume_excludes_the_legacy_mailbox_accumulator() {
         "fn unwrap_ok_reply(",
         "fn gen_call_reply_outcome(",
         "fn is_gen_call_down(",
-        "fn split_gen_call_match(",
-        "fn build_multi_call_done(",
     ] {
         let declaration_at = position(&drain, declaration);
         let cfg_at = drain[..declaration_at]
@@ -711,13 +705,7 @@ fn selected_fiber_resume_excludes_the_legacy_mailbox_accumulator() {
 
     let wake = rust_item(&drain, "fn resolve_fiber_wake(");
     assert!(wake.contains("OwnedTerm::portable_atom(erly_symbols::Atom::known(\"noproc\"))"));
-    let selected_multi_call = wake.find("FiberPark::MultiCall {");
-    if let Some(selected_multi_call) = selected_multi_call {
-        let cfg = wake[..selected_multi_call]
-            .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
-            .expect("the legacy multi-call wake arm is default-only");
-        assert!(selected_multi_call - cfg < 96);
-    }
+    assert!(!wake.contains("FiberPark::MultiCall {"));
 
     let terminal = rust_item(&drain, "fn take_pending_trap_for_terminal(");
     assert!(terminal.trim_end().ends_with("true\n    }"));

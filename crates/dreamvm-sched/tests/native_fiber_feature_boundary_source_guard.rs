@@ -63,7 +63,6 @@ fn beam_native_fiber_park_has_no_raw_wait_authority() {
         "RecvAny(Option<u64>)",
         "RecvRefs",
         "GenCall {",
-        "MultiCall {",
     ] {
         let at = park
             .find(variant)
@@ -78,6 +77,7 @@ fn beam_native_fiber_park_has_no_raw_wait_authority() {
     assert!(contract.contains("let Self::Ready = self;"));
     assert!(!contract.contains("OffHeapTerm"));
     assert!(!contract.contains("DreamRef"));
+    assert!(!park.contains("    MultiCall {"));
 }
 
 #[test]
@@ -93,7 +93,6 @@ fn raw_native_poll_graph_is_recursively_feature_negative() {
         "fn install_fiber_ref_await(",
         "fn resolve_fiber_ref_await(&mut self, pid: &DreamPid)",
         "fn start_fiber_gen_call(",
-        "fn start_fiber_multi_call(",
         "fn resolve_fiber_dest(&self, destination: &Term)",
         "fn fiber_dest_is_remote(&self, destination: &Term)",
         "fn wire_out_gen_call(",
@@ -101,14 +100,17 @@ fn raw_native_poll_graph_is_recursively_feature_negative() {
         "fn unwrap_ok_reply(reply: Term)",
         "fn gen_call_reply_outcome(message: Term)",
         "fn is_gen_call_down(message: &Term)",
-        "enum MultiMatch",
-        "fn split_gen_call_match(message: &Term)",
-        "fn build_multi_call_done(",
         "fn local_name_on_node_call_resolves_in_the_native_process_kernel()",
         "fn remote_name_on_node_is_unroutable_in_the_native_process_kernel()",
     ] {
         assert_feature_negative_item(&kernel, marker);
     }
+
+    let multi_call_start = kernel
+        .find("fn start_fiber_multi_call(")
+        .expect("selected native multi-call retains its entry");
+    assert!(kernel[multi_call_start.saturating_sub(120)..multi_call_start]
+        .contains("#[cfg(all(not(feature = \"beam\"), feature = \"term-heap-kernel-migration\"))]"));
 
     let run_one = rust_item(&kernel, "pub fn run_one(&mut self)");
     let drive = run_one

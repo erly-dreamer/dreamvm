@@ -758,7 +758,9 @@ identify one pending slot without consuming unrelated messages, then routes
 reply, DOWN, or timeout through the same demonitor cleanup. Sibling-home
 cleanup retains its outcome across route retries, and the final result keeps
 input order. The old mailbox-await multi-call path is excluded from the
-selected graph.
+selected graph. Its raw scheduler park, scatter, gather, and detached
+`OffHeapTerm` result accumulator are removed; the selected request and
+result holders are the native-fiber authority.
 
 Finite native `GenCall` and `MultiCall` still have a timing gap if a selective
 scan repeatedly returns `Pending` for unrelated messages while the deadline

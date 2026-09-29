@@ -466,6 +466,10 @@ private invalid Item that returns `badarg`. The selected decoder carries that
 Item to the scheduler rather than answering before the driver callback. Its
 result installs before the pair is published; a refused build emits no edge.
 A dead local port returns `undefined` without entering a driver callback.
+The first owner `unlink(Port)` reserves a pair before removing the live link
+and publishes it after the fixed `true` terminal installs. An abandoned
+preparation, a second unlink, a non-owner unlink, and a dead-port unlink emit
+no pair.
 The selected ordinary `tcp_inet` and `udp_inet` control guard uses the same
 reservation and caller bracket, including private error replies. The
 descriptor's active count stays with its sole PortTable slot across controls.

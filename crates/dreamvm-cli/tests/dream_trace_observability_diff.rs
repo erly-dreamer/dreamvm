@@ -337,6 +337,26 @@ const PROBE_BODY: &str = r#"
                           || Edge <- InfoEdges]),
     erlang:port_close(InfoProfilePort),
 
+    %% Only the first owner unlink enters the driver callback. An idempotent
+    %% second unlink returns true without another runnable-port pair.
+    UnlinkProfilePort = erlang:open_port({spawn, "ram_file_drv"}, [binary]),
+    erlang:system_profile(self(), [runnable_ports, monotonic_timestamp]),
+    FirstUnlink = erlang:unlink(UnlinkProfilePort),
+    SecondUnlink = erlang:unlink(UnlinkProfilePort),
+    UnlinkDrain = fun F(0, Acc) -> lists:reverse(Acc);
+                      F(N, Acc) ->
+                          receive
+                              {profile, UnlinkProfilePort, Activity, 0, _Stamp} ->
+                                  F(N - 1, [Activity | Acc])
+                          after 100 -> lists:reverse(Acc)
+                          end
+                  end,
+    UnlinkEdges = UnlinkDrain(2, []),
+    erlang:system_profile(undefined, []),
+    Pr("sp_unlink_returns", {FirstUnlink, SecondUnlink}),
+    Pr("sp_unlink_edges", UnlinkEdges),
+    erlang:port_close(UnlinkProfilePort),
+
     %% Explicit close, bang close, and exit(Port, Reason) share the driver
     %% exit callback, with one runnable-port pair per committed close.
     CloseDrain = fun F(_ClosePort, 0, Acc) -> lists:reverse(Acc);
@@ -519,6 +539,10 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_info_returns={true,true,true,true}\nsp_info_edges=[a,i,a,i,a,i,a,i]\n"),
         "OTP sanity: each live port-info query enters the driver callback; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_unlink_returns={true,true}\nsp_unlink_edges=[active,inactive]\n"),
+        "OTP sanity: only the first owner port unlink enters the callback; got:\n{otp}"
     );
     assert!(
         otp.contains("sp_close_returns={true,true,true,true}\nsp_close_edges={[active,inactive],[active,inactive],[active,inactive]}\n"),

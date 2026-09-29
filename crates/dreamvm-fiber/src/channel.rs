@@ -29,38 +29,19 @@ use erly_symbols::{Atom, NodeName};
 /// instead.
 #[doc(hidden)]
 #[derive(Debug)]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub enum MultiCallCompletion {
     /// Scheduler-private placeholder for one pre-reserved result slot.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     Pending,
     /// The server returned this detached reply value.
-    Reply(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
-    ),
+    Reply(OwnedTerm),
     /// The server could not be monitored or exited with this exact reason.
-    ServerDown(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
-    ),
+    ServerDown(OwnedTerm),
     /// The shared deadline elapsed before this server answered.
     Timeout,
     /// The runtime cannot route this destination.
     Unroutable,
-}
-
-impl MultiCallCompletion {
-    /// Compile-time proof that retained multi-call payloads are detached.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn assert_gc_field_contract(&self) {
-        match self {
-            Self::Reply(reply) | Self::ServerDown(reply) => {
-                let _: &OffHeapTerm = reply;
-            }
-            Self::Timeout | Self::Unroutable => {}
-        }
-    }
 }
 
 /// The result the scheduler provides when resuming a parked fiber operation.
@@ -146,6 +127,7 @@ pub enum Resume {
     CallUnroutable,
     /// A `multi_call` scatter/gather finished with one result per input server,
     /// in input order.
+    #[cfg(feature = "term-heap-kernel-migration")]
     MultiCallDone {
         /// The server and its complete scheduler-side result. Duplicate input
         /// pids retain distinct entries.
@@ -159,8 +141,7 @@ impl Resume {
     /// This is an exhaustive ownership tripwire, not a claim that an arbitrary
     /// `Resume` is detached. The public enum accepts ordinary [`Term`] values,
     /// so an owner that retains one across process collection must either walk
-    /// these slots or prove that no such owner is resident. The multi-call
-    /// payload uses [`OffHeapTerm`] and is classified without traversal.
+    /// these slots or prove that no such owner is resident.
     #[doc(hidden)]
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn visit_term_roots_mut(&mut self, mut visit: impl FnMut(&mut Term)) {
@@ -173,11 +154,6 @@ impl Resume {
             } => {
                 visit(reason);
                 visit(stacktrace);
-            }
-            Self::MultiCallDone { outcomes } => {
-                for (_pid, completion) in outcomes {
-                    completion.assert_gc_field_contract();
-                }
             }
             Self::Start
             | Self::StartupReleased
@@ -448,18 +424,11 @@ pub enum Desire {
     /// gen_call wire-out) and gather all replies scheduler-side under one shared
     /// `deadline_ms`. Resolves to [`Resume::MultiCallDone`]. The gather rides the
     /// same selective mailbox machinery as `GenCall`, over the whole ref set.
+    #[cfg(feature = "term-heap-kernel-migration")]
     MultiCall {
-        /// The servers: pid terms or registered-name atom terms.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        servers: Vec<Term>,
         /// Canonical selected server destinations.
-        #[cfg(feature = "term-heap-kernel-migration")]
         servers: Vec<dreamvm_messaging::Dest>,
-        /// The already-encoded request term, sent to every server.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        req: Term,
         /// Destination-owned request recipe shared by the scheduler transaction.
-        #[cfg(feature = "term-heap-kernel-migration")]
         req: SelectedEncodeRecipe,
         /// Shared relative deadline in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,

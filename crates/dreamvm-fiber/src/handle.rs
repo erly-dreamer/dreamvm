@@ -64,7 +64,9 @@ use erly_symbols::{Atom, AtomError, Mfa, NodeName};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::channel::{self, Desire, MultiCallCompletion, Resume, TimerDeadline};
+use crate::channel::{self, Desire, Resume, TimerDeadline};
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::channel::MultiCallCompletion;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::future::FiberOutcome;
 
@@ -1391,47 +1393,6 @@ impl<'y> Fiber<'y> {
     /// demonitors each server as it answers. The returned outcomes follow
     /// `servers` in input order, including duplicates. A failure retains its
     /// exact server-down reason, timeout, routing, or reply-decoding error.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn multi_call<R: Request>(
-        &mut self,
-        servers: &[Pid],
-        req: R,
-        timeout: impl Into<Timeout>,
-    ) -> Vec<MultiCallOutcome<R::Reply>> {
-        let servers = servers.iter().map(|pid| Term::pid(pid.clone())).collect();
-        let req = encode_owned_to_term(req);
-        channel::record_desire(Desire::MultiCall {
-            servers,
-            req,
-            deadline_ms: timeout.into().as_relative_ms(),
-        });
-        self.yielder.suspend(());
-        match channel::take_resume() {
-            Resume::MultiCallDone { outcomes } => outcomes
-                .into_iter()
-                .map(|(pid, completion)| {
-                    let result = match completion {
-                        MultiCallCompletion::Reply(reply) => TermRef::new(reply.as_term())
-                            .decode::<R::Reply>()
-                            .map_err(CallError::Decode),
-                        MultiCallCompletion::ServerDown(reason) => {
-                            Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
-                        }
-                        MultiCallCompletion::Timeout => Err(CallError::Timeout),
-                        MultiCallCompletion::Unroutable => {
-                            Err(CallError::Unroutable(UnroutableDest))
-                        }
-                    };
-                    MultiCallOutcome {
-                        destination: pid,
-                        result,
-                    }
-                })
-                .collect(),
-            other => unreachable!("multi_call resumed with {other:?}, expected MultiCallDone"),
-        }
-    }
-
     /// Scatter one selected request recipe and decode each owned reply.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn multi_call<R: Request>(
