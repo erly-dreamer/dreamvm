@@ -312,6 +312,34 @@ const PROBE_BODY: &str = r#"
     Pr("sp_connect_edges", ConnectEdges),
     erlang:port_close(ConnectProfilePort),
 
+    %% Explicit close, bang close, and exit(Port, Reason) share the driver
+    %% exit callback, with one runnable-port pair per committed close.
+    CloseDrain = fun F(_ClosePort, 0, Acc) -> lists:reverse(Acc);
+                     F(ClosePort, N, Acc) ->
+                         receive
+                             {profile, ClosePort, Activity, 0, _Stamp} ->
+                                 F(ClosePort, N - 1, [Activity | Acc])
+                         after 100 -> lists:reverse(Acc)
+                         end
+                 end,
+    DirectClosePort = erlang:open_port({spawn, "ram_file_drv"}, [binary]),
+    erlang:system_profile(self(), [runnable_ports, monotonic_timestamp]),
+    DirectClose = erlang:port_close(DirectClosePort),
+    DirectCloseEdges = CloseDrain(DirectClosePort, 2, []),
+    BangClosePort = erlang:open_port({spawn, "ram_file_drv"}, [binary]),
+    BangClose = (BangClosePort ! {self(), close}),
+    BangCloseEdges = CloseDrain(BangClosePort, 2, []),
+    ClosedAck = receive {BangClosePort, closed} -> true
+                after 100 -> false end,
+    ExitClosePort = erlang:open_port({spawn, "ram_file_drv"}, [binary]),
+    ExitClose = erlang:exit(ExitClosePort, normal),
+    ExitCloseEdges = CloseDrain(ExitClosePort, 2, []),
+    erlang:system_profile(undefined, []),
+    Pr("sp_close_returns", {DirectClose,
+        BangClose =:= {self(), close}, ClosedAck, ExitClose}),
+    Pr("sp_close_edges",
+        {DirectCloseEdges, BangCloseEdges, ExitCloseEdges}),
+
     %% ===== seq_trace token round-trip =====
     %% A fresh process answers the DEFAULT prior (label 0 / flag false /
     %% serial {0,0}) before the materialised token, never []. Serial values are
@@ -462,6 +490,10 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_connect_returns={true,true,true}\nsp_connect_edges=[active,inactive,active,inactive]\n"),
         "OTP sanity: direct and bang port connect each enter one driver callback; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_close_returns={true,true,true,true}\nsp_close_edges={[active,inactive],[active,inactive],[active,inactive]}\n"),
+        "OTP sanity: direct, bang, and signal port close each enter one driver callback; got:\n{otp}"
     );
     assert!(
         otp.contains("reset_trace_ret=true\n"),

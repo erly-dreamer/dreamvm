@@ -20577,7 +20577,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return RunningResidentSendSettlement::Fatal(failure);
                     }
                 };
-                let prepared = match port_table.prepare_port_bang_close(&port, &connected) {
+                let mut prepared = match port_table.prepare_port_bang_close(&port, &connected) {
                     Ok(Some(prepared)) => prepared,
                     Ok(None) => {
                         drop((command_data, return_message));
@@ -20631,9 +20631,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
                     };
-                if let Err(incident) =
-                    self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
-                {
+                if let Err(incident) = self.commit_prepared_selected_send_traces(
+                    prepared.table_for_traces(),
+                    ordinary,
+                    seq_trace,
+                ) {
                     crate::host_attachment::retire_panic_contained(incident);
                     drop((prepared, command_data, return_message));
                     let failure = task
@@ -20644,7 +20646,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return RunningResidentSendSettlement::Fatal(failure);
                 }
                 let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
-                let closed = prepared.commit(&handle, &normal);
+                let (closed, profiled) = prepared.commit(&handle, &normal);
                 let _ = self.services.unregister_port(&port);
                 let (_closed_port, _owner, port_data) = closed.into_parts();
                 for source in [port_data, command_data, return_message]
@@ -20660,13 +20662,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(normal))),
                     &mut containment.terminal.holder_drop_panic,
                 );
-                self.finish_selected_beam_send_after_publication(
+                let settlement = self.finish_selected_beam_send_after_publication(
                     task,
                     heap_scope,
                     request,
                     normal_result,
                     containment,
-                )
+                );
+                match settlement {
+                    RunningResidentSendSettlement::Installed(
+                        crate::task::PendingResidentSendOutcome::BeamContinue,
+                    ) if profiled => RunningResidentSendSettlement::Installed(
+                        crate::task::PendingResidentSendOutcome::BeamYield,
+                    ),
+                    other => other,
+                }
             }
             dreamvm_port::ResidentPortBang::Connect {
                 connected,
@@ -32056,6 +32066,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         task.interp.finish_direct_port_return_word(armed, word);
         let committed = prepared.commit(handle);
+        let profiled = committed.profile_captured();
         let _ = self.services.unregister_port(&port);
         if let Some(delivery) = delivery {
             let publication =
@@ -32089,7 +32100,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 containment,
             ));
         }
-        Ok(RunningSelectedPortSettlement::Continue)
+        Ok(if profiled {
+            RunningSelectedPortSettlement::ProfiledContinue {
+                resume_ip: task.interp.ip,
+            }
+        } else {
+            RunningSelectedPortSettlement::Continue
+        })
     }
 
     /// Publish one selected malformed/non-owner port signal after its lexical

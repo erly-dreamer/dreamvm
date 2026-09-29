@@ -126,6 +126,7 @@ pub struct PreparedPortClose<'table> {
     owner: DreamPid,
     owner_linked: bool,
     deliver_closed: bool,
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
 /// Collection-capacity-complete authority for every port owned by one process.
@@ -1217,6 +1218,12 @@ impl SelectedPortRemoval {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortClose<'_> {
+    /// Borrow the retained table for non-lifecycle trace publication before
+    /// this exact close commits. The caller must leave this port live.
+    pub fn table_for_traces(&mut self) -> &mut PortTable {
+        &mut *self.table
+    }
+
     /// Exact live port selected by this close.
     #[must_use]
     pub fn port(&self) -> &DreamPort {
@@ -1235,14 +1242,20 @@ impl PreparedPortClose<'_> {
     /// and commit. No caller can remove the port, add a monitor, or consume the
     /// reserved pending-DOWN capacity while it prepares the owner route.
     #[doc(hidden)]
-    pub fn commit(self, handle: &tokio::runtime::Handle, reason: &OwnedTerm) -> SelectedClosedPort {
+    pub fn commit(
+        self,
+        handle: &tokio::runtime::Handle,
+        reason: &OwnedTerm,
+    ) -> (SelectedClosedPort, bool) {
         let Self {
             table,
             port,
             owner,
             owner_linked: _,
             deliver_closed,
+            profile_activity,
         } = self;
+        let captured = profile_activity.activate();
         let closed = table.commit_prepared_port_close(port, owner, handle, reason);
         if deliver_closed {
             debug_assert!(
@@ -1258,7 +1271,7 @@ impl PreparedPortClose<'_> {
                     message: PortMessage::Closed,
                 });
         }
-        closed
+        (closed, captured)
     }
 }
 
@@ -3312,6 +3325,10 @@ impl PortTable {
         };
         let down_count = self.monitored_by.get(&id).map_or(0, Vec::len);
         self.reserve_selected_monitor_downs(down_count)?;
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), self.selected_profile_workers_for_port(id))
+            .map_err(|()| PortIdentityError::Storage)?;
         let owner_linked = !self.owner_unlinked.contains(&id);
         Ok(Some(PreparedPortClose {
             table: self,
@@ -3319,6 +3336,7 @@ impl PortTable {
             owner,
             owner_linked,
             deliver_closed: false,
+            profile_activity,
         }))
     }
 
@@ -3343,6 +3361,10 @@ impl PortTable {
         self.pending_port_deliveries
             .try_reserve(1)
             .map_err(|_| PortIdentityError::Storage)?;
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), self.selected_profile_workers_for_port(id))
+            .map_err(|()| PortIdentityError::Storage)?;
         let owner_linked = !self.owner_unlinked.contains(&id);
         Ok(Some(PreparedPortClose {
             table: self,
@@ -3350,6 +3372,7 @@ impl PortTable {
             owner,
             owner_linked,
             deliver_closed: true,
+            profile_activity,
         }))
     }
 
@@ -4279,7 +4302,7 @@ impl PortTable {
         let Some(prepared) = self.prepare_port_close(port)? else {
             return Ok(None);
         };
-        Ok(Some(prepared.commit(handle, reason)))
+        Ok(Some(prepared.commit(handle, reason).0))
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -6576,7 +6599,7 @@ mod tests {
         assert_eq!(table.is_port_open(&port), Ok(true));
 
         let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
-        let closed = table
+        let (closed, _profiled) = table
             .prepare_port_bang_close(&port, &owner)
             .expect("local selected identities")
             .expect("selected port remains live")
@@ -7558,6 +7581,72 @@ mod tests {
             table.selected_port_profile_pop();
         }
         assert!(table.selected_port_profile_front().is_none());
+        assert_eq!(table.pending_port_deliveries.len(), 1);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_port_close_profiles_only_committed_driver_exit() {
+        use std::sync::atomic::AtomicU64;
+
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let sequence = Arc::new(AtomicU64::new(0));
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(move || {
+                Some((
+                    sequence.fetch_add(1, Ordering::Relaxed),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ))
+            }),
+            Arc::new(|_| {}),
+        );
+        let owner = make_pid(&table, 1);
+        let port = table
+            .register_ram_file(true, owner.clone())
+            .expect("open selected RAM port");
+        let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+
+        drop(
+            table
+                .prepare_port_close(&port)
+                .expect("local port")
+                .expect("live port"),
+        );
+        assert_eq!(table.is_port_open(&port), Ok(true));
+        assert!(table.selected_port_profile_front().is_none());
+
+        let (closed, captured) = table
+            .prepare_port_close(&port)
+            .expect("local port")
+            .expect("live port")
+            .commit(&local_handle(), &normal);
+        assert!(captured);
+        closed.retire_port_data().expect("empty port data retires");
+        for expected in [true, false] {
+            let edge = table.selected_port_profile_front().expect("close edge");
+            assert_eq!(edge.port, port);
+            assert_eq!(edge.active, expected);
+            table.selected_port_profile_pop();
+        }
+
+        let bang_port = table
+            .register_ram_file(true, owner.clone())
+            .expect("open second RAM port");
+        let (closed, captured) = table
+            .prepare_port_bang_close(&bang_port, &owner)
+            .expect("local port and pid")
+            .expect("live owner")
+            .commit(&local_handle(), &normal);
+        assert!(captured);
+        closed.retire_port_data().expect("empty port data retires");
+        for expected in [true, false] {
+            let edge = table
+                .selected_port_profile_front()
+                .expect("bang close edge");
+            assert_eq!(edge.port, bang_port);
+            assert_eq!(edge.active, expected);
+            table.selected_port_profile_pop();
+        }
         assert_eq!(table.pending_port_deliveries.len(), 1);
     }
 

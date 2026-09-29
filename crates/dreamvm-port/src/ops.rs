@@ -1353,10 +1353,17 @@ pub struct SelectedCommittedPortExit {
     closed: crate::SelectedClosedPort,
     reason: dreamvm_term::OwnedTerm,
     replaced_reason: Option<dreamvm_term::OwnedTerm>,
+    profile_captured: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedCommittedPortExit {
+    /// Whether this committed driver callback captured a runnable-port edge.
+    #[must_use]
+    pub fn profile_captured(&self) -> bool {
+        self.profile_captured
+    }
+
     /// Split close state from canonical and rewritten-away reason sources.
     pub fn into_parts(
         self,
@@ -1400,11 +1407,12 @@ impl PreparedOwnedPortExit<'_> {
             replaced_reason,
             normal: _,
         } = self;
-        let closed = close.commit(handle, &reason);
+        let (closed, profile_captured) = close.commit(handle, &reason);
         SelectedCommittedPortExit {
             closed,
             reason,
             replaced_reason,
+            profile_captured,
         }
     }
 }

@@ -455,6 +455,12 @@ the profile stream only after the caller's return or send terminal installs;
 an abandoned preparation changes neither ownership nor activity. The bang
 request also queues `connected` for the old owner. These immediate callbacks
 do not suspend their calling process, so they add no exclusive process pair.
+Direct `port_close/1`, `exit(Port, Reason)`, and the port bang `{self(), close}`
+request reserve the same pair with monitor-DOWN capacity. Bang close also
+reserves its acknowledgment slot. The pair surrounds the driver exit after
+the caller's return or send terminal installs. A refused terminal or
+abandoned close leaves the port live and emits no profile edge. Bang close
+still queues `closed` for its old owner.
 The selected ordinary `tcp_inet` and `udp_inet` control guard uses the same
 reservation and caller bracket, including private error replies. The
 descriptor's active count stays with its sole PortTable slot across controls.
