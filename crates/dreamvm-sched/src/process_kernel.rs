@@ -45886,6 +45886,22 @@ impl ProcessKernel {
         if selected.exit_prepare_cursor < routes.len() {
             return (false, None);
         }
+        // OTP erl_tracer_nif.c::enabled/3 discards a module state whose port
+        // is no longer local. One stale route must not reject the complete
+        // encoded batch and suppress another session's live tracer.
+        for route in routes.iter_mut() {
+            let SelectedScheduledExitTrace::Port(event) = route else {
+                continue;
+            };
+            if port_table.is_ip_tracer(&event.port).is_err() {
+                let discarded = core::mem::replace(route, SelectedScheduledExitTrace::Dropped);
+                let retirement =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(discarded)));
+                if let Err(incident) = retirement {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+        }
         if selected.exit_port_batch.is_some() {
             return (true, None);
         }
