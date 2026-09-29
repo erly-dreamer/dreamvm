@@ -13896,6 +13896,7 @@ pub(super) struct OwnedSemanticNestedStoreSorter {
     builder: OwnedSemanticNestedStoreOrderBuilder,
     scratch: Vec<usize>,
     dependency_states: Vec<NestedVisitState>,
+    sorted_stores: Vec<bool>,
     dependency_stack: Vec<NestedDfsFrame>,
     postorder: Vec<usize>,
     dependency_start: usize,
@@ -13919,6 +13920,7 @@ impl OwnedSemanticNestedStoreSorter {
             builder,
             scratch: Vec::new(),
             dependency_states: Vec::new(),
+            sorted_stores: Vec::new(),
             dependency_stack: Vec::new(),
             postorder: Vec::new(),
             dependency_start: 0,
@@ -13956,6 +13958,15 @@ impl OwnedSemanticNestedStoreSorter {
                 "owned semantic nested Store dependency states",
             )?;
         }
+        if required > self.sorted_stores.len() {
+            let additional = required - self.sorted_stores.len();
+            reserve_semantic_vec(
+                &mut self.sorted_stores,
+                additional,
+                false,
+                "owned semantic nested Store sort completion",
+            )?;
+        }
         if required > self.dependency_stack.len() {
             let additional = required - self.dependency_stack.len();
             reserve_semantic_vec(
@@ -13982,13 +13993,14 @@ impl OwnedSemanticNestedStoreSorter {
     fn resume_dependencies(&mut self) -> Result<OwnedSemanticNestedStoreSortProgress, PersistentMapRejection> {
         let count = self.builder.discovery.stores.len();
         if self.dependency_states.len() < count {
-            if self.dependency_states.capacity() < count {
+            if self.dependency_states.capacity() < count || self.sorted_stores.capacity() < count {
                 return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
                     work_charged: 0,
                     required: count,
                 });
             }
             self.dependency_states.push(NestedVisitState::Unseen);
+            self.sorted_stores.push(false);
             return Ok(OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 });
         }
         if let Some(frame) = self.dependency_stack.last().copied() {
@@ -14245,6 +14257,7 @@ impl OwnedSemanticNestedStoreSorter {
             }
             let len = self.current_order()?.len;
             if !store.order_lineage.is_dynamic() {
+                self.sorted_stores[self.store_index] = true;
                 self.sort_ordinal += 1;
                 self.store_index = self.postorder.get(self.sort_ordinal).copied().unwrap_or(0);
                 charged += 1;
@@ -14357,6 +14370,7 @@ impl OwnedSemanticNestedStoreSorter {
                     charged += 1;
                 }
                 OwnedSemanticNestedStoreSortStep::CompleteStore => {
+                    self.sorted_stores[self.store_index] = true;
                     self.sort_ordinal += 1;
                     self.store_index = self.postorder.get(self.sort_ordinal).copied().unwrap_or(0);
                     self.step = OwnedSemanticNestedStoreSortStep::Prepare;
@@ -14902,11 +14916,6 @@ impl OwnedSemanticCrossBackingSchedule {
                 })
             }
             PersistentRootProjection::NestedMap => {
-                if sorting_store_key {
-                    return Err(PersistentMapRejection::SemanticContract {
-                        message: "Store key has an unsorted nested Store dependency",
-                    });
-                }
                 let identity = root
                     .nested_store_edge()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
@@ -14918,6 +14927,13 @@ impl OwnedSemanticCrossBackingSchedule {
                     .get(&identity)
                     .copied()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                if sorting_store_key
+                    && !sorter.sorted_stores.get(store).copied().unwrap_or(false)
+                {
+                    return Err(PersistentMapRejection::SemanticContract {
+                        message: "Store key has an unsorted nested Store dependency",
+                    });
+                }
                 PreparedSemanticRoot::Object(PreparedSemanticObject::Map(
                     SemanticMapLocation::Store(store),
                 ))
@@ -19900,7 +19916,7 @@ mod tests {
         let outer = Arc::new(
             PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
-                vec![(foreign_root, small(1)), (small(3), leaf)],
+                vec![(foreign_root, small(1)), (leaf, small(3))],
             )
             .unwrap(),
         );
