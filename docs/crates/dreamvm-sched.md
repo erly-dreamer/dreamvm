@@ -2456,11 +2456,13 @@ receiver now retains an exact inbox bookmark, typed origin, and frozen session
 routes while the next arrival waits. A read-only copied message source survives
 allocation retries. Process destinations preflight as one cohort; IP tracer
 frames encode in bounded windows under a per-PID scheduler batch, then reserve
-the full port fanout before route-order commit. The batch retires on normal,
-contained, or halted process close, and the bookmark blocks a second arrival
-until its event completes. Nonempty receive match specs and module tracer
-callbacks remain pending without publishing a route prefix. Taskless and
-Rust-host receiver service still needs the same owner-side terminal.
+the full port fanout before route-order commit. BEAM, taskless, and Rust-host
+receivers prepare the same batch through their own resident heap scope, so the
+bookmarked message remains rooted through copying and every refusal. The
+batch retires on normal, contained, or halted process close, and the bookmark
+blocks a second arrival until its event completes. Nonempty receive match
+specs and module tracer callbacks remain pending without publishing a route
+prefix.
 
 Selected BEAM sends use one destination transaction for the `Send` opcode and
 `erlang:send/2,3`. It retains the authored target for ordinary tracing while

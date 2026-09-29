@@ -7714,6 +7714,135 @@ enum SelectedReceiveTraceService {
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum SelectedReceiveTracePreparation {
+    Pending,
+    Ready(PendingSelectedReceiveTraceBatch),
+    Fatal,
+}
+
+/// Prepare one visible event under its resident heap owner. This works for
+/// BEAM, taskless, and RustHost residents without lending a heap word beyond
+/// the scope or publishing a trace before the complete cohort is admitted.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn prepare_selected_receive_trace_batch(
+    state: &ProcessState,
+    process: &mut dreamvm_process::Process,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &SchedulerTermLease,
+    port_table: Option<&dreamvm_port::PortTable>,
+) -> SelectedReceiveTracePreparation {
+    use dreamvm_trace::registry::SelectedTraceDestination;
+
+    let Some(holder) = process.selected_receive_trace_holder() else {
+        return SelectedReceiveTracePreparation::Pending;
+    };
+    if holder.batch_prepared {
+        return SelectedReceiveTracePreparation::Pending;
+    }
+    if holder.routes.iter().any(|route| {
+        route.program.is_some()
+            || matches!(&route.destination, SelectedTraceDestination::Module { .. })
+            || matches!(&route.destination, SelectedTraceDestination::Port(_))
+                && port_table.is_none()
+    }) {
+        return SelectedReceiveTracePreparation::Pending;
+    }
+    if holder.message_source.is_none() {
+        let source = match process.detach_selected_receive_trace_message(heap_scope, term_lease) {
+            Ok(Some(source)) => source,
+            Ok(None) => unreachable!("one observed receive holder remains installed"),
+            Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Fragment(
+                dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure
+                | dreamvm_term::RegionSetFragmentDetachRejection::Fragment(
+                    dreamvm_term::FragmentBuildRejection::ManifestStorage,
+                ),
+            ))
+            | Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Publication(
+                dreamvm_term::OwnedTermPublicationRejection::Roots(
+                    dreamvm_term::SharedRootPublicationRejection::Storage,
+                ),
+            )) => return SelectedReceiveTracePreparation::Pending,
+            Err(failure) => {
+                tracing::error!(?failure, "visible receive trace source rejected");
+                return SelectedReceiveTracePreparation::Fatal;
+            }
+        };
+        let mut holder = process
+            .take_selected_receive_trace_holder()
+            .expect("one observed receive holder remains installed");
+        holder.message_source = Some(source);
+        process.restore_selected_receive_trace_holder(holder);
+    }
+    let holder = process
+        .selected_receive_trace_holder()
+        .expect("one copied receive holder remains installed");
+    let tracee = process.pid.clone();
+    let mut routes = Vec::new();
+    if routes.try_reserve_exact(holder.routes.len()).is_err() {
+        return SelectedReceiveTracePreparation::Pending;
+    }
+    for route in &holder.routes {
+        let timestamp = dreamvm_trace::message::snapshot_timestamp(
+            dreamvm_trace::flags::ts_type(route.flags),
+        );
+        let message = holder
+            .message_source
+            .as_ref()
+            .expect("one copied receive message remains owned")
+            .clone();
+        match &route.destination {
+            SelectedTraceDestination::Process(tracer) => {
+                let delivery_route = match state.prepare_resident_delivery_route(tracer) {
+                    Ok(Some(delivery_route)) => delivery_route,
+                    Ok(None) => continue,
+                    Err(()) => return SelectedReceiveTracePreparation::Pending,
+                };
+                match delivery_route.prepare_receive_trace(message, tracee.clone(), timestamp) {
+                    Ok(delivery) => routes.push(PendingSelectedReceiveTraceRoute::Process(delivery)),
+                    Err(failure) => {
+                        drop(failure.into_recipe());
+                        return SelectedReceiveTracePreparation::Pending;
+                    }
+                }
+            }
+            SelectedTraceDestination::Port(port) => {
+                let Some(table) = port_table else {
+                    unreachable!("a port route was prechecked for table access")
+                };
+                match table.is_ip_tracer(port) {
+                    Ok(true) => routes.push(PendingSelectedReceiveTraceRoute::Port(
+                        crate::task::PendingSelectedPortTrace::new(
+                            port.clone(),
+                            dreamvm_process::ResidentSendTraceRecipe::receive(
+                                message,
+                                tracee.clone(),
+                                timestamp,
+                            )
+                            .into_selected_port_parts(),
+                        ),
+                    )),
+                    Ok(false) | Err(_) => continue,
+                }
+            }
+            SelectedTraceDestination::Module { .. } => {
+                unreachable!("module routes remain pending")
+            }
+        }
+    }
+    let bookmark = holder.bookmark;
+    let mut holder = process
+        .take_selected_receive_trace_holder()
+        .expect("one prepared receive holder remains installed");
+    holder.batch_prepared = true;
+    process.restore_selected_receive_trace_holder(holder);
+    SelectedReceiveTracePreparation::Ready(PendingSelectedReceiveTraceBatch {
+        bookmark,
+        routes,
+        port_batch: None,
+    })
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum ResidentRootedStagedDrainStep {
     Published {
         retirement_incident: bool,
@@ -37711,8 +37840,6 @@ impl ProcessKernel {
         target: &DreamPid,
         mut port_table: Option<&mut dreamvm_port::PortTable>,
     ) -> SelectedReceiveTraceService {
-        use dreamvm_trace::registry::SelectedTraceDestination;
-
         if !self.pending_selected_receive_traces.contains_key(target) {
             if !self
                 .with_resident(target, dreamvm_process::Process::has_selected_receive_trace_holder)
@@ -37720,133 +37847,79 @@ impl ProcessKernel {
             {
                 return SelectedReceiveTraceService::None;
             }
-            if self.resident_execution_kind(target) != Some(ResidentExecutionKind::Beam) {
-                return SelectedReceiveTraceService::Pending;
-            }
             if self.pending_selected_receive_traces.try_reserve(1).is_err() {
                 return SelectedReceiveTraceService::Pending;
             }
-            let Ok((state, residents, _absence)) = self.split_resident_gc_owner(target) else {
-                return SelectedReceiveTraceService::Pending;
-            };
-            let Some(mut lease) = residents.lease_pid(target).ok().flatten() else {
-                return SelectedReceiveTraceService::Pending;
-            };
-            let term_lease = state.term_domain_lease();
-            enum Preparation {
-                Pending,
-                Ready(PendingSelectedReceiveTraceBatch),
-                Fatal,
-            }
-            let prepared = lease.with_active_beam(|scope| {
-                let (_task, mut heap_scope, _store_roots, mut resident) = scope.into_parts();
-                let Some(holder) = resident.process().selected_receive_trace_holder() else {
-                    return Preparation::Pending;
-                };
-                if holder.batch_prepared {
-                    return Preparation::Pending;
-                }
-                if holder.routes.iter().any(|route| {
-                    route.program.is_some()
-                        || matches!(&route.destination, SelectedTraceDestination::Module { .. })
-                        || matches!(&route.destination, SelectedTraceDestination::Port(_))
-                            && port_table.is_none()
-                }) {
-                    return Preparation::Pending;
-                }
-                if holder.message_source.is_none() {
-                    let source = match resident.process().detach_selected_receive_trace_message(
-                        &mut heap_scope,
-                        term_lease,
-                    ) {
-                        Ok(Some(source)) => source,
-                        Ok(None) => unreachable!("one observed receive holder remains installed"),
-                        Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Fragment(
-                            dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure
-                            | dreamvm_term::RegionSetFragmentDetachRejection::Fragment(
-                                dreamvm_term::FragmentBuildRejection::ManifestStorage,
-                            ),
-                        ))
-                        | Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Publication(
-                            dreamvm_term::OwnedTermPublicationRejection::Roots(
-                                dreamvm_term::SharedRootPublicationRejection::Storage,
-                            ),
-                        )) => return Preparation::Pending,
-                        Err(failure) => {
-                            tracing::error!(?failure, "visible receive trace source rejected");
-                            return Preparation::Fatal;
-                        }
+            let prepared = match self.resident_execution_kind(target) {
+                Some(kind @ (ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless)) => {
+                    let Ok((state, residents, _absence)) = self.split_resident_gc_owner(target) else {
+                        return SelectedReceiveTraceService::Pending;
                     };
-                    let mut holder = resident.process_mut()
-                        .take_selected_receive_trace_holder()
-                        .expect("one observed receive holder remains installed");
-                    holder.message_source = Some(source);
-                    resident.process_mut().restore_selected_receive_trace_holder(holder);
+                    let Some(mut lease) = residents.lease_pid(target).ok().flatten() else {
+                        return SelectedReceiveTraceService::Pending;
+                    };
+                    let term_lease = state.term_domain_lease();
+                    let prepared = match kind {
+                        ResidentExecutionKind::Beam => lease.with_active_beam(|scope| {
+                            let (_task, mut heap_scope, _store_roots, mut resident) = scope.into_parts();
+                            prepare_selected_receive_trace_batch(
+                                state,
+                                resident.process_mut(),
+                                &mut heap_scope,
+                                term_lease,
+                                port_table.as_deref(),
+                            )
+                        }),
+                        ResidentExecutionKind::Taskless => lease.with_taskless_gc_scope(
+                            |process, mut heap_scope, _store_roots| {
+                                prepare_selected_receive_trace_batch(
+                                    state,
+                                    process,
+                                    &mut heap_scope,
+                                    term_lease,
+                                    port_table.as_deref(),
+                                )
+                            },
+                        ),
+                        _ => unreachable!("the selected rooted receive kind was classified"),
+                    };
+                    lease.restore_origin().expect("one receive service restores its exact resident origin");
+                    prepared
                 }
-                let holder = resident.process().selected_receive_trace_holder()
-                    .expect("one copied receive holder remains installed");
-                let tracee = resident.process().pid.clone();
-                let mut routes = Vec::new();
-                if routes.try_reserve_exact(holder.routes.len()).is_err() {
-                    return Preparation::Pending;
-                }
-                for route in &holder.routes {
-                    let timestamp = dreamvm_trace::message::snapshot_timestamp(
-                        dreamvm_trace::flags::ts_type(route.flags),
+                Some(ResidentExecutionKind::RustHost) => {
+                    let Some((directory, key)) = self.host_attachments.active_identity(target) else {
+                        return SelectedReceiveTraceService::Pending;
+                    };
+                    let Ok((state, residents, _native_owner)) =
+                        self.split_rust_host_gc_owner(target, directory)
+                    else {
+                        return SelectedReceiveTraceService::Pending;
+                    };
+                    let Some(mut lease) = residents.lease_pid(target).ok().flatten() else {
+                        return SelectedReceiveTraceService::Pending;
+                    };
+                    let term_lease = state.term_domain_lease();
+                    let prepared = lease.with_rust_host_gc_scope(
+                        key,
+                        |process, mut heap_scope, _store_roots| {
+                            prepare_selected_receive_trace_batch(
+                                state,
+                                process,
+                                &mut heap_scope,
+                                term_lease,
+                                port_table.as_deref(),
+                            )
+                        },
                     );
-                    let message = holder.message_source.as_ref()
-                        .expect("one copied receive message remains owned").clone();
-                    match &route.destination {
-                        SelectedTraceDestination::Process(tracer) => {
-                            let delivery_route = match state.prepare_resident_delivery_route(tracer) {
-                                Ok(Some(delivery_route)) => delivery_route,
-                                Ok(None) => continue,
-                                Err(()) => return Preparation::Pending,
-                            };
-                            match delivery_route.prepare_receive_trace(message, tracee.clone(), timestamp) {
-                                Ok(delivery) => routes.push(PendingSelectedReceiveTraceRoute::Process(delivery)),
-                                Err(failure) => {
-                                    drop(failure.into_recipe());
-                                    return Preparation::Pending;
-                                }
-                            }
-                        }
-                        SelectedTraceDestination::Port(port) => {
-                            let Some(table) = port_table.as_deref() else {
-                                unreachable!("a port route was prechecked for table access")
-                            };
-                            match table.is_ip_tracer(port) {
-                                Ok(true) => routes.push(PendingSelectedReceiveTraceRoute::Port(
-                                    crate::task::PendingSelectedPortTrace::new(
-                                        port.clone(),
-                                        dreamvm_process::ResidentSendTraceRecipe::receive(
-                                            message, tracee.clone(), timestamp,
-                                        ).into_selected_port_parts(),
-                                    ),
-                                )),
-                                Ok(false) | Err(_) => continue,
-                            }
-                        }
-                        SelectedTraceDestination::Module { .. } => unreachable!("module routes remain pending"),
-                    }
+                    lease.restore_origin().expect("one receive service restores its exact resident origin");
+                    prepared
                 }
-                let bookmark = holder.bookmark;
-                let mut holder = resident.process_mut()
-                    .take_selected_receive_trace_holder()
-                    .expect("one prepared receive holder remains installed");
-                holder.batch_prepared = true;
-                resident.process_mut().restore_selected_receive_trace_holder(holder);
-                Preparation::Ready(PendingSelectedReceiveTraceBatch {
-                    bookmark,
-                    routes,
-                    port_batch: None,
-                })
-            });
-            lease.restore_origin().expect("one receive service restores its exact resident origin");
+                _ => return SelectedReceiveTraceService::Pending,
+            };
             let batch = match prepared {
-                Ok(Preparation::Ready(batch)) => batch,
-                Ok(Preparation::Pending) | Err(_) => return SelectedReceiveTraceService::Pending,
-                Ok(Preparation::Fatal) => return SelectedReceiveTraceService::Fatal(
+                Ok(SelectedReceiveTracePreparation::Ready(batch)) => batch,
+                Ok(SelectedReceiveTracePreparation::Pending) | Err(_) => return SelectedReceiveTraceService::Pending,
+                Ok(SelectedReceiveTracePreparation::Fatal) => return SelectedReceiveTraceService::Fatal(
                     contain_failed_resident_staged_front(Vec::new(), None),
                 ),
             };
