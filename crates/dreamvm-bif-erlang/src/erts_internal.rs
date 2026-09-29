@@ -33,8 +33,7 @@
 //!   zero-message result because DREAM has no allocator histograms.
 //! - ETS binary introspection returns empty lists, and literal-area and code
 //!   cleaner operations are no-ops.
-//! - Dirty-scheduler requests remain on the normal scheduler. The preloaded
-//!   BEAM module owns its scheduler wall-time collection loops.
+//! - The preloaded BEAM module owns its scheduler wall-time collection loops.
 //! - `new_connection/1`, `abort_pending_connection/2`, and
 //!   `create_dist_channel/3` return compatibility placeholders; actual
 //!   connection driving is owned by the runtime's distribution layer.
@@ -2467,39 +2466,6 @@ pub fn bif_erts_internal_system_check(_type: Term) -> Result<Term, Exception> {
     Ok(ok())
 }
 
-// ---------------------------------------------------------------------------
-// erts_internal:request_dirty_io_dispatcher/0
-// ---------------------------------------------------------------------------
-
-/// `erts_internal:request_dirty_io_dispatcher() -> ok`.
-///
-/// Requests a dirty I/O scheduler dispatcher for the calling process.  In
-/// OTP with dirty schedulers enabled, this schedules the process to continue
-/// execution on a dirty I/O thread; the calling process may then perform
-/// blocking I/O without stalling the normal scheduler pool.
-///
-/// DREAM has no dirty schedulers. All processes remain on a normal scheduler.
-/// This BIF is registered for compatibility
-/// (callers inside OTP's dirty-scheduler plumbing check for its existence or
-/// call it unconditionally on certain code paths); returning `ok` is the
-/// correct noop that leaves the process on the normal scheduler.
-///
-/// OTP source: this BIF is not present in OTP 29.0.5 `erts_internal.erl`
-/// (it does not exist upstream); DREAM registers it as a compat stub so that
-/// any OTP-generated code that references it does not raise `undef`.
-/// `erts_debug:dirty_io/2` (a separate BIF in `bif.tab`) is the OTP analog
-/// used by dirty-scheduler test suites.
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "request_dirty_io_dispatcher",
-    arity = 0,
-    cost = 1
-)]
-pub fn bif_erts_internal_request_dirty_io_dispatcher() -> Result<Term, Exception> {
-    // DREAM has no dirty scheduler to transfer the process to.
-    Ok(ok())
-}
-
 // `erts_internal:spawn_init/1` is ordinary OTP BEAM code. Its preloaded body
 // destructures `{M,F,A}` and applies that MFA. Registering a native `ok`
 // callback here suppresses the source's apply, including child exceptions and
@@ -4304,22 +4270,6 @@ mod tests {
         assert_eq!(
             bif_erts_internal_system_check_inner(int(0)).unwrap(),
             atom_named("ok")
-        );
-    }
-
-    // ---- request_dirty_io_dispatcher/0 ----
-
-    /// request_dirty_io_dispatcher returns ok.
-    ///
-    /// DREAM has no dirty schedulers; this compatibility stub leaves the
-    /// process on its normal scheduler.
-    #[test]
-    fn request_dirty_io_dispatcher_returns_ok() {
-        let r = bif_erts_internal_request_dirty_io_dispatcher_inner().unwrap();
-        assert_eq!(
-            r,
-            atom_named("ok"),
-            "request_dirty_io_dispatcher must return ok"
         );
     }
 

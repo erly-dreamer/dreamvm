@@ -761,6 +761,9 @@ OTP's file layout exactly:
   counter, `false`, or empty-list overrides would suppress those messages.
   The selected interpreter's direct statistics queries remain the owner of
   their own runtime accounting and do not call these collectors.
+  `erts_internal:request_dirty_io_dispatcher/0` has no export or caller in
+  pinned OTP 29.0.5 and no DREAM runtime caller; the former raw `ok` callback
+  is removed so a direct call retains OTP's `undef` behavior.
 - The selected `dreamvm_test` clock verbs mutate this VM's virtual clock only
   after their `ok` return is installed. `advance/1` accepts the same
   nonnegative small-integer milliseconds as the inverse veneer.
