@@ -1183,6 +1183,8 @@ and `erlang:system_info(os_version)`; the selected general system-info route
 does not yet own these host keys, so these existing `os` BIF rows remain the
 production provider. The version tuple uses the same `uname` parser as the
 previous callback.
+Selected `os:timestamp/0` builds the VM clock in the caller-owned tuple;
+`os:getpid/0` builds the host process identifier as a decimal charlist.
 
 Port-spawned children begin with the VM snapshot and then apply per-port
 overrides. This keeps child behavior consistent with BEAM environment changes

@@ -10743,10 +10743,9 @@ pub fn bif_os_type_0_selected<'call>(
         builder.select(tuple)
     }) {
         Ok(outcome) => outcome,
-        Err(rejection) => selected_os_identity_exception(
-            call,
-            crate::arith::selected_install_exception(rejection),
-        ),
+        Err(rejection) => {
+            selected_os_result_exception(call, crate::arith::selected_install_exception(rejection))
+        }
     }
 }
 
@@ -10792,20 +10791,19 @@ pub fn bif_os_version_0_selected<'call>(
         builder.select(tuple)
     }) {
         Ok(outcome) => outcome,
-        Err(rejection) => selected_os_identity_exception(
-            call,
-            crate::arith::selected_install_exception(rejection),
-        ),
+        Err(rejection) => {
+            selected_os_result_exception(call, crate::arith::selected_install_exception(rejection))
+        }
     }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_os_identity_exception<'call>(
+fn selected_os_result_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     call.raise(exception)
-        .expect("a rejected OS identity result leaves the exception terminal available")
+        .expect("a rejected OS result leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
@@ -10826,6 +10824,7 @@ fn selected_os_identity_exception<'call>(
 ///
 /// OTP source: `lib/kernel/src/os.erl:281-284` (spec + NIF stub).
 /// Same shape: `erlang:timestamp/0` in `erts/preloaded/src/erlang.erl`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "os", name = "timestamp", arity = 0, cost = 2)]
 pub fn bif_os_timestamp_0() -> Result<Term, Exception> {
     let us = crate::time_calendar::os_system_time_us();
@@ -10835,6 +10834,30 @@ pub fn bif_os_timestamp_0() -> Result<Term, Exception> {
         Term::int(secs),
         Term::int(micros),
     ]))
+}
+
+/// Selected `os:timestamp/0` reads the same VM clock and builds OTP's
+/// `{MegaSecs, Secs, MicroSecs}` value in the caller's destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "os", name = "timestamp", arity = 0, cost = 2)]
+pub fn bif_os_timestamp_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let us = crate::time_calendar::os_system_time_us();
+    let (mega, secs, micros) = crate::time_calendar::us_to_triple(us);
+    match call.return_built(args, &[], move |builder| {
+        let mega = builder.small(mega)?;
+        let secs = builder.small(secs)?;
+        let micros = builder.small(micros)?;
+        let tuple = builder.tuple(&[mega, secs, micros])?;
+        builder.select(tuple)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_os_result_exception(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10851,11 +10874,42 @@ pub fn bif_os_timestamp_0() -> Result<Term, Exception> {
 /// by `erts/emulator/beam/erl_bif_info.c::os_getpid_0`, which calls
 /// `getpid(2)` on Unix or `GetCurrentProcessId()` on Windows and formats the
 /// result as a decimal string.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "os", name = "getpid", arity = 0, cost = 1)]
 pub fn bif_os_getpid_0() -> Result<Term, Exception> {
     let pid = std::process::id();
     let pid_str = pid.to_string();
     Ok(string_to_charlist(&pid_str))
+}
+
+/// Selected `os:getpid/0` builds the decimal process ID as a charlist. Each
+/// digit comes from the fixed-width OS PID, so no detached term or host string
+/// is needed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "os", name = "getpid", arity = 0, cost = 1)]
+pub fn bif_os_getpid_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let pid = std::process::id();
+    match call.return_built(args, &[], move |builder| {
+        let mut digits = pid;
+        let mut list = builder.nil()?;
+        loop {
+            let digit = builder.small(i64::from(b'0') + i64::from(digits % 10))?;
+            list = builder.cons(digit, list)?;
+            digits /= 10;
+            if digits == 0 {
+                break;
+            }
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_os_result_exception(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
