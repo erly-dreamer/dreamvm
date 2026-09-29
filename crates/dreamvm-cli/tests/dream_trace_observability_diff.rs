@@ -312,6 +312,31 @@ const PROBE_BODY: &str = r#"
     Pr("sp_connect_edges", ConnectEdges),
     erlang:port_close(ConnectProfilePort),
 
+    %% Every live port-info callback enters the driver, including a private
+    %% invalid Item that returns badarg.
+    InfoProfilePort = erlang:open_port({spawn, "ram_file_drv"}, [binary]),
+    erlang:system_profile(self(), [runnable_ports, monotonic_timestamp]),
+    InfoAll = erlang:port_info(InfoProfilePort),
+    InfoConnected = erlang:port_info(InfoProfilePort, connected),
+    InfoUnknown = erts_internal:port_info(InfoProfilePort, dream_unknown_info_item),
+    InfoNonatom = erts_internal:port_info(InfoProfilePort, 0),
+    InfoDrain = fun F(0, Acc) -> lists:reverse(Acc);
+                    F(N, Acc) ->
+                        receive
+                            {profile, InfoProfilePort, Activity, 0, _Stamp} ->
+                                F(N - 1, [Activity | Acc])
+                        after 100 -> lists:reverse(Acc)
+                        end
+                end,
+    InfoEdges = InfoDrain(8, []),
+    erlang:system_profile(undefined, []),
+    Pr("sp_info_returns", {is_list(InfoAll),
+        InfoConnected =:= {connected, self()},
+        InfoUnknown =:= badarg, InfoNonatom =:= badarg}),
+    Pr("sp_info_edges", [case Edge of active -> a; inactive -> i end
+                          || Edge <- InfoEdges]),
+    erlang:port_close(InfoProfilePort),
+
     %% Explicit close, bang close, and exit(Port, Reason) share the driver
     %% exit callback, with one runnable-port pair per committed close.
     CloseDrain = fun F(_ClosePort, 0, Acc) -> lists:reverse(Acc);
@@ -490,6 +515,10 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_connect_returns={true,true,true}\nsp_connect_edges=[active,inactive,active,inactive]\n"),
         "OTP sanity: direct and bang port connect each enter one driver callback; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_info_returns={true,true,true,true}\nsp_info_edges=[a,i,a,i,a,i,a,i]\n"),
+        "OTP sanity: each live port-info query enters the driver callback; got:\n{otp}"
     );
     assert!(
         otp.contains("sp_close_returns={true,true,true,true}\nsp_close_edges={[active,inactive],[active,inactive],[active,inactive]}\n"),

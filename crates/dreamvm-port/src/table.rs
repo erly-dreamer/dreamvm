@@ -435,6 +435,22 @@ pub struct PreparedPortConnect {
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
+/// One live port-info driver callback retained until its result installs.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared port-info callback must commit or release its reservation"]
+pub struct PreparedPortInfoActivity {
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedPortInfoActivity {
+    /// Record the immediate callback after the destination installs.
+    pub fn commit(self) -> bool {
+        self.profile_activity.activate()
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortConnect {
     /// Replace the exact validated owner after the caller's terminal installs.
@@ -3189,6 +3205,25 @@ impl PortTable {
             registered_name,
             monitored_by,
         })
+    }
+
+    /// Reserve both profile edges for one live `port_info/1,2` callback.
+    /// A closed local port has no driver callback and returns `None`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_port_info_activity(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<PreparedPortInfoActivity>, PortIdentityError> {
+        let id = self.require_local_port(port)?;
+        if !self.port_exists(id) {
+            return Ok(None);
+        }
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), self.selected_profile_workers_for_port(id))
+            .map_err(|()| PortIdentityError::Storage)?;
+        Ok(Some(PreparedPortInfoActivity { profile_activity }))
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -7582,6 +7617,63 @@ mod tests {
         }
         assert!(table.selected_port_profile_front().is_none());
         assert_eq!(table.pending_port_deliveries.len(), 1);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_port_info_activity_requires_live_port_and_terminal_commit() {
+        use std::sync::atomic::AtomicU64;
+
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let sequence = Arc::new(AtomicU64::new(0));
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(move || {
+                Some((
+                    sequence.fetch_add(1, Ordering::Relaxed),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ))
+            }),
+            Arc::new(|_| {}),
+        );
+        let owner = make_pid(&table, 1);
+        let port = table
+            .register_ram_file(true, owner)
+            .expect("open selected RAM port");
+        drop(
+            table
+                .prepare_port_info_activity(&port)
+                .expect("local port")
+                .expect("live port"),
+        );
+        assert!(table.selected_port_profile_front().is_none());
+
+        let activity = table
+            .prepare_port_info_activity(&port)
+            .expect("local port")
+            .expect("live port");
+        assert!(activity.commit());
+        for expected in [true, false] {
+            let edge = table.selected_port_profile_front().expect("info edge");
+            assert_eq!(edge.port, port);
+            assert_eq!(edge.active, expected);
+            table.selected_port_profile_pop();
+        }
+
+        let closed = table
+            .close_port(&port, &local_handle())
+            .expect("local port")
+            .expect("live port");
+        closed.retire_port_data().expect("empty port data retires");
+        while table.selected_port_profile_front().is_some() {
+            table.selected_port_profile_pop();
+        }
+        assert!(
+            table
+                .prepare_port_info_activity(&port)
+                .expect("local port")
+                .is_none()
+        );
+        assert!(table.selected_port_profile_front().is_none());
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

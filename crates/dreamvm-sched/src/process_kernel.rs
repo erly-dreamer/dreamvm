@@ -30159,6 +30159,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let (request, recipe) = request.into_recipe();
         let mut pending_request = PendingSelectedPortRequest::new(request);
+        let mut info_activity: Option<dreamvm_port::PreparedPortInfoActivity> = None;
         let settlement = match recipe {
             ResidentPortCallRecipe::Immediate(settlement) => settlement,
             ResidentPortCallRecipe::Ready(call) if matches!(&call, ResidentPortCall::Ports) => {
@@ -31024,23 +31025,41 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         (port, Some(name))
                     }
                 };
-                dreamvm_port::invoke_resident_port_call(
-                    ResidentPortCall::Info {
-                        port,
-                        item,
-                        registered_name,
-                    },
-                    port_table,
-                    handle,
-                )
-                .map_err(|error| match error {
-                    ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => {
-                        ResidentStatelessBifFailure::Dispatch
-                    }
-                    ResidentPortCallError::SystemLimit => {
-                        ResidentStatelessBifFailure::TerminalInstall
-                    }
-                })?
+                info_activity = port_table
+                    .prepare_port_info_activity(&port)
+                    .map_err(|error| match error {
+                        dreamvm_port::PortIdentityError::Storage => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                        dreamvm_port::PortIdentityError::NonLocalPid
+                        | dreamvm_port::PortIdentityError::NonLocalPort
+                        | dreamvm_port::PortIdentityError::NonLocalRef => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                    })?;
+                if info_activity.is_none() {
+                    ResidentPortSettlementPlan::Atom(erly_symbols::Atom::known("undefined"))
+                } else if let Ok(item) = item {
+                    dreamvm_port::invoke_resident_port_call(
+                        ResidentPortCall::Info {
+                            port,
+                            item,
+                            registered_name,
+                        },
+                        port_table,
+                        handle,
+                    )
+                    .map_err(|error| match error {
+                        ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => {
+                            ResidentStatelessBifFailure::Dispatch
+                        }
+                        ResidentPortCallError::SystemLimit => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                    })?
+                } else {
+                    ResidentPortSettlementPlan::Atom(erly_symbols::Atom::known("badarg"))
+                }
             }
             ResidentPortCallRecipe::GetData { target } => {
                 let port = match target {
@@ -31912,7 +31931,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             retirement_incident,
             "direct-port-terminal",
         );
-        Ok(RunningSelectedPortSettlement::Continue)
+        let profiled = info_activity.is_some_and(dreamvm_port::PreparedPortInfoActivity::commit);
+        Ok(if profiled {
+            RunningSelectedPortSettlement::ProfiledContinue {
+                resume_ip: task.interp.ip,
+            }
+        } else {
+            RunningSelectedPortSettlement::Continue
+        })
     }
 
     /// Settle one selected explicit port exit after its reason is detached.

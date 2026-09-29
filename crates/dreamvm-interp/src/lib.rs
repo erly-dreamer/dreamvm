@@ -8289,7 +8289,8 @@ pub enum ResidentPortCallRecipe {
     },
     Info {
         target: ResidentPortTarget,
-        item: Option<dreamvm_port::ResidentPortInfoItem>,
+        /// `Err(())` keeps a live port's invalid item in the driver callback.
+        item: Result<Option<dreamvm_port::ResidentPortInfoItem>, ()>,
     },
     GetData {
         target: ResidentPortTarget,
@@ -66754,42 +66755,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Err(_) => return Err(ResidentStatelessBifFailure::Dispatch),
                     }
                     let item = if arity == 1 {
-                        None
+                        Ok(None)
                     } else {
                         let item_atom = match selected_port_arg_atom(args, 1) {
-                            Ok(atom) => atom,
-                            Err(ResidentStatelessBifFailure::Dispatch) => {
-                                return Ok(ResidentPortCallRecipe::Immediate(
-                                    dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known(
-                                        "badarg",
-                                    )),
-                                ));
-                            }
+                            Ok(atom) => Some(atom),
+                            Err(ResidentStatelessBifFailure::Dispatch) => None,
                             Err(error) => return Err(error),
                         };
-                        Some(match item_atom.as_str() {
-                            "connected" => dreamvm_port::ResidentPortInfoItem::Connected,
-                            "id" => dreamvm_port::ResidentPortInfoItem::Id,
-                            "name" => dreamvm_port::ResidentPortInfoItem::Name,
-                            "os_pid" => dreamvm_port::ResidentPortInfoItem::OsPid,
-                            "registered_name" => dreamvm_port::ResidentPortInfoItem::RegisteredName,
-                            "links" => dreamvm_port::ResidentPortInfoItem::Links,
-                            "monitors" => dreamvm_port::ResidentPortInfoItem::Monitors,
-                            "monitored_by" => dreamvm_port::ResidentPortInfoItem::MonitoredBy,
-                            "input" => dreamvm_port::ResidentPortInfoItem::Input,
-                            "output" => dreamvm_port::ResidentPortInfoItem::Output,
-                            "memory" => dreamvm_port::ResidentPortInfoItem::Memory,
-                            "queue_size" => dreamvm_port::ResidentPortInfoItem::QueueSize,
-                            "parallelism" => dreamvm_port::ResidentPortInfoItem::Parallelism,
-                            "locking" => dreamvm_port::ResidentPortInfoItem::Locking,
-                            _ => {
-                                return Ok(ResidentPortCallRecipe::Immediate(
-                                    dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known(
-                                        "badarg",
-                                    )),
-                                ));
-                            }
-                        })
+                        item_atom
+                            .and_then(|atom| match atom.as_str() {
+                                "connected" => Some(dreamvm_port::ResidentPortInfoItem::Connected),
+                                "id" => Some(dreamvm_port::ResidentPortInfoItem::Id),
+                                "name" => Some(dreamvm_port::ResidentPortInfoItem::Name),
+                                "os_pid" => Some(dreamvm_port::ResidentPortInfoItem::OsPid),
+                                "registered_name" => {
+                                    Some(dreamvm_port::ResidentPortInfoItem::RegisteredName)
+                                }
+                                "links" => Some(dreamvm_port::ResidentPortInfoItem::Links),
+                                "monitors" => Some(dreamvm_port::ResidentPortInfoItem::Monitors),
+                                "monitored_by" => {
+                                    Some(dreamvm_port::ResidentPortInfoItem::MonitoredBy)
+                                }
+                                "input" => Some(dreamvm_port::ResidentPortInfoItem::Input),
+                                "output" => Some(dreamvm_port::ResidentPortInfoItem::Output),
+                                "memory" => Some(dreamvm_port::ResidentPortInfoItem::Memory),
+                                "queue_size" => Some(dreamvm_port::ResidentPortInfoItem::QueueSize),
+                                "parallelism" => {
+                                    Some(dreamvm_port::ResidentPortInfoItem::Parallelism)
+                                }
+                                "locking" => Some(dreamvm_port::ResidentPortInfoItem::Locking),
+                                _ => None,
+                            })
+                            .ok_or(())
+                            .map(Some)
                     };
                     ResidentPortCallRecipe::Info { target, item }
                 }

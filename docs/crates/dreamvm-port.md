@@ -461,6 +461,11 @@ reserves its acknowledgment slot. The pair surrounds the driver exit after
 the caller's return or send terminal installs. A refused terminal or
 abandoned close leaves the port live and emits no profile edge. Bang close
 still queues `closed` for its old owner.
+Each live `port_info/1,2` query also reserves a callback pair, including a
+private invalid Item that returns `badarg`. The selected decoder carries that
+Item to the scheduler rather than answering before the driver callback. Its
+result installs before the pair is published; a refused build emits no edge.
+A dead local port returns `undefined` without entering a driver callback.
 The selected ordinary `tcp_inet` and `udp_inet` control guard uses the same
 reservation and caller bracket, including private error replies. The
 descriptor's active count stays with its sole PortTable slot across controls.
