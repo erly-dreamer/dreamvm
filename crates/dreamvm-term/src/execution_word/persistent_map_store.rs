@@ -6506,6 +6506,9 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
                         let width = left_width
                             .min(right_width)
                             .min(u8::try_from(shared - start).unwrap_or(64));
+                        if width == 0 {
+                            return Err(PersistentMapRejection::InvalidFragmentProjection);
+                        }
                         let mask = u64::MAX << (64 - u32::from(width));
                         let ordering = (left_bits & mask).cmp(&(right_bits & mask));
                         if ordering != Ordering::Equal {
@@ -16927,6 +16930,82 @@ mod tests {
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             self.value(field)
         }
+    }
+
+    #[test]
+    fn owned_semantic_pair_retries_capacity_and_resumes_deep_graph() {
+        let left = IndependentSemanticSource::dag_tuple(true);
+        let right = IndependentSemanticSource::dag_tuple(false);
+        let expected = exact_semantic_compare(&left, &right).unwrap().0;
+        let mut cursor = OwnedSemanticPairCursor::<usize>::new();
+        let mut saw_capacity = false;
+        let mut saw_pending = false;
+        let actual = loop {
+            match cursor.resume(&left, &right, 1).unwrap() {
+                OwnedSemanticPairProgress::Pending { work_charged: 1 } => {
+                    saw_pending = true;
+                }
+                OwnedSemanticPairProgress::NeedCapacity {
+                    work_charged,
+                    required_tasks,
+                    required_seen,
+                } => {
+                    assert_eq!(work_charged, 0);
+                    saw_capacity = true;
+                    cursor
+                        .reserve_capacity(required_tasks, required_seen)
+                        .unwrap();
+                }
+                OwnedSemanticPairProgress::Ready { ordering, .. } => break ordering,
+                _ => panic!("pair cursor exceeded its one-step budget"),
+            }
+        };
+        assert!(saw_capacity);
+        assert!(saw_pending);
+        assert_eq!(actual, expected);
+        assert_eq!(actual, Ordering::Equal);
+    }
+
+    #[test]
+    fn owned_semantic_pair_compares_binary_chunks_across_yields() {
+        let mut left_bytes = vec![0_u8; 17];
+        let mut right_bytes = left_bytes.clone();
+        left_bytes[16] = 3;
+        right_bytes[16] = 4;
+        let left = IndependentSemanticSource {
+            nodes: vec![IndependentNode::Binary {
+                data: left_bytes,
+                bit_start: 0,
+                bit_len: 136,
+            }],
+            root: 0,
+        };
+        let right = IndependentSemanticSource {
+            nodes: vec![IndependentNode::Binary {
+                data: right_bytes,
+                bit_start: 0,
+                bit_len: 136,
+            }],
+            root: 0,
+        };
+        let mut cursor = OwnedSemanticPairCursor::<usize>::new();
+        let mut pending = 0;
+        let ordering = loop {
+            match cursor.resume(&left, &right, 1).unwrap() {
+                OwnedSemanticPairProgress::Pending { work_charged: 1 } => pending += 1,
+                OwnedSemanticPairProgress::NeedCapacity {
+                    required_tasks,
+                    required_seen,
+                    ..
+                } => cursor
+                    .reserve_capacity(required_tasks, required_seen)
+                    .unwrap(),
+                OwnedSemanticPairProgress::Ready { ordering, .. } => break ordering,
+                _ => panic!("pair cursor exceeded its one-step budget"),
+            }
+        };
+        assert!(pending >= 3);
+        assert_eq!(ordering, Ordering::Less);
     }
 
     /// Independent borrowed resource oracle with no Fragment storage.
