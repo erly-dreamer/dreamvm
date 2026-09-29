@@ -142,6 +142,7 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use inet_driver_selected::{
     InetDriverBindEffectResult, InetDriverBindError, InetDriverBindRequest, InetDriverGetoptsError,
+    InetDriverListenEffectResult, InetDriverListenError, InetDriverListenRequest,
     InetDriverNameError, InetDriverOpenError, InetDriverPort, InetDriverProtocol,
     PreparedInetDriverOpen, PreparedInetDriverSetopts, UnsupportedInetDriverOption,
 };

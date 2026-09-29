@@ -48,6 +48,9 @@ public parity.
 The descriptor can parse OTP's bind address tags into a source-free request;
 its one-shot bind method is available only after the scheduler has admitted
 the effect and will reject a stale socket generation without a host syscall.
+The TCP LISTEN request similarly holds an unsigned backlog and socket
+generation. Its host effect updates the sole descriptor to listening only on
+success; the selected control route waits for a saved reply trap terminal.
 Existing Rust-native public socket entry points remain their current owners
 until the linked protocol can replace their complete consumer path.
 

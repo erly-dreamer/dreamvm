@@ -64,6 +64,11 @@ the exact direct-port trap before the port table binds its sole socket, then
 stores the private reply in the trap recipe. Destination refusal rebuilds
 from those saved bytes without replaying the host bind. A stale socket
 generation produces the private bad-port reply without a syscall.
+The lower TCP LISTEN request validates the unsigned two-byte backlog and
+socket generation without a host effect. Its one-shot method calls `listen(2)`
+on that same socket and records the listening descriptor state only after a
+successful host result. Scheduler trap admission and saved reply routing are
+still required before control 27 can call it.
 Socket and event options, later control commands, and port commands remain
 required before pure BEAM `prim_inet` can use these slots end to end.
 

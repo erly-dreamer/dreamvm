@@ -29,7 +29,16 @@ pub struct InetDriverPort {
     opened_family: Option<u8>,
     opened_type: Option<u8>,
     socket_generation: u64,
+    state: InetDriverState,
     local_options: InetDriverLocalOptions,
+}
+
+/// Host socket state needed by linked-driver control and later accept.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InetDriverState {
+    Unopened,
+    Open,
+    Listening,
 }
 
 /// Source-free address and socket identity for a later admitted bind effect.
@@ -83,6 +92,47 @@ pub enum InetDriverBindEffectResult {
     Stale,
     /// The single host bind finished with an OTP private reply disposition.
     Finished(Result<u16, InetDriverBindError>),
+}
+
+/// Source-free backlog and socket generation for an admitted LISTEN effect.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InetDriverListenRequest {
+    backlog: u16,
+    socket_generation: u64,
+}
+
+impl InetDriverListenRequest {
+    /// Unsigned `get_int16` backlog passed to the host socket.
+    #[must_use]
+    pub fn backlog(&self) -> u16 {
+        self.backlog
+    }
+
+    /// Generation of the exact opened socket that may be listened on.
+    #[must_use]
+    pub fn socket_generation(&self) -> u64 {
+        self.socket_generation
+    }
+}
+
+/// OTP private rejection for `INET_REQ_LISTEN`.
+#[derive(Debug)]
+pub enum InetDriverListenError {
+    /// No TCP socket has been opened, or the driver is not TCP.
+    BadPort,
+    /// The request is not exactly two backlog bytes.
+    Invalid,
+    /// The host rejected `listen(2)` on the sole socket.
+    Host(std::io::Error),
+}
+
+/// Result of one admitted LISTEN on the exact saved linked-driver socket.
+#[derive(Debug)]
+pub enum InetDriverListenEffectResult {
+    /// The socket was replaced or closed before the effect began.
+    Stale,
+    /// The single host call completed with a private reply disposition.
+    Finished(Result<(), InetDriverListenError>),
 }
 
 /// Descriptor-local fields initialized by OTP's `inet_start`.
@@ -216,6 +266,7 @@ impl PreparedInetDriverOpen<'_> {
         self.driver.opened_family = Some(self.family_tag);
         self.driver.opened_type = Some(self.type_tag);
         self.driver.socket_generation = self.generation;
+        self.driver.state = InetDriverState::Open;
     }
 }
 
@@ -231,6 +282,7 @@ impl InetDriverPort {
             opened_family: None,
             opened_type: None,
             socket_generation: 0,
+            state: InetDriverState::Unopened,
             local_options: InetDriverLocalOptions::default(),
         }
     }
@@ -379,6 +431,49 @@ impl InetDriverPort {
         reply[4] = family;
         reply[8] = kind;
         Some(reply)
+    }
+
+    /// Parse TCP LISTEN after checking OTP's unopened-state precedence.
+    ///
+    /// A UDP driver answers `exbadport` even when it owns an opened socket.
+    /// This method does not call the host or change descriptor state.
+    pub fn prepare_listen_request(
+        &self,
+        data: &[u8],
+    ) -> Result<InetDriverListenRequest, InetDriverListenError> {
+        if self.protocol != InetDriverProtocol::Tcp || self.state == InetDriverState::Unopened {
+            return Err(InetDriverListenError::BadPort);
+        }
+        if data.len() != 2 {
+            return Err(InetDriverListenError::Invalid);
+        }
+        Ok(InetDriverListenRequest {
+            backlog: u16::from_be_bytes([data[0], data[1]]),
+            socket_generation: self.socket_generation,
+        })
+    }
+
+    /// Invoke LISTEN once on the same PortTable-owned socket after admission.
+    ///
+    /// The caller must retain `Finished` across destination retries. A stale
+    /// request does not call the host or change the descriptor state.
+    pub fn listen_after_admission(
+        &mut self,
+        request: &InetDriverListenRequest,
+    ) -> InetDriverListenEffectResult {
+        let Some(socket) = self.socket.as_ref() else {
+            return InetDriverListenEffectResult::Stale;
+        };
+        if request.socket_generation != self.socket_generation
+            || self.protocol != InetDriverProtocol::Tcp
+        {
+            return InetDriverListenEffectResult::Stale;
+        }
+        if let Err(error) = socket.listen(i32::from(request.backlog)) {
+            return InetDriverListenEffectResult::Finished(Err(InetDriverListenError::Host(error)));
+        }
+        self.state = InetDriverState::Listening;
+        InetDriverListenEffectResult::Finished(Ok(()))
     }
 
     /// Prepare the fixed-width descriptor-local subset of `INET_REQ_SETOPTS`.

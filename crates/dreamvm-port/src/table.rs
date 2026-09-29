@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_inet::{
     InetDriverBindEffectResult, InetDriverBindError, InetDriverBindRequest, InetDriverGetoptsError,
+    InetDriverListenEffectResult, InetDriverListenError, InetDriverListenRequest,
     InetDriverNameError, InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen,
     PreparedInetDriverSetopts,
 };
@@ -3518,6 +3519,55 @@ impl PortTable {
             .map(|(driver, _, _)| driver.bind_after_admission(request)))
     }
 
+    /// Parse one linked TCP LISTEN backlog without touching the socket.
+    ///
+    /// `None` is a live non-inet port. The inner error is an OTP private
+    /// control reply, including `exbadport` for a UDP linked driver.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_inet_listen_request(
+        &self,
+        port: &DreamPort,
+        data: &[u8],
+    ) -> Result<
+        Option<Result<InetDriverListenRequest, InetDriverListenError>>,
+        crate::ResidentPortControlError,
+    > {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        Ok(self
+            .inet_drivers
+            .get(&port_id)
+            .map(|(driver, _, _)| driver.prepare_listen_request(data)))
+    }
+
+    /// Run one source-free LISTEN request after the scheduler admits its trap.
+    ///
+    /// `None` is a live non-inet port. The caller must save the exact
+    /// `Finished` result for destination retries, never invoking this twice.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn listen_inet_driver_after_admission(
+        &mut self,
+        port: &DreamPort,
+        request: &InetDriverListenRequest,
+    ) -> Result<Option<InetDriverListenEffectResult>, crate::ResidentPortControlError> {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        Ok(self
+            .inet_drivers
+            .get_mut(&port_id)
+            .map(|(driver, _, _)| driver.listen_after_admission(request)))
+    }
+
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn write_data(
         &mut self,
@@ -6651,6 +6701,13 @@ mod tests {
             selected_inet_bind_reply(unopened_bind.map(|_| 0)).expect("private bind reply"),
             b"\0exbadport"
         );
+        assert!(matches!(
+            table
+                .prepare_inet_listen_request(&port, &[0, 5])
+                .expect("local port")
+                .expect("inet driver"),
+            Err(InetDriverListenError::BadPort)
+        ));
         let short_bind = table
             .prepare_inet_bind_request(&port, &[3])
             .expect("local port")
@@ -6689,6 +6746,13 @@ mod tests {
         assert_eq!(prepared.reply_bytes(), &[1]);
         prepared.commit();
         assert!(table.inet_drivers[&port_id].0.has_socket());
+        assert!(matches!(
+            table
+                .prepare_inet_listen_request(&port, &[])
+                .expect("local port")
+                .expect("inet driver"),
+            Err(InetDriverListenError::Invalid)
+        ));
         let open_type = table
             .prepare_inet_driver_control(&port, gettype, &[255])
             .expect("prepare opened type")
@@ -6761,6 +6825,20 @@ mod tests {
         );
         bound_name.commit();
 
+        let listen = table
+            .prepare_inet_listen_request(&port, &[0, 5])
+            .expect("local port")
+            .expect("inet driver")
+            .expect("valid unsigned backlog");
+        assert_eq!(listen.backlog(), 5);
+        assert_eq!(listen.socket_generation(), 1);
+        assert!(matches!(
+            table
+                .listen_inet_driver_after_admission(&port, &listen)
+                .expect("local port"),
+            Some(InetDriverListenEffectResult::Finished(Ok(())))
+        ));
+
         let mut udp_stream = dreamvm_bif_inet::InetDriverPort::new(
             dreamvm_bif_inet::InetDriverProtocol::Udp,
             "udp_inet".to_owned(),
@@ -6774,6 +6852,10 @@ mod tests {
             udp_stream.local_type_reply(),
             Some([1, 0, 0, 0, 1, 0, 0, 0, 1])
         );
+        assert!(matches!(
+            udp_stream.prepare_listen_request(&[0, 5]),
+            Err(InetDriverListenError::BadPort)
+        ));
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
