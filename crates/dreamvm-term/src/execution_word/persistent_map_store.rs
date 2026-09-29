@@ -46,8 +46,11 @@ use super::fragment_lifecycle::{
     FragmentHeapCopySource, JoinedFragmentBinarySemanticView,
     JoinedFragmentExternalIdentityNumericRef, JoinedFragmentExternalIdentitySemantic,
     JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity, LocalFragmentBuilding,
-    ModuleLiteralInternalRootRejection, OwnedTerm, OwnedTermStorage, RootResolutionRejection,
+    ModuleLiteralInternalRootRejection, OwnedTerm, OwnedTermPublicationRejection,
+    OwnedTermStorage, RootResolutionRejection,
 };
+use super::region_set::{RegionSetFragmentDetachRejection, seal_nested_store_owned_fragment};
+use super::term_domain::SchedulerTermLease;
 use super::persistent_map::{
     PersistentFragmentSemanticEdge, PersistentFragmentSemanticWeakEdge, PersistentMapPairRoot,
     PersistentRoot, PersistentRootProjection, PortableImmediate,
@@ -6425,6 +6428,39 @@ enum OwnedSemanticMapLookupProgress {
 enum OwnedSemanticRetainedMapValue {
     Owned(OwnedTerm),
     Nested(PersistentNestedStoreEdge),
+}
+
+enum OwnedSemanticResultProjectionRejection {
+    Detach(RegionSetFragmentDetachRejection),
+    Root(RootResolutionRejection),
+    Publish(OwnedTermPublicationRejection),
+}
+
+impl OwnedSemanticRetainedMapValue {
+    fn into_owned(
+        self,
+        lease: &SchedulerTermLease,
+    ) -> Result<OwnedTerm, (Self, OwnedSemanticResultProjectionRejection)> {
+        let edge = match self {
+            Self::Owned(owned) => return Ok(owned),
+            Self::Nested(edge) => edge,
+        };
+        let (fragment, _) = match seal_nested_store_owned_fragment(lease, &edge) {
+            Ok(result) => result,
+            Err(rejection) => {
+                return Err((Self::Nested(edge), OwnedSemanticResultProjectionRejection::Detach(rejection)));
+            }
+        };
+        let detached = match fragment.into_detached_root(0) {
+            Ok(detached) => detached,
+            Err(rejection) => {
+                return Err((Self::Nested(edge), OwnedSemanticResultProjectionRejection::Root(rejection)));
+            }
+        };
+        detached.into_owned().map_err(|rejection| {
+            (Self::Nested(edge), OwnedSemanticResultProjectionRejection::Publish(rejection))
+        })
+    }
 }
 
 /// Retains a map value's source-relative locus while the prepared source owns
@@ -21094,6 +21130,37 @@ mod tests {
         assert_eq!(retained.as_portable_small(), Some(20));
         assert!(left_probe.upgrade().is_none());
         assert!(right_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn owned_semantic_nested_result_preserves_source_on_failure_and_retires() {
+        use super::super::term_domain::TermDomainOwner;
+
+        let vm = VmIdentityDomain::new();
+        let (_domain, lease) = TermDomainOwner::from_runtime_claim(vm.clone());
+        let (_foreign_domain, foreign_lease) =
+            TermDomainOwner::from_runtime_claim(VmIdentityDomain::new());
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(vm, vec![(small(1), small(10))])
+                .unwrap(),
+        );
+        let probe = Arc::downgrade(&store);
+        let retained = OwnedSemanticRetainedMapValue::Nested(
+            PersistentNestedStoreEdge::from_shared(Arc::clone(&store)),
+        );
+        drop(store);
+        let retained = match retained.into_owned(&foreign_lease) {
+            Err((retained, OwnedSemanticResultProjectionRejection::Detach(_))) => retained,
+            _ => panic!("foreign result projection must preserve its exact Store edge"),
+        };
+        assert!(probe.upgrade().is_some());
+        let owned = match retained.into_owned(&lease) {
+            Ok(owned) => owned,
+            Err(_) => panic!("same-VM nested result projection must succeed"),
+        };
+        assert!(probe.upgrade().is_some());
+        drop(owned);
+        assert!(probe.upgrade().is_none());
     }
 
     #[test]
