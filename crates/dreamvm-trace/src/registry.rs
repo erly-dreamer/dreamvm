@@ -764,6 +764,13 @@ impl SelectedTraceSessionHandle {
         &self.reference == reference
     }
 
+    /// Exact identity for comparison inside a lexical magic-reference
+    /// callback. This is an identity view, not the payload or mint authority.
+    #[must_use]
+    pub fn reference_identity(&self) -> &Ref {
+        &self.reference
+    }
+
     /// Enable last-handle retirement only after the VM publishes the session.
     pub fn arm_after_publish(&self) {
         self.armed.store(true, Ordering::Release);
