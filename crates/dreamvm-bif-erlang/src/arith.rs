@@ -26,18 +26,11 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermIntegerSignMagnitude, TermNumber,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term, bigint_to_f64};
 use num_bigint::BigInt as NumBigInt;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::numeric::as_bigint;
 
 /// Convert a selected integer with OTP's word-at-a-time `big_to_double`
 /// rounding order. `num_traits::ToPrimitive` rounds the complete integer and
@@ -78,10 +71,7 @@ pub(crate) fn selected_bigint_to_f64(value: &NumBigInt) -> Option<f64> {
 /// the `f64` range. Matches OTP's `big_to_double` behaviour.
 #[inline]
 fn int_to_f64(n: &NumBigInt) -> f64 {
-    #[cfg(feature = "term-heap-kernel-migration")]
     let converted = selected_bigint_to_f64(n);
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let converted = bigint_to_f64(n);
     converted.unwrap_or_else(|| {
         if *n < NumBigInt::ZERO {
             f64::NEG_INFINITY
@@ -98,31 +88,6 @@ fn int_to_f64(n: &NumBigInt) -> f64 {
 /// when the IEEE result is `inf`/`-inf`/`NaN`. DREAM matches: a non-finite
 /// product never becomes an observable float term -- the operation exits with
 /// `error:badarith` instead, so `term_to_binary` and friends never see one.
-#[inline]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn finite_float(v: f64) -> Result<Term, Exception> {
-    if v.is_finite() {
-        Ok(Term::from(v))
-    } else {
-        Err(Exception::badarith_no_interner())
-    }
-}
-
-#[inline]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn finite_number_to_f64(t: &Term) -> Result<f64, Exception> {
-    let value = match t.view() {
-        ReprView::Float(f) => f,
-        ReprView::Int(i) => i as f64,
-        ReprView::BigInt(n) => int_to_f64(n),
-        _ => return Err(Exception::badarith_no_interner()),
-    };
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(Exception::badarith_no_interner())
-    }
-}
 
 // ---------------------------------------------------------------------------
 // erlang:+/2
@@ -142,14 +107,6 @@ fn finite_number_to_f64(t: &Term) -> Result<f64, Exception> {
 /// `erlang:+/1` -- unary plus. Identity on numbers; `badarith` otherwise.
 ///
 /// OTP source: `bif.c::erts_unary_plus` -- numeric identity.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 1, cost = 1)]
-pub fn bif_unary_plus(a: Term) -> Result<Term, Exception> {
-    match a.view() {
-        ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_) => Ok(a),
-        _ => Err(Exception::badarith_no_interner()),
-    }
-}
 
 /// Selected `erlang:+/1` keeps the exact numeric argument and its identity.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -184,48 +141,6 @@ pub fn bif_unary_plus_selected<'call>(
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 2, cost = 2)]
-pub fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
-    match (a.view(), b.view()) {
-        (ReprView::Int(x), ReprView::Int(y)) => {
-            // i64 fast path: return Int if no overflow.
-            // OTP: IS_SSMALL(ires) check in erts_mixed_plus line 336.
-            if let Some(result) = x.checked_add(y) {
-                return Ok(Term::from(result));
-            }
-            // Overflow: promote to BigInt, then maybe demote.
-            let result = NumBigInt::from(x) + NumBigInt::from(y);
-            Ok(Term::bigint_or_int(result))
-        }
-        (ReprView::Float(fa), ReprView::Float(fb)) => finite_float(fa + fb),
-        (ReprView::Float(fa), _) => {
-            // Float + Int/BigInt: convert integer side to f64.
-            // OTP: erts_mixed_plus do_float path (line ~420).
-            if let Some(bi) = as_bigint(&b) {
-                finite_float(fa + int_to_f64(&bi))
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
-        (_, ReprView::Float(fb)) => {
-            if let Some(ai) = as_bigint(&a) {
-                finite_float(int_to_f64(&ai) + fb)
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
-        _ => {
-            // BigInt + Int, Int + BigInt, BigInt + BigInt.
-            if let (Some(ai), Some(bi)) = (as_bigint(&a), as_bigint(&b)) {
-                Ok(Term::bigint_or_int(ai + bi))
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // erlang:-/1
 // ---------------------------------------------------------------------------
@@ -240,23 +155,6 @@ pub fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/erl_arith.c::sminus_1` routes to
 /// `erts_unary_minus`. Integers are negated with small-to-big promotion,
 /// floats have their IEEE sign flipped, and non-numbers raise `badarith`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 1, cost = 2)]
-pub fn bif_neg(a: Term) -> Result<Term, Exception> {
-    match a.view() {
-        ReprView::Int(x) => {
-            if let Some(result) = x.checked_neg() {
-                Ok(Term::from(result))
-            } else {
-                // -i64::MIN overflows: promote to BigInt.
-                Ok(Term::bigint_or_int(-NumBigInt::from(x)))
-            }
-        }
-        ReprView::BigInt(n) => Ok(Term::bigint_or_int(-(*n).clone())),
-        ReprView::Float(f) => Ok(Term::from(-f)),
-        _ => Err(Exception::badarith_no_interner()),
-    }
-}
 
 /// Selected lexical `erlang:-/1` implementation.
 ///
@@ -314,41 +212,6 @@ pub fn bif_neg_selected<'call>(
 /// `erlang:-/2` -- subtraction.
 ///
 /// OTP source: `erl_arith.c` line 80 (`sminus_2` calls `erts_mixed_minus`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 2, cost = 2)]
-pub fn bif_sub(a: Term, b: Term) -> Result<Term, Exception> {
-    match (a.view(), b.view()) {
-        (ReprView::Int(x), ReprView::Int(y)) => {
-            if let Some(result) = x.checked_sub(y) {
-                return Ok(Term::from(result));
-            }
-            let result = NumBigInt::from(x) - NumBigInt::from(y);
-            Ok(Term::bigint_or_int(result))
-        }
-        (ReprView::Float(fa), ReprView::Float(fb)) => finite_float(fa - fb),
-        (ReprView::Float(fa), _) => {
-            if let Some(bi) = as_bigint(&b) {
-                finite_float(fa - int_to_f64(&bi))
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
-        (_, ReprView::Float(fb)) => {
-            if let Some(ai) = as_bigint(&a) {
-                finite_float(int_to_f64(&ai) - fb)
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
-        _ => {
-            if let (Some(ai), Some(bi)) = (as_bigint(&a), as_bigint(&b)) {
-                Ok(Term::bigint_or_int(ai - bi))
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
-    }
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
@@ -807,41 +670,6 @@ mod selected_test_support {
 /// `erlang:*/2` -- multiplication.
 ///
 /// OTP source: `erl_arith.c` line 85 (`stimes_2` calls `erts_mixed_times`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "*", arity = 2, cost = 2)]
-pub fn bif_mul(a: Term, b: Term) -> Result<Term, Exception> {
-    match (a.view(), b.view()) {
-        (ReprView::Int(x), ReprView::Int(y)) => {
-            if let Some(result) = x.checked_mul(y) {
-                return Ok(Term::from(result));
-            }
-            let result = NumBigInt::from(x) * NumBigInt::from(y);
-            Ok(Term::bigint_or_int(result))
-        }
-        (ReprView::Float(fa), ReprView::Float(fb)) => finite_float(fa * fb),
-        (ReprView::Float(fa), _) => {
-            if let Some(bi) = as_bigint(&b) {
-                finite_float(fa * int_to_f64(&bi))
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
-        (_, ReprView::Float(fb)) => {
-            if let Some(ai) = as_bigint(&a) {
-                finite_float(int_to_f64(&ai) * fb)
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
-        _ => {
-            if let (Some(ai), Some(bi)) = (as_bigint(&a), as_bigint(&b)) {
-                Ok(Term::bigint_or_int(ai * bi))
-            } else {
-                Err(Exception::badarith_no_interner())
-            }
-        }
-    }
-}
 
 /// `erlang:'/2` as exported under the atom `'/'`.
 ///
@@ -849,13 +677,6 @@ pub fn bif_mul(a: Term, b: Term) -> Result<Term, Exception> {
 /// finite `f64` values before the operation, matching OTP's `big_to_double`
 /// failure path for out-of-range bignums. Division by zero and non-finite
 /// results raise `badarith`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "/", arity = 2, cost = 2)]
-pub fn bif_float_div(a: Term, b: Term) -> Result<Term, Exception> {
-    let av = finite_number_to_f64(&a)?;
-    let bv = finite_number_to_f64(&b)?;
-    finite_float(av / bv)
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_division_operand(number: Option<TermNumber>) -> Result<f64, ExceptionSpec> {
@@ -921,33 +742,6 @@ pub fn bif_float_div_selected<'call>(
 /// OTP source: `erl_arith.c` lines 95-106 (`intdiv_2`):
 /// - Line 97: `if (BIF_ARG_2 == SMALL_ZERO) BIF_ERROR(BIF_P, BADARITH);`
 /// - Line 100: `Sint ires = signed_val(BIF_ARG_1) / signed_val(BIF_ARG_2);`
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "div", arity = 2, cost = 2)]
-pub fn bif_div(a: Term, b: Term) -> Result<Term, Exception> {
-    // div is integer-only; Float operands raise badarith.
-    if !a.is_integer() || !b.is_integer() {
-        return Err(Exception::badarith_no_interner());
-    }
-    // Division by zero check.
-    let b_is_zero = matches!(b.view(), ReprView::Int(0))
-        || matches!(b.view(), ReprView::BigInt(n) if *n == NumBigInt::ZERO);
-    if b_is_zero {
-        return Err(Exception::badarith_no_interner());
-    }
-    match (a.view(), b.view()) {
-        (ReprView::Int(x), ReprView::Int(y)) => match x.checked_div(y) {
-            Some(q) => Ok(Term::from(q)),
-            // i64::MIN / -1 overflows the i64 range; promote to BigInt.
-            // BEAM does the same (erl_arith.c intdiv_2 promotes via mixed_div).
-            None => Ok(Term::bigint(NumBigInt::from(x) / NumBigInt::from(y))),
-        },
-        _ => {
-            let ai = as_bigint(&a).expect("is_integer checked above");
-            let bi = as_bigint(&b).expect("is_integer checked above");
-            Ok(Term::bigint(ai / bi))
-        }
-    }
-}
 
 /// Selected lexical `erlang:div/2` implementation.
 ///
@@ -1048,31 +842,6 @@ enum SelectedDivOperands {
 /// OTP source: `erl_arith.c` lines 108-120 (`rem_2`):
 /// - Line 110: `if (BIF_ARG_2 == SMALL_ZERO) BIF_ERROR(BIF_P, BADARITH);`
 /// - Line 117: `BIF_RET(make_small(signed_val(BIF_ARG_1) % signed_val(BIF_ARG_2)));`
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "rem", arity = 2, cost = 2)]
-pub fn bif_rem(a: Term, b: Term) -> Result<Term, Exception> {
-    if !a.is_integer() || !b.is_integer() {
-        return Err(Exception::badarith_no_interner());
-    }
-    let b_is_zero = matches!(b.view(), ReprView::Int(0))
-        || matches!(b.view(), ReprView::BigInt(n) if *n == NumBigInt::ZERO);
-    if b_is_zero {
-        return Err(Exception::badarith_no_interner());
-    }
-    match (a.view(), b.view()) {
-        (ReprView::Int(x), ReprView::Int(y)) => match x.checked_rem(y) {
-            Some(r) => Ok(Term::from(r)),
-            // i64::MIN % -1 overflows i64 internally even though the
-            // mathematical result is 0. Promote to BigInt for the safe op.
-            None => Ok(Term::bigint(NumBigInt::from(x) % NumBigInt::from(y))),
-        },
-        _ => {
-            let ai = as_bigint(&a).expect("is_integer checked above");
-            let bi = as_bigint(&b).expect("is_integer checked above");
-            Ok(Term::bigint(ai % bi))
-        }
-    }
-}
 
 /// Selected lexical `erlang:rem/2` implementation.
 ///
@@ -1169,27 +938,6 @@ enum SelectedRemOperands {
 /// integers pass through. Floats use `f64::abs`. Any other type is badarg.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::abs_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "abs", arity = 1, cost = 1)]
-pub fn bif_abs(a: Term) -> Result<Term, Exception> {
-    match a.view() {
-        ReprView::Int(n) => {
-            // Promote to BigInt on i64::MIN so `-i64::MIN` doesn't overflow.
-            if n == i64::MIN {
-                let big = num_bigint::BigInt::from(n);
-                Ok(Term::bigint_or_int(-big))
-            } else {
-                Ok(Term::from(n.abs()))
-            }
-        }
-        ReprView::BigInt(n) => {
-            use num_traits::Signed;
-            Ok(Term::bigint_or_int(n.abs()))
-        }
-        ReprView::Float(f) => Ok(Term::float(f.abs())),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
 
 /// Selected lexical `erlang:abs/1` implementation.
 ///
@@ -1312,47 +1060,6 @@ fn selected_abs_exception<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::ceil_1` returns an
 /// integer argument unchanged and applies `double_to_integer(ceil(Float))`
 /// for a float argument.
-/// Convert an already-rounded finite float to an integer `Term`, promoting to
-/// a bignum when the value does not fit in an `i64`.
-///
-/// The upper-bound test is STRICT against 2^63: `i64::MAX` (2^63 - 1) is not
-/// representable as `f64`, so `i64::MAX as f64` rounds UP to 2^63. A `v <=
-/// i64::MAX as f64` check therefore wrongly accepts the float 2^63 and then
-/// saturates `2^63 as i64` back to i64::MAX (2^63 - 1) -- the exact value
-/// `round(9223372036854775807.0)` returned before this helper. `i64::MIN`
-/// (-2^63) IS exactly representable, so the lower bound is a non-strict `>=`.
-/// Within `[i64::MIN as f64, 2^63)` the `v as i64` cast is exact.
-///
-/// Shared by `ceil/1`, `floor/1`, `trunc/1`, and `round/1`; callers compute
-/// the rounded value and must rule out non-finite floats first.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn float_to_integer_term(v: f64) -> Result<Term, Exception> {
-    // 2^63, exactly representable as f64; equals -(i64::MIN as f64).
-    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
-    if v >= i64::MIN as f64 && v < TWO_POW_63 {
-        Ok(Term::from(v as i64))
-    } else {
-        let big = <num_bigint::BigInt as num_traits::FromPrimitive>::from_f64(v)
-            .ok_or_else(Exception::badarg_no_interner)?;
-        Ok(Term::bigint_or_int(big))
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "ceil", arity = 1, cost = 2)]
-pub fn bif_ceil(a: Term) -> Result<Term, Exception> {
-    match a.view() {
-        ReprView::Int(_) | ReprView::BigInt(_) => Ok(a),
-        ReprView::Float(f) => {
-            if !f.is_finite() {
-                return Err(Exception::badarg_no_interner());
-            }
-            float_to_integer_term(f.ceil())
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Selected lexical `erlang:ceil/1` implementation.
 ///
 /// Integer arguments pass through without copying, including bignums. Finite
@@ -1431,20 +1138,6 @@ pub fn bif_ceil_selected<'call>(
 /// non-numbers raise badarg.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::floor_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "floor", arity = 1, cost = 2)]
-pub fn bif_floor(a: Term) -> Result<Term, Exception> {
-    match a.view() {
-        ReprView::Int(_) | ReprView::BigInt(_) => Ok(a),
-        ReprView::Float(f) => {
-            if !f.is_finite() {
-                return Err(Exception::badarg_no_interner());
-            }
-            float_to_integer_term(f.floor())
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
 
 /// Selected lexical `erlang:floor/1` implementation.
 ///
@@ -1522,19 +1215,6 @@ pub fn bif_floor_selected<'call>(
 /// raises `badarg`; non-finite values never become observable terms.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::float_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "float", arity = 1, cost = 1)]
-pub fn bif_float(a: Term) -> Result<Term, Exception> {
-    match a.view() {
-        ReprView::Float(_) => Ok(a),
-        ReprView::Int(n) => Ok(Term::from(n as f64)),
-        ReprView::BigInt(b) => {
-            let f = bigint_to_f64(b).ok_or_else(Exception::badarg_no_interner)?;
-            Ok(Term::from(f))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
 
 /// Selected lexical `erlang:float/1` implementation.
 ///
@@ -1603,29 +1283,6 @@ fn selected_float_exception<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::trunc_1` applies
 /// `floor()` to nonnegative floats and `ceil()` to negative floats before
 /// calling `double_to_integer()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "trunc", arity = 1, cost = 2)]
-pub fn bif_trunc(a: Term) -> Result<Term, Exception> {
-    match a.view() {
-        // Integers (small and big) pass through.
-        ReprView::Int(_) | ReprView::BigInt(_) => Ok(a),
-        ReprView::Float(f) => {
-            if !f.is_finite() {
-                // OTP's double_to_integer asserts finite; the caller must
-                // never reach here with a non-finite float because the
-                // float-arith family raises badarith first. Mirror that
-                // contract: a non-finite arg is a badarg, not a silent
-                // overflow.
-                return Err(Exception::badarg_no_interner());
-            }
-            // Stay in i64 if it fits; otherwise promote via BigInt so we
-            // never silently saturate on an `as i64` cast of an out-of-range
-            // float. See `float_to_integer_term` for the strict 2^63 bound.
-            float_to_integer_term(f.trunc())
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
 
 /// Selected lexical `erlang:trunc/1` implementation.
 ///
@@ -1714,20 +1371,6 @@ pub fn bif_trunc_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::round_1` uses C
 /// `round()` and then `double_to_integer()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "round", arity = 1, cost = 2)]
-pub fn bif_round(a: Term) -> Result<Term, Exception> {
-    match a.view() {
-        ReprView::Int(_) | ReprView::BigInt(_) => Ok(a),
-        ReprView::Float(f) => {
-            if !f.is_finite() {
-                return Err(Exception::badarg_no_interner());
-            }
-            float_to_integer_term(f.round())
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
 
 /// Selected lexical `erlang:round/1` implementation.
 ///
@@ -1805,107 +1448,4 @@ fn selected_float_integer_exception<'call>(
 ) -> NativeOutcome<'call> {
     call.raise(exception)
         .expect("a rejected float-to-integer projection leaves the exception terminal available")
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-
-    fn float_value(term: Term) -> f64 {
-        match term.view() {
-            ReprView::Float(value) => value,
-            other => panic!("expected float, got {other:?}"),
-        }
-    }
-
-    fn assert_badarith(result: Result<Term, Exception>) {
-        let err = result.expect_err("operation must raise");
-        assert!(
-            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarith"),
-            "expected badarith, got {:?}",
-            err.value
-        );
-    }
-
-    #[test]
-    fn round_at_two_pow_63_promotes_to_bignum() {
-        // 9223372036854775807.0 parses to the f64 2^63 (i64::MAX is not
-        // representable as f64; nearest is 2^63). round/trunc/ceil/floor must
-        // promote to the bignum 9223372036854775808, NOT saturate to i64::MAX.
-        // OTP 29.0.5: round(9223372036854775807.0) -> 9223372036854775808.
-        let two_pow_63 = Term::from(9_223_372_036_854_775_808.0_f64);
-        let expected = "9223372036854775808";
-        for f in [
-            bif_round_inner(two_pow_63.clone()),
-            bif_trunc_inner(two_pow_63.clone()),
-            bif_ceil_inner(two_pow_63.clone()),
-            bif_floor_inner(two_pow_63.clone()),
-        ] {
-            let got = f.expect("must not raise");
-            assert!(
-                matches!(got.view(), ReprView::BigInt(b) if b.to_string() == expected),
-                "expected bignum {expected}, got {:?}",
-                got.view()
-            );
-        }
-    }
-
-    #[test]
-    fn round_within_i64_range_stays_small() {
-        // A mid-range value rounds half-away-from-zero and stays a small int.
-        let got = bif_round_inner(Term::from(2.5_f64)).expect("must not raise");
-        assert!(matches!(got.view(), ReprView::Int(3)));
-        // A large-but-in-range value (< 2^63) is exact via the i64 path -- no
-        // saturation. (Representation may be Int or BigInt depending on the
-        // immediate-int width; assert the VALUE, not the repr.)
-        let big_in_range = 9_000_000_000_000_000_000.0_f64; // < 2^63
-        let got = bif_round_inner(Term::from(big_in_range)).expect("must not raise");
-        assert_eq!(got, Term::from(9_000_000_000_000_000_000_i64));
-    }
-
-    #[test]
-    fn float_division_returns_float_for_integer_inputs() {
-        let result = bif_float_div_inner(Term::from(7i64), Term::from(2i64)).unwrap();
-        assert_eq!(float_value(result), 3.5);
-
-        let result = bif_float_div_inner(Term::from(6i64), Term::from(3i64)).unwrap();
-        assert_eq!(float_value(result), 2.0);
-    }
-
-    #[test]
-    fn float_division_raises_badarith_on_zero_and_non_numbers() {
-        assert_badarith(bif_float_div_inner(Term::from(1i64), Term::from(0i64)));
-        assert_badarith(bif_float_div_inner(Term::from(1.0f64), Term::from(0.0f64)));
-        assert_badarith(bif_float_div_inner(Term::nil(), Term::from(1i64)));
-    }
-
-    #[test]
-    fn float_division_rejects_out_of_range_bignums_before_dividing() {
-        let huge = Term::bigint(num_bigint::BigInt::from(1u64) << 2000u32);
-        assert_badarith(bif_float_div_inner(huge.clone(), Term::from(2i64)));
-        assert_badarith(bif_float_div_inner(Term::from(1i64), huge));
-    }
-
-    #[test]
-    fn float_rejects_bignums_outside_the_finite_range() {
-        let huge = num_bigint::BigInt::from(1u64) << 2000u32;
-        for value in [huge.clone(), -huge] {
-            let err = bif_float_inner(Term::bigint(value)).expect_err("overflow must raise badarg");
-            assert!(
-                matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
-                "expected badarg, got {:?}",
-                err.value,
-            );
-        }
-    }
-
-    #[test]
-    fn float_bignum_matches_otp_limb_rounding_bits() {
-        // OTP 29's target-word limb walk rounds this one ULP below a direct,
-        // correctly-rounded conversion of the complete mathematical integer.
-        let one = num_bigint::BigInt::from(1u8);
-        let value = (&one << 116) + (&one << 63) + &one;
-        let converted = bif_float_inner(Term::bigint(value)).expect("value is finite");
-        assert_eq!(float_value(converted).to_bits(), 0x4730_0000_0000_0000);
-    }
 }
