@@ -2411,6 +2411,175 @@ impl YieldingBifContinuation for SelectedZlibEnd {
     }
 }
 
+/// OTP resets the live decoder and drops both queued input and the progress
+/// stash, even when libz reports an error. Retain that status across a refused
+/// result terminal so a retry never resets the same stream twice.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "inflateReset_nif",
+    arity = 1,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_inflate_reset_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    if !matches!(
+        &*stream.state.lock().unwrap_or_else(|p| p.into_inner()),
+        StreamState::Inflate(_)
+    ) {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_initialized"));
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedInflateResetSeed { resource }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedInflateResetSeed {
+    resource: ResourceRef,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedInflateResetSeed {
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+
+    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedInflateReset {
+            resource: self.resource,
+            terminal: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedInflateResetTerminal {
+    Atom(&'static str),
+    Error(&'static str),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedInflateReset {
+    resource: ResourceRef,
+    terminal: Option<SelectedInflateResetTerminal>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedInflateReset {
+    fn compute(&mut self) {
+        let stream = self
+            .resource
+            .as_erased_any()
+            .downcast_ref::<ZlibStreamResource>()
+            .expect("the checked zlib resource retains its type");
+        let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        let StreamState::Inflate(inflate) = &mut *state else {
+            self.terminal = Some(SelectedInflateResetTerminal::Error("not_initialized"));
+            return;
+        };
+        let status = inflate
+            .selected_dec
+            .as_mut()
+            .expect("selected inflate state retains its live decoder")
+            .reset();
+        inflate.eos = false;
+        // zlib_nif.c::zlib_reset_input also frees stash_env. Keep the same
+        // state -> input -> stash lock order as close and force_close.
+        stream
+            .selected_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        stream
+            .selected_stash
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.terminal = Some(match status {
+            InflateStatus::Ok => SelectedInflateResetTerminal::Atom("ok"),
+            InflateStatus::StreamEnd => SelectedInflateResetTerminal::Atom("stream_end"),
+            InflateStatus::Buffer => SelectedInflateResetTerminal::Atom("buf_error"),
+            InflateStatus::DataError => SelectedInflateResetTerminal::Error("data_error"),
+            InflateStatus::StreamError => SelectedInflateResetTerminal::Error("stream_error"),
+            InflateStatus::MemoryError => SelectedInflateResetTerminal::Atom("mem_error"),
+            InflateStatus::VersionError => SelectedInflateResetTerminal::Atom("version_error"),
+            InflateStatus::NeedDictionary | InflateStatus::Errno | InflateStatus::Other => {
+                SelectedInflateResetTerminal::Atom("unknown_error")
+            }
+        });
+    }
+
+    fn publish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self
+            .terminal
+            .expect("reset status retained until publication")
+        {
+            SelectedInflateResetTerminal::Atom(name) => {
+                context.return_term(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(name))?;
+                    builder.select_result(atom)
+                })?;
+            }
+            SelectedInflateResetTerminal::Error(reason) => {
+                context.raise_error(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(reason))?;
+                    builder.select_result(atom)
+                })?;
+            }
+        }
+        self.terminal = None;
+        Ok(YieldingBifStep::Complete { reductions: 5 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedInflateReset {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.terminal.is_none() {
+            self.compute();
+        }
+        match self.publish(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
 /// `zlib:open/0 -> zstream()`
 ///
 /// Allocate a new zlib stream object (opaque reference).
