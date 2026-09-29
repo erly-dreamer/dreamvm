@@ -21,9 +21,11 @@
 //! name before doing so. This prevents a flooding peer from exhausting the
 //! atom table silently.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{Term, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 
@@ -89,6 +91,7 @@ impl From<dreamvm_etf::EtfError> for DistError {
 /// Returns [`DistError::AtomCapExceeded`] when the atom table is full and the
 /// frame introduces a novel atom. Returns
 /// [`DistError::UnsupportedTermShape`] for ETF shapes DREAM does not model.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, DistError> {
     Ok(dreamvm_etf::etf_to_dream(etf, atom_table)?)
 }
@@ -98,6 +101,7 @@ pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, DistE
 /// Current local identities become Internal capabilities; stale and foreign
 /// identities remain External.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn etf_to_dream_in_domain(
     etf: &EtfTerm,
     atom_table: &AtomTable,
@@ -116,6 +120,7 @@ pub fn etf_to_dream_in_domain(
 ///
 /// Returns [`DistError::UnsupportedTermShape`] when the input term cannot be
 /// represented in ETF (e.g. `Term::NON_VALUE`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, DistError> {
     Ok(dreamvm_etf::dream_to_etf(term)?)
 }
@@ -145,7 +150,7 @@ pub fn owned_to_etf(term: OwnedTerm) -> Result<EtfTerm, DistError> {
 // `AtomTable::by_index`) and OTP's canonical small-integer wire shape.
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_resources::{

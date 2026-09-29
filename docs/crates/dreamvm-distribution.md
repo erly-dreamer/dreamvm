@@ -94,9 +94,9 @@ retain the same typed identity.
 
 ### Message routing
 
-The router decodes distribution control messages into `DistEvent` values or,
-in the default runtime, applies them through the older direct `ProcessTable`
-path. Supported traffic includes:
+The default router decodes distribution control messages into scheduler-facing
+`DistEvent` values. The inverse-only direct `ProcessTable` path remains in the
+crate until its old term carriers are deleted. Supported traffic includes:
 
 - sends to pids, registered names, and aliases;
 - links, unlink acknowledgements, exits, monitors, demonitoring, and `DOWN`;
@@ -105,12 +105,10 @@ path. Supported traffic includes:
 - sequential-trace tokens and priority-message metadata; and
 - OTP 28's alternative-action signal form for pid, name, and alias targets.
 
-The scheduler-facing event path is the production path. The direct
-`ProcessTable` path remains useful for focused connection tests and callers
-that intentionally drive one peer without a node coordinator. It applies
-process-owned monitor completions but has no off-VM channel registry; channel
-completions therefore require the scheduler-facing path. New process behavior
-must stay equivalent across both paths or retire the older path explicitly.
+The scheduler-facing event path is the production and direct-crate default.
+The inverse direct `ProcessTable` path applies process-owned monitor
+completions but has no off-VM channel registry. It remains deletion work, not
+a second default message-delivery authority.
 `ApplyOutcome` carries connection work produced while applying an initiator-side
 distributed-spawn reply. `PeerConnection::route_events` executes those actions
 on the connection that delivered the reply; a caller that invokes

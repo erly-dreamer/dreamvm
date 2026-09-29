@@ -25,11 +25,11 @@ use dreamvm_resources::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::{
-    ExternalNodeLease, NodeIdentityReservation, OffHeapTerm, Pid as DreamPid, Ref as DreamRef,
+    ExternalNodeLease, NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef,
     VmIdentityDomain, VmIdentityIncarnationToken, VmIdentityLifecycleError, VmWireIdentity,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use erly_erldist::AltactTarget;
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
@@ -57,6 +57,7 @@ use crate::error::DistError;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::router::apply_events_to_table;
 use crate::router::{collect_dist_events_for_recipient, validate_peer_bound_control_source};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::term_conv::dream_to_etf;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::term_conv::owned_to_etf;

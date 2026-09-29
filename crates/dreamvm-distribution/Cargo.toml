@@ -7,7 +7,7 @@ license.workspace = true
 description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 
 [features]
-default = []
+default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
