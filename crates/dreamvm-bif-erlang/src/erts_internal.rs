@@ -33,8 +33,8 @@
 //!   zero-message result because DREAM has no allocator histograms.
 //! - ETS binary introspection returns empty lists, and literal-area and code
 //!   cleaner operations are no-ops.
-//! - Dirty-scheduler requests remain on the normal scheduler. Scheduler wall
-//!   time collection helpers return disabled or empty results.
+//! - Dirty-scheduler requests remain on the normal scheduler. The preloaded
+//!   BEAM module owns its scheduler wall-time collection loops.
 //! - `new_connection/1`, `abort_pending_connection/2`, and
 //!   `create_dist_channel/3` return compatibility placeholders; actual
 //!   connection driving is owned by the runtime's distribution layer.
@@ -2506,128 +2506,13 @@ pub fn bif_erts_internal_request_dirty_io_dispatcher() -> Result<Term, Exception
 // module autoload. Leave the complete producer to pinned `erts_internal.beam`.
 
 // ---------------------------------------------------------------------------
-// Scheduler wall-time group
+// Scheduler wall-time control
 // ---------------------------------------------------------------------------
 //
-// Four BIFs used by `erlang:statistics(io)` and
-// `erlang:system_flag(scheduler_wall_time, _)`:
-//
-// - `gather_io_bytes/2` -- pure Erlang in OTP: drives a per-scheduler message
-//   round-trip (started by C `statistics(io)` trap -> `erts_request_io_bytes`)
-//   to accumulate per-scheduler byte counts.  DREAM reports live cumulative
-//   console byte counters from `VmRegistries` (`io_input_bytes` /
-//   `io_output_bytes`): monotonic, never reset.  Console I/O only -- file and
-//   socket port bytes are not counted by this fallback.
-//
-// - `gather_sched_wall_time_result/1` -- pure Erlang: collects per-scheduler
-//   wall-time messages and returns them as a list.  DREAM returns `[]`
-//   (empty list): same shape as "disabled" / "no data yet".
-//
-// - `await_sched_wall_time_modifications/2` -- pure Erlang: waits for N
-//   per-scheduler ack messages, then returns its second argument.  DREAM
-//   returns `false`, the always-disabled fallback result.
-//
-// - `system_flag_scheduler_wall_time/1` -- pure Erlang: calls
-//   `kernel_refc:scheduler_wall_time/1` to reference-count the enablement.
-//   In OTP the underlying NIF `scheduler_wall_time/1` sets per-scheduler
-//   accumulator mode. DREAM records wall-time in
-//   `crate::scheduler_wall_time`; this entry toggles that state and returns the
-//   previous value.
-//
-// OTP source:
-//   `erts/preloaded/src/erts_internal.erl:159` (gather_io_bytes/2 body);
-//   `erts/emulator/beam/erl_bif_info.c:4297` (statistics(io) -> trap);
-//   `erts/preloaded/src/erts_internal.erl:745,759,768` (wall-time bodies).
-
-/// `erts_internal:gather_io_bytes(Ref, No) -> {{input, In}, {output, Out}}`.
-///
-/// In OTP this collects per-scheduler byte-count acknowledgement messages sent
-/// by `erts_request_io_bytes` in the C runtime, summing each scheduler's
-/// `io.in` / `io.out` counters.  Called from `erlang:statistics(io)`.
-///
-/// DREAM reports the live cumulative console (standard_io / standard_error /
-/// host stdin) byte counters held on [`VmRegistries`]: the OUTPUT total
-/// advances at every raw host-fd write the `io:format` / `io:put_chars` path
-/// performs, and the INPUT total advances at every host-stdin `read(2)` the
-/// `prim_tty:read_nif` reader performs. Both are monotonic for the life of the
-/// node (never reset).
-///
-/// NOTE: this BIF is OTP's `statistics(io)` *trap target*, but DREAM
-/// short-circuits `erlang:statistics(io)` at the interpreter dispatch
-/// (`dreamvm-interp::dispatch::runtime_statistics`) and never traps here on the
-/// normal path. The authoritative node-wide total is assembled there by
-/// summing two disjoint sources: these console counters and the current VM's
-/// port/socket/distribution wire bytes (`IoAccounting`). This BIF can only see
-/// the console portion, so a direct
-/// `erts_internal:gather_io_bytes/2` call remains narrower than the
-/// user-facing `statistics(io)` path.
-///
-/// File I/O and the modern `socket` NIF path remain excluded, matching OTP's
-/// accounting boundaries.
-///
-/// The absolute value is VM-internal (boot console I/O differs from C BEAM)
-/// and is NOT byte-matchable to C BEAM, exactly like the GC counters; a
-/// differential comparison must use deltas around a known-size write/read.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:159`;
-/// trap target of `erts/emulator/beam/erl_bif_info.c:4299`
-/// (`erts_request_io_bytes` -> `BIF_TRAP2(gather_io_bytes_trap, ...)`).
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "gather_io_bytes",
-    arity = 2,
-    cost = 1
-)]
-pub fn bif_erts_internal_gather_io_bytes(_ref: Term, _no: Term) -> Result<Term, Exception> {
-    let (input, output) = crate::vm_registries::current_or_fallback().io_byte_totals();
-    let input_tuple = Term::tuple(vec![atom_named("input"), Term::int(input as i64)]);
-    let output_tuple = Term::tuple(vec![atom_named("output"), Term::int(output as i64)]);
-    Ok(Term::tuple(vec![input_tuple, output_tuple]))
-}
-
-/// `erts_internal:gather_sched_wall_time_result(Ref) -> [{SchedId, Active, Total}]`.
-///
-/// Collects per-scheduler wall-time messages identified by `Ref` and returns
-/// them as a list of `{SchedId, ActiveTime, TotalTime}` triples.
-///
-/// DREAM does not collect the per-scheduler reply messages used by this OTP
-/// helper, so it returns `[]`.
-/// Same shape as "wall-time not enabled" or "no data" -- callers guard against
-/// `undefined` in the list but handle an empty list as "no schedulers reported".
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:768`.
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "gather_sched_wall_time_result",
-    arity = 1,
-    cost = 1
-)]
-pub fn bif_erts_internal_gather_sched_wall_time_result(_ref: Term) -> Result<Term, Exception> {
-    Ok(Term::nil())
-}
-
-/// `erts_internal:await_sched_wall_time_modifications(Ref, Result) -> Result`.
-///
-/// Waits for one ack message per scheduler (sent by `scheduler_wall_time/1`
-/// NIF when toggling per-scheduler accumulation), then returns `Result`.
-///
-/// DREAM does not send the per-scheduler acknowledgement messages consumed by
-/// this OTP helper. The compatibility fallback returns `false` immediately.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:759`.
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "await_sched_wall_time_modifications",
-    arity = 2,
-    cost = 1
-)]
-pub fn bif_erts_internal_await_sched_wall_time_modifications(
-    _ref: Term,
-    _result: Term,
-) -> Result<Term, Exception> {
-    // Always-disabled: return false (no wall-time was previously enabled).
-    Ok(atom_false())
-}
+// The pinned preloaded erts_internal.beam owns gather_io_bytes/2,
+// await_sched_wall_time_modifications/2, and
+// gather_sched_wall_time_result/1. Its receive loops consume the messages
+// produced by the runtime; native immediate-result overrides suppress them.
 
 /// `erts_internal:system_flag_scheduler_wall_time(Enable) -> boolean()`.
 ///
@@ -4435,98 +4320,6 @@ mod tests {
             r,
             atom_named("ok"),
             "request_dirty_io_dispatcher must return ok"
-        );
-    }
-
-    // ---- gather_io_bytes/2 ----
-
-    /// Extract `(In, Out)` from a `{{input,In},{output,Out}}` result, asserting
-    /// the OTP shape (two `{atom, integer}` 2-tuples).
-    fn gather_io_pair(r: &Term) -> (i64, i64) {
-        let ReprView::Tuple(outer) = r.view() else {
-            panic!("gather_io_bytes must return a 2-tuple, got {r:?}");
-        };
-        assert_eq!(outer.len(), 2, "outer must be a 2-tuple");
-        let take = |t: &Term, tag: &str| -> i64 {
-            let ReprView::Tuple(pair) = t.view() else {
-                panic!("{tag} element must be a 2-tuple, got {t:?}");
-            };
-            assert_eq!(pair.len(), 2, "{tag} pair arity");
-            assert_eq!(pair[0], atom_named(tag), "{tag} tag mismatch");
-            match pair[1].view() {
-                ReprView::Int(n) => n,
-                other => panic!("{tag} count must be an integer, got {other:?}"),
-            }
-        };
-        (take(&outer[0], "input"), take(&outer[1], "output"))
-    }
-
-    /// gather_io_bytes reports the live cumulative console byte counters held
-    /// on `VmRegistries`.
-    ///
-    /// DELTA-based: snapshot, bump the VM input/output counters by known
-    /// amounts (the same helpers the `io:format` / `prim_tty:read_nif` paths
-    /// call), and assert the BIF's reported totals advanced by exactly those
-    /// amounts while keeping the `{{input,Int},{output,Int}}` shape. The
-    /// absolute values are VM-internal (not byte-matchable to C BEAM), so the
-    /// test asserts the delta, never an absolute.
-    #[test]
-    fn gather_io_bytes_reports_live_counters() {
-        // Install a private per-thread VM so the BIF read and the counter bumps
-        // hit isolated state -- the process-wide fallback is shared across
-        // parallel tests, which would make an exact-delta assertion flaky.
-        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
-
-        let (in_before, out_before) =
-            gather_io_pair(&bif_erts_internal_gather_io_bytes_inner(nil(), int(1)).unwrap());
-
-        vm.add_io_input(7);
-        vm.add_io_output(11);
-
-        let (in_after, out_after) =
-            gather_io_pair(&bif_erts_internal_gather_io_bytes_inner(nil(), int(1)).unwrap());
-
-        assert_eq!(in_after - in_before, 7, "input counter must advance by 7");
-        assert_eq!(
-            out_after - out_before,
-            11,
-            "output counter must advance by 11"
-        );
-
-        crate::vm_registries::clear_current_vm();
-    }
-
-    // ---- gather_sched_wall_time_result/1 ----
-
-    /// gather_sched_wall_time_result returns [] -- no scheduler data available.
-    ///
-    /// DREAM does not send the per-scheduler reply messages this helper
-    /// collects. Callers fold over the result list; [] is the "no data" answer.
-    #[test]
-    fn gather_sched_wall_time_result_returns_empty_list() {
-        let r = bif_erts_internal_gather_sched_wall_time_result_inner(nil()).unwrap();
-        assert_eq!(
-            r,
-            Term::nil(),
-            "gather_sched_wall_time_result must return []"
-        );
-    }
-
-    // ---- await_sched_wall_time_modifications/2 ----
-
-    /// await_sched_wall_time_modifications returns false -- wall time was not enabled.
-    ///
-    /// DREAM does not send the acknowledgement messages this helper waits for.
-    /// It returns `false` immediately.
-    #[test]
-    fn await_sched_wall_time_modifications_returns_false() {
-        let r = bif_erts_internal_await_sched_wall_time_modifications_inner(nil(), atom_true())
-            .unwrap();
-        assert_eq!(
-            r,
-            atom_false(),
-            "await_sched_wall_time_modifications must return false"
         );
     }
 

@@ -754,6 +754,13 @@ OTP's file layout exactly:
   `erts_internal:crasher/6` is owned by the pinned preloaded BEAM body: both
   option clauses report the remote spawn failure before exiting with the
   supplied reason. It has no native callback or built-in registration.
+  The preloaded BEAM module also owns `gather_io_bytes/2`,
+  `await_sched_wall_time_modifications/2`, and
+  `gather_sched_wall_time_result/1`. Their receive loops consume the exact
+  per-scheduler replies and retain the caller's result; native immediate
+  counter, `false`, or empty-list overrides would suppress those messages.
+  The selected interpreter's direct statistics queries remain the owner of
+  their own runtime accounting and do not call these collectors.
 - The selected `dreamvm_test` clock verbs mutate this VM's virtual clock only
   after their `ok` return is installed. `advance/1` accepts the same
   nonnegative small-integer milliseconds as the inverse veneer.
