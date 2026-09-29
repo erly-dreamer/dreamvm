@@ -5412,7 +5412,11 @@ impl Scheduler {
                             slot.async_bif_vm_state,
                             erl_pid.clone(),
                         );
-                        active_kernel.resume_running_yielding_bif(task, &mut heap_scope)
+                        active_kernel.resume_running_yielding_bif(
+                            task,
+                            &mut heap_scope,
+                            &slot.io.port_table,
+                        )
                     };
                     match yielding_slice {
                         Ok(crate::process_kernel::RunningYieldingSlice::Yielded) => {

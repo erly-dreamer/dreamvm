@@ -165,6 +165,10 @@ preserving the values used by OTP's `erlang.erl` time conversions.
 Selected zero-argument `erlang` and `os` clock getters install exact signed
 clock values in the caller's destination. Unit-converting `/1` forms retain
 their separate validation and conversion contracts.
+Selected `io:printable_range/0` reads the VM's `+pc` setting and installs
+`latin1` or `unicode` as a scalar atom in the caller's destination.
+Selected `erts_internal:dynamic_node_name/{0,1}` reads and updates the
+per-VM dynamic-name flag; `/1` installs `ok` before changing the flag.
 
 Selected `erlang:pre_loaded/0` installs the pinned OTP image's exact list
 order, including the reverse preload-table construction order observed by
@@ -1167,6 +1171,8 @@ stream for a descriptor it cannot otherwise name, so every `tcgetattr`,
 actually holds. `prim_tty:isatty/1` reports the syscall's three outcomes
 (`true`, `false` for `ENOTTY` or `EINVAL`, and `ebadf` for any other errno)
 and raises `badarg` for an argument that names no stream at all.
+The selected `isatty/1` leaf keeps that three-way result. Selected
+`prim_tty:sizeof_wchar/0` installs the host C `wchar_t` width as a scalar.
 
 Under the selected heap, the readiness watcher carries only the exact TTY
 resource and reader reference. It publishes a preserve-token

@@ -7325,6 +7325,39 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
+    /// Publish a prepared trace result and its derived PCB gate under one
+    /// exact live target visit. A missing or exiting target never invokes the
+    /// publication callback. The callback must be infallible and perform no
+    /// allocation; its result has already been built and admitted by the
+    /// scheduler before this visit starts.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn with_selected_tracee_aggregate<R>(
+        &mut self,
+        pid: &Pid,
+        flags: u32,
+        publish_prepared_result: impl FnOnce() -> R,
+    ) -> Option<(u32, R)> {
+        self.write_process(pid, |process| {
+            let process = process?;
+            if !matches!(
+                process.status,
+                ProcessStatus::Created
+                    | ProcessStatus::Runnable
+                    | ProcessStatus::Running
+                    | ProcessStatus::Waiting
+                    | ProcessStatus::TrapWaiting
+                    | ProcessStatus::Hibernated
+                    | ProcessStatus::Suspended
+            ) {
+                return None;
+            }
+            let previous = process.flags.trace_flags;
+            let result = publish_prepared_result();
+            process.flags.trace_flags = flags;
+            Some((previous, result))
+        })
+    }
+
     /// Whether tracing or saved-call recording requires interpreted execution.
     #[must_use]
     pub fn jit_observability(&self, pid: &Pid) -> Option<(u32, Option<usize>)> {

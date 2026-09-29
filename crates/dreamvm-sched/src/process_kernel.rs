@@ -12723,6 +12723,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
+        port_table: &dreamvm_port::PortTable,
     ) -> Result<RunningYieldingSlice, dreamvm_error::YieldingResumeFailure> {
         let mut continuation = task.interp.take_resident_yielding_continuation()?;
         let (step, terminal) = {
@@ -12730,6 +12731,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 resident: self,
                 task,
                 heap_scope,
+                port_table,
             };
             let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
             let step = continuation.resume(&mut context);
@@ -33126,6 +33128,44 @@ struct RunningYieldingResumeDestination<'resume, 'scope> {
     resident: &'resume mut ActiveBeamKernelResidentScope<'scope>,
     task: &'resume mut crate::Task<crate::LatencyPolicy>,
     heap_scope: &'resume mut dreamvm_gc::ProcessTermScope<'scope>,
+    port_table: &'resume dreamvm_port::PortTable,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_trace4_associations_match(
+    left: &dreamvm_trace::registry::SelectedTraceeAssociation,
+    right: &dreamvm_trace::registry::SelectedTraceeAssociation,
+) -> Result<bool, ()> {
+    use dreamvm_trace::registry::{SelectedTraceDestination, SelectedTraceeAssociation};
+
+    if let (SelectedTraceeAssociation::Session(a), SelectedTraceeAssociation::Session(b)) =
+        (left, right)
+        && std::sync::Weak::ptr_eq(a, b)
+    {
+        return Ok(true);
+    }
+    match (left.destination(), right.destination()) {
+        (Some(SelectedTraceDestination::Process(a)), Some(SelectedTraceDestination::Process(b))) => {
+            Ok(a == b)
+        }
+        (Some(SelectedTraceDestination::Port(a)), Some(SelectedTraceDestination::Port(b))) => {
+            Ok(a == b)
+        }
+        (
+            Some(SelectedTraceDestination::Module { module: a, .. }),
+            Some(SelectedTraceDestination::Module { module: b, .. }),
+        ) => {
+            if a != b {
+                Ok(false)
+            } else {
+                // OTP compares the complete State term with EQ. The selected
+                // detached owner has no bounded pair semantic relation yet.
+                Err(())
+            }
+        }
+        (None, None) => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -33302,7 +33342,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
         &mut self,
         reason: &'static str,
         reason_code: u8,
-        badopt: bool,
+        cause: Option<&'static str>,
     ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
         let Some((bif, argument_roots)) = self.task.interp.resident_yielding_bif_origin() else {
             return Ok(false);
@@ -33339,8 +33379,8 @@ impl RunningYieldingResumeDestination<'_, '_> {
             let module = builder.atom(module)?;
             let function = builder.atom(function)?;
             let error_module = builder.atom(erly_symbols::Atom::known(error_info_module))?;
-            let error_info = if badopt {
-                let cause = builder.atom(erly_symbols::Atom::known("badopt"))?;
+            let error_info = if let Some(cause) = cause {
+                let cause = builder.atom(erly_symbols::Atom::known(cause))?;
                 builder.ordered_atom_map(&[
                     (erly_symbols::Atom::known("cause"), cause),
                     (erly_symbols::Atom::known("module"), error_module),
@@ -33362,10 +33402,205 @@ impl RunningYieldingResumeDestination<'_, '_> {
         )?;
         Ok(true)
     }
+
+    fn install_trace_session_badarg(
+        &mut self,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if self.task.interp.publish_resident_yielding_guard_failure()? {
+            return Ok(());
+        }
+        if self.install_bif_exception("badarg", 3, Some("session"))? {
+            return Ok(());
+        }
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;
+            let cause = builder.atom(erly_symbols::Atom::known("session"))?;
+            let module = builder.atom(erly_symbols::Atom::known("erl_erts_errors"))?;
+            let error_info = builder.ordered_atom_map(&[
+                (erly_symbols::Atom::known("cause"), cause),
+                (erly_symbols::Atom::known("module"), module),
+            ])?;
+            let roles = builder.tuple(&[reason, error_info])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        self.install_exception_plan(
+            plan,
+            &[],
+            dreamvm_error::ResidentExceptionInstallMetadata::yielding_badopt(),
+        )
+    }
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestination<'_, '_> {
+    fn settle_trace4(
+        &mut self,
+        request: &dreamvm_error::YieldingTrace4Request,
+    ) -> Result<dreamvm_error::YieldingTrace4Settlement, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::{YieldingBuildTarget, YieldingResumeFailure, YieldingTrace4Settlement};
+        use dreamvm_trace::registry::{
+            SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePrepareRejection,
+            SelectedTraceePublicationRejection,
+        };
+
+        // Build and admit the scalar terminal before taking either the trace
+        // registry or target-process lock. The final publication below only
+        // writes a previously built word into an admitted destination.
+        let target = self
+            .task
+            .interp
+            .prepare_resident_yielding_build_target(YieldingBuildTarget::Return)?;
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let count = builder.small(1)?;
+            builder.select_result(count)
+        })
+        .map_err(|_| YieldingResumeFailure::Build)?;
+        let built = self.build_plan(plan, &[])?;
+        let vm = self
+            .resident
+            .vm_registries
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let mut sessions = vm.trace.write().unwrap();
+        let reservation = match sessions.reserve_selected_tracee(request.session_id, 1) {
+            Ok(reservation) => reservation,
+            Err(SelectedTraceePublicationRejection::MissingSession) => {
+                drop(sessions);
+                self.install_trace_session_badarg()?;
+                return Ok(YieldingTrace4Settlement::Raised);
+            }
+            Err(SelectedTraceePublicationRejection::Allocation) => {
+                drop(sessions);
+                return Err(YieldingResumeFailure::Allocation);
+            }
+        };
+        let mut session_tracer_pin = None;
+        let proposed = if request.enable {
+            Some(match &request.destination {
+                Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
+                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(pid.clone()))
+                }
+                Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
+                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Port(port.clone()))
+                }
+                Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => {
+                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Module {
+                        module: module.clone(),
+                        state: state.clone(),
+                    })
+                }
+                None => {
+                    let Some(handle) = sessions.selected_session_handle(request.session_id) else {
+                        drop(sessions);
+                        drop(reservation);
+                        self.install_trace_session_badarg()?;
+                        return Ok(YieldingTrace4Settlement::Raised);
+                    };
+                    let association = SelectedTraceeAssociation::Session(std::sync::Arc::downgrade(
+                        &handle,
+                    ));
+                    session_tracer_pin = Some(handle);
+                    association
+                }
+            })
+        } else {
+            None
+        };
+        let port_table = self.port_table;
+        let prepared = self.resident.with_resident_ops(self.heap_scope, |ops| {
+            sessions.prepare_selected_tracee_change(
+                request.session_id,
+                &request.target,
+                request.enable,
+                request.flags,
+                proposed.as_ref(),
+                selected_trace4_associations_match,
+                |old, _tracee| match old.destination() {
+                    None => Ok(false),
+                    Some(SelectedTraceDestination::Process(pid)) => {
+                        Ok(ops.is_alive_observed(&pid))
+                    }
+                    Some(SelectedTraceDestination::Port(port)) => {
+                        port_table.is_port_open(&port).map_err(|_| ())
+                    }
+                    Some(SelectedTraceDestination::Module { .. }) => Err(()),
+                },
+            )
+        });
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(SelectedTraceePrepareRejection::MissingSession) => {
+                drop(sessions);
+                drop(reservation);
+                drop(session_tracer_pin);
+                drop(proposed);
+                self.install_trace_session_badarg()?;
+                return Ok(YieldingTrace4Settlement::Raised);
+            }
+            Err(SelectedTraceePrepareRejection::AlreadyTraced) => {
+                drop(sessions);
+                drop(reservation);
+                drop(session_tracer_pin);
+                drop(proposed);
+                self.install_badarg()?;
+                return Ok(YieldingTrace4Settlement::Raised);
+            }
+            Err(SelectedTraceePrepareRejection::MissingTracer) => {
+                drop(sessions);
+                drop(reservation);
+                drop(session_tracer_pin);
+                drop(proposed);
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+            Err(SelectedTraceePrepareRejection::Probe(())) => {
+                drop(sessions);
+                drop(reservation);
+                drop(session_tracer_pin);
+                drop(proposed);
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+        };
+        let publication_target = request.target.clone();
+        let aggregate_flags = prepared.aggregate_process_flags;
+        let (resident, task, heap_scope) = (
+            &mut self.resident,
+            &mut self.task,
+            &mut self.heap_scope,
+        );
+        let applied = resident.with_resident_ops(heap_scope, |ops| {
+            ops.with_selected_tracee_aggregate(&request.target, aggregate_flags, || {
+                task.interp
+                    .resident_yielding_build_result_partition(target)
+                    .publish(built);
+            })
+        });
+        if applied.is_none() {
+            drop(sessions);
+            drop(reservation);
+            drop(session_tracer_pin);
+            drop(proposed);
+            drop(prepared);
+            self.install_badarg()?;
+            return Ok(YieldingTrace4Settlement::Raised);
+        }
+        let displaced = sessions
+            .publish_selected_tracee(&reservation, publication_target, prepared.publication)
+            .expect("the trace guard and reservation retain the exact session row");
+        drop(sessions);
+        drop(reservation);
+        drop(session_tracer_pin);
+        drop(proposed);
+        drop(displaced);
+        if request.target == self.task.interp.pid {
+            self.task
+                .interp
+                .refresh_selected_current_trace_flags(aggregate_flags);
+        }
+        Ok(YieldingTrace4Settlement::Returned)
+    }
+
     fn pop_list_root(
         &mut self,
         source: dreamvm_error::YieldingRootId,
@@ -34734,7 +34969,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if self.task.interp.publish_resident_yielding_guard_failure()? {
             return Ok(());
         }
-        if self.install_bif_exception("badarg", 3, false)? {
+        if self.install_bif_exception("badarg", 3, None)? {
             return Ok(());
         }
         let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
@@ -34755,7 +34990,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if self.task.interp.publish_resident_yielding_guard_failure()? {
             return Ok(());
         }
-        if self.install_bif_exception("badarg", 3, true)? {
+        if self.install_bif_exception("badarg", 3, Some("badopt"))? {
             return Ok(());
         }
         let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
@@ -34782,7 +35017,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         if self.task.interp.publish_resident_yielding_guard_failure()? {
             return Ok(());
         }
-        if self.install_bif_exception("system_limit", 15, false)? {
+        if self.install_bif_exception("system_limit", 15, None)? {
             return Ok(());
         }
         let plan = PreparedTermBuildPlan::build(0, |builder, roots| {

@@ -22396,6 +22396,15 @@ fn jit_rearm_slots() -> u16 {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Refresh this process's trace fast path after a same-slot PCB update.
+    ///
+    /// The scheduler calls this only when the trace target is the running
+    /// process. Other processes receive their flag cache at slot entry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn refresh_selected_current_trace_flags(&mut self, flags: u32) {
+        self.trace_flags = flags;
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn resident_bif_argument_count(&self, holder: &ResidentStatelessBifCohort) -> usize {
         holder.arguments.len()
