@@ -446,6 +446,9 @@ ordinary lexical stateless BIF entries that return a process-owned
 `YieldingBifStart`; they never enter the selected process-BIF registry.
 The selected `erlang:term_to_binary/{1,2}` callbacks are the sole BEAM
 encoder route; the old owning-term callbacks are retired.
+Selected `erlang:binary_to_term/1` is likewise the only `/1` decode route.
+Its inverse owning-term callback is retired while the `/2` option surface
+still has a separate inverse owner.
 Arguments are rooted once, and each bounded continuation retains its encode or
 decode cursor across scheduler yields, allocation retry, and moving
 collection. Completed atom, export, MagicRef, result, and exception effects
