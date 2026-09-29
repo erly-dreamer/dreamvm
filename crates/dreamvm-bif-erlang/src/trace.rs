@@ -62,8 +62,9 @@ use dreamvm_trace::registry::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_trace::registry::{
     SelectedCallTraceRoute, SelectedMessageTraceClass, SelectedMessageTraceRoute,
-    SelectedSessionTracer, SelectedTraceDestination, SelectedTraceMatchProgramRef,
-    SelectedTraceSessionHandle, SelectedTraceSessionIdentity,
+    SelectedProcTraceRoute, SelectedProcTraceSnapshotRejection, SelectedSessionTracer,
+    SelectedTraceDestination, SelectedTraceMatchProgramRef, SelectedTraceSessionHandle,
+    SelectedTraceSessionIdentity,
 };
 use erly_symbols::Atom;
 
@@ -1381,6 +1382,20 @@ pub fn snapshot_selected_message_routes(
         route.generation = generation;
     }
     routes
+}
+
+/// Snapshot every process-event session in the tracee's registration order.
+/// The returned destinations remain owned after the VM trace guard is dropped.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn snapshot_selected_proc_routes(
+    vm: &crate::vm_registries::VmRegistries,
+    tracee: &DreamPid,
+) -> Result<Vec<SelectedProcTraceRoute>, SelectedProcTraceSnapshotRejection> {
+    vm.trace
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .selected_proc_routes(tracee)
 }
 
 /// Convert one unconditional selected send route into a destination recipe.

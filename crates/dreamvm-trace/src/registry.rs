@@ -151,6 +151,24 @@ pub struct SelectedCallTraceRoute {
     pub local: bool,
 }
 
+/// One session's process-event route, ordered by its tracee registration.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct SelectedProcTraceRoute {
+    pub session_id: u64,
+    pub destination: SelectedTraceDestination,
+    pub flags: u32,
+    /// OTP prepends each new tracer ref to the tracee's list.
+    registration_order: u64,
+}
+
+/// A process-route snapshot could not reserve its complete result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedProcTraceSnapshotRejection {
+    Allocation,
+}
+
 /// Selected message-event class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
@@ -647,8 +665,9 @@ pub struct TraceRegistry {
     pub tracees: HashMap<ErlPid, (u32, ErlPid)>,
     /// Sole selected per-session tracee authority. The inverse `tracees`
     /// field above remains for the old profile and is never read by selected
-    /// event snapshots or selected session publication.
-    pub selected_tracees: HashMap<ErlPid, (u32, SelectedTraceeAssociation)>,
+    /// event snapshots or selected session publication. The last tuple field
+    /// records when this tracee joined the session; updates retain that order.
+    pub selected_tracees: HashMap<ErlPid, (u32, SelectedTraceeAssociation, u64)>,
     /// Future process membership for this session. A new process imports this
     /// exact association at spawn; keeping it separate from the inverse
     /// `new_process_flags` pair preserves custom session and port/module
@@ -891,8 +910,9 @@ impl ErasedResource for TraceSessionHandle {
 ///
 /// OTP analog: the `erts_trace_session_list` linked list rooted at
 /// `erts_trace_session_0`.
+/// The second field is the next selected per-tracee registration ordinal.
 #[derive(Debug, Default)]
-pub struct SessionMap(pub HashMap<u64, TraceRegistry>);
+pub struct SessionMap(pub HashMap<u64, TraceRegistry>, u64);
 
 /// Selected tracee admission rejected before any trace flag publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -900,7 +920,7 @@ pub struct SessionMap(pub HashMap<u64, TraceRegistry>);
 pub enum SelectedTraceePublicationRejection {
     /// A custom session was destroyed or its last strong handle retired.
     MissingSession,
-    /// Host-only registry capacity could not be reserved.
+    /// Registry capacity or registration-order space could not be reserved.
     Allocation,
 }
 
@@ -1010,7 +1030,7 @@ impl SessionMap {
         let previous = row.selected_tracees.get(target);
         if enable {
             let proposed = proposed.ok_or(SelectedTraceePrepareRejection::MissingTracer)?;
-            if let Some((previous_flags, old_tracer)) = previous
+            if let Some((previous_flags, old_tracer, _)) = previous
                 && previous_flags & crate::flags::TRACEE_FLAGS != 0
                 && !tracer_matches(old_tracer, proposed)
                     .map_err(SelectedTraceePrepareRejection::Probe)?
@@ -1020,7 +1040,7 @@ impl SessionMap {
                 return Err(SelectedTraceePrepareRejection::AlreadyTraced);
             }
         }
-        let previous_flags = previous.map_or(0, |(flags, _)| *flags);
+        let previous_flags = previous.map_or(0, |(flags, _, _)| *flags);
         let effective_session_flags = if enable {
             previous_flags | mask
         } else {
@@ -1048,7 +1068,7 @@ impl SessionMap {
                 } else {
                     row.selected_tracees
                         .get(target)
-                        .map_or(0, |(session_flags, _)| *session_flags)
+                        .map_or(0, |(session_flags, _, _)| *session_flags)
                 }
         });
         Ok(SelectedTraceePreparedChange {
@@ -1066,6 +1086,11 @@ impl SessionMap {
         session_id: u64,
         additional: usize,
     ) -> Result<SelectedTraceeReservation, SelectedTraceePublicationRejection> {
+        let additional = u64::try_from(additional)
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        self.1
+            .checked_add(additional)
+            .ok_or(SelectedTraceePublicationRejection::Allocation)?;
         if session_id == SESSION_DEFAULT && !self.0.contains_key(&session_id) {
             self.0
                 .try_reserve(1)
@@ -1077,7 +1102,7 @@ impl SessionMap {
             .get_mut(&session_id)
             .ok_or(SelectedTraceePublicationRejection::MissingSession)?;
         row.selected_tracees
-            .try_reserve(additional)
+            .try_reserve(additional as usize)
             .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
         let session_handle = if session_id == SESSION_DEFAULT {
             None
@@ -1127,10 +1152,67 @@ impl SessionMap {
                         || row.selected_tracees.len() < row.selected_tracees.capacity(),
                     "selected tracee publication requires reserved capacity"
                 );
-                row.selected_tracees.insert(tracee, (flags, association))
+                let registration_order = match row.selected_tracees.get(&tracee) {
+                    Some((_, _, order)) => *order,
+                    None => {
+                        let order = self.1;
+                        self.1 = self
+                            .1
+                            .checked_add(1)
+                            .expect("selected tracee registration was admitted before publication");
+                        order
+                    }
+                };
+                row.selected_tracees
+                    .insert(tracee, (flags, association, registration_order))
+                    .map(|(flags, association, _)| (flags, association))
             }
-            SelectedTraceePublication::Remove => row.selected_tracees.remove(&tracee),
+            SelectedTraceePublication::Remove => row
+                .selected_tracees
+                .remove(&tracee)
+                .map(|(flags, association, _)| (flags, association)),
         })
+    }
+
+    /// Snapshot process-event routes in the tracee's OTP linked-list order.
+    /// New memberships are prepended; updates retain their position.
+    ///
+    /// The result owns its destinations and can be consumed after the registry
+    /// guard is released. Capacity is admitted before cloning any route.
+    #[doc(hidden)]
+    pub fn selected_proc_routes(
+        &self,
+        tracee: &ErlPid,
+    ) -> Result<Vec<SelectedProcTraceRoute>, SelectedProcTraceSnapshotRejection> {
+        let mut routes = Vec::new();
+        routes
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| SelectedProcTraceSnapshotRejection::Allocation)?;
+        for (&session_id, registry) in &self.0 {
+            let Some((flags, association, registration_order)) =
+                registry.selected_tracees.get(tracee)
+            else {
+                continue;
+            };
+            if flags & crate::flags::TRACE_PROCS == 0 {
+                continue;
+            }
+            let Some(destination) = association.destination() else {
+                continue;
+            };
+            if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == tracee)
+            {
+                continue;
+            }
+            routes.push(SelectedProcTraceRoute {
+                session_id,
+                destination,
+                flags: *flags,
+                registration_order: *registration_order,
+            });
+        }
+        routes.sort_unstable_by_key(|route| std::cmp::Reverse(route.registration_order));
+        Ok(routes)
     }
 
     /// Borrow future-process flags for a session while the caller retains the
@@ -1395,7 +1477,7 @@ impl SessionMap {
         let mut routes = Vec::new();
         for (session_id, registry) in &self.0 {
             let (flags, destination) = match registry.selected_tracees.get(tracee) {
-                Some((flags, association)) if flags & crate::flags::TRACE_CALLS != 0 => {
+                Some((flags, association, _)) if flags & crate::flags::TRACE_CALLS != 0 => {
                     let Some(destination) = association.destination() else {
                         continue;
                     };
@@ -1452,7 +1534,7 @@ impl SessionMap {
         let mut routes = Vec::new();
         for (session_id, registry) in &self.0 {
             let (flags, destination) = match registry.selected_tracees.get(tracee) {
-                Some((flags, association)) if flags & flag != 0 => {
+                Some((flags, association, _)) if flags & flag != 0 => {
                     let Some(destination) = association.destination() else {
                         continue;
                     };
@@ -1524,4 +1606,125 @@ fn selected_covering_call_pattern<'registry>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod selected_proc_route_tests {
+    use super::*;
+
+    fn pid(id: u32) -> ErlPid {
+        ErlPid::external(erly_symbols::Pid::new(
+            Atom::known("nonode@nohost"),
+            id,
+            0,
+            0,
+        ))
+    }
+
+    fn session(id: u64, name: &str, tracer: ErlPid) -> Arc<SelectedTraceSessionHandle> {
+        let identity = SelectedTraceSessionIdentity {
+            id,
+            name: Atom::known(name),
+            weak_id: id,
+        };
+        let reference = Ref::external(
+            erly_symbols::Ref::new(Atom::known("nonode@nohost"), 0, &[id as u32]).unwrap(),
+        );
+        SelectedTraceSessionHandle::new(
+            identity,
+            reference,
+            SelectedSessionTracer::Pid(tracer),
+            |_| {},
+        )
+    }
+
+    fn publish(
+        sessions: &mut SessionMap,
+        session_id: u64,
+        tracee: &ErlPid,
+        association: SelectedTraceeAssociation,
+    ) {
+        let reservation = sessions.reserve_selected_tracee(session_id, 1).unwrap();
+        let displaced = sessions
+            .publish_selected_tracee(
+                &reservation,
+                tracee.clone(),
+                SelectedTraceePublication::Set {
+                    flags: crate::flags::TRACE_PROCS,
+                    association,
+                },
+            )
+            .unwrap();
+        drop(reservation);
+        drop(displaced);
+    }
+
+    #[test]
+    fn process_routes_follow_tracee_registration_and_rejoin_order() {
+        let tracee = pid(1);
+        let tracer = pid(2);
+        let first = session(1, "first", tracer.clone());
+        let second = session(2, "second", tracer.clone());
+        let first_id = first.identity().id();
+        let second_id = second.identity().id();
+        let mut sessions = SessionMap::default();
+        for handle in [&first, &second] {
+            let mut row = TraceRegistry::default();
+            row.selected_session_handle = Some(Arc::downgrade(handle));
+            sessions.0.insert(handle.identity().id(), row);
+        }
+        publish(
+            &mut sessions,
+            SESSION_DEFAULT,
+            &tracee,
+            SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(tracer)),
+        );
+        publish(
+            &mut sessions,
+            first_id,
+            &tracee,
+            SelectedTraceeAssociation::Session(Arc::downgrade(&first)),
+        );
+        publish(
+            &mut sessions,
+            second_id,
+            &tracee,
+            SelectedTraceeAssociation::Session(Arc::downgrade(&second)),
+        );
+        let order = |sessions: &SessionMap| {
+            sessions
+                .selected_proc_routes(&tracee)
+                .unwrap()
+                .into_iter()
+                .map(|route| route.session_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&sessions), [second_id, first_id, SESSION_DEFAULT]);
+
+        publish(
+            &mut sessions,
+            first_id,
+            &tracee,
+            SelectedTraceeAssociation::Session(Arc::downgrade(&first)),
+        );
+        assert_eq!(order(&sessions), [second_id, first_id, SESSION_DEFAULT]);
+
+        let reservation = sessions.reserve_selected_tracee(first_id, 0).unwrap();
+        let displaced = sessions
+            .publish_selected_tracee(
+                &reservation,
+                tracee.clone(),
+                SelectedTraceePublication::Remove,
+            )
+            .unwrap();
+        drop(reservation);
+        drop(displaced);
+        publish(
+            &mut sessions,
+            first_id,
+            &tracee,
+            SelectedTraceeAssociation::Session(Arc::downgrade(&first)),
+        );
+        assert_eq!(order(&sessions), [first_id, second_id, SESSION_DEFAULT]);
+    }
 }
