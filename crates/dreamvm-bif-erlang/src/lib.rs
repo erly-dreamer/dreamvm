@@ -445,6 +445,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_erts_internal_list_to_integer_selected_shim as *const (),
         stdlib::bif_hd_selected_shim as *const (),
         stdlib::bif_is_map_key_selected_shim as *const (),
+        stdlib::bif_iolist_to_iovec_selected_shim as *const (),
         stdlib::bif_length_selected_shim as *const (),
         stdlib::bif_map_get_selected_shim as *const (),
         stdlib::bif_map_size_selected_shim as *const (),

@@ -1063,13 +1063,16 @@ floor of one), including the exit that found a bad element. A `len(argN)`
 descriptor sees only the top-level spine of a nested iolist and cannot supply
 that count.
 
-Selected `erlang:iolist_to_binary/1`, `list_to_binary/1`, and
-`binary:list_to_bin/1` share a bounded two-pass walk over retained roots. The
+Selected `erlang:iolist_to_binary/1`, `iolist_to_iovec/1`,
+`list_to_binary/1`, and `binary:list_to_bin/1` share a bounded two-pass walk
+over retained roots. The
 first pass validates and sizes nested
 iolists, including a binary improper tail; the second copies bytes into a
 destination build. A singleton binary list returns its exact head, retaining
 its backing. Publication refusal leaves the traversal and roots available for
 retry, and a result beyond the resident binary extent raises `system_limit`.
+The iovec variant installs an empty list for empty input or one binary segment
+for nonempty input, including a bare binary, as OTP accepts.
 
 ### Read-only binary payloads
 
@@ -1463,10 +1466,12 @@ private OTP result atoms before the public wrapper raises them.
 The selected private `zlib:open_nif/0` and `close_nif/1` leaves admit the
 preloaded `zlib.erl` resource lifetime through its NIF loader. The resource
 records the caller as controller; close checks that controller and commits the
-closed state only after its `ok` result is installed. The queue, stash, and
-codec leaves remain to be selected before the public one-shot or streaming
-BEAM wrappers can execute through this path. The raw public callbacks still
-serve the inverse composition until that producer and consumer cut is complete.
+closed state only after its `ok` result is installed. `deflateInit_nif/6`
+validates the wrapper's numeric options and prepares the live zlib stream
+before its state commit. The queue, stash, and codec leaves remain to be
+selected before the public one-shot or streaming BEAM wrappers can execute
+through this path. The raw public callbacks still serve the inverse
+composition until that producer and consumer cut is complete.
 
 Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters

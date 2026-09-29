@@ -4091,11 +4091,8 @@ impl ClockContinuation {
         let mut input = [0_u64; Self::SLICE];
         if let Some(hz) = self.small_hz {
             input[0] = hz;
-        } else if context.copy_integer_limb_window(
-            self.unit,
-            self.cursor,
-            &mut input[..width],
-        )? != Some(self.input_len)
+        } else if context.copy_integer_limb_window(self.unit, self.cursor, &mut input[..width])?
+            != Some(self.input_len)
         {
             return Err(YieldingResumeFailure::BackendInvariant);
         }
@@ -4173,10 +4170,8 @@ impl ClockContinuation {
             ClockPhase::Return => {
                 context.return_term(&[], |builder, roots| {
                     debug_assert!(roots.is_empty());
-                    let value = builder.integer_from_magnitude(
-                        self.ticks.is_negative(),
-                        &self.result,
-                    )?;
+                    let value =
+                        builder.integer_from_magnitude(self.ticks.is_negative(), &self.result)?;
                     builder.select_result(value)
                 })?;
                 Ok(YieldingBifStep::Complete { reductions: 1 })
@@ -6855,6 +6850,7 @@ pub fn bif_iolist_to_binary_1_selected<'call>(
 /// walks the iolist building a driver-level iovec.
 ///
 /// Raises `error:badarg` on invalid iolist elements (matches `iolist_to_binary`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_iovec", arity = 1, cost = 1)]
 pub fn bif_iolist_to_iovec(iolist: Term) -> Result<Term, Exception> {
     let mut buf: Vec<u8> = Vec::new();
@@ -6864,6 +6860,18 @@ pub fn bif_iolist_to_iovec(iolist: Term) -> Result<Term, Exception> {
     }
     let bin = Term::binary(buf);
     Ok(Term::cons(bin, Term::nil()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_iovec", arity = 1, cost = 1)]
+pub fn bif_iolist_to_iovec_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ListToBinarySeed {
+        top_form: IolistTopForm::Iodata,
+        result_form: IolistResultForm::Iovec,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -6917,6 +6925,7 @@ pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
 pub(crate) fn start_list_to_binary_selected() -> YieldingBifStart {
     YieldingBifStart::new(ListToBinarySeed {
         top_form: IolistTopForm::ListOnly,
+        result_form: IolistResultForm::Binary,
     })
 }
 
@@ -6924,6 +6933,7 @@ pub(crate) fn start_list_to_binary_selected() -> YieldingBifStart {
 fn start_iolist_to_binary_selected() -> YieldingBifStart {
     YieldingBifStart::new(ListToBinarySeed {
         top_form: IolistTopForm::Iodata,
+        result_form: IolistResultForm::Binary,
     })
 }
 
@@ -6939,6 +6949,7 @@ pub fn bif_list_to_binary_1_selected<'call>(
 #[cfg(feature = "term-heap-kernel-migration")]
 struct ListToBinarySeed {
     top_form: IolistTopForm,
+    result_form: IolistResultForm,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6946,6 +6957,13 @@ struct ListToBinarySeed {
 enum IolistTopForm {
     ListOnly,
     Iodata,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IolistResultForm {
+    Binary,
+    Iovec,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6972,6 +6990,8 @@ impl YieldingBifSeed for ListToBinarySeed {
         Ok(Box::new(ListToBinaryContinuation {
             source: *source,
             top_form: self.top_form,
+            result_form: self.result_form,
+            top_is_binary: false,
             phase: ListToBinaryPhase::Size,
             stack: Vec::new(),
             top_cursor: None,
@@ -7015,6 +7035,8 @@ struct IolistFrame {
 struct ListToBinaryContinuation {
     source: YieldingRootId,
     top_form: IolistTopForm,
+    result_form: IolistResultForm,
+    top_is_binary: bool,
     phase: ListToBinaryPhase,
     stack: Vec<IolistFrame>,
     top_cursor: Option<YieldingRootId>,
@@ -7063,7 +7085,11 @@ impl ListToBinaryContinuation {
         self.top_cursor = Some(root);
         self.stack.push(IolistFrame {
             root,
-            position: IolistPosition::Top,
+            position: if self.top_is_binary {
+                IolistPosition::Head
+            } else {
+                IolistPosition::Top
+            },
             binary: None,
         });
         Ok(())
@@ -7081,10 +7107,25 @@ impl ListToBinaryContinuation {
             .try_reserve_exact(self.output.len())
             .map_err(|_| YieldingResumeFailure::Allocation)?;
         bytes.extend_from_slice(&self.output);
+        let result_form = self.result_form;
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
             debug_assert!(roots.is_empty());
-            let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
-            builder.select_result(binary)
+            match result_form {
+                IolistResultForm::Binary => {
+                    let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                    builder.select_result(binary)
+                }
+                IolistResultForm::Iovec if bytes.is_empty() => {
+                    let empty = builder.nil()?;
+                    builder.select_result(empty)
+                }
+                IolistResultForm::Iovec => {
+                    let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                    let empty = builder.nil()?;
+                    let list = builder.cons(binary, empty)?;
+                    builder.select_result(list)
+                }
+            }
         })
         .map_err(|_| YieldingResumeFailure::Build)?;
         // This terminal restores the context to Active on refusal.
@@ -7103,21 +7144,25 @@ impl ListToBinaryContinuation {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let mut work = 0usize;
         if self.top_cursor.is_none() {
-            if self.top_form == IolistTopForm::Iodata
-                && context.binary_len(self.source)?.is_some()
-            {
-                // OTP returns an already whole-byte bitstring directly.
-                // Publication refusal leaves the retained source for retry.
-                context.return_root(self.source)?;
-                return Ok(YieldingBifStep::Complete {
-                    reductions: Self::reductions(1),
-                });
+            if self.top_form == IolistTopForm::Iodata {
+                if context.binary_len(self.source)?.is_some() {
+                    if self.result_form == IolistResultForm::Binary {
+                        // OTP returns an already whole-byte bitstring directly.
+                        // Publication refusal leaves the retained source for retry.
+                        context.return_root(self.source)?;
+                        return Ok(YieldingBifStep::Complete {
+                            reductions: Self::reductions(1),
+                        });
+                    }
+                    self.top_is_binary = true;
+                }
             }
             self.start_cursor(context)?;
         }
         loop {
             if self.stack.is_empty() {
-                if self.phase == ListToBinaryPhase::Size
+                if self.result_form == IolistResultForm::Binary
+                    && self.phase == ListToBinaryPhase::Size
                     && self.top_cells == 1
                     && !self.top_binary_tail
                 {
@@ -11069,56 +11114,81 @@ fn selected_binary_to_atom<'call>(
                 _ => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
             },
             Ok(Ok(None)) => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
-            Ok(Err(rejection)) => return selected_atom_conversion_exception(
-                call,
-                crate::arith::selected_projection_exception(rejection),
-            ),
-            Err(rejection) => return selected_atom_conversion_exception(
-                call,
-                crate::arith::selected_access_exception(rejection),
-            ),
+            Ok(Err(rejection)) => {
+                return selected_atom_conversion_exception(
+                    call,
+                    crate::arith::selected_projection_exception(rejection),
+                );
+            }
+            Err(rejection) => {
+                return selected_atom_conversion_exception(
+                    call,
+                    crate::arith::selected_access_exception(rejection),
+                );
+            }
         }
     } else {
         false
     };
     let length = match args.with_term_ref(0, |value| value.binary_len()) {
         Ok(Ok(Some(length))) if length <= SELECTED_ATOM_MAX_UTF8_BYTES => length,
-        Ok(Ok(_)) => return selected_atom_conversion_exception(
-            call,
-            if existing_only { ExceptionSpec::Badarg } else { ExceptionSpec::SystemLimit },
-        ),
-        Ok(Err(rejection)) => return selected_atom_conversion_exception(
-            call,
-            crate::arith::selected_projection_exception(rejection),
-        ),
-        Err(rejection) => return selected_atom_conversion_exception(
-            call,
-            crate::arith::selected_access_exception(rejection),
-        ),
+        Ok(Ok(_)) => {
+            return selected_atom_conversion_exception(
+                call,
+                if existing_only {
+                    ExceptionSpec::Badarg
+                } else {
+                    ExceptionSpec::SystemLimit
+                },
+            );
+        }
+        Ok(Err(rejection)) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
     };
     let mut bytes = [0u8; SELECTED_ATOM_MAX_UTF8_BYTES];
     match args.with_term_ref(0, |value| value.copy_binary_window(0, &mut bytes[..length])) {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => return selected_atom_conversion_exception(call, ExceptionSpec::RustPanic),
-        Ok(Err(rejection)) => return selected_atom_conversion_exception(
-            call,
-            crate::arith::selected_projection_exception(rejection),
-        ),
-        Err(rejection) => return selected_atom_conversion_exception(
-            call,
-            crate::arith::selected_access_exception(rejection),
-        ),
+        Ok(Err(rejection)) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
     }
     let mut latin1_name = SelectedAtomName::new();
     let name = if latin1 {
         if length > SELECTED_ATOM_MAX_CHARS {
             return selected_atom_conversion_exception(
                 call,
-                if existing_only { ExceptionSpec::Badarg } else { ExceptionSpec::SystemLimit },
+                if existing_only {
+                    ExceptionSpec::Badarg
+                } else {
+                    ExceptionSpec::SystemLimit
+                },
             );
         }
         for byte in &bytes[..length] {
-            if !matches!(latin1_name.push_small(Some(i64::from(*byte))), SelectedAtomNamePush::Accepted) {
+            if !matches!(
+                latin1_name.push_small(Some(i64::from(*byte))),
+                SelectedAtomNamePush::Accepted
+            ) {
                 return selected_atom_conversion_exception(call, ExceptionSpec::RustPanic);
             }
         }
@@ -11134,7 +11204,11 @@ fn selected_binary_to_atom<'call>(
         if name.chars().count() > SELECTED_ATOM_MAX_CHARS {
             return selected_atom_conversion_exception(
                 call,
-                if existing_only { ExceptionSpec::Badarg } else { ExceptionSpec::SystemLimit },
+                if existing_only {
+                    ExceptionSpec::Badarg
+                } else {
+                    ExceptionSpec::SystemLimit
+                },
             );
         }
         name
@@ -11162,7 +11236,13 @@ fn selected_binary_to_atom<'call>(
 /// decoding. The process capability admits the canonical name only after
 /// validation completes.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 2, cost = 1, wants_process = true)]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_atom",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_binary_to_atom_2_selected<'call>(
     _caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
@@ -11174,7 +11254,13 @@ pub fn bif_binary_to_atom_2_selected<'call>(
 
 /// Create an atom from a UTF-8 resident binary.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 1, cost = 1, wants_process = true)]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_atom",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_binary_to_atom_1_selected<'call>(
     _caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
@@ -11187,7 +11273,13 @@ pub fn bif_binary_to_atom_1_selected<'call>(
 /// Resolve a UTF-8 or Latin-1 binary against the process's canonical atom
 /// table without inserting a new name.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_existing_atom", arity = 2, cost = 1, wants_process = true)]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_existing_atom",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_binary_to_existing_atom_2_selected<'call>(
     _caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
@@ -11200,7 +11292,13 @@ pub fn bif_binary_to_existing_atom_2_selected<'call>(
 /// Resolve a UTF-8 binary against the process's canonical atom table without
 /// inserting a new name.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_existing_atom", arity = 1, cost = 1, wants_process = true)]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_existing_atom",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_binary_to_existing_atom_1_selected<'call>(
     _caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
