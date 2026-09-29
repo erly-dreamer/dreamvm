@@ -1608,6 +1608,7 @@ impl PrimBufferPeekContinuation {
 /// The lock is advisory and separate from the Mutex guarding the buffer
 /// bytes. Callers use it to serialise concurrent accessors that each hold
 /// a reference to the same buffer resource.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "try_lock", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_try_lock(buf: Term) -> Result<Term, Exception> {
     let res = as_prim_buffer(&buf)?;
@@ -1619,6 +1620,108 @@ pub fn bif_prim_buffer_try_lock(buf: Term) -> Result<Term, Exception> {
     {
         Ok(_) => Ok(atom_acquired()),
         Err(_) => Ok(atom_busy()),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "try_lock", arity = 1, cost = 1)]
+pub fn bif_prim_buffer_try_lock_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferTryLockSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferTryLockSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for PrimBufferTryLockSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [buffer] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(PrimBufferTryLockContinuation { buffer: *buffer }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferTryLockContinuation {
+    buffer: YieldingRootId,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for PrimBufferTryLockContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrimBufferTryLockContinuation {
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let Some(resource_ref) = context.resource_ref(self.buffer)? else {
+            context.raise_badarg()?;
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        };
+        if resource_ref.type_name() != std::any::type_name::<PrimBufferResource>() {
+            context.raise_badarg()?;
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        }
+        let resource = resource_ref
+            .as_erased_any()
+            .downcast_ref::<PrimBufferResource>()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        // Serializing selected advisory access with the resource mutex keeps
+        // the observed state stable through destination admission.
+        let _state = resource
+            .selected
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let locked = resource.external_lock.load(Ordering::Relaxed);
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = builder.atom(erly_symbols::Atom::known(if locked {
+                "busy"
+            } else {
+                "acquired"
+            }))?;
+            builder.select_result(result)
+        })
+        .map_err(|_| YieldingResumeFailure::Build)?;
+        context.return_prepared_term_plan(plan)?;
+        if !locked {
+            resource.external_lock.store(true, Ordering::Relaxed);
+        }
+        Ok(YieldingBifStep::Complete { reductions: 1 })
     }
 }
 

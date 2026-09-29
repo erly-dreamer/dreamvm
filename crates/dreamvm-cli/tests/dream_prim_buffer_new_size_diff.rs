@@ -72,6 +72,10 @@ main(_) ->
     ok = prim_buffer:write(FindFlush, [binary:copy(<<2>>, 900)]),
     FindFlushRead = prim_buffer:read_iovec(FindFlush, 1000),
     io:format("find_flush_segments|~p~n", [[{byte_size(B), binary:referenced_byte_size(B)} || B <- FindFlushRead]]),
+    Advisory = prim_buffer:new(),
+    io:format("try_lock_first|~p~n", [guard(fun() -> prim_buffer:try_lock(Advisory) end)]),
+    io:format("try_lock_second|~p~n", [guard(fun() -> prim_buffer:try_lock(Advisory) end)]),
+    io:format("try_lock_wrong_ref|~p~n", [guard(fun() -> prim_buffer:try_lock(make_ref()) end)]),
     halt(0).
 
 guard(Fun) ->
@@ -134,6 +138,9 @@ fn prim_buffer_new_size_skip_write_read_and_wrong_resource_match_otp() {
             "find_overflow|{exception,error,badarg}",
             "find_flush_badarg|{exception,error,badarg}",
             "find_flush_segments|[{900,900},{100,100}]",
+            "try_lock_first|{return,acquired}",
+            "try_lock_second|{return,busy}",
+            "try_lock_wrong_ref|{exception,error,badarg}",
         ],
         "OTP prim_buffer oracle changed: {otp}"
     );

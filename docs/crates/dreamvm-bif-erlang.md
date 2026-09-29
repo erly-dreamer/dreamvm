@@ -833,6 +833,9 @@ OTP's file layout exactly:
   Selected `find_byte_index/2` scans those segments in bounded slices and
   flushes the small-write accumulator only after its result or `badarg`
   terminal is installed, matching OTP's observable segment boundaries.
+  Selected `try_lock/1` installs `acquired` or `busy` while holding the
+  resource mutex, then marks an acquired advisory lock; a refused return
+  leaves the lock available for retry.
   `io_format` converts DREAM terms through the generic erly formatter with an
   explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
   environments, and native-record fields do not consume native stack before
