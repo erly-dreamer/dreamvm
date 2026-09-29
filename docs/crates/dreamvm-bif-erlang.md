@@ -321,7 +321,9 @@ differential checks both triples and field ranges, plus strictly increasing
 successive `now/0` results.
 Selected `erlang:universaltime_to_posixtime/1` reads the nested calendar
 tuple through lexical child views, validates its fields, and installs only
-the resulting seconds in the destination region.
+the resulting seconds in the destination region. Its old owning-term callback
+and direct tests are retired. The real BEAM calendar differential covers the
+epoch, a known UTC second, and invalid-month `badarg`.
 Selected `erlang:posixtime_to_universaltime/1` accepts an integer exactly in
 the signed 64-bit range, including bignums that fit, then builds the UTC
 calendar in the destination region. It uses the shared civil-date helper for

@@ -732,23 +732,6 @@ fn zone_offsets_for_year(year: i32) -> (i32, i32) {
 /// as [`civil_to_days`]. Verified against OTP:
 /// `erlang:universaltime_to_posixtime({{1970,1,1},{0,0,0}}) = 0`,
 /// `erlang:universaltime_to_posixtime({{2023,11,14},{22,13,20}}) = 1700000000`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "universaltime_to_posixtime",
-    arity = 1,
-    cost = 1
-)]
-pub fn bif_erlang_universaltime_to_posixtime_1(utc_dt: Term) -> Result<Term, Exception> {
-    let (y, mo, d, h, mi, s) =
-        extract_datetime(&utc_dt).ok_or_else(Exception::badarg_no_interner)?;
-    // OTP `erl_time_sup.c` `univ_to_seconds`: IN_RANGE(1600, year, INT_MAX-1).
-    if !(1600..=i64::from(i32::MAX - 1)).contains(&y) {
-        return Err(Exception::badarg_no_interner());
-    }
-    Ok(Term::int(calendar_to_posix(y, mo, d, h, mi, s)))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -946,32 +929,6 @@ mod tests {
                 .intern(a.as_str())
                 .expect("intern"),
         )
-    }
-
-    // -- universaltime_to_posixtime/1 --
-
-    /// Reference: `erlang:universaltime_to_posixtime({{1970,1,1},{0,0,0}}) = 0`
-    #[test]
-    fn universaltime_to_posixtime_unix_epoch() {
-        // Build {{1970,1,1},{0,0,0}}
-        let dt = datetime_tuple(1970, 1, 1, 0, 0, 0);
-        let result = bif_erlang_universaltime_to_posixtime_1_inner(dt).expect("ok");
-        assert_eq!(result, Term::int(0), "epoch -> 0");
-    }
-
-    /// Reference: `erlang:universaltime_to_posixtime({{2023,11,14},{22,13,20}}) = 1700000000`
-    #[test]
-    fn universaltime_to_posixtime_known_value() {
-        let dt = datetime_tuple(2023, 11, 14, 22, 13, 20);
-        let result = bif_erlang_universaltime_to_posixtime_1_inner(dt).expect("ok");
-        assert_eq!(result, Term::int(1700000000), "known posix value");
-    }
-
-    #[test]
-    fn universaltime_to_posixtime_badarg_on_invalid() {
-        // Bad month (13)
-        let dt = datetime_tuple(2020, 13, 1, 0, 0, 0);
-        assert!(bif_erlang_universaltime_to_posixtime_1_inner(dt).is_err());
     }
 
     // -- localtime_to_universaltime/1 --

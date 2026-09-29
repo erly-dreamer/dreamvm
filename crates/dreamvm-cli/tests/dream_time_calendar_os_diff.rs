@@ -36,6 +36,7 @@
 //!   custom-Hz, identity, bignum result).
 //! - `erlang:unique_integer/{0,1}`: uniqueness, positivity, strict monotonicity.
 //! - `erlang:date/0`, `time/0`, `localtime/0`, `universaltime/0`: shape only.
+//! - `erlang:universaltime_to_posixtime/1`: epoch, known UTC second, bad month.
 //! - `erlang:localtime_to_universaltime/{1,2}`: shape + range errors.
 //! - `erlang:system_info(os_monotonic_time_source)`: list shape.
 //!
@@ -417,6 +418,12 @@ erlang_datetime_shapes() ->
     p("erl_posix_negative", erlang:posixtime_to_universaltime(-1)),
     p("erl_posix_known", erlang:posixtime_to_universaltime(1700000000)),
     p("erl_posix_badarg", try erlang:posixtime_to_universaltime(no) catch error:badarg -> badarg end),
+    p("erl_univ_to_posix", {
+        erlang:universaltime_to_posixtime({{1970,1,1},{0,0,0}}),
+        erlang:universaltime_to_posixtime({{2023,11,14},{22,13,20}}),
+        try erlang:universaltime_to_posixtime({{2020,13,1},{0,0,0}})
+        catch error:badarg -> badarg end
+    }),
     p("erl_u2l_below_floor", try erlang:universaltime_to_localtime({{1901,12,31},{23,59,59}}) catch error:badarg -> badarg end),
     p("erl_u2l_floor_shape", case erlang:universaltime_to_localtime({{1902,1,1},{0,0,0}}) of
         {{_,_,_},{_,_,_}} -> datetime_tuple; _ -> bad end),
