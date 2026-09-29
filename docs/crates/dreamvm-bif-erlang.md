@@ -1026,7 +1026,9 @@ second result keeps any partial final byte. Each half independently copies
 through 512 bits and retains the original root above that threshold.
 `binary:referenced_byte_size/1` accepts the same bitstring superset: a small
 partial value reports its complete-byte count (floor), while a large value
-reports the retained allocation. Other `binary` module operations remain
+reports the retained allocation. Its selected lexical provider is the only
+callback; the real BEAM binary differential covers the small and retained
+allocation threshold. Other `binary` module operations remain
 whole-byte-only.
 
 ### Iolist walks

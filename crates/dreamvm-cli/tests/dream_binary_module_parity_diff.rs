@@ -157,8 +157,19 @@ compiled_pattern_tags() ->
 class({R,_}) -> R;
 class(R) -> R.
 
+referenced_sizes() ->
+    Parent = binary:copy(<<16#A5>>, 1024),
+    <<_:5, Small:511/bitstring, _/bitstring>> = Parent,
+    <<_:5, Boundary:512/bitstring, _/bitstring>> = Parent,
+    <<_:5, Large:513/bitstring, _/bitstring>> = Parent,
+    io:format("referenced_sizes -> ~p~n",
+              [{binary:referenced_byte_size(Small),
+                binary:referenced_byte_size(Boundary),
+                binary:referenced_byte_size(Large)}]).
+
 main() ->
     compiled_pattern_tags(),
+    referenced_sizes(),
     [render(F, Args) || {F, Args} <- error_info_cases()],
     io:format("done~n"),
     halt(0).
@@ -236,6 +247,7 @@ fn dream_binary_module_validation_and_error_info_match_otp() {
         "split_mismatch -> {error,badarg}",
         "matches_mismatch -> {error,badarg}",
         "bm_holds_ms -> {error,badarg}",
+        "referenced_sizes -> {63,64,1024}",
         "*** argument 1: not a binary",
         "*** argument 4: invalid options",
     ] {

@@ -899,7 +899,7 @@ fn unsigned_codec() {
 }
 
 // ===========================================================================
-// copy / first / last / at / referenced_byte_size
+// copy / first / last / at
 // ===========================================================================
 
 /// OTP:
@@ -909,7 +909,6 @@ fn unsigned_codec() {
 ///   binary:last(<<"abc">>) -> 99
 ///   binary:at(<<"abc">>, 1) -> 98
 ///   binary:at(<<"abc">>, 5) -> badarg
-///   binary:referenced_byte_size(<<"hello">>) -> 5
 #[test]
 fn small_accessors() {
     let t = BifTable::new();
@@ -919,12 +918,4 @@ fn small_accessors() {
     assert_term(&t, "binary", "last", 1, &[bin("abc")], int(99));
     assert_term(&t, "binary", "at", 2, &[bin("abc"), int(1)], int(98));
     assert_badarg(&t, "binary", "at", 2, &[bin("abc"), int(5)]);
-    assert_term(
-        &t,
-        "binary",
-        "referenced_byte_size",
-        1,
-        &[bin("hello")],
-        int(5),
-    );
 }

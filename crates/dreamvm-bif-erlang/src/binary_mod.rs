@@ -4348,15 +4348,6 @@ pub fn bif_binary_longest_common_suffix_1_selected<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_referenced_byte_size_1` (~line 2508).
 ///
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "referenced_byte_size", arity = 1, cost = 1)]
-pub fn bif_binary_referenced_byte_size_1(binary: Term) -> Result<Term, Exception> {
-    binary
-        .bitstring_referenced_byte_size()
-        .map(|size| Term::int(size as i64))
-        .ok_or_else(Exception::badarg_no_interner)
-}
-
 /// Return the exact retained allocation size without borrowing binary bytes.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "referenced_byte_size", arity = 1, cost = 1)]
@@ -4975,93 +4966,6 @@ mod tests {
     fn longest_common_suffix_non_binary_element_is_badarg() {
         let l = Term::cons(Term::int(42), Term::nil());
         assert!(bif_binary_longest_common_suffix_1_inner(l).is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // binary:referenced_byte_size/1
-    // -----------------------------------------------------------------------
-
-    /// `binary:referenced_byte_size(<<"hello">>)` -> `5`.
-    ///
-    /// OTP: for a heap binary, returns the byte size (BYTE_SIZE(size)).
-    /// DREAM's ordinary binary has no larger retained root, so it returns its
-    /// own byte size.
-    ///
-    /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
-    /// `binary_referenced_byte_size_1` (~line 2508): if `br == NULL` (heap
-    /// binary), returns `BYTE_SIZE(size)`.
-    #[test]
-    fn referenced_byte_size_basic() {
-        let result = bif_binary_referenced_byte_size_1_inner(bin(b"hello")).unwrap();
-        assert_eq!(result, Term::int(5));
-    }
-
-    /// Empty binary -> `0`.
-    #[test]
-    fn referenced_byte_size_empty() {
-        let result = bif_binary_referenced_byte_size_1_inner(bin(b"")).unwrap();
-        assert_eq!(result, Term::int(0));
-    }
-
-    /// Non-bitstring is badarg.
-    ///
-    /// OTP: `is_not_bitstring(BIF_ARG_1)` -> `BIF_ERROR(BIF_P, BADARG)`.
-    #[test]
-    fn referenced_byte_size_non_bitstring_is_badarg() {
-        assert!(bif_binary_referenced_byte_size_1_inner(Term::int(42)).is_err());
-    }
-
-    /// `referenced_byte_size/1` and `byte_size/1` agree on an ordinary binary.
-    #[test]
-    fn referenced_byte_size_equals_byte_size_on_an_ordinary_binary() {
-        // 100-byte binary: referenced_byte_size must return 100.
-        let bytes: Vec<u8> = (0u8..100).collect();
-        let t = Term::binary(bytes);
-        let result = bif_binary_referenced_byte_size_1_inner(t).unwrap();
-        assert_eq!(result, Term::int(100));
-    }
-
-    #[test]
-    fn referenced_byte_size_reports_large_subbinary_root() {
-        let parent = Term::binary(vec![7; 1024]);
-        let large = parent.binary_subrange(100, 128).expect("valid subrange");
-        let small = parent.binary_subrange(100, 64).expect("valid subrange");
-
-        assert_eq!(
-            bif_binary_referenced_byte_size_1_inner(large).unwrap(),
-            Term::int(1024)
-        );
-        assert_eq!(
-            bif_binary_referenced_byte_size_1_inner(small).unwrap(),
-            Term::int(64)
-        );
-    }
-
-    #[test]
-    fn referenced_byte_size_accepts_partial_bitstrings_at_the_otp_threshold() {
-        let parent = Term::binary(vec![0xA5; 1024]);
-        let small = parent
-            .bitstring_subrange(5, 511)
-            .expect("valid small bit range");
-        let boundary = parent
-            .bitstring_subrange(5, 512)
-            .expect("valid boundary range");
-        let large = parent
-            .bitstring_subrange(5, 513)
-            .expect("valid large bit range");
-
-        assert_eq!(
-            bif_binary_referenced_byte_size_1_inner(small).unwrap(),
-            Term::int(63)
-        );
-        assert_eq!(
-            bif_binary_referenced_byte_size_1_inner(boundary).unwrap(),
-            Term::int(64)
-        );
-        assert_eq!(
-            bif_binary_referenced_byte_size_1_inner(large).unwrap(),
-            Term::int(1024)
-        );
     }
 
     // -----------------------------------------------------------------------
