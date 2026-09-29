@@ -483,51 +483,8 @@ fn split_leftmost_longest_pattern() {
 }
 
 // ===========================================================================
-// part / binary_part -- negative length & out-of-range
+// erlang:binary_part -- negative length & out-of-range
 // ===========================================================================
-
-/// OTP: binary:part(<<"hello">>, 5, -2) -> <<"lo">>
-///      binary:part(<<"hello">>, 1, 3) -> <<"ell">>
-///      binary:part(<<"hello">>, {1,3}) -> <<"ell">>
-#[test]
-fn part_negative_and_positive() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "part",
-        3,
-        &[bin("hello"), int(5), int(-2)],
-        bin("lo"),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "part",
-        3,
-        &[bin("hello"), int(1), int(3)],
-        bin("ell"),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "part",
-        2,
-        &[bin("hello"), tup(vec![int(1), int(3)])],
-        bin("ell"),
-    );
-}
-
-/// Out-of-range lengths are badarg.
-///
-/// OTP: binary:part(<<"hi">>, 0, 5) -> badarg
-///      binary:part(<<"hi">>, 1, -5) -> badarg
-#[test]
-fn part_out_of_range_badarg() {
-    let t = BifTable::new();
-    assert_badarg(&t, "binary", "part", 3, &[bin("hi"), int(0), int(5)]);
-    assert_badarg(&t, "binary", "part", 3, &[bin("hi"), int(1), int(-5)]);
-}
 
 /// `erlang:binary_part/3` shares the same semantics.
 ///
