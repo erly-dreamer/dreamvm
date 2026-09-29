@@ -12281,9 +12281,9 @@ pub(super) enum OwnedSemanticMapCompareProgress {
 }
 
 /// Call-local adapter from one pending map sort request to the retained
-/// semantic pair cursor. The structural-only path is private while nested
-/// Store and cross-backing schedules are still being prepared; it rejects any
-/// opaque Store in the discovered source instead of treating it as a Flat map.
+/// semantic pair cursor. Opaque Store values may coexist with structural map
+/// keys, but an opaque map reached by a comparison has no structural locus and
+/// fails closed until the cross-backing Store schedule is bound.
 pub(super) struct OwnedSemanticMapSortComparator {
     active: Option<OwnedSemanticMapSortCompare>,
     pair: OwnedSemanticPairCursor<FragmentPlanObject>,
@@ -12321,11 +12321,6 @@ impl OwnedSemanticMapSortComparator {
         if self.active.is_some_and(|active| active != request) {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "owned semantic map comparison request changed",
-            });
-        }
-        if !sorter.builder.discovery.opaque_maps.is_empty() {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "owned semantic map comparator needs nested Store schedule",
             });
         }
         let result = {
@@ -12424,6 +12419,219 @@ impl OwnedSemanticMapSortComparator {
                 Ok(OwnedSemanticMapCompareProgress::Ready { work_charged })
             }
         }
+    }
+}
+
+pub(super) enum OwnedSemanticFragmentScheduleProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedOrderCapacity {
+        work_charged: usize,
+        required: OwnedSemanticMapOrderCapacity,
+    },
+    NeedScratch {
+        work_charged: usize,
+        required: usize,
+    },
+    NeedPairCapacity {
+        work_charged: usize,
+        required_tasks: usize,
+        required_seen: usize,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+enum OwnedSemanticFragmentScheduleState {
+    Order(OwnedSemanticMapOrderBuilder),
+    Sort {
+        sorter: OwnedSemanticMapSorter,
+        comparator: OwnedSemanticMapSortComparator,
+    },
+    Ready(OwnedSemanticMapSorter),
+}
+
+/// One fully retained Fragment backing schedule. Transitions from pair-index
+/// order through source-relative sort without a borrowed word surviving a
+/// yield. A map key that reaches an opaque Store still fails closed until the
+/// cross-backing semantic source is available.
+pub(super) struct OwnedSemanticFragmentScheduleSlot {
+    state: Option<OwnedSemanticFragmentScheduleState>,
+}
+
+impl OwnedSemanticFragmentScheduleSlot {
+    pub(super) fn new(
+        discovery: OwnedSemanticMapDiscovery,
+    ) -> Result<Self, PersistentMapRejection> {
+        Ok(Self {
+            state: Some(OwnedSemanticFragmentScheduleState::Order(
+                OwnedSemanticMapOrderBuilder::new(discovery)?,
+            )),
+        })
+    }
+
+    pub(super) fn reserve_order_capacity(
+        &mut self,
+        required: OwnedSemanticMapOrderCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        let Some(OwnedSemanticFragmentScheduleState::Order(builder)) = self.state.as_mut() else {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Fragment order is not active",
+            });
+        };
+        builder.reserve_capacity(required)
+    }
+
+    pub(super) fn reserve_scratch(&mut self, required: usize) -> Result<(), PersistentMapRejection> {
+        let Some(OwnedSemanticFragmentScheduleState::Sort { sorter, .. }) = self.state.as_mut()
+        else {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Fragment sort is not active",
+            });
+        };
+        sorter.reserve_scratch(required)
+    }
+
+    pub(super) fn reserve_pair_capacity(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        let Some(OwnedSemanticFragmentScheduleState::Sort { comparator, .. }) = self.state.as_mut()
+        else {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Fragment comparison is not active",
+            });
+        };
+        comparator.reserve_capacity(required_tasks, required_seen)
+    }
+
+    pub(super) fn sorter(&self) -> Option<&OwnedSemanticMapSorter> {
+        match self.state.as_ref()? {
+            OwnedSemanticFragmentScheduleState::Ready(sorter) => Some(sorter),
+            _ => None,
+        }
+    }
+
+    pub(super) fn into_sorter(mut self) -> Result<OwnedSemanticMapSorter, Self> {
+        match self.state.take() {
+            Some(OwnedSemanticFragmentScheduleState::Ready(sorter)) => Ok(sorter),
+            state => {
+                self.state = state;
+                Err(self)
+            }
+        }
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticFragmentScheduleProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Fragment schedule needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            match self.state.as_mut() {
+                Some(OwnedSemanticFragmentScheduleState::Order(builder)) => {
+                    match builder.resume(1)? {
+                        OwnedSemanticMapOrderProgress::Pending { work_charged } => {
+                            charged += work_charged;
+                        }
+                        OwnedSemanticMapOrderProgress::NeedCapacity {
+                            work_charged,
+                            required,
+                        } => {
+                            return Ok(OwnedSemanticFragmentScheduleProgress::NeedOrderCapacity {
+                                work_charged: charged + work_charged,
+                                required,
+                            });
+                        }
+                        OwnedSemanticMapOrderProgress::Ready { work_charged } => {
+                            charged += work_charged;
+                            let Some(OwnedSemanticFragmentScheduleState::Order(builder)) =
+                                self.state.take()
+                            else {
+                                unreachable!("checked Fragment order state");
+                            };
+                            self.state = Some(OwnedSemanticFragmentScheduleState::Sort {
+                                sorter: OwnedSemanticMapSorter::new(builder)?,
+                                comparator: OwnedSemanticMapSortComparator::new(),
+                            });
+                        }
+                    }
+                }
+                Some(OwnedSemanticFragmentScheduleState::Sort { sorter, comparator }) => {
+                    match sorter.resume(1)? {
+                        OwnedSemanticMapSortProgress::Pending { work_charged } => {
+                            charged += work_charged;
+                        }
+                        OwnedSemanticMapSortProgress::NeedCapacity {
+                            work_charged,
+                            required_scratch,
+                        } => {
+                            return Ok(OwnedSemanticFragmentScheduleProgress::NeedScratch {
+                                work_charged: charged + work_charged,
+                                required: required_scratch,
+                            });
+                        }
+                        OwnedSemanticMapSortProgress::Compare { work_charged, .. } => {
+                            charged += work_charged;
+                            if charged >= work_budget {
+                                break;
+                            }
+                            match comparator.resume(sorter, 1)? {
+                                OwnedSemanticMapCompareProgress::Pending { work_charged } => {
+                                    charged += work_charged;
+                                }
+                                OwnedSemanticMapCompareProgress::Ready { work_charged } => {
+                                    charged += work_charged.max(1);
+                                }
+                                OwnedSemanticMapCompareProgress::NeedCapacity {
+                                    work_charged,
+                                    required_tasks,
+                                    required_seen,
+                                } => {
+                                    return Ok(
+                                        OwnedSemanticFragmentScheduleProgress::NeedPairCapacity {
+                                            work_charged: charged + work_charged,
+                                            required_tasks,
+                                            required_seen,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        OwnedSemanticMapSortProgress::Ready { work_charged } => {
+                            charged += work_charged;
+                            let Some(OwnedSemanticFragmentScheduleState::Sort { sorter, .. }) =
+                                self.state.take()
+                            else {
+                                unreachable!("checked Fragment sort state");
+                            };
+                            self.state = Some(OwnedSemanticFragmentScheduleState::Ready(sorter));
+                        }
+                    }
+                }
+                Some(OwnedSemanticFragmentScheduleState::Ready(_)) => {
+                    return Ok(OwnedSemanticFragmentScheduleProgress::Ready {
+                        work_charged: charged,
+                    });
+                }
+                None => {
+                    return Err(PersistentMapRejection::SemanticContract {
+                        message: "owned semantic Fragment schedule was consumed",
+                    });
+                }
+            }
+        }
+        Ok(OwnedSemanticFragmentScheduleProgress::Pending {
+            work_charged: charged,
+        })
     }
 }
 
@@ -18828,6 +19036,56 @@ mod tests {
             }
         }
         panic!("bounded map sort did not finish");
+    }
+
+    #[test]
+    fn owned_semantic_fragment_slot_sorts_with_opaque_store_present() {
+        let domains = TestDomains::new();
+        let (root, retired) = domains.flat_map_of_small_pairs(&[(2, 20), (1, 10)]);
+        let PersistentMapPairRoot::Fragment(root) = root.into_map_pair_root() else {
+            panic!("fixture lost its Fragment root");
+        };
+        let mut discovery = OwnedSemanticMapDiscovery::new(
+            OwnedTerm::from_persistent_map_pair_fragment(root),
+        );
+        loop {
+            match discovery.resume(1).unwrap() {
+                OwnedSemanticMapDiscoveryProgress::Pending { .. } => {}
+                OwnedSemanticMapDiscoveryProgress::NeedCapacity { required, .. } => {
+                    discovery.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticMapDiscoveryProgress::Ready { .. } => break,
+            }
+        }
+        discovery.opaque_maps.push(OwnedSemanticOpaqueMap {
+            locus: discovery.maps[0],
+            store: Arc::new(PersistentMapStore::new_hamt_dynamic(domains.vm.clone())),
+        });
+        let mut slot = OwnedSemanticFragmentScheduleSlot::new(discovery).unwrap();
+        loop {
+            match slot.resume(1).unwrap() {
+                OwnedSemanticFragmentScheduleProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticFragmentScheduleProgress::NeedOrderCapacity { required, .. } => {
+                    slot.reserve_order_capacity(required).unwrap();
+                }
+                OwnedSemanticFragmentScheduleProgress::NeedScratch { required, .. } => {
+                    slot.reserve_scratch(required).unwrap();
+                }
+                OwnedSemanticFragmentScheduleProgress::NeedPairCapacity {
+                    required_tasks,
+                    required_seen,
+                    ..
+                } => slot
+                    .reserve_pair_capacity(required_tasks, required_seen)
+                    .unwrap(),
+                OwnedSemanticFragmentScheduleProgress::Ready { .. } => break,
+                _ => panic!("Fragment slot exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(slot.sorter().unwrap().builder.pair_indices, [1, 0]);
+        assert!(retired.upgrade().is_some());
+        drop(slot.into_sorter().ok().unwrap().into_source());
+        assert!(retired.upgrade().is_none());
     }
 
     /// Independent borrowed resource oracle with no Fragment storage.
