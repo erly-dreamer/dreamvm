@@ -1,5 +1,5 @@
 //! Focused OTP differential for monitor flushing, PID locality, registration
-//! liveness, and timer-access option validation.
+//! liveness, default process information, and timer-access option validation.
 
 mod support;
 
@@ -58,6 +58,25 @@ main(_) ->
               [{node(Stale) =:= node(), Alive(Stale),
                 node(Remote) =/= node(), Alive(Remote)}]),
 
+    DefaultInfo = process_info(self()),
+    DefaultKeys = [Key || {Key, _} <- DefaultInfo],
+    false = lists:keymember(registered_name, 1, DefaultInfo),
+    register(process_info_probe, self()),
+    RegisteredInfo = process_info(self()),
+    RegisteredName = proplists:get_value(registered_name, RegisteredInfo),
+    RegisteredFirst = element(1, hd(RegisteredInfo)),
+    unregister(process_info_probe),
+    {DeadInfoPid, DeadInfoRef} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', DeadInfoRef, process, DeadInfoPid, _} -> ok end,
+    BadInfo = try process_info(not_a_pid) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> badarg
+    end,
+    io:format("process_info_default|~0p~n",
+              [{DefaultKeys, proplists:get_value(trap_exit, DefaultInfo),
+                RegisteredFirst, RegisteredName, process_info(DeadInfoPid), BadInfo}]),
+
     Timer = erlang:start_timer(60000, self(), never),
     Read = try erlang:read_timer(Timer, [{info, false}]) of
         _ -> unexpected_success
@@ -95,6 +114,10 @@ fn process_edge_semantics_match_otp() {
             "custom_tag_flush|flushed",
             "register_observed_dead|badarg",
             "pid_locality|{true,false,true,badarg}",
+            "process_info_default|{[current_function,initial_call,status,\
+message_queue_len,links,dictionary,trap_exit,error_handler,priority,\
+group_leader,total_heap_size,heap_size,stack_size,reductions,\
+garbage_collection,suspending],false,registered_name,process_info_probe,undefined,badarg}",
             "timer_option_split|{badarg,ok}",
             "read_timer_async|true",
         ],

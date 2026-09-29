@@ -531,7 +531,11 @@ constructs one detached result directly from the saved process and execution
 state. It does not build a legacy `Term` snapshot first. Self-inspection uses
 the same ordered transport but carries a rootless lexical override so
 `process_info(self(), status)` reports `running` rather than the trap state
-used while awaiting its reply.
+used while awaiting its reply. The selected `/1` row is the sole native
+authority for OTP's ordered default key list, including omission of an absent
+`registered_name`. Its owning-Term callback and direct callback tests are
+removed. The process-edge real BEAM differential checks the key order,
+registered-name behavior, dead PID result, and `badarg` for a non-PID.
 
 Selected process exit resolves its trace destination from the explicit
 `VmRegistries` owned by the scheduler. Route priority remains custom module,
