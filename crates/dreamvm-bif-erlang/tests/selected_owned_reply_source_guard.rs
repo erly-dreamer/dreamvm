@@ -35,8 +35,6 @@ fn selected_io_replies_use_closed_owners_and_destination_builds() {
         "context.return_owned_term_build(self.reply",
         "type IoReplyFuture = dreamvm_error::TrapFuture;",
         "slot: dreamvm_process::IntrospectReplyCell",
-        "struct OwnedSiblingAck {",
-        "context.return_owned_term(self.ack)",
     ] {
         assert!(
             io.contains(required) || process.contains(required),

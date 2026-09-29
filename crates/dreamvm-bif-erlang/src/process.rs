@@ -7514,50 +7514,6 @@ fn sibling_ack_trap(
     NativeOutcome::Trap(fut)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
-struct OwnedSiblingAck {
-    ack: dreamvm_term::OwnedTerm,
-    badarg: bool,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl dreamvm_error::ResumeRecipe for OwnedSiblingAck {
-    fn resume(
-        self: Box<Self>,
-        context: &mut dreamvm_error::ResumeContext<'_>,
-    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
-        if self.badarg {
-            drop(self.ack);
-            return context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
-                debug_assert!(roots.is_empty());
-                let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;
-                builder.select_result(reason)
-            });
-        }
-        context.return_owned_term(self.ack)
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-fn sibling_ack_trap(
-    slot: dreamvm_process::IntrospectReplyCell,
-    kind: SiblingAckKind,
-) -> NativeOutcome {
-    let fut: dreamvm_error::TrapFuture = Box::pin(std::future::poll_fn(move |_cx| {
-        let Some(ack) = slot.lock().expect("sibling ack slot poisoned").take() else {
-            return std::task::Poll::Pending;
-        };
-        let badarg = matches!(kind, SiblingAckKind::NativeBoolOrBadarg)
-            && ack
-                .as_portable_atom()
-                .is_some_and(|atom| atom.as_str() == "badarg");
-        let recipe: Box<dyn dreamvm_error::ResumeRecipe + Send> =
-            Box::new(OwnedSiblingAck { ack, badarg });
-        std::task::Poll::Ready(dreamvm_error::TrapCompletion::Resume(recipe))
-    }));
-    NativeOutcome::Trap(fut)
-}
-
 // ---------------------------------------------------------------------------
 // erlang:suspend_process/1 and erlang:resume_process/1
 // ---------------------------------------------------------------------------
