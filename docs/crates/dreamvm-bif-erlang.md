@@ -1909,6 +1909,11 @@ list, tuple, function, and flat versus large map inputs. The current selected
 binary representation reports `sub_binary` for every binary view; OTP also
 exposes storage-specific binary type atoms, so that distinction remains a
 compatibility gap for callers that inspect internal storage shape.
+Selected `erts_internal:map_to_tuple_keys/1` snapshots the keys of a flat
+map into one bounded resident list, then builds their ordered tuple in the
+caller destination. Following `erl_map.c::map_to_tuple_keys_1`, larger maps
+raise `badarg` and nonmaps raise `{badmap, Value}`. A real BEAM differential
+covers sorted mixed keys, the empty map, and both error cases.
 Selected `erts_internal:beamfile_module_md5/1` borrows one binary view into
 checked host storage, parses the same BEAM chunk set as the loader, and returns
 the module digest or `undefined` for malformed bytes. Its raw callback is

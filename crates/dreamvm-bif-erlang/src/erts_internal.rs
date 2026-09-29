@@ -64,9 +64,10 @@ use dreamvm_bif_traits::{
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
-    YieldingMapSnapshotId, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
-    YieldingRootSeed,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingMapSnapshotBatchStep, YieldingMapSnapshotDirection, YieldingMapSnapshotId,
+    YieldingMapSnapshotRole, YieldingMapSnapshotSeed, YieldingResumeContext, YieldingResumeFailure,
+    YieldingRootId, YieldingRootSeed,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{ErasedResource, LexicalTermClass, ResourceRef};
@@ -686,33 +687,147 @@ pub fn bif_erts_internal_term_type_selected<'call>(
 /// `pp_map/1` to display map internals.
 ///
 /// OTP source: `erts/emulator/beam/erl_map.c` `map_to_tuple_keys_1`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "map_to_tuple_keys",
     arity = 1,
     cost = 2
 )]
-pub fn bif_erts_internal_map_to_tuple_keys(map: Term) -> Result<Term, Exception> {
-    match map.view() {
-        ReprView::Map(pairs) => {
-            // Keys are already in sorted order (Vec<(Term,Term)> sorted invariant).
-            let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
-            Ok(Term::tuple(keys))
+pub fn bif_erts_internal_map_to_tuple_keys_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let terminal = args.with_term_ref(0, |map| match map.class() {
+        Ok(LexicalTermClass::Map { pairs }) if pairs <= 32 => Ok(NativeOutcome::YieldingBifStart(
+            YieldingBifStart::new(MapKeysTupleSeed { pairs }),
+        )),
+        Ok(LexicalTermClass::Map { .. }) => call.raise(ExceptionSpec::Badarg),
+        Ok(_) => call.raise_badmap(map),
+        Err(failure) => call.raise(crate::arith::selected_projection_exception(failure)),
+    });
+    match terminal {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(rejection)) => selected_scalar_install_failure(call, rejection),
+        Err(failure) => call
+            .raise(crate::arith::selected_access_exception(failure))
+            .expect("map key tuple access terminal"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MapKeysTupleSeed {
+    pairs: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for MapKeysTupleSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Nil]
+            .get(index)
+            .copied()
+    }
+
+    fn map_snapshot_seed_count(&self) -> usize {
+        1
+    }
+
+    fn map_snapshot_seed(&self, index: usize) -> Option<YieldingMapSnapshotSeed> {
+        (index == 0).then_some(YieldingMapSnapshotSeed::new(
+            0,
+            YieldingMapSnapshotDirection::Reverse,
+            YieldingMapSnapshotRole::Key,
+        ))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [_map, cursor] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        let [snapshot] = map_snapshots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(self.pairs)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        Ok(Box::new(MapKeysTupleContinuation {
+            snapshot: *snapshot,
+            cursor: *cursor,
+            expected: self.pairs,
+            collecting: false,
+            keys,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MapKeysTupleContinuation {
+    snapshot: YieldingMapSnapshotId,
+    cursor: YieldingRootId,
+    expected: usize,
+    collecting: bool,
+    keys: Vec<YieldingRootId>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for MapKeysTupleContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if !self.collecting {
+            match context.advance_map_snapshot_batch(self.snapshot, self.cursor, 32)? {
+                YieldingMapSnapshotBatchStep::Pending { .. } => {
+                    return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                }
+                YieldingMapSnapshotBatchStep::Advanced { has_more: true, .. } => {
+                    return Ok(YieldingBifStep::Yielded { reductions: 32 });
+                }
+                YieldingMapSnapshotBatchStep::End
+                | YieldingMapSnapshotBatchStep::Advanced {
+                    has_more: false, ..
+                } => self.collecting = true,
+            }
         }
-        ReprView::HamtMap(hamt) => {
-            // OTP calls `erts_internal:map_to_tuple_keys` only on flatmap nodes;
-            // hashmap inputs go through `erts_internal:map_hashmap_children/1`
-            // to walk the trie. DREAM has no HAMT trie nodes, so we materialise
-            // the sorted-key tuple the same way the small-map arm does. A caller
-            // that does not depend on the flatmap-vs-hashmap trie distinction gets
-            // a correct result. DREAM's HAMT is opaque to Erlang code, so a
-            // caller cannot walk its internal trie as it can on C BEAM.
-            // OTP source: `erts/emulator/beam/erl_map.c` `map_to_tuple_keys_1`.
-            let mut keys: Vec<Term> = hamt.iter().map(|(k, _)| k.clone()).collect();
-            keys.sort();
-            Ok(Term::tuple(keys))
+        while self.keys.len() < self.expected {
+            match context.pop_list_root(self.cursor)? {
+                YieldingListCell::Cons { head } => self.keys.push(head),
+                YieldingListCell::Nil | YieldingListCell::Improper => {
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                }
+            }
         }
-        _ => Err(Exception::badarg_no_interner()),
+        if context.pop_list_root(self.cursor)? != YieldingListCell::Nil {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        match context.return_term(&self.keys, |builder, roots| {
+            let mut fields = Vec::new();
+            fields
+                .try_reserve_exact(roots.len())
+                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+            for index in 0..roots.len() {
+                let root = roots
+                    .get(index)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                fields.push(builder.existing(root)?);
+            }
+            let tuple = builder.tuple(&fields)?;
+            builder.select_result(tuple)
+        }) {
+            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+            Err(YieldingResumeFailure::Allocation | YieldingResumeFailure::Build) => {
+                Ok(YieldingBifStep::Yielded { reductions: 1 })
+            }
+            Err(failure) => Err(failure),
+        }
     }
 }
 
