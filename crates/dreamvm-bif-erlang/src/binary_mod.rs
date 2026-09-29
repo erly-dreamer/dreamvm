@@ -697,6 +697,7 @@ fn normalise_compile_pattern_arg(
 // ---------------------------------------------------------------------------
 
 /// `binary:split(Subject, Pattern) -> Parts`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "split", arity = 2, cost = 1)]
 pub fn bif_binary_split_2(subject: Term, pattern: Term) -> Result<Term, Exception> {
     split_inner(&subject, &pattern, &Term::nil())
@@ -705,12 +706,13 @@ pub fn bif_binary_split_2(subject: Term, pattern: Term) -> Result<Term, Exceptio
 /// `binary:split(Subject, Pattern, Options) -> Parts`.
 ///
 /// Options: `global`, `trim`, `trim_all`.
-/// `{scope, _}` is not yet supported (badarg).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "split", arity = 3, cost = 1)]
 pub fn bif_binary_split_3(subject: Term, pattern: Term, options: Term) -> Result<Term, Exception> {
     split_inner(&subject, &pattern, &options)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn split_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
         ReprView::Binary(b) => b,
@@ -754,6 +756,7 @@ fn split_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, E
     Ok(build_list(parts))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[allow(clippy::type_complexity)]
 fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool, Option<(i64, i64)>), Exception> {
     let mut global = false;
@@ -801,6 +804,372 @@ fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool, Option<(i64, i6
             _ => return Err(badopt()),
         }
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedSplitOptions {
+    lo: usize,
+    hi: usize,
+    global: bool,
+    trim: bool,
+    trim_all: bool,
+}
+
+/// OTP checks each scope when it appears, before inspecting later options or
+/// compiling the pattern. An improper tail after a nonempty option spine is
+/// accepted by `parse_split_opts_list` in erl_bif_binary.c.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_split_options(
+    options: TermRef<'_>,
+    size: usize,
+) -> Result<SelectedSplitOptions, ExceptionSpec> {
+    let mut parsed = SelectedSplitOptions {
+        lo: 0,
+        hi: size,
+        global: false,
+        trim: false,
+        trim_all: false,
+    };
+    if options.is_nil() {
+        return Ok(parsed);
+    }
+    let mut failure = None;
+    let visit = options
+        .visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(option) => {
+                let result = (|| {
+                    let atom = option
+                        .as_atom()
+                        .map_err(crate::arith::selected_projection_exception)?;
+                    match atom.as_ref().map(|atom| atom.as_str()) {
+                        Some("global") => parsed.global = true,
+                        Some("trim") => parsed.trim = true,
+                        Some("trim_all") => parsed.trim_all = true,
+                        Some(_) => return Err(ExceptionSpec::Badarg),
+                        None => {
+                            let (start, length) = selected_match_scope_item(option)?;
+                            let start =
+                                usize::try_from(start).map_err(|_| ExceptionSpec::Badarg)?;
+                            let (lo, hi) = if length < 0 {
+                                let count = usize::try_from(length.unsigned_abs())
+                                    .map_err(|_| ExceptionSpec::Badarg)?;
+                                (
+                                    start.checked_sub(count).ok_or(ExceptionSpec::Badarg)?,
+                                    start,
+                                )
+                            } else {
+                                let count =
+                                    usize::try_from(length).map_err(|_| ExceptionSpec::Badarg)?;
+                                (
+                                    start,
+                                    start.checked_add(count).ok_or(ExceptionSpec::Badarg)?,
+                                )
+                            };
+                            if hi > size {
+                                return Err(ExceptionSpec::Badarg);
+                            }
+                            parsed.lo = lo;
+                            parsed.hi = hi;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    failure = Some(error);
+                    false
+                } else {
+                    true
+                }
+            }
+            TermRefListItem::ImproperTail(_) => true,
+        })
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    match visit {
+        TermRefListVisit::Proper { .. } => Ok(parsed),
+        TermRefListVisit::Improper { elements } if elements > 0 => Ok(parsed),
+        _ => Err(ExceptionSpec::Badarg),
+    }
+}
+
+/// A split owns only scalar match offsets while the subject and result list
+/// stay in the process's complete root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SplitSeed {
+    size: usize,
+    options: SelectedSplitOptions,
+    compiled: Arc<CompiledPattern>,
+    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SplitSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match index {
+            0 => Some(YieldingRootSeed::Argument(0)),
+            1 => Some(YieldingRootSeed::Nil),
+            _ => None,
+        }
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [subject, result] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let SplitSeed {
+            size,
+            options,
+            compiled,
+            scanner,
+        } = *self;
+        Ok(Box::new(SplitContinuation {
+            subject: *subject,
+            result: *result,
+            size,
+            cursor: options.lo,
+            options,
+            compiled,
+            scanner,
+            found: Vec::new(),
+            building: false,
+            remaining: 0,
+            end: size,
+            trim_trailing: false,
+            prefix_done: false,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SplitContinuation {
+    subject: YieldingRootId,
+    result: YieldingRootId,
+    size: usize,
+    cursor: usize,
+    options: SelectedSplitOptions,
+    compiled: Arc<CompiledPattern>,
+    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+    found: Vec<(usize, usize)>,
+    building: bool,
+    remaining: usize,
+    end: usize,
+    trim_trailing: bool,
+    prefix_done: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SplitContinuation {
+    fn finish_search(&mut self) {
+        self.building = true;
+        self.remaining = self.found.len();
+        self.trim_trailing = self.options.trim && !self.options.trim_all;
+    }
+
+    fn prepend_part(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        start: usize,
+        len: usize,
+    ) -> Result<(), YieldingResumeFailure> {
+        if len == 0 && (self.options.trim_all || self.trim_trailing) {
+            return Ok(());
+        }
+        context.prepend_binary_part(
+            self.subject,
+            self.result,
+            u64::try_from(start).map_err(|_| YieldingResumeFailure::Projection)?,
+            u64::try_from(len).map_err(|_| YieldingResumeFailure::Projection)?,
+        )?;
+        self.trim_trailing = false;
+        Ok(())
+    }
+
+    fn build_slice(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        // Each installed part joins the complete resident root inventory.
+        // Keep the count small until a purpose-bound batch owner is needed.
+        const PARTS_PER_BUILD_SLICE: usize = 64;
+        if self.found.is_empty() {
+            if !self.prefix_done {
+                if self.size != 0 || !(self.options.trim || self.options.trim_all) {
+                    context.replace_root(self.result, &[self.subject], |builder, roots| {
+                        let subject = builder.existing(roots.get(0).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                        let nil = builder.nil()?;
+                        let list = builder.cons(subject, nil)?;
+                        builder.select_result(list)
+                    })?;
+                }
+                self.prefix_done = true;
+            }
+            context.return_root(self.result)?;
+            return Ok(YieldingBifStep::Complete { reductions: 1 });
+        }
+
+        let mut processed = 0_usize;
+        while self.remaining > 0 && processed < PARTS_PER_BUILD_SLICE {
+            let (position, length) = self.found[self.remaining - 1];
+            let start = position + length;
+            self.prepend_part(context, start, self.end - start)?;
+            self.end = position;
+            self.remaining -= 1;
+            processed += 1;
+        }
+        if self.remaining == 0 && !self.prefix_done && processed < PARTS_PER_BUILD_SLICE {
+            self.prepend_part(context, 0, self.end)?;
+            self.prefix_done = true;
+            processed += 1;
+        }
+        let reductions = u32::try_from(processed).expect("bounded split build slice");
+        if self.prefix_done {
+            context.return_root(self.result)?;
+            Ok(YieldingBifStep::Complete { reductions })
+        } else {
+            Ok(YieldingBifStep::Yielded { reductions })
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SplitContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.building {
+            return self.build_slice(context);
+        }
+        if self.cursor == self.options.hi {
+            self.finish_search();
+            return self.build_slice(context);
+        }
+        // Reserve before advancing the scanner. After it finds a match there
+        // is no fallible step between consuming bytes and saving its offsets.
+        self.found
+            .try_reserve(1)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        let count = (self.options.hi - self.cursor).min(MATCH_BYTES_PER_SLICE);
+        let final_window = self.cursor + count == self.options.hi;
+        let progress = context
+            .with_binary_window(self.subject, self.cursor, count, |bytes| {
+                (self.scanner)(bytes, self.cursor, final_window)
+            })?
+            .ok_or(YieldingResumeFailure::Projection)?;
+        let consumed = match &progress {
+            MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => *consumed,
+        };
+        self.cursor += consumed;
+        let reductions = consumed.div_ceil(MATCH_BYTES_PER_REDUCTION) as u32;
+        match progress {
+            MatchWindow::Continue { .. } => Ok(YieldingBifStep::Yielded { reductions }),
+            MatchWindow::Done {
+                found: Some((position, length)),
+                ..
+            } => {
+                self.found.push((position, length));
+                if !self.options.global {
+                    self.finish_search();
+                } else {
+                    // The matcher may consume one lookahead byte when
+                    // settling a longest candidate. Search it again after
+                    // the nonoverlapping match.
+                    self.cursor = position + length;
+                    self.scanner = selected_match_scanner(Arc::clone(&self.compiled))
+                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+                    if self.cursor == self.options.hi {
+                        self.finish_search();
+                    }
+                }
+                Ok(YieldingBifStep::Yielded { reductions })
+            }
+            MatchWindow::Done { found: None, .. } => {
+                self.finish_search();
+                Ok(YieldingBifStep::Yielded { reductions })
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_split_body<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    with_options: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let prepared = (|| {
+        let bit_len = args
+            .with_term_ref(0, |subject| subject.bitstring_bit_len())
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        if bit_len % 8 != 0 {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let size = usize::try_from(bit_len / 8).map_err(|_| ExceptionSpec::SystemLimit)?;
+        i64::try_from(size).map_err(|_| ExceptionSpec::SystemLimit)?;
+        let options = if with_options {
+            args.with_term_ref(2, |options| selected_split_options(options, size))
+                .map_err(crate::arith::selected_access_exception)??
+        } else {
+            SelectedSplitOptions {
+                lo: 0,
+                hi: size,
+                global: false,
+                trim: false,
+                trim_all: false,
+            }
+        };
+        let compiled = args
+            .with_term_ref(1, selected_match_pattern)
+            .map_err(crate::arith::selected_access_exception)??;
+        let scanner = selected_match_scanner(Arc::clone(&compiled))?;
+        Ok::<_, ExceptionSpec>(SplitSeed {
+            size,
+            options,
+            compiled,
+            scanner,
+        })
+    })();
+    match prepared {
+        Ok(seed) => {
+            dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(seed))
+        }
+        Err(error) => call.raise(error).expect("split failure terminal available"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "split", arity = 2, cost = 1)]
+pub fn bif_binary_split_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_split_body(call, args, false)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "split", arity = 3, cost = 1)]
+pub fn bif_binary_split_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_split_body(call, args, true)
 }
 
 // ---------------------------------------------------------------------------

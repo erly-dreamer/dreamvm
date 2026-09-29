@@ -960,6 +960,17 @@ or `{ac, Ref}` with a VM-local magic reference retaining the compiled program.
 The selected match and matches providers verify both the tag and payload type
 before using that program.
 
+Selected `binary:split/2,3` uses the same compiled-pattern validation and
+bounded, root-relative search. It parses `global`, `trim`, `trim_all`, and each
+`{scope, {Start, Length}}` in OTP's order, validating a scope before later
+options and searching only within that scope. The result ranges still cover
+the full subject. A process-owned continuation retains the subject and its
+private list root, then prepends parts from right to left in bounded slices.
+Each part is built through the selected binary-range owner: results through
+512 bits copy, while larger aligned results retain the source binary backing.
+The no-match result conses the original subject, preserving its exact backing
+identity. The final list is published only after all parts are installed.
+
 ### Longest common binaries
 
 `binary:longest_common_prefix/1` and
