@@ -1395,6 +1395,65 @@ pub struct SelectedProcessBifRegistration {
 inventory::collect!(SelectedProcessBifRegistration);
 
 #[cfg(test)]
+mod selected_spawn_abandon_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn sent_link_request_moves_from_reply_owner_to_late_cleanup() {
+        let mut table = crate::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let reserved = table
+            .reserve_direct_process(crate::SpawnOpts::default())
+            .expect("requester reserves a resident seat");
+        let requester = reserved.pid().clone();
+        reserved.publish(&mut table);
+        let request_ref = table
+            .identity_domain()
+            .mint_ref([19, 0, 0])
+            .expect("request reference is local");
+        let unknown_ref = table
+            .identity_domain()
+            .mint_ref([20, 0, 0])
+            .expect("unknown reference is local");
+        assert!(table.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            crate::DistSpawnReplyState {
+                peer_node: erly_symbols::NodeName::parse("peer@host").expect("peer name"),
+                reply_tag: dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                    "spawn_reply",
+                )),
+                no_smsg: false,
+                no_emsg: false,
+                link: true,
+                monitor: false,
+                monitor_tag: None,
+            },
+        ));
+
+        let mut residents = ResidentOps::bind(&mut table, None);
+        assert!(!SelectedProcessBifResidents::abandon_dist_spawn_request(
+            &mut residents,
+            &requester,
+            &unknown_ref,
+        ));
+        assert!(SelectedProcessBifResidents::abandon_dist_spawn_request(
+            &mut residents,
+            &requester,
+            &request_ref,
+        ));
+        assert!(!SelectedProcessBifResidents::abandon_dist_spawn_request(
+            &mut residents,
+            &requester,
+            &request_ref,
+        ));
+        drop(residents);
+        assert!(!table.has_dist_spawn_reply_state(&requester, &request_ref));
+        assert!(table.has_dist_spawn_cleanup(&requester, &request_ref));
+    }
+}
+
+#[cfg(test)]
 mod selected_atom_intern_tests {
     use super::*;
 
