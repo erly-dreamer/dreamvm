@@ -9767,16 +9767,6 @@ fn native_string_to_charlist(s: &std::ffi::OsStr) -> Term {
 /// which DREAM provides natively here. Phase 3's kernel autoload sweep
 /// drives this path during `init:get_argument` resolution and the
 /// `:logger` startup, so without it kernel never marks `running`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
-pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
-    let name = term_to_env_name(&var_name)?;
-    match current_environment().get(std::ffi::OsStr::new(&name)) {
-        Some(val) => Ok(native_string_to_charlist(&val)),
-        None => Ok(atom_false()),
-    }
-}
-
 /// Selected `os:getenv/1` reads the same VM environment as the legacy BIF.
 /// OTP's native filename conversion accepts nested proper character lists,
 /// including the empty list, and rejects binary names, NUL, and `=`.
