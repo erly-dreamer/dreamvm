@@ -756,6 +756,11 @@ OTP's file layout exactly:
   A VM with no distribution identity keeps the immediate answer, because
   nothing would ever drain a queued request there and the requester would block
   in its `receive` forever.
+  The selected lexical `erts_internal:dist_spawn_request/4` continuation owns
+  sender option parsing, detached arguments, reply state, and publication to
+  that driver. Its displaced owning-Term callback and callback-only tests are
+  removed. The two-node spawn option and monitor differentials exercise the
+  selected path against pinned OTP.
 - `lifecycle`, `dist_ctrl`, and `dreamvm_mod` expose the BIF-facing node and VM
   lifecycle seams. They queue distribution work for the owning runtime driver;
   this crate does not run EPMD or distribution sockets. The native-child BIF
