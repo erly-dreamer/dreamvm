@@ -1428,7 +1428,9 @@ callee body, stack, or instruction-pointer effect becomes visible.
 `erts_internal:ets_info_binary/1` is owned by the pinned OTP BEAM module.
 Its native override is removed so the table walk can execute. That body
 calls `ets_super_user/1`, `ets_lookup_binary_info/2`, and
-`ets:safe_fixtable/2`; their selected native leaves still need completion.
+`ets:safe_fixtable/2`. The selected `ets_super_user/1` leaf retains a
+caller-local access flag through the interpreter's ETS settlement. The keyed
+binary-info lookup and table fixation leaves still need completion.
 
 ## Current limitations
 

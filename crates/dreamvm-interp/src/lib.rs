@@ -5067,6 +5067,7 @@ pub enum ResidentEtsOperation {
     MatchObject,
     RawFirst,
     RawNext,
+    SuperUser,
 }
 
 /// Failure to preserve one selected ETS point transaction.
@@ -5418,6 +5419,7 @@ struct ResidentEtsHolder {
     operation: ResidentEtsOperation,
     destination: ResidentOperandDestination,
     registry: Arc<ResidentEtsRegistry>,
+    ets_super_user_target: Option<bool>,
     lookup_element_index: Option<usize>,
     key_root: Option<ProcessWord>,
     candidate_root: Option<ProcessWord>,
@@ -13861,6 +13863,9 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// One table-owned selected ETS transaction at the current call.
     #[cfg(feature = "term-heap-kernel-migration")]
     resident_ets: Option<ResidentEtsHolder>,
+    /// OTP's caller-local ETS super-user access flag.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ets_super_user: bool,
     /// LIFO fold callbacks parked while their ordinary BEAM fun executes.
     #[cfg(feature = "term-heap-kernel-migration")]
     parked_resident_ets_folds: Vec<ResidentEtsHolder>,
@@ -20567,6 +20572,7 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
                 | ("purge_module", 2)
                 | ("ets_raw_first", 1)
                 | ("ets_raw_next", 2)
+                | ("ets_super_user", 1)
                 | ("notify_breakpoint_hit", 3)
         ),
         "erlang" => {
@@ -22906,6 +22912,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
                 resident_ets: _resident_ets,
             #[cfg(feature = "term-heap-kernel-migration")]
+                ets_super_user: _ets_super_user,
+            #[cfg(feature = "term-heap-kernel-migration")]
                 parked_resident_ets_folds: _parked_resident_ets_folds,
             #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_ets_generation: _next_resident_ets_generation,
@@ -23329,6 +23337,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             resident_lexical_semantic: ResidentLexicalSemanticHolder::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_ets: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ets_super_user: false,
             #[cfg(feature = "term-heap-kernel-migration")]
             parked_resident_ets_folds: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -24988,6 +24998,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             operation,
             destination,
             registry,
+            ets_super_user_target: None,
             lookup_element_index: None,
             key_root: matches!(
                 operation,
@@ -25254,8 +25265,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        if holder.operation != ResidentEtsOperation::Info
-            || !matches!(holder.stage, ResidentEtsStage::ResolveTable)
+        if !matches!(
+            holder.operation,
+            ResidentEtsOperation::Info | ResidentEtsOperation::SuperUser
+        ) || !matches!(holder.stage, ResidentEtsStage::ResolveTable)
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
@@ -25970,6 +25983,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             _ => None,
         };
         if terminal.is_some() {
+            if terminal == Some(ResidentEtsTerminal::Ready)
+                && operation == ResidentEtsOperation::SuperUser
+            {
+                self.ets_super_user = holder
+                    .ets_super_user_target
+                    .expect("ready super-user settlement retains its validated flag");
+            }
             self.resident_ets = None;
         }
         Ok(terminal)
@@ -63075,8 +63095,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if module_name == "erts_internal"
-            && dispatch::runtime_erts_internal::selected_raw_ets_operation(func_name, arity)
-                .is_some()
+            && dispatch::runtime_erts_internal::selected_ets_operation(func_name, arity).is_some()
         {
             return self.try_intercept_selected_ets_point(module_name, func_name, arity, is_tail);
         }
@@ -66877,7 +66896,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Option<Result<DispatchStep, InterpError>> {
         let (operation, static_function) = if module_name == "erts_internal" {
             (
-                dispatch::runtime_erts_internal::selected_raw_ets_operation(func_name, arity)?,
+                dispatch::runtime_erts_internal::selected_ets_operation(func_name, arity)?,
                 func_name,
             )
         } else {
@@ -66971,6 +66990,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ResidentEtsFailure::StaleRequest,
                         )));
                     };
+                    if operation == ResidentEtsOperation::SuperUser {
+                        let flag =
+                            with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                                value.as_atom().map_err(|_| ())
+                            });
+                        let enabled = match flag {
+                            Ok(Some(atom)) if atom.as_str() == "true" => true,
+                            Ok(Some(atom)) if atom.as_str() == "false" => false,
+                            _ => {
+                                self.process
+                                    .resident_ets
+                                    .as_mut()
+                                    .expect("an ETS holder was admitted")
+                                    .stage = ResidentEtsStage::Badarg;
+                                continue;
+                            }
+                        };
+                        if let Err(failure) =
+                            self.process
+                                .install_ets_info_value(ResidentEtsInfoValue::Atom(
+                                    erly_symbols::Atom::known("ok"),
+                                ))
+                        {
+                            return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                        }
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("an ETS holder was admitted")
+                            .ets_super_user_target = Some(enabled);
+                        continue;
+                    }
                     if operation == ResidentEtsOperation::New {
                         let name =
                             with_selected_resident_term(terms, self.process.x_regs[0], |name| {
@@ -67090,28 +67141,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                     let caller = &self.process.pid;
-                    let allowed = match (operation, table.access()) {
-                        (ResidentEtsOperation::Info, _) => true,
-                        (
-                            ResidentEtsOperation::Lookup
-                            | ResidentEtsOperation::LookupElement
-                            | ResidentEtsOperation::LookupElementDefault
-                            | ResidentEtsOperation::Member
-                            | ResidentEtsOperation::MatchObject
-                            | ResidentEtsOperation::RawFirst
-                            | ResidentEtsOperation::RawNext,
-                            dreamvm_ets::AccessMode::Public | dreamvm_ets::AccessMode::Protected,
-                        ) => true,
-                        (
-                            ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight,
-                            dreamvm_ets::AccessMode::Public | dreamvm_ets::AccessMode::Protected,
-                        ) => true,
-                        (_, dreamvm_ets::AccessMode::Public) => true,
-                        (
-                            _,
-                            dreamvm_ets::AccessMode::Protected | dreamvm_ets::AccessMode::Private,
-                        ) => table.owner() == *caller,
-                    };
+                    let allowed = self.process.ets_super_user
+                        || match (operation, table.access()) {
+                            (ResidentEtsOperation::Info, _) => true,
+                            (
+                                ResidentEtsOperation::Lookup
+                                | ResidentEtsOperation::LookupElement
+                                | ResidentEtsOperation::LookupElementDefault
+                                | ResidentEtsOperation::Member
+                                | ResidentEtsOperation::MatchObject
+                                | ResidentEtsOperation::RawFirst
+                                | ResidentEtsOperation::RawNext,
+                                dreamvm_ets::AccessMode::Public
+                                | dreamvm_ets::AccessMode::Protected,
+                            ) => true,
+                            (
+                                ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight,
+                                dreamvm_ets::AccessMode::Public
+                                | dreamvm_ets::AccessMode::Protected,
+                            ) => true,
+                            (_, dreamvm_ets::AccessMode::Public) => true,
+                            (
+                                _,
+                                dreamvm_ets::AccessMode::Protected
+                                | dreamvm_ets::AccessMode::Private,
+                            ) => table.owner() == *caller,
+                        };
                     if !allowed {
                         self.process
                             .resident_ets

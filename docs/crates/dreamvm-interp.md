@@ -137,8 +137,11 @@ it is not an `EnvOps` or SDK app-env authority.
 `ProcessBifCtx` carries the resident ETS registry. Selected `ets:*` calls use
 the process-owned settlement holder; loaded `ets.beam` handles wrapper calls.
 The interpreter has no inverse ETS BIF or higher-order dispatch table.
-Exported `erts_internal:ets_raw_first/1` and `ets_raw_next/2` use the same
-process-owned holder. A frozen resident table cursor advances one object per
+Exported `erts_internal:ets_raw_first/1`, `ets_raw_next/2`, and
+`ets_super_user/1` use the same process-owned holder. The super-user flag is
+caller-local and changes only after its `ok` result is installed; it permits
+the subsequent raw table walk across ordinary ownership checks. A frozen
+resident table cursor advances one object per
 charged step; each key enters the process through the ETS import terminal.
 `raw_next/2` compares its rooted argument with each candidate under the heap
 owner. Hash tables require the anchor key to exist and skip duplicate bag

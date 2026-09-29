@@ -10,15 +10,16 @@ use dreamvm_term::{Pid, ReprView, Term};
 use crate::{ModuleActivationRetryOperation, ProcessBifCtx, RuntimeBifResult};
 use dreamvm_code_server::{CallablePurgeToken, PrepareCallablePurge};
 
-/// The two exported raw ETS leaves use the process-owned selected ETS holder.
+/// The ETS native leaves use the process-owned selected ETS holder.
 #[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) fn selected_raw_ets_operation(
+pub(crate) fn selected_ets_operation(
     func_name: &str,
     arity: u32,
 ) -> Option<crate::ResidentEtsOperation> {
     match (func_name, arity) {
         ("ets_raw_first", 1) => Some(crate::ResidentEtsOperation::RawFirst),
         ("ets_raw_next", 2) => Some(crate::ResidentEtsOperation::RawNext),
+        ("ets_super_user", 1) => Some(crate::ResidentEtsOperation::SuperUser),
         _ => None,
     }
 }

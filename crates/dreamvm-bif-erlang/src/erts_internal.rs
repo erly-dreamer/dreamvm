@@ -2177,18 +2177,9 @@ pub fn bif_erts_internal_abort_pending_connection(
 // ---------------------------------------------------------------------------
 //
 // Native leaves used by OTP's BEAM-owned `erts_internal:ets_info_binary/1`
-// and `erts_debug` to iterate over raw ETS tables.
-//
-// In DREAM:
-//   - Binary tracking is not implemented; `ets_lookup_binary_info` returns
-//     `[]` where that native leaf is available.
-//   - `ets_super_user` sets a per-process access-bypass flag in C BEAM;
-//     DREAM has no per-process ETS access flags, so this is a no-op
-//     returning `ok`.
-//   - `ets_raw_first` / `ets_raw_next` bypass lock ordering in C BEAM. DREAM
-//     delegates them to `ets:first` / `ets:next` (implemented in
-//     `dreamvm-interp::dispatch_erts_internal_bif` where `EtsRegistry`
-//     is reachable).
+// and `erts_debug` to iterate over raw ETS tables. Selected process-local
+// super-user state and raw traversal are owned by the interpreter's resident
+// ETS settlement.
 
 /// `erts_internal:ets_lookup_binary_info(Tab, Key) -> BinInfo`.
 ///
@@ -2224,14 +2215,14 @@ pub fn bif_erts_internal_ets_lookup_binary_info(_tab: Term, _key: Term) -> Resul
 /// `erts_internal:ets_info_binary/1` (OTP-internal) to iterate tables
 /// regardless of ownership.
 ///
-/// DREAM has no per-process ETS access flags (all access checks are
-/// owner / public / protected comparisons handled inside `EtsRegistry`).
-/// DREAM accepts the flag and returns `ok`, but does not grant additional ETS
-/// access. Raw iteration still uses DREAM's ordinary table access rules.
+/// Selected execution stores this caller-local flag in its resident ETS
+/// holder after the `ok` destination is installed. This raw callback remains
+/// available only for the inverse profile.
 ///
 /// OTP source: `erts/emulator/beam/erl_db.c:4713`
 ///   (`erts_internal_ets_super_user_1`);
 ///   `erts/preloaded/src/erts_internal.erl:928` (spec: `Bool -> 'ok'`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "ets_super_user", arity = 1, cost = 1)]
 pub fn bif_erts_internal_ets_super_user(flag: Term) -> Result<Term, Exception> {
     // Validate: must be true | false atom.
