@@ -452,6 +452,11 @@ then drains the VM-wide event order before more BEAM work.
 The selected ordinary `tcp_inet` and `udp_inet` control guard uses the same
 reservation and caller bracket, including private error replies. The
 descriptor's active count stays with its sole PortTable slot across controls.
+Selected BIND and LISTEN reserve their callback activity after parsing and
+before installing the saved-result trap. A private parse-error reply records
+its pair after the reply installs. A valid request records `active` before its
+one-shot host syscall and `inactive` when that syscall finishes; destination
+retry uses the saved reply without repeating either the effect or the edges.
 The IP tracer's `$p` control holds the live tracer, reserves the same pair,
 and returns its binary listen-port reply before publishing callback activity.
 

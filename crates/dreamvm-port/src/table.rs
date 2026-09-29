@@ -554,6 +554,50 @@ impl PreparedInetPortControl<'_> {
     }
 }
 
+/// Runnable-port activity reserved for an admitted one-shot inet callback.
+///
+/// BIND and LISTEN retain their reply separately because a host syscall runs
+/// only after the scheduler installs a saved-result trap. Dropping this guard
+/// before that admission records no event.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "commit the admitted inet callback or release its reservation"]
+pub struct PreparedInetPortActivity {
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedInetPortActivity {
+    /// Start the admitted callback after its reply terminal is installed.
+    pub fn start(self) -> ActiveInetPortActivity {
+        let captured = self.profile_activity.activate();
+        ActiveInetPortActivity {
+            profile_activity: self.profile_activity,
+            captured,
+        }
+    }
+}
+
+/// An inet callback whose active edge has been published.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "finish the callback after its host effect or private reply"]
+pub struct ActiveInetPortActivity {
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
+    captured: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ActiveInetPortActivity {
+    /// Publish the matching inactive edge and report whether activity was
+    /// captured for scheduler backpressure.
+    pub fn finish(self) -> bool {
+        let captured = self.captured;
+        drop(self.profile_activity);
+        captured
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_inet_control_reply(
     error: Option<InetDriverOpenError>,
@@ -3746,6 +3790,33 @@ impl PortTable {
             .inet_drivers
             .get(&port_id)
             .map(|(driver, _, _)| driver.prepare_bind_request(data)))
+    }
+
+    /// Reserve both runnable-port edges for a BIND or LISTEN callback.
+    ///
+    /// The scheduler calls this only after the private request parser finds a
+    /// live inet driver. The token has no table borrow, so the admitted host
+    /// effect can borrow the same slot before the token commits and drops.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_inet_driver_callback_activity(
+        &self,
+        port: &DreamPort,
+    ) -> Result<Option<PreparedInetPortActivity>, crate::ResidentPortControlError> {
+        let id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        let Some((driver, _, _)) = self.inet_drivers.get(&id) else {
+            return Ok(None);
+        };
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), driver.profile_active_workers())
+            .map_err(|()| crate::ResidentPortControlError::SystemLimit)?;
+        Ok(Some(PreparedInetPortActivity { profile_activity }))
     }
 
     /// Run one source-free bind request after the scheduler admits a one-shot
@@ -7227,6 +7298,66 @@ mod tests {
             udp_stream.prepare_listen_request(&[0, 5]),
             Err(InetDriverListenError::BadPort)
         ));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_inet_admitted_callback_retains_activity_across_effect() {
+        use std::sync::atomic::AtomicU64;
+
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let sequence = Arc::new(AtomicU64::new(0));
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(move || {
+                Some((
+                    sequence.fetch_add(1, Ordering::Relaxed),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ))
+            }),
+            Arc::new(|_| {}),
+        );
+        let owner = make_pid(&table, 1);
+        let identity = table
+            .prepare_selected_port_open(
+                crate::ResidentPortOpen::InetDriver {
+                    protocol: dreamvm_bif_inet::InetDriverProtocol::Tcp,
+                    binary_mode: true,
+                    name: "tcp_inet".to_owned(),
+                },
+                owner,
+            )
+            .expect("reserve linked inet driver");
+        let port = identity.port().clone();
+        identity
+            .prepare_host(&local_handle())
+            .expect("start unopened driver")
+            .commit();
+
+        drop(
+            table
+                .prepare_inet_driver_callback_activity(&port)
+                .expect("live Port")
+                .expect("inet driver"),
+        );
+        assert!(table.selected_port_profile_front().is_none());
+
+        let admitted = table
+            .prepare_inet_driver_callback_activity(&port)
+            .expect("live Port")
+            .expect("inet driver")
+            .start();
+        let active = table.selected_port_profile_front().expect("active edge");
+        assert_eq!(active.port, port);
+        assert!(active.active);
+        table.selected_port_profile_pop();
+        assert!(table.selected_port_profile_front().is_none());
+        assert!(admitted.finish());
+        let inactive = table.selected_port_profile_front().expect("inactive edge");
+        assert_eq!(inactive.port, port);
+        assert!(!inactive.active);
+        assert!(active.sequence < inactive.sequence);
+        table.selected_port_profile_pop();
+        assert!(table.selected_port_profile_front().is_none());
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

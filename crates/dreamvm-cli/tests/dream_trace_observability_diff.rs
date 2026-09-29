@@ -248,6 +248,34 @@ const PROBE_BODY: &str = r#"
     Pr("sp_ip_edges", IpProfileEdges),
     erlang:port_close(IpProfilePort),
 
+    %% BIND and LISTEN carry a saved reply across their admitted host syscall.
+    %% Private parser errors are still immediate linked-driver callbacks.
+    BindProfilePort = erlang:open_port({spawn_driver, "tcp_inet"}, [binary]),
+    erlang:system_profile(self(), [runnable_ports, monotonic_timestamp]),
+    BadBind = erlang:port_control(BindProfilePort, 16#03f1a306, []),
+    BadListen = erlang:port_control(BindProfilePort, 16#03f1a31b, []),
+    OpenReply = erlang:port_control(BindProfilePort, 16#03f1a301, [1,1,1]),
+    BindReply = erlang:port_control(BindProfilePort, 16#03f1a306, [3,0,0]),
+    ListenReply = erlang:port_control(BindProfilePort, 16#03f1a31b, [0,5]),
+    BindDrain = fun F(0, Acc) -> lists:reverse(Acc);
+                    F(N, Acc) ->
+                        receive
+                            {profile, BindProfilePort, Activity, 0, _Stamp} ->
+                                F(N - 1, [Activity | Acc])
+                        after 30 -> lists:reverse(Acc)
+                        end
+                end,
+    BindEdges = BindDrain(10, []),
+    erlang:system_profile(undefined, []),
+    Pr("sp_bind_listen_reply_shape",
+       BadBind =:= [0 | "einval"] andalso
+       BadListen =:= [0 | "exbadport"] andalso
+       OpenReply =:= [1] andalso
+       (case BindReply of [1, _, _] -> true; _ -> false end) andalso
+       ListenReply =:= [1]),
+    Pr("sp_bind_listen_edges", BindEdges),
+    erlang:port_close(BindProfilePort),
+
     %% ===== seq_trace token round-trip =====
     %% A fresh process answers the DEFAULT prior (label 0 / flag false /
     %% serial {0,0}) before the materialised token, never []. Serial values are
@@ -382,6 +410,10 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_ip_reply_shape=true\nsp_ip_edges=[active,inactive]\n"),
         "OTP sanity: IP tracer control retains its binary reply and profile edges; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_bind_listen_reply_shape=true\nsp_bind_listen_edges=[active,inactive,active,inactive,active,inactive,active,inactive,active,inactive]\n"),
+        "OTP sanity: linked inet BIND and LISTEN callbacks include private errors; got:\n{otp}"
     );
     assert!(
         otp.contains("reset_trace_ret=true\n"),

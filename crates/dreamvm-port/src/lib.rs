@@ -145,14 +145,14 @@ pub use selected::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use table::{
-    GuardedBusyPortSuspends, GuardedPortDeliveries, GuardedPortMonitorDowns, PortInfoSnapshot,
-    PreparedInetPortControl, PreparedIpTracerPortControl, PreparedPortCommand, PreparedPortConnect,
-    PreparedPortDataSet, PreparedPortDemonitor, PreparedPortMonitor, PreparedPortMonitorNoproc,
-    PreparedPortOpenCommit, PreparedPortOpenIdentity, PreparedPortOwnerClose,
-    PreparedPortRamCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
-    PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch, SelectedClosedPort,
-    SelectedPortCommandPreparation, SelectedPortDataPreparation, SelectedPortDataSet,
-    SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
+    ActiveInetPortActivity, GuardedBusyPortSuspends, GuardedPortDeliveries,
+    GuardedPortMonitorDowns, PortInfoSnapshot, PreparedInetPortActivity, PreparedInetPortControl,
+    PreparedIpTracerPortControl, PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet,
+    PreparedPortDemonitor, PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
+    PreparedPortOpenIdentity, PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink,
+    PreparedSelectedIpTrace, PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch,
+    SelectedClosedPort, SelectedPortCommandPreparation, SelectedPortDataPreparation,
+    SelectedPortDataSet, SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
     SelectedPortOwnerCloseCommit, SelectedPortRemoval, SelectedTracePortBatchError,
 };
 pub use table::{

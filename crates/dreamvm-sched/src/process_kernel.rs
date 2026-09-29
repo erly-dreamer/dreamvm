@@ -30502,6 +30502,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                             })?;
                     if let Some(bind) = bind {
+                        let activity = port_table
+                            .prepare_inet_driver_callback_activity(&port)
+                            .map_err(|failure| match failure {
+                                dreamvm_port::ResidentPortControlError::Badarg => {
+                                    ResidentStatelessBifFailure::Dispatch
+                                }
+                                dreamvm_port::ResidentPortControlError::SystemLimit => {
+                                    ResidentStatelessBifFailure::TerminalInstall
+                                }
+                            })?
+                            .expect("one parsed inet bind retains its live driver");
                         match bind {
                             Err(error) => {
                                 let reply = SelectedInetControlReply::Bind(
@@ -30532,7 +30543,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     retirement_incident,
                                     "direct-port-bind-parse",
                                 );
-                                return Ok(RunningSelectedPortSettlement::Continue);
+                                let caller = self.process().pid.clone();
+                                let mut profiled = false;
+                                if let Some(event) =
+                                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                        vm,
+                                        caller.clone(),
+                                        false,
+                                        profile_mfa.clone(),
+                                    )
+                                {
+                                    profile_events.push(event);
+                                    profiled = true;
+                                }
+                                profiled |= activity.start().finish();
+                                if let Some(event) =
+                                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                        vm,
+                                        caller,
+                                        true,
+                                        profile_mfa,
+                                    )
+                                {
+                                    profile_events.push(event);
+                                    profiled = true;
+                                }
+                                return Ok(if profiled {
+                                    RunningSelectedPortSettlement::ProfiledContinue {
+                                        resume_ip: task.interp.ip,
+                                    }
+                                } else {
+                                    RunningSelectedPortSettlement::Continue
+                                });
                             }
                             Ok(bind_request) => {
                                 // Install the exact pending trap and consume the lexical
@@ -30574,8 +30616,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     return Err(ResidentStatelessBifFailure::TerminalInstall);
                                 }
                                 task.interp.finish_direct_port_trap(armed);
+                                let caller = self.process().pid.clone();
+                                if let Some(event) =
+                                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                        vm,
+                                        caller.clone(),
+                                        false,
+                                        profile_mfa.clone(),
+                                    )
+                                {
+                                    profile_events.push(event);
+                                }
+                                let active_activity = activity.start();
                                 let outcome = port_table
                                     .bind_inet_driver_after_admission(&port, &bind_request);
+                                let _ = active_activity.finish();
+                                if let Some(event) =
+                                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                        vm,
+                                        caller,
+                                        true,
+                                        profile_mfa,
+                                    )
+                                {
+                                    profile_events.push(event);
+                                }
                                 let reply = match outcome {
                                     Ok(Some(
                                         dreamvm_bif_inet::InetDriverBindEffectResult::Finished(
@@ -30622,6 +30687,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                         })?;
                     if let Some(listen) = listen {
+                        let activity = port_table
+                            .prepare_inet_driver_callback_activity(&port)
+                            .map_err(|failure| match failure {
+                                dreamvm_port::ResidentPortControlError::Badarg => {
+                                    ResidentStatelessBifFailure::Dispatch
+                                }
+                                dreamvm_port::ResidentPortControlError::SystemLimit => {
+                                    ResidentStatelessBifFailure::TerminalInstall
+                                }
+                            })?
+                            .expect("one parsed inet listen retains its live driver");
                         match listen {
                             Err(error) => {
                                 let reply = SelectedInetControlReply::listen_result(Err(error));
@@ -30650,7 +30726,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     retirement_incident,
                                     "direct-port-listen-parse",
                                 );
-                                return Ok(RunningSelectedPortSettlement::Continue);
+                                let caller = self.process().pid.clone();
+                                let mut profiled = false;
+                                if let Some(event) =
+                                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                        vm,
+                                        caller.clone(),
+                                        false,
+                                        profile_mfa.clone(),
+                                    )
+                                {
+                                    profile_events.push(event);
+                                    profiled = true;
+                                }
+                                profiled |= activity.start().finish();
+                                if let Some(event) =
+                                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                        vm,
+                                        caller,
+                                        true,
+                                        profile_mfa,
+                                    )
+                                {
+                                    profile_events.push(event);
+                                    profiled = true;
+                                }
+                                return Ok(if profiled {
+                                    RunningSelectedPortSettlement::ProfiledContinue {
+                                        resume_ip: task.interp.ip,
+                                    }
+                                } else {
+                                    RunningSelectedPortSettlement::Continue
+                                });
                             }
                             Ok(listen_request) => {
                                 let reply_slot = Arc::new(std::sync::Mutex::new(
@@ -30686,8 +30793,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     return Err(ResidentStatelessBifFailure::TerminalInstall);
                                 }
                                 task.interp.finish_direct_port_trap(armed);
+                                let caller = self.process().pid.clone();
+                                if let Some(event) =
+                                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                        vm,
+                                        caller.clone(),
+                                        false,
+                                        profile_mfa.clone(),
+                                    )
+                                {
+                                    profile_events.push(event);
+                                }
+                                let active_activity = activity.start();
                                 let outcome = port_table
                                     .listen_inet_driver_after_admission(&port, &listen_request);
+                                let _ = active_activity.finish();
+                                if let Some(event) =
+                                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                        vm,
+                                        caller,
+                                        true,
+                                        profile_mfa,
+                                    )
+                                {
+                                    profile_events.push(event);
+                                }
                                 let reply = match outcome {
                                     Ok(Some(
                                         dreamvm_bif_inet::InetDriverListenEffectResult::Finished(
