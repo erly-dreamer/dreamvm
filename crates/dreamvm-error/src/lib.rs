@@ -2605,6 +2605,23 @@ pub trait YieldingResumeDestination {
     /// Return the exact byte length of a whole-byte resident binary view.
     fn binary_len(&mut self, root: YieldingRootId) -> Result<Option<usize>, YieldingResumeFailure>;
 
+    /// Atomically prepend one source-relative binary range to a retained list.
+    ///
+    /// The destination reprojects `subject` from its current resident root,
+    /// builds the range with OTP's small-copy or retained-backing rule, and
+    /// replaces `parts` only after complete root-inventory admission. Every
+    /// refusal leaves both roots and the list unchanged for retry.
+    fn prepend_binary_part(
+        &mut self,
+        subject: YieldingRootId,
+        parts: YieldingRootId,
+        byte_start: u64,
+        byte_len: u64,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (subject, parts, byte_start, byte_len);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Copy one exact byte window without exposing resident backing.
     fn copy_binary_window(
         &mut self,
@@ -3125,6 +3142,30 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<Option<usize>, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.binary_len(root)
+    }
+
+    /// Prepend one exact subject range to a private retained list root.
+    ///
+    /// The range is expressed only as byte offsets. The destination retains
+    /// or copies its backing according to the selected binary owner and
+    /// commits the cons and list-root replacement together. A rejection does
+    /// not consume either root or change this context's terminal state, so
+    /// the continuation may retry the same part.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] for an unavailable or invalid root,
+    /// range, build, or destination transaction.
+    pub fn prepend_binary_part(
+        &mut self,
+        subject: YieldingRootId,
+        parts: YieldingRootId,
+        byte_start: u64,
+        byte_len: u64,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .prepend_binary_part(subject, parts, byte_start, byte_len)
     }
 
     /// Copy one exact retained binary byte window into host-owned scratch.
