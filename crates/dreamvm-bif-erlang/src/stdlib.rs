@@ -8290,7 +8290,7 @@ pub fn bif_nif_error_2(reason: Term, args: Term) -> Result<Term, Exception> {
 /// loader; signature matched against `erts/preloaded/src/erlang.erl`
 /// (`-spec load_nif/2` in the preloaded surface).
 ///
-/// ## Dispatch note: interp intercept takes priority
+/// ## Dispatch note: selected interpreter authority
 ///
 /// When called from a BEAM process (the normal boot path), the interpreter
 /// fires `dispatch_erlang_runtime_bif("load_nif", 2, ...)` BEFORE consulting
@@ -8298,10 +8298,11 @@ pub fn bif_nif_error_2(reason: Term, args: Term) -> Result<Term, Exception> {
 /// the accurate BEAM-compat signal for a VM with no NIF runtime.  This BIF
 /// table entry only executes when there is no interpreter process context
 /// (e.g. direct `BifTable::dispatch` calls in unit tests).  In that off-slot
-/// path, returning `ok` is the safe no-op (no `standard_error` cascade, no
-/// real NIF to load).  The two bodies complement each other across distinct
-/// dispatch paths and do not conflict.
+/// path, returning `ok` is the inverse-only no-op (no `standard_error`
+/// cascade, no real NIF to load). Selected composition removes that BIF row:
+/// the interpreter's code-object-aware intercept owns every live call.
 // #[interp_override_ok]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "load_nif", arity = 2, cost = 1)]
 pub fn bif_load_nif_2(_path: Term, _load_info: Term) -> Result<Term, Exception> {
     static OK: OnceLock<erly_symbols::Atom> = OnceLock::new();
