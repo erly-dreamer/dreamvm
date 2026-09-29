@@ -31388,6 +31388,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 task.interp.finish_direct_port_return_word(armed, word);
                 let committed = prepared.commit(handle);
+                let profiled = committed.profile_captured();
                 let _ = self.services.unregister_port(&port);
                 if let Some(delivery) = delivery {
                     let publication = dreamvm_process::commit_prepared_resident_port_exit(
@@ -31426,7 +31427,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         containment,
                     ));
                 }
-                return Ok(RunningSelectedPortSettlement::Continue);
+                return Ok(if profiled {
+                    RunningSelectedPortSettlement::ProfiledContinue {
+                        resume_ip: task.interp.ip,
+                    }
+                } else {
+                    RunningSelectedPortSettlement::Continue
+                });
             }
             ResidentPortCallRecipe::Monitor { target } => {
                 let caller = self.process().pid.clone();
