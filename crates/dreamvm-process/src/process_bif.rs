@@ -350,7 +350,7 @@ pub enum SelectedProcessBifEffect {
     },
     /// Withdraw one process monitor, with OTP's optional DOWN scrub.
     Demonitor {
-        reference: dreamvm_term::Ref,
+        reference: Option<dreamvm_term::Ref>,
         flush: bool,
         info: bool,
     },
@@ -907,6 +907,19 @@ impl<'resident> ProcessBifContext<'resident> {
         self.residents.monitor_active(reference)
     }
 
+    /// Whether one ordinary reference is accepted by OTP's demonitor BIF.
+    ///
+    /// An internal reference must belong to this exact VM. A source-erased
+    /// reference from an old incarnation of this node is valid but inactive;
+    /// a genuinely remote reference raises `badarg` before any effect.
+    #[must_use]
+    pub fn accepts_demonitor_reference(&self, reference: &dreamvm_term::Ref) -> bool {
+        reference
+            .local_parts(self.residents.identity_domain())
+            .is_some()
+            || (!reference.is_internal() && self.residents.is_local_node(&reference.node_atom()))
+    }
+
     /// Whether the active module generation exports one exact MFA.
     ///
     /// This is a synchronous observation of the installed export projection.
@@ -1094,7 +1107,7 @@ impl<'resident> ProcessBifContext<'resident> {
     #[doc(hidden)]
     pub fn select_demonitor(
         &mut self,
-        reference: dreamvm_term::Ref,
+        reference: Option<dreamvm_term::Ref>,
         flush: bool,
         info: bool,
     ) -> Result<(), ()> {

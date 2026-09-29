@@ -2087,9 +2087,10 @@ enum PreparedSelectedProcessBifRelationship {
         target: DreamPid,
     },
     Demonitor {
-        reference: DreamRef,
+        reference: Option<DreamRef>,
         target: Option<DreamPid>,
-        flush: bool,
+        delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+        distribution: Option<dreamvm_process::PreparedSelectedDistDemonitorAdmission>,
     },
     RemoteTimerAccess {
         requester: DreamPid,
@@ -29653,6 +29654,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
 
+        let demonitor_flush = match effect.as_ref() {
+            Some(dreamvm_process::SelectedProcessBifEffect::Demonitor { flush: true, .. }) => {
+                let multi = self.context.state.arc_atom_table().intern("false")
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                Some(task.interp.prepare_direct_demonitor_flush(&call, multi)?)
+            }
+            _ => None,
+        };
+
         let prepared_publication = match effect {
             Some(effect) => {
                 let effect = self
@@ -30092,8 +30102,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         false,
                     ),
                     PreparedDirectTerminal::ReturnAtom(atom) => (
-                        task.interp
-                            .finish_direct_process_bif_return_atom(heap_scope, call, &atom),
+                        match demonitor_flush {
+                            Some(flush) => task
+                                .interp
+                                .finish_direct_demonitor_flush(heap_scope, call, flush, &atom),
+                            None => task
+                                .interp
+                                .finish_direct_process_bif_return_atom(heap_scope, call, &atom),
+                        },
                         false,
                     ),
                     PreparedDirectTerminal::ReturnBuild(build) => (
@@ -32492,32 +32508,93 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             dreamvm_process::SelectedProcessBifEffect::Demonitor {
                 reference,
-                flush,
+                flush: _,
                 info: _,
             } => {
-                let target = self
-                    .process()
-                    .rare_opt()
-                    .and_then(|rare| rare.monitors_out.get(&reference))
-                    .cloned();
-                let target = match target {
-                    Some(dreamvm_process::OutgoingMonitorTarget::Pid(target)) => {
-                        if target
-                            .local_parts(self.context.state.identity_domain())
-                            .is_none()
-                            || (target != self.process().pid.clone()
-                                && !self
-                                    .context
-                                    .read_process(&target, |process| process.is_some()))
-                        {
-                            return Err(ResidentStatelessBifFailure::Dispatch);
-                        }
-                        Some(target)
+                let observer = self.process().pid.clone();
+                let origin = reference.as_ref().and_then(|reference| {
+                    self.process()
+                        .rare_opt()
+                        .and_then(|rare| rare.monitors_out.get(reference))
+                        .cloned()
+                });
+                let (target, distribution) = match origin {
+                    Some(OutgoingMonitorTarget::Pid(target))
+                        if target.local_parts(self.identity_domain()).is_none() =>
+                    {
+                        let admission = self
+                            .context
+                            .state
+                            .prepare_selected_dist_demonitor(
+                                dreamvm_process::PendingDistDemonitor {
+                                    watcher: observer,
+                                    target: dreamvm_process::DistMonitorTarget::Pid(target),
+                                    ref_: reference
+                                        .as_ref()
+                                        .expect("an origin retains its reference")
+                                        .clone(),
+                                },
+                            )
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        (None, Some(admission))
                     }
-                    Some(dreamvm_process::OutgoingMonitorTarget::Name { .. }) => {
-                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    Some(OutgoingMonitorTarget::Name { name, node, .. })
+                        if node.atom().clone() != self.context.state.local_node() =>
+                    {
+                        let admission = self
+                            .context
+                            .state
+                            .prepare_selected_dist_demonitor(
+                                dreamvm_process::PendingDistDemonitor {
+                                    watcher: observer,
+                                    target: dreamvm_process::DistMonitorTarget::Name {
+                                        node: node.atom().clone(),
+                                        name: name.atom().clone(),
+                                    },
+                                    ref_: reference
+                                        .as_ref()
+                                        .expect("an origin retains its reference")
+                                        .clone(),
+                                },
+                            )
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        (None, Some(admission))
                     }
-                    None => None,
+                    Some(OutgoingMonitorTarget::Pid(target)) => (Some(target), None),
+                    Some(OutgoingMonitorTarget::Name {
+                        resolved_local_pid, ..
+                    }) => (resolved_local_pid, None),
+                    None => (None, None),
+                };
+                let (target, delivery) = match target {
+                    Some(target)
+                        if dreamvm_process::ResidentOwner::home_is_local(
+                            &self.context,
+                            &target,
+                        ) =>
+                    {
+                        (Some(target), None)
+                    }
+                    Some(target) => {
+                        let delivery = self
+                            .context
+                            .state
+                            .prepare_resident_delivery_route(&target)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                            .map(|route| {
+                                route.prepare_process_demonitor(
+                                    reference
+                                        .as_ref()
+                                        .expect("an origin retains its reference")
+                                        .clone(),
+                                )
+                            })
+                            .transpose()
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        // An absent route means the target already exited.
+                        (None, delivery)
+                    }
+                    None => (None, None),
                 };
                 Ok(PreparedSelectedProcessBifEffect {
                     request: None,
@@ -32527,7 +32604,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     relationship: Some(PreparedSelectedProcessBifRelationship::Demonitor {
                         reference,
                         target,
-                        flush,
+                        delivery,
+                        distribution,
                     }),
                 })
             }
@@ -32895,16 +32973,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PreparedSelectedProcessBifRelationship::Demonitor {
                     reference,
                     target,
-                    flush,
+                    delivery,
+                    distribution,
                 } => {
-                    let observer = self.process().pid.clone();
-                    ResidentCallbackContext::commit_selected_process_demonitor(
-                        &mut self.context,
-                        &observer,
-                        target.as_ref(),
-                        &reference,
-                        flush,
-                    );
+                    if let Some(distribution) = distribution {
+                        self.context
+                            .state
+                            .commit_selected_dist_demonitor(distribution);
+                    }
+                    if let Some(delivery) = delivery {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(
+                            &mut self.context,
+                            delivery,
+                        )
+                        .map_err(|_| ())?;
+                    }
+                    if let Some(reference) = reference {
+                        let observer = self.process().pid.clone();
+                        ResidentCallbackContext::commit_selected_process_demonitor(
+                            &mut self.context,
+                            &observer,
+                            target.as_ref(),
+                            &reference,
+                            false,
+                        );
+                    }
                 }
                 PreparedSelectedProcessBifRelationship::RemoteTimerAccess {
                     requester,

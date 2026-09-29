@@ -329,7 +329,6 @@ fn selected_provider_hides_default_resident_runtime_hooks() {
         "pub fn do_exit_2(",
         "pub fn setup_remote_name_monitor(",
         "pub fn cleanup_mailbox_await(",
-        "pub fn demonitor_impl(",
         "macro_rules! submit_legacy_process_bif",
         "submit_legacy_process_bif!(\"exit\", 2",
         "submit_legacy_process_bif!(\"exit\", 3",

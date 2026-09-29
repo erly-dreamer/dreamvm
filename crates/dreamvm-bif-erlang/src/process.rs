@@ -4167,38 +4167,33 @@ fn parse_monitor_opts_alias_demonitor(opts: &Term) -> Option<MonitorOpts> {
 // erlang:demonitor/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:demonitor/1` -- cancel a monitor.
-///
-/// `ref` must be a `Ref` that was previously returned by `monitor/2`.
-/// Idempotent: cancelling a ref that is no longer active returns `true`.
-///
-/// Returns `true`.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `demonitor_1`.
-/// `erl_proc_sig_queue.h:180` -- `ERTS_SIG_Q_OP_DEMONITOR (4)`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "demonitor",
-    arity = 1,
-    cost = 2,
-    wants_process = true
-)]
-fn bif_demonitor_1(
-    caller: &Pid,
-    mref_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    demonitor_impl(caller, mref_term, false, false, table)
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_demonitor_reference(args: BifArgs<'_>) -> Result<Ref, ExceptionSpec> {
-    match args.with_term_ref(0, |value| value.with_ordinary_ref(Clone::clone)) {
-        Ok(Ok(Some(reference))) => Ok(reference),
-        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
-        _ => Err(ExceptionSpec::RustPanic),
-    }
+fn selected_demonitor_reference(
+    args: BifArgs<'_>,
+    process: &ProcessBifContext<'_>,
+) -> Result<Option<Ref>, ExceptionSpec> {
+    args.with_term_ref(0, |value| {
+        match value.class().map_err(crate::arith::selected_projection_exception)? {
+            LexicalTermClass::Reference => {
+                let reference = value
+                    .with_ordinary_ref(Clone::clone)
+                    .map_err(crate::arith::selected_projection_exception)?;
+                match reference {
+                    Some(reference) if process.accepts_demonitor_reference(&reference) => {
+                        Ok(Some(reference))
+                    }
+                    Some(_) => Err(ExceptionSpec::Badarg),
+                    // Magic references never name a process monitor. Keep the
+                    // argument rooted for OTP's optional flush receive.
+                    None => Ok(None),
+                }
+            }
+            // Native resources are internal magic references in OTP.
+            LexicalTermClass::Resource => Ok(None),
+            _ => Err(ExceptionSpec::Badarg),
+        }
+    })
+    .map_err(crate::arith::selected_access_exception)?
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4206,6 +4201,7 @@ fn selected_demonitor_options(args: BifArgs<'_>) -> Result<(bool, bool), Excepti
     let mut flush = false;
     let mut info = false;
     let mut invalid = false;
+    let mut projection_failure = None;
     let visited = args
         .with_term_ref(1, |value| {
             value.visit_list(usize::MAX, |item| match item {
@@ -4222,6 +4218,10 @@ fn selected_demonitor_options(args: BifArgs<'_>) -> Result<(bool, bool), Excepti
                         info = true;
                         true
                     }
+                    Err(rejection) => {
+                        projection_failure = Some(crate::arith::selected_projection_exception(rejection));
+                        false
+                    }
                     _ => {
                         invalid = true;
                         false
@@ -4229,8 +4229,11 @@ fn selected_demonitor_options(args: BifArgs<'_>) -> Result<(bool, bool), Excepti
                 },
             })
         })
-        .map_err(|_| ExceptionSpec::RustPanic)?
-        .map_err(|_| ExceptionSpec::RustPanic)?;
+        .map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(failure) = projection_failure {
+        return Err(failure);
+    }
     if invalid || !matches!(visited, TermRefListVisit::Proper { .. }) {
         return Err(ExceptionSpec::Badarg);
     }
@@ -4244,7 +4247,7 @@ fn selected_demonitor<'call>(
     process: &mut ProcessBifContext<'_>,
     options: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let reference = match selected_demonitor_reference(args) {
+    let reference = match selected_demonitor_reference(args, process) {
         Ok(reference) => reference,
         Err(exception) => return selected_process_observation_raise(call, exception),
     };
@@ -4256,19 +4259,27 @@ fn selected_demonitor<'call>(
     } else {
         (false, false)
     };
-    let result = !info || process.monitor_active(&reference);
+    let active = reference
+        .as_ref()
+        .is_some_and(|reference| process.monitor_active(reference));
+    let result = !info || active;
     let outcome = match call.return_bool(args, result) {
         Ok(outcome) => outcome,
         Err(failure) => return selected_process_observation_install_failure(call, failure),
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         process
-            .select_demonitor(reference, flush, info)
+            .select_demonitor(reference, flush && !active, info)
             .expect("one selected process BIF installs at most one effect");
     }
     outcome
 }
 
+/// Cancel a process monitor, returning `true` even for an inactive reference.
+///
+/// OTP `bif.c::demonitor` accepts internal references, including magic
+/// references, and stale external references from this node. References from
+/// another node and non-references raise `badarg`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
@@ -4290,52 +4301,11 @@ fn bif_demonitor_1_selected<'call>(
 // erlang:demonitor/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:demonitor/2` -- cancel a monitor with options.
+/// Cancel a process monitor after validating the complete proper option list.
 ///
-/// Options: `[flush]` -- removes any pending five-element monitor message whose
-/// second element is `Ref`, including a custom monitor tag. `[info]` -- returns
-/// `true` if the monitor was active, `false` if it was already cancelled.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `demonitor_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "demonitor",
-    arity = 2,
-    cost = 2,
-    wants_process = true
-)]
-fn bif_demonitor_2(
-    caller: &Pid,
-    mref_term: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let mut flush = false;
-    let mut info = false;
-
-    // Parse options list.
-    let mut cur = &opts;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                if is_atom_named(cell_h, "flush") {
-                    flush = true;
-                } else if is_atom_named(cell_h, "info") {
-                    info = true;
-                } else {
-                    return Err(Exception::badarg_no_interner());
-                }
-                cur = cell_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-
-    demonitor_impl(caller, mref_term, flush, info, table)
-}
-
+/// `info` reports whether the monitor is active. `flush` on an inactive
+/// reference enters OTP's `erts_internal:flush_monitor_messages/3` receive
+/// body, retaining the original reference and the prepared boolean result.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
@@ -4351,119 +4321,6 @@ fn bif_demonitor_2_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     selected_demonitor(call, args, process, true)
-}
-
-/// Shared implementation for `demonitor/1` and `demonitor/2`.
-///
-/// # Errors
-///
-/// Returns `Err` with a `badarg` [`Exception`] if `mref_term` is not a
-/// reference, if `caller` is not a pid local to `table` (via the internal
-/// `local_pid_key` helper), or -- when the resolved monitor target is a
-/// non-local pid or an unresolved `{Name, Node}` target -- if the target
-/// node's atom fails to parse as a [`NodeName`].
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn demonitor_impl(
-    caller: &Pid,
-    mref_term: Term,
-    flush: bool,
-    info: bool,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let reference = match mref_term.view() {
-        ReprView::Ref(r) => r.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    let caller_erl = local_pid_key(caller, table)?;
-    let mref = MonitorRef(reference.clone());
-
-    let target = table.outgoing_monitor_target(&caller_erl, &reference);
-
-    let was_active = if let Some(target) = target {
-        match target {
-            OutgoingMonitorTarget::Pid(target_pid) => {
-                if target_pid.local_parts(table.identity_domain()).is_none() {
-                    NodeName::parse(target_pid.node_atom().as_str())
-                        .map_err(|_| Exception::badarg_no_interner())?;
-                    table.queue_dist_demonitor(dreamvm_process::PendingDistDemonitor {
-                        watcher: caller.clone(),
-                        target: dreamvm_process::DistMonitorTarget::Pid(target_pid.clone()),
-                        ref_: reference.clone(),
-                    });
-                } else {
-                    // A sibling scheduler owns the target-side half. Routing is
-                    // harmless for a same-table target and keeps cleanup exact
-                    // across fixed scheduler owners.
-                    table.route_sibling_demonitor(target_pid.clone(), reference.clone());
-                }
-                table.demonitor(&caller_erl, &target_pid, &mref, flush)
-            }
-            OutgoingMonitorTarget::Name {
-                name,
-                node,
-                resolved_local_pid,
-            } => {
-                if let Some(target_pid) = resolved_local_pid {
-                    table.route_sibling_demonitor(target_pid.clone(), reference.clone());
-                    table.demonitor(&caller_erl, &target_pid, &mref, flush)
-                } else {
-                    NodeName::parse(node.atom().as_str())
-                        .map_err(|_| Exception::badarg_no_interner())?;
-                    table.queue_dist_demonitor(dreamvm_process::PendingDistDemonitor {
-                        watcher: caller.clone(),
-                        target: dreamvm_process::DistMonitorTarget::Name {
-                            node: node.atom().clone(),
-                            name: name.atom().clone(),
-                        },
-                        ref_: reference.clone(),
-                    });
-                    table.demonitor_without_pid(&caller_erl, &mref, flush)
-                }
-            }
-        }
-    } else {
-        // Ref not found: the monitor was already cancelled OR already
-        // fired (the DOWN was drained into the mailbox, which removes
-        // `monitors_out[ref]`). OTP flushes unconditionally when [flush]
-        // was passed -- `demonitor_2` traps to flush_monitor_messages
-        // even on the `false` result path (`bif.c:636-643`) -- so the
-        // stale DOWN must still be scrubbed here.
-        if flush {
-            table.flush_down(&caller_erl, &reference);
-        }
-        false
-    };
-
-    // Log the gen:call-exit demonitor for this ref
-    // BEFORE remove_alias fires, standalone (pruning-immune). `was_active`
-    // reports whether the caller still held the monitor; the resolve below
-    // reports whether the alias was still registered at demonitor time -- the
-    // datum that reveals whether the orphan's gen:call exited via demonitor.
-    if dreamvm_resources::alias_trace::enabled() {
-        let alias_in_table = table.resolve_alias(&reference).is_some();
-        dreamvm_resources::alias_trace::record_exit_event(
-            "demon",
-            &reference,
-            &format!(
-                "by={} mon_active={was_active} alias_in_table={alias_in_table} flush={flush}",
-                caller_erl
-            ),
-        );
-    }
-
-    // Clean up any alias registration for this ref.
-    table.remove_alias(&reference);
-
-    if info {
-        if was_active {
-            Ok(cached_atom!("true"))
-        } else {
-            Ok(cached_atom!("false"))
-        }
-    } else {
-        Ok(cached_atom!("true"))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14627,28 +14484,6 @@ mod tests {
             "a remote name monitor must not deliver an immediate DOWN"
         );
         let _ = caller_proc;
-
-        demonitor_impl(
-            &caller,
-            Term::reference(ref_id.clone()),
-            true,
-            false,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("demonitoring a remote registered name succeeds");
-        let pending = pt.take_pending_dist_demonitors();
-        assert_eq!(pending.len(), 1);
-        assert!(matches!(
-            &pending[0].target,
-            dreamvm_process::DistMonitorTarget::Name { node, name }
-                if node.as_str() == "n2@127.0.0.1" && name.as_str() == "some_server"
-        ));
-        assert!(
-            pt.get(&caller_erl)
-                .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| !rare.monitors_out.contains_key(&ref_id)),
-            "demonitor must clear the typed outgoing monitor state"
-        );
     }
 
     #[test]
@@ -14996,67 +14831,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    // -----------------------------------------------------------------------
-    // erlang:demonitor/1 and /2
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn demonitor_1_cancels_monitor() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(target_erl.clone());
-
-        let mref_term = bif_monitor_2_inner(
-            &caller,
-            process_atom,
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        bif_demonitor_1_inner(
-            &caller,
-            mref_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let caller_proc = pt.get(&caller_erl).unwrap();
-        assert!(
-            caller_proc
-                .rare_opt()
-                .is_none_or(|r| r.monitors_out.is_empty()),
-            "monitors_out must be empty after demonitor"
-        );
-    }
-
-    #[test]
-    fn demonitor_2_with_info_returns_false_for_unknown_ref() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        // A ref that was never a monitor.
-        let r = ErlRef::new(nonode_atom().clone(), 0, &[9999, 0, 0]).unwrap();
-        let mref_term = Term::reference(internal_ref(r));
-        let info_opt = Term::cons(cached_atom!("info"), Term::nil());
-
-        let result = bif_demonitor_2_inner(
-            &caller,
-            mref_term,
-            info_opt,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            is_atom_named(&result, "false"),
-            "demonitor of unknown ref with [info] must return false"
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -16648,8 +16422,6 @@ mod tests {
         assert!(t.lookup("erlang", "exit", 2).is_some());
         assert!(t.lookup("erlang", "monitor", 2).is_some());
         assert!(t.lookup("erlang", "monitor", 3).is_some());
-        assert!(t.lookup("erlang", "demonitor", 1).is_some());
-        assert!(t.lookup("erlang", "demonitor", 2).is_some());
         assert!(t.lookup("erlang", "process_flag", 2).is_some());
         assert!(t.lookup("erlang", "process_info", 2).is_some());
         assert!(t.lookup("erlang", "function_exported", 3).is_some());
@@ -18679,61 +18451,6 @@ mod tests {
         assert!(
             is_atom_named(&parts[0], "never_reg_name"),
             "first element of the object must be the name atom"
-        );
-    }
-
-    /// `demonitor/2` removes the alias entry for a ref created by `monitor/3
-    /// [{alias, demonitor}]`.
-    #[test]
-    fn demonitor_2_removes_alias_table_entry() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(target_erl.clone());
-
-        let alias_atom = Term::atom_indexed(at.intern("alias").unwrap());
-        let demonitor_atom = Term::atom_indexed(at.intern("demonitor").unwrap());
-        let alias_tuple = Term::tuple(vec![alias_atom, demonitor_atom]);
-        let opts = Term::cons(alias_tuple, Term::nil());
-
-        let mref_term = bif_monitor_3_inner(
-            &caller,
-            process_atom,
-            target_term,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        assert_eq!(
-            pt.alias_registry_handle()
-                .read()
-                .expect("alias registry poisoned")
-                .len(),
-            1,
-            "alias must be registered after monitor/3"
-        );
-
-        // Demonitor -- must remove alias entry.
-        let deref_opts = Term::nil(); // no options for demonitor/2
-        bif_demonitor_2_inner(
-            &caller,
-            mref_term,
-            deref_opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        assert!(
-            pt.alias_registry_handle()
-                .read()
-                .expect("alias registry poisoned")
-                .is_empty(),
-            "demonitor/2 must remove alias_table entry for a monitor/3 alias ref"
         );
     }
 

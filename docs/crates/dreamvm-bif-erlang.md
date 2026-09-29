@@ -242,12 +242,25 @@ delegates to this row with `[monitor]`; it has no separate native callback.
 Its `spawn_opt/2` and `spawn_monitor/1` bodies also delegate through
 `erlang:apply/2`, keeping closure invocation and badarity in the child.
 
-The selected `monitor/2` and `demonitor/{1,2}` rows currently settle live
-local-PID relationships through the process-owned monitor maps. This enables
-the local `gen:do_call/4` monitor and `[flush]` demonitor transaction. Named,
-remote, dead-target, and time-offset monitor setup still fail closed until
-their selected signal or distribution publication is integrated; a reference
-is never returned without its corresponding relationship authority.
+The selected `monitor/2` row currently settles live local-PID relationships
+through the process-owned monitor maps. Named, remote, dead-target, and
+time-offset monitor setup still fail closed until their selected signal or
+distribution publication is integrated; a reference is never returned without
+its corresponding relationship authority.
+
+Selected `demonitor/{1,2}` validates ordinary reference provenance and accepts
+magic and resource references as inactive, matching OTP `bif.c::demonitor`.
+Genuinely remote references raise `badarg`; stale references from this node are
+valid but inactive. After preparing the boolean terminal, scheduler settlement
+reserves same-home, sibling, or distributed teardown for the exact stored PID
+or registered-name origin before removing the observer half. Explicit-unalias
+aliases survive; demonitor-class aliases retire with their active monitor.
+For an inactive reference, `[flush]` enters the pinned preloaded
+`erts_internal:flush_monitor_messages/3` body with the original reference and
+prepared result in the ordinary register inventory. Its normal zero-time
+receive consumes pending arrivals and removes the first matching five-tuple,
+including user messages and magic references. The owning-Term callbacks and
+raw demonitor helper are removed.
 
 `erlang:node/0` reads no `Term` argument slice and returns the exact node atom
 through the owner-local immediate atom terminal. `erlang:self/0` validates the

@@ -647,9 +647,7 @@ pub use process::{
     // a sibling scheduler; the tests drive these primitives across two real tables).
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use process::{
-    ENV_BIF_REGISTRY, PROCESS_BIF_REGISTRY, bif_group_leader_2_inner, demonitor_impl, do_exit_2,
-};
+pub use process::{ENV_BIF_REGISTRY, PROCESS_BIF_REGISTRY, bif_group_leader_2_inner, do_exit_2};
 pub use vm_registries::{
     VmRegistries, clear_current_vm, current_vm, restore_current_vm, set_current_vm,
     snapshot_current_vm,

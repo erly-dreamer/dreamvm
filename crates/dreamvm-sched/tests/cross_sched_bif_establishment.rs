@@ -8,24 +8,10 @@
 //! at N>1 the target may be owned by a sibling scheduler and absent from the
 //! caller's Store, so the touch silently misses.
 //!
-//! Two such BIFs were still bare after 5e:
-//!
-//! - `erlang:group_leader/2`: a bare resident lookup raised a spurious `badarg`
-//!   (and never set the GL) for a live process homed on a sibling. The fix routes
-//!   `CrossSchedSignal::GroupLeader` so the owning scheduler applies a
-//!   `Signal::SetGroupLeader` under its exact resident authority.
-//!
-//! - `erlang:demonitor/1,2`: the observer-side `monitors_out` scrub is correct
-//!   (the observer is the caller, always self-owned), but the symmetric
-//!   `monitors_in[ref]` entry on a sibling-owned TARGET was never removed -- a
-//!   leaked watcher record that, on the target's later exit, routes a spurious
-//!   `MonitorDown` to the already-demonitored observer. The fix routes
-//!   `CrossSchedSignal::Demonitor` so the owning scheduler scrubs the target half.
-//!
-//! Both drains already exist (`apply_local_cross_sched_signal`); only the BIF call
-//! sites failed to route. At N=1 the routing is inert (`try_route_cross_sched`
-//! returns false with no outbox) and the local path runs byte-identically -- the
-//! existing single-scheduler BIF tests in `dreamvm-bif-erlang` cover that.
+//! `erlang:group_leader/2` routes `CrossSchedSignal::GroupLeader` so the owning
+//! scheduler applies `Signal::SetGroupLeader` under its exact resident
+//! authority. This test retains the raw callback boundary while the selected
+//! group-leader settlement replaces it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -35,7 +21,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
 };
-use dreamvm_process::{ExitReason, OutgoingMonitorTarget, SpawnOpts};
+use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Term, VmIdentityDomain};
 
@@ -203,163 +189,4 @@ fn group_leader_2_reaches_sibling_scheduler_target() {
             );
         })
         .expect("Q still alive on its scheduler");
-}
-
-// ---------------------------------------------------------------------------
-// demonitor cross-scheduler
-// ---------------------------------------------------------------------------
-
-/// `demonitor(Ref)` by an observer P on scheduler 0, monitoring Q on scheduler 1,
-/// must scrub Q's symmetric `monitors_in[ref]`. Before the fix, the local
-/// dead-target arm (Q absent from scheduler 0's Store) cleaned only P's side, so
-/// Q retained a stale watcher record on scheduler 1.
-#[test]
-fn demonitor_scrubs_sibling_scheduler_target_half() {
-    let (mut scheds, p, q) = two_scheds_with_pinned_pair();
-
-    let mref = scheds[SCHED_Q]
-        .vm_identity_domain()
-        .mint_ref([9, 0, 0])
-        .expect("the monitor reference fits the scheduler VM");
-
-    // Seed the monitor halves directly: P (observer) records monitors_out[ref] = Q
-    // on scheduler 0; Q (target) records monitors_in[ref] = P on scheduler 1.
-    scheds[SCHED_P]
-        .test_with_resident_mut_preserving_membership(&p, |p_proc| {
-            p_proc
-                .rare_mut()
-                .monitors_out
-                .insert(mref.clone(), OutgoingMonitorTarget::Pid(q.clone()));
-        })
-        .expect("P on sched 0");
-    scheds[SCHED_Q]
-        .test_with_resident_mut_preserving_membership(&q, |q_proc| {
-            q_proc
-                .rare_mut()
-                .monitors_in
-                .insert(mref.clone(), p.clone());
-        })
-        .expect("Q on sched 1");
-
-    // P demonitors through scheduler 0's resident callback; Q is sibling-owned.
-    let p_caller = p.clone();
-    let mref_term = Term::reference(mref.clone());
-    let result = scheds[SCHED_P].test_with_resident_ops(|resident_ops| {
-        dreamvm_bif_erlang::demonitor_impl(
-            &p_caller,
-            mref_term,
-            false, // flush
-            false, // info
-            resident_ops,
-        )
-    });
-    assert!(result.is_ok(), "demonitor must succeed; got {result:?}");
-
-    // P's observer-side half is cleared locally (self-owned, always works).
-    scheds[SCHED_P]
-        .test_with_resident(&p, |p_proc| {
-            assert!(
-                !p_proc
-                    .rare_opt()
-                    .is_some_and(|r| r.monitors_out.contains_key(&mref)),
-                "demonitor must clear the observer's monitors_out half"
-            );
-        })
-        .expect("P still alive");
-
-    // The cross-sched Demonitor must have routed onto scheduler 1's inbox; drain it.
-    settle(&mut scheds[SCHED_Q]);
-
-    scheds[SCHED_Q]
-        .test_with_resident(&q, |q_proc| {
-            assert!(
-                !q_proc
-                    .rare_opt()
-                    .is_some_and(|r| r.monitors_in.contains_key(&mref)),
-                "demonitor of a sibling-owned target must scrub the target's monitors_in \
-                 half across schedulers; the cross-scheduler demonitor routing dropped it"
-            );
-        })
-        .expect("Q still alive on its scheduler");
-}
-
-/// `demonitor(Ref, [flush])` must inspect a `DOWN` that has reached the
-/// observer's cross-scheduler producer but has not yet been folded into its
-/// scheduler-owned signal queue. OTP implements the flush as a zero-time
-/// receive (`erts_internal:flush_monitor_messages/3`), whose receive path
-/// fetches the public signal queue before deciding that no matching `DOWN`
-/// exists.
-#[test]
-fn demonitor_flush_scrubs_sibling_down_still_staged_in_producer() {
-    let (mut scheds, observer, target) = two_scheds_with_pinned_pair();
-
-    let monitor_ref = scheds[SCHED_Q]
-        .vm_identity_domain()
-        .mint_ref([10, 0, 0])
-        .expect("the monitor reference fits the scheduler VM");
-
-    scheds[SCHED_P]
-        .test_with_resident_mut_preserving_membership(&observer, |observer_process| {
-            observer_process.rare_mut().monitors_out.insert(
-                monitor_ref.clone(),
-                OutgoingMonitorTarget::Pid(target.clone()),
-            );
-        })
-        .expect("observer on scheduler 0");
-    scheds[SCHED_Q]
-        .test_with_resident_mut_preserving_membership(&target, |target_process| {
-            target_process
-                .rare_mut()
-                .monitors_in
-                .insert(monitor_ref.clone(), observer.clone());
-        })
-        .expect("target on scheduler 1");
-
-    // The target exits on scheduler 1. Its DOWN is staged directly into the
-    // observer's stable producer, but scheduler 0 has not consumed the Wake or
-    // ingested that producer yet.
-    scheds[SCHED_Q].terminate_process(&target, ExitReason::Normal);
-    scheds[SCHED_P]
-        .test_with_resident(&observer, |observer_process| {
-            assert_eq!(
-                observer_process.inbox.pending_signal_len(),
-                1,
-                "precondition: the sibling DOWN is admitted"
-            );
-            assert_eq!(
-                observer_process.inbox.signal_len(),
-                0,
-                "precondition: the sibling DOWN is still staged, not in the inner queue"
-            );
-        })
-        .expect("observer remains alive");
-
-    // Exercise the BEAM-facing BIF path before scheduler 0 processes the Wake.
-    let result = scheds[SCHED_P].test_with_resident_ops(|resident_ops| {
-        dreamvm_bif_erlang::demonitor_impl(
-            &observer,
-            Term::reference(monitor_ref.clone()),
-            true,
-            false,
-            resident_ops,
-        )
-    });
-    assert!(result.is_ok(), "demonitor/2 must succeed; got {result:?}");
-
-    // A later ordinary scheduler ingest must not resurrect the flushed DOWN.
-    scheds[SCHED_P].test_with_resident_ops(|residents| residents.ingest(&observer));
-    scheds[SCHED_P]
-        .test_with_resident(&observer, |observer_process| {
-            assert_eq!(
-                observer_process.inbox.pending_signal_len(),
-                0,
-                "flush must consume the staged DOWN as well as inner-queue signals"
-            );
-            assert_eq!(
-                observer_process.inbox.message_len(),
-                0,
-                "the flushed DOWN must never become a BEAM mailbox message"
-            );
-        })
-        .expect("observer remains alive");
 }

@@ -23,6 +23,8 @@ wait_monitor_message(Ref, Left) ->
         false -> timer:sleep(1), wait_monitor_message(Ref, Left - 1)
     end.
 
+flush_tail(Ref) -> demonitor(Ref, [flush, info]).
+
 main(_) ->
     io:format("process_iterator_initial|~p~n", [erlang:processes_iterator()]),
 
@@ -33,6 +35,63 @@ main(_) ->
     true = demonitor(Ref1, [flush]),
     Flush = receive {_, Ref1, _, _, _} -> left_behind after 0 -> flushed end,
     io:format("custom_tag_flush|~p~n", [Flush]),
+
+    FreshRef = make_ref(),
+    <<131, 90, RefWords:16, 119, RefNodeLen:8, RefNode:RefNodeLen/binary,
+      RefCreation:32, RefIds/binary>> = term_to_binary(FreshRef),
+    OtherRefNode = <<"other@nowhere">>,
+    ForeignRef = binary_to_term(<<131, 90, RefWords:16, 119,
+                                  (byte_size(OtherRefNode)):8, OtherRefNode/binary,
+                                  RefCreation:32, RefIds/binary>>),
+    StaleRef = binary_to_term(<<131, 90, RefWords:16, 119, RefNodeLen:8,
+                                RefNode/binary, (RefCreation bxor 1):32,
+                                RefIds/binary>>),
+    MagicRef = atomics:new(1, []),
+    Demonitor = fun(Ref) ->
+        try {demonitor(Ref), demonitor(Ref, [info])}
+        catch error:badarg -> badarg end
+    end,
+    io:format("demonitor_reference_kinds|~p~n",
+              [{Demonitor(FreshRef), Demonitor(ForeignRef),
+                Demonitor(StaleRef), Demonitor(MagicRef)}]),
+
+    %% OTP flushes the first matching five-tuple, regardless of its tag or
+    %% origin. The receive also fetches self-send arrivals still in transit.
+    self() ! {user_first, FreshRef, any, object, reason},
+    self() ! {user_second, FreshRef, any, object, reason},
+    false = demonitor(FreshRef, [flush, info, flush]),
+    OrdinaryFlush = receive
+        {user_first, FreshRef, _, _, _} -> wrong_first
+    after 0 ->
+        receive {user_second, FreshRef, _, _, _} -> first_only
+        after 0 -> wrong_second end
+    end,
+    self() ! {user_magic, MagicRef, any, object, reason},
+    true = demonitor(MagicRef, [flush]),
+    MagicFlush = receive {user_magic, MagicRef, _, _, _} -> left_behind
+                 after 0 -> flushed end,
+    io:format("demonitor_user_tuple_flush|~p~n", [{OrdinaryFlush, MagicFlush}]),
+
+    TailRef = make_ref(),
+    self() ! {user_tail, TailRef, any, object, reason},
+    false = flush_tail(TailRef),
+    TailFlush = receive {user_tail, TailRef, _, _, _} -> left_behind
+                after 0 -> flushed end,
+    ApplyRef = make_ref(),
+    self() ! {user_apply, ApplyRef, any, object, reason},
+    false = apply(fun erlang:demonitor/2, [ApplyRef, [flush, info]]),
+    ApplyFlush = receive {user_apply, ApplyRef, _, _, _} -> left_behind
+                 after 0 -> flushed end,
+    LiveTarget = spawn(fun() -> receive stop -> ok end end),
+    LiveRef = monitor(process, LiveTarget),
+    InvalidOptions = try demonitor(LiveRef, [flush | bad_tail]) of
+        _ -> unexpected_success
+    catch error:badarg -> badarg end,
+    DuplicateOptions = demonitor(LiveRef, [info, flush, info]),
+    Inactive = demonitor(LiveRef, [info]),
+    LiveTarget ! stop,
+    io:format("demonitor_continuations_options|~p~n",
+              [{TailFlush, ApplyFlush, InvalidOptions, DuplicateOptions, Inactive}]),
 
     Target2 = spawn(fun() -> receive after infinity -> ok end end),
     exit(Target2, kill),
@@ -163,9 +222,14 @@ fn process_edge_semantics_match_otp() {
     assert_eq!(
         otp,
         vec![
+            "process_iterator_initial|{0,[]}",
             "custom_tag_flush|flushed",
+            "demonitor_reference_kinds|{{true,false},badarg,{true,false},{true,false}}",
+            "demonitor_user_tuple_flush|{first_only,flushed}",
+            "demonitor_continuations_options|{flushed,flushed,badarg,true,false}",
             "register_observed_dead|badarg",
             "pid_locality|{true,false,true,badarg}",
+            "spawn_request_abandon_unknown|{false,badarg}",
             "process_info_default|{[current_function,initial_call,status,\
 message_queue_len,links,dictionary,trap_exit,error_handler,priority,\
 group_leader,total_heap_size,heap_size,stack_size,reductions,\

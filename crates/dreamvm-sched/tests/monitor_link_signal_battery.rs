@@ -36,8 +36,10 @@
 //!
 //! OTP citations: `erts/emulator/beam/bif.c` (`monitor_2`, `demonitor_2`,
 //! `exit_2`); `erts/emulator/beam/erl_proc_sig_queue.c` (`handle_exit_signal`,
-//! `make_down_message` -- the `ERTS_ML_FLG_NAME` `{Name, node()}` object,
+//! `make_down_message`, the `ERTS_ML_FLG_NAME` `{Name, node()}` object,
 //! lines ~4946-4959; the `kill -> killed` rewrite for `op == EXIT`).
+
+#![cfg(feature = "term-heap-kernel-migration")]
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -45,18 +47,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_ir::{lower, DreamModule};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::ReprView;
-
-fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
-        .ok()?
-        .executable("erlc")
-        .ok()?;
-    erlc.is_file().then_some(erlc)
-}
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_test_toolchain::OtpInstallation;
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -75,10 +69,11 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 const BATTERY_SRC: &str = include_str!("fixtures_src/monitor_link_signal_battery.erl");
 
 fn run_fixture_entry(function: &str, expected: &str) {
-    let Some(erlc) = erlc_path() else {
+    let Ok(otp) = OtpInstallation::discover() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
+    let erlc = otp.executable("erlc").expect("pinned OTP erlc");
     let dir = unique_tmpdir(function);
     let erl = dir.join("monitor_link_signal_battery.erl");
     std::fs::write(&erl, BATTERY_SRC).expect("write .erl");
@@ -92,6 +87,17 @@ fn run_fixture_entry(function: &str, expected: &str) {
 
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.clone());
+
+    let helper_path = otp
+        .app_ebin("erts")
+        .expect("pinned OTP erts application")
+        .join("erts_internal.beam");
+    let helper_bytes = std::fs::read(helper_path).expect("read pinned erts_internal.beam");
+    let helper_repr = dreamvm_loader::parse_beam(&helper_bytes).expect("parse pinned flush helper");
+    let helper = lower(&helper_repr, &BifTable::new()).expect("lower pinned flush helper");
+    sched
+        .activate_portable_module(Arc::new(helper))
+        .expect("activate exact pinned flush helper owner");
 
     let bytes =
         std::fs::read(dir.join("monitor_link_signal_battery.beam")).expect("read fixture .beam");
@@ -118,9 +124,12 @@ fn run_fixture_entry(function: &str, expected: &str) {
     let mut value = None;
     for _ in 0..50_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, v) if pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, v) if pid == entry => {
                 value = Some(v);
                 break;
+            }
+            RunResult::Exited(pid, reason, _) if pid == entry => {
+                panic!("fixture entry {function} exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("fixture entry {function} raised (DREAM diverged from OTP): {err:?}")
@@ -137,12 +146,11 @@ fn run_fixture_entry(function: &str, expected: &str) {
     }
 
     let value = value.expect("fixture entry did not exit within the slot budget");
-    match value.view() {
-        ReprView::Atom(a) if a.atom().as_str() == expected => {}
-        other => panic!(
-            "fixture entry {function} must return `{expected}` (matching OTP 29.0.5); got {other:?}"
-        ),
-    }
+    assert_eq!(
+        value.as_portable_atom().map(|atom| atom.as_str()),
+        Some(expected),
+        "fixture entry {function} must return `{expected}` (matching OTP 29.0.5)"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

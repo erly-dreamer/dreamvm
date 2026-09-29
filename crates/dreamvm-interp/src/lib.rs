@@ -8508,6 +8508,19 @@ pub struct ResidentProcessBifCall {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Prepared code entry for OTP's inactive-monitor flush receive.
+///
+/// The issuing call's arguments remain in its existing register inventory.
+/// This rootless preparation retains only the activated OTP module owner and
+/// its exact exported entry, never another execution or mailbox owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentDemonitorFlush {
+    owner: ExecutionModuleOwner,
+    entry_ip: usize,
+    multi: AtomIndex,
+}
+
 /// Publication state of one parked direct process-BIF continuation.
 ///
 /// The state records only which destination terminal already committed. The
@@ -39985,6 +39998,119 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn cancel_direct_process_bif_tail_return(&mut self) {
         self.direct_tail_return_pending = false;
         self.direct_tail_return_after_yielding = false;
+    }
+
+    /// Reserve OTP's flush receive before a demonitor effect can publish.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_direct_demonitor_flush(
+        &mut self,
+        call: &ResidentProcessBifCall,
+        multi: AtomIndex,
+    ) -> Result<PreparedResidentDemonitorFlush, ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(call)?;
+        if call.destination != Register::X(0)
+            || !matches!(
+                call.site,
+                ResidentStatelessBifSite::CallExt
+                    | ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::NifStartBifIntercept
+            )
+            || self.direct_tail_return_pending
+            || self.direct_tail_return_after_yielding
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let module = AtomIndex::pack(Atom::known("erts_internal"), 0, 0);
+        let target = self
+            .module_table
+            .as_ref()
+            .and_then(|modules| modules.get(&module))
+            .cloned()
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        let owner = ExecutionModuleOwner::activated(target);
+        let entry_ip = owner
+            .dispatch_borrow()
+            .resolve_exported_function(&Atom::known("flush_monitor_messages"), 3)
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        if self.x_regs.len() < 3 {
+            self.x_regs
+                .try_reserve(3 - self.x_regs.len())
+                .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        }
+        if !call.tail {
+            self.call_stack
+                .try_reserve(1)
+                .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        }
+        Ok(PreparedResidentDemonitorFlush { owner, entry_ip, multi })
+    }
+
+    /// Enter OTP's zero-time receive with the original reference still rooted.
+    ///
+    /// The scheduler commits the prepared demonitor immediately afterward,
+    /// before any instruction of this receive can execute. The normal receive
+    /// path ingests pending arrivals, honors fatal signals, and removes the
+    /// first matching five-tuple, including ordinary user messages and magic
+    /// references. Tail calls keep the original return frame; ordinary calls
+    /// reserve one normal cross-module frame before publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_direct_demonitor_flush(
+        &mut self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        call: ResidentProcessBifCall,
+        prepared: PreparedResidentDemonitorFlush,
+        result: &AtomIndex,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let reference = self.direct_process_bif_argument_word(&call, 0)?;
+        let multi = scope
+            .atom(&prepared.multi)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let result = scope
+            .atom(result)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let continuation = if call.tail {
+            None
+        } else {
+            Some(
+                call.continuation_ip
+                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?,
+            )
+        };
+        self.clear_materialized_process_bif_holder(&call)?;
+        let caller = self
+            .dispatch_module
+            .replace(prepared.owner)
+            .expect("a validated direct call retains its dispatch owner");
+        if let Some(return_ip) = continuation {
+            self.call_stack.push(ReturnFrame {
+                return_ip,
+                return_module: Some(caller),
+                caller_y_top: self.y_top,
+                caller_stack_words: self.stack_words,
+                return_trace: None,
+                resident_ets_fold: None,
+            });
+        } else if let Some(frame) = self
+            .call_stack
+            .iter_mut()
+            .rev()
+            .find(|frame| frame.return_ip != TAIL_TRACE_RETURN_SENTINEL)
+            && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
+            && frame.return_module.is_none()
+        {
+            // A local caller omits its return owner until a cross-module tail
+            // transfer. Preserve it exactly as the ordinary tail dispatch does.
+            frame.return_module = Some(caller);
+        }
+        if self.x_regs.len() < 3 {
+            self.x_regs.resize(3, self.nil_word);
+        }
+        self.x_regs[..3].copy_from_slice(&[reference, multi, result]);
+        self.gc_live_hint = None;
+        self.ip = prepared.entry_ip;
+        Ok(())
     }
 
     /// Publish a direct argument terminal before its effect becomes visible.

@@ -3,16 +3,18 @@
 //! When the monitored process exits before the demonitor, the DOWN signal is
 //! converted into a mailbox message at the observer's next receive and the
 //! `monitors_out[ref]` entry is removed (a fired monitor is deactivated, per
-//! OTP). A later `demonitor(Ref, [flush])` then finds no live monitor -- but
-//! OTP's `demonitor_2` (`erts/emulator/beam/bif.c:636-643`) still traps to
-//! `erts_internal:flush_monitor_messages/3` in that arm: flush is
-//! unconditional when requested.
+//! OTP). A later `demonitor(Ref, [flush])` then finds no live monitor.
+//! OTP's `demonitor_2` (`erts/emulator/beam/bif.c`) still traps to
+//! `erts_internal:flush_monitor_messages/3` in that arm. The selected runtime
+//! executes that pinned OTP receive body after settling the demonitor.
 //!
-//! DREAM's `demonitor_impl` used to skip the flush in the ref-not-found arm,
+//! DREAM used to skip the flush in the ref-not-found arm,
 //! leaving the stale DOWN in the mailbox. The deterministic victim: every
-//! `proc_lib:start_link`-synced transient child that exits fast --
+//! `proc_lib:start_link`-synced transient child that exits fast;
 //! `kernel_sup`'s `on_load` child made every `dreamvm erl` boot log
 //! "Supervisor received unexpected message: {'DOWN', ...}".
+
+#![cfg(feature = "term-heap-kernel-migration")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,18 +22,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_ir::{lower, DreamModule};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::ReprView;
-
-fn erlc_path() -> Option<PathBuf> {
-    let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
-        .ok()?
-        .executable("erlc")
-        .ok()?;
-    erlc.is_file().then_some(erlc)
-}
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_test_toolchain::OtpInstallation;
 
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     let erl = dir.join(format!("{name}.erl"));
@@ -65,10 +59,11 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 /// `demonitor(Ref, [flush])` must still scrub it.
 #[test]
 fn demonitor_flush_scrubs_already_fired_monitor() {
-    let Some(erlc) = erlc_path() else {
+    let Ok(otp) = OtpInstallation::discover() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
         return;
     };
+    let erlc = otp.executable("erlc").expect("pinned OTP erlc");
     let dir = unique_tmpdir("fired");
 
     compile(
@@ -88,7 +83,7 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
              %% drains the DOWN into the mailbox (fired monitor).\n\
              receive child_ack -> ok end,\n\
              true = erlang:demonitor(Ref, [flush, info]) =:= false,\n\
-             %% OTP: flush is unconditional -- the stale DOWN must be gone.\n\
+             %% OTP: an inactive monitor's stale DOWN must be gone.\n\
              receive\n\
                  {'DOWN', Ref, process, Pid, normal} -> down_leaked\n\
              after 0 -> flushed_ok\n\
@@ -100,6 +95,17 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
 
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.clone());
+
+    let helper_path = otp
+        .app_ebin("erts")
+        .expect("pinned OTP erts application")
+        .join("erts_internal.beam");
+    let helper_bytes = std::fs::read(helper_path).expect("read pinned erts_internal.beam");
+    let helper_repr = dreamvm_loader::parse_beam(&helper_bytes).expect("parse pinned flush helper");
+    let helper = lower(&helper_repr, &BifTable::new()).expect("lower pinned flush helper");
+    sched
+        .activate_portable_module(Arc::new(helper))
+        .expect("activate exact pinned flush helper owner");
 
     let bytes = std::fs::read(dir.join("demonitor_flush_fired.beam")).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
@@ -121,9 +127,12 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
     let mut value = None;
     for _ in 0..4_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, v) if pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, v) if pid == entry => {
                 value = Some(v);
                 break;
+            }
+            RunResult::Exited(pid, reason, _) if pid == entry => {
+                panic!("entry exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
@@ -134,15 +143,11 @@ fn demonitor_flush_scrubs_already_fired_monitor() {
     }
 
     let value = value.expect("entry did not exit in 4000 slots");
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "flushed_ok",
-            "demonitor(Ref, [flush]) must scrub an already-fired monitor's \
-             DOWN from the mailbox (OTP flushes unconditionally)"
-        ),
-        other => panic!("expected flushed_ok, got {other:?}"),
-    }
+    assert_eq!(
+        value.as_portable_atom().map(|atom| atom.as_str()),
+        Some("flushed_ok"),
+        "demonitor(Ref, [flush]) must scrub an already-fired monitor's DOWN"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
