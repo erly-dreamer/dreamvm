@@ -2363,6 +2363,30 @@ impl PreparedResidentBinaryMatchSource {
         self.bit_end - self.bit_position
     }
 
+    /// Copy the remaining whole-byte view, aligning an unaligned backing
+    /// offset as OTP does for binary BIF inputs.
+    pub fn copy_aligned_bytes(&self) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        let bits = self.bits_remaining();
+        if !bits.is_multiple_of(8) {
+            return Ok(None);
+        }
+        let len =
+            usize::try_from(bits / 8).map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        for offset in 0..len {
+            let bit_offset = u64::try_from(offset)
+                .ok()
+                .and_then(|offset| offset.checked_mul(8))
+                .and_then(|offset| self.bit_position.checked_add(offset))
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            bytes.push(self.stream_byte(bit_offset, 8));
+        }
+        Ok(Some(bytes))
+    }
+
     /// Replace the cursor after checked `bs_set_position` validation.
     pub fn set_bit_position(&mut self, position: u64) -> bool {
         if position > self.bit_end {
@@ -11556,7 +11580,7 @@ impl RegionSetTermRef<'_> {
 
         if let (Some(bit_start), Some(lease)) = (window.bit_start, window.lease) {
             if !bit_start.is_multiple_of(8) {
-                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                return Ok(None);
             }
             let one_based_slot = u32::try_from(lease.slot_index)
                 .ok()
@@ -11637,6 +11661,19 @@ impl RegionSetTermRef<'_> {
             Ok(bytes)
         })?
         .transpose()
+    }
+
+    /// Copy a whole-byte bitstring view into aligned host-owned bytes.
+    ///
+    /// The backing bit offset may be unaligned. Partial-byte and non-bitstring
+    /// values return `Ok(None)`.
+    pub fn copy_aligned_bitstring_bytes(
+        &self,
+    ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        self.prepare_binary_match_source()?
+            .map(|source| source.copy_aligned_bytes())
+            .transpose()
+            .map(|bytes| bytes.flatten())
     }
 
     /// Return the exact bit extent of one resident binary, bitstring, or
@@ -17377,12 +17414,6 @@ impl<'owner> LiveB5Source<'owner> {
                     .into());
                 }
                 let bit_start = self.word(space, index + 3)?.raw();
-                if kind == ObjectKind::Binary && !bit_start.is_multiple_of(8) {
-                    return Err(DescriptorPayloadRejection::BinaryWindow(
-                        BinaryWindowPayloadRejection::NoncanonicalFamilyLength,
-                    )
-                    .into());
-                }
                 let active_writable_epoch = if active_writable {
                     Some(
                         NonZeroU64::new(self.word(space, index + 4)?.raw())
@@ -66208,6 +66239,16 @@ mod tests {
                 DescriptorSlotGeneration::INITIAL,
             ),
         );
+        let unaligned_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                1,
+                520,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
         let empty_index =
             append_direct_object(&mut young, inline_binary_words(ObjectKind::Binary, 0, &[]));
         let one_index = append_direct_object(
@@ -66252,6 +66293,7 @@ mod tests {
                 .unwrap()
         };
         let leased = root(leased_index);
+        let unaligned = root(unaligned_index);
         let empty = root(empty_index);
         let one = root(one_index);
         let many = root(many_index);
@@ -66322,6 +66364,14 @@ mod tests {
                 let mut unchanged = [0xa5_u8; 2];
                 assert!(!binary.copy_binary_window(64, &mut unchanged).unwrap());
                 assert_eq!(unchanged, [0xa5; 2]);
+            })
+            .unwrap();
+
+        owner
+            .with_owner_term_ref(unaligned, |binary| {
+                let bytes = binary.copy_aligned_bitstring_bytes().unwrap().unwrap();
+                assert_eq!(bytes.len(), 65);
+                assert_eq!(&bytes[..3], &[0, 2, 4]);
             })
             .unwrap();
 

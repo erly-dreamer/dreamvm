@@ -713,6 +713,19 @@ impl<'view> TermRef<'view> {
         self.joined.as_binary_bytes()
     }
 
+    /// Copy whole-byte bitstrings into aligned bytes, including views whose
+    /// backing storage begins at an unaligned bit offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed storage or allocation
+    /// failure.
+    pub fn copy_aligned_bitstring_bytes(
+        self,
+    ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        self.joined.copy_aligned_bitstring_bytes()
+    }
+
     /// Return the exact bit extent of a binary, bitstring, or match context's
     /// remaining window.
     ///
