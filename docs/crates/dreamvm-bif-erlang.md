@@ -1095,6 +1095,10 @@ retry, and a result beyond the resident binary extent raises `system_limit`.
 The iovec variant installs an empty list for empty input or one binary segment
 for nonempty input, including a bare binary, as OTP accepts.
 
+Selected `erlang:bump_reductions/1` accepts only a nonnegative small integer,
+caps OTP's extra charge at `CONTEXT_REDS`, and applies that charge once after
+its `true` result installs. A refused destination keeps the charge pending.
+
 ### Read-only binary payloads
 
 A BIF that only reads its binary argument reads it where it already is.

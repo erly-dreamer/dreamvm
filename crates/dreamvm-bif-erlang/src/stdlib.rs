@@ -6855,11 +6855,87 @@ pub fn bif_iolist_to_iovec_selected<'call>(
 /// from consuming more than one scheduler slot.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `bump_reductions_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bump_reductions", arity = 1, cost = 1)]
 pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
     match reductions.view() {
         ReprView::Int(n) if n >= 0 => Ok(atom_true()),
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Charge OTP's capped extra reductions only after the selected terminal
+/// commits. OTP rejects bignums even when their numeric value is positive.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bump_reductions", arity = 1, cost = 1)]
+pub fn bif_bump_reductions_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let reductions = match args.with_term_ref(0, |value| value.as_small()) {
+        Ok(Some(value)) if value >= 0 => value.min(2000) as u32,
+        Ok(_) => return selected_binary_part_exception(call, ExceptionSpec::Badarg),
+        Err(_) => return selected_binary_part_exception(call, ExceptionSpec::RustPanic),
+    };
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(BumpReductionsSeed {
+        reductions,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BumpReductionsSeed {
+    reductions: u32,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for BumpReductionsSeed {
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+
+    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(BumpReductionsContinuation {
+            reductions: self.reductions,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BumpReductionsContinuation {
+    reductions: u32,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for BumpReductionsContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match context.return_term(&[], |builder, _| {
+            let value = builder.atom(erly_symbols::Atom::known("true"))?;
+            builder.select_result(value)
+        }) {
+            Ok(()) => Ok(YieldingBifStep::Complete {
+                reductions: self.reductions,
+            }),
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
+            Err(error) => Err(error),
+        }
     }
 }
 

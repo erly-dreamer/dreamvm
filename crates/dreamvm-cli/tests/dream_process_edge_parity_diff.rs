@@ -129,6 +129,14 @@ main(_) ->
     end,
     erlang:cancel_timer(Timer2),
     io:format("read_timer_async|~p~n", [AsyncRead]),
+
+    BadBump = fun(Value) ->
+        try erlang:bump_reductions(Value) of Result -> Result
+        catch error:badarg -> badarg end
+    end,
+    io:format("bump_reductions|~p~n",
+              [{erlang:bump_reductions(0), erlang:bump_reductions(2001),
+                BadBump(-1), BadBump(1 bsl 80)}]),
     halt(0).
 "#;
 
@@ -158,6 +166,7 @@ garbage_collection,suspending],false,registered_name,process_info_probe,undefine
             "spawn_opt_fun|{true,true,badarity,badarg}",
             "timer_option_split|{badarg,ok}",
             "read_timer_async|true",
+            "bump_reductions|{true,true,badarg,badarg}",
         ],
         "sanity: pinned OTP process-edge baseline changed:\n{otp:#?}"
     );
