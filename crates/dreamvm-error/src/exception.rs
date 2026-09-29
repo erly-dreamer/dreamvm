@@ -424,6 +424,22 @@ impl ResidentExceptionInstallMetadata {
         metadata
     }
 
+    /// Prepare `auth:set_cookie/1,2`'s ordinary Erlang error frame.
+    ///
+    /// The transaction supplies `distribution_not_started` and the complete
+    /// `{auth,set_cookie,Arity,Location}` frame. No BIF error-info is present.
+    #[must_use]
+    pub fn cookie_distribution_not_started() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error(),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, true, false, false, false)
+                .expect("a prebuilt cookie error frame has a valid role layout"),
+        }
+    }
+
     /// Prepare one selected BIF `badarg` with an exact synthetic frame and
     /// EEP-54 `badopt` extended information.
     #[must_use]

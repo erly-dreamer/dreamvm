@@ -673,6 +673,9 @@ OTP's file layout exactly:
   distribution starts it returns `nocookie`, including when boot has seeded
   a cookie for later use. The node-specific form checks its atom argument
   first, then uses the default cookie for the local node and any unlisted peer.
+  Selected `erlang:set_cookie/{1,2}` validates its arguments, installs its
+  return before changing that store, and preserves OTP's `auth:set_cookie`
+  frame when distribution has not started.
   The selected custom distribution-controller entries raise `badarg` for
   every input because this runtime creates no valid controller handle.
 - The selected interpreter owns `erts_internal` port lifecycle, info, command,

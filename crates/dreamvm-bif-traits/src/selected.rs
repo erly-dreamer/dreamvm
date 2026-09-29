@@ -1229,6 +1229,9 @@ pub enum ExceptionSpec {
     NoRuntime,
     /// Error-class exception with one static named reason atom.
     ErrorName(&'static str),
+    /// `auth:set_cookie/1,2` rejected a call before distribution started.
+    /// The source function's frame has a pinned OTP location, not a BIF frame.
+    CookieDistributionNotStarted,
     /// `erlang:nif_error/1,2` raises its original first argument while keeping
     /// a genuine BIF frame over all evaluated arguments.
     NifError,

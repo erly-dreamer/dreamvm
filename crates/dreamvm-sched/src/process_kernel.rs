@@ -27292,9 +27292,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
                         let is_nif_error =
                             matches!(spec, dreamvm_bif_traits::ExceptionSpec::NifError);
+                        let is_cookie_distribution_error = matches!(
+                            spec,
+                            dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted
+                        );
                         if is_nif_error
                             && (entry_module != "erlang"
                                 || entry_function != "nif_error"
+                                || !matches!(entry_arity, 1 | 2))
+                        {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        }
+                        if is_cookie_distribution_error
+                            && (entry_module != "erlang"
+                                || entry_function != "set_cookie"
                                 || !matches!(entry_arity, 1 | 2))
                         {
                             return Err(ResidentStatelessBifFailure::Dispatch);
@@ -27322,6 +27333,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ("no_runtime", 0, false)
                             }
                             dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => (name, 0, false),
+                            dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted => {
+                                ("distribution_not_started", 0, false)
+                            }
                             dreamvm_bif_traits::ExceptionSpec::NifError => ("undefined", 0, false),
                             dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
                                 ("invalid", 0, false)
@@ -27358,7 +27372,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             selected.push(pin);
                             role
                         });
-                        let module = erly_symbols::Atom::from_utf8(entry_module.as_bytes())
+                        let frame_module = if is_cookie_distribution_error {
+                            "auth"
+                        } else {
+                            entry_module
+                        };
+                        let module = erly_symbols::Atom::from_utf8(frame_module.as_bytes())
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         let function = erly_symbols::Atom::from_utf8(entry_function.as_bytes())
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
@@ -27414,7 +27433,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 };
                                 let module = builder.atom(module.clone())?;
                                 let function = builder.atom(function.clone())?;
-                                let roles = if is_exit || is_crypto_nif || is_socket_invalid {
+                                let roles = if is_cookie_distribution_error {
+                                    let file_key = builder.atom(erly_symbols::Atom::known("file"))?;
+                                    let file = selected_static_charlist(builder, "auth.erl")?;
+                                    let file_row = builder.tuple(&[file_key, file])?;
+                                    let line_key = builder.atom(erly_symbols::Atom::known("line"))?;
+                                    let line = builder.small(if arity == 1 { 174 } else { 187 })?;
+                                    let line_row = builder.tuple(&[line_key, line])?;
+                                    let nil = builder.nil()?;
+                                    let with_line = builder.cons(line_row, nil)?;
+                                    let location = builder.cons(file_row, with_line)?;
+                                    let arity = builder.small(arity as i64)?;
+                                    let frame = builder.tuple(&[module, function, arity, location])?;
+                                    builder.tuple(&[built_reason, frame])?
+                                } else if is_exit || is_crypto_nif || is_socket_invalid {
                                     builder.tuple(&[built_reason, module, function, args])?
                                 } else {
                                     let error_module =
@@ -27445,7 +27477,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let owner_nil = heap_scope.nil();
                         let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                         let mut roles = [owner_nil; 5];
-                        let role_count = if is_exit || is_crypto_nif || is_socket_invalid {
+                        let role_count = if is_cookie_distribution_error {
+                            2
+                        } else if is_exit || is_crypto_nif || is_socket_invalid {
                             4
                         } else {
                             5
@@ -27476,6 +27510,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         let metadata = if is_exit {
                             ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
+                        } else if is_cookie_distribution_error {
+                            ResidentExceptionInstallMetadata::cookie_distribution_not_started()
                         } else if is_crypto_nif {
                             ResidentExceptionInstallMetadata::crypto_private_nif_error(
                                 request.site()
@@ -28693,6 +28729,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let entry = process_table
                                 .entry_view(call.bif().slot())
                                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                            if matches!(
+                                spec,
+                                dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted
+                            ) {
+                                return Err(ResidentStatelessBifFailure::Dispatch);
+                            }
                             let error_info_module = dreamvm_interp::bif_format_module(entry.module)
                                 .unwrap_or("erl_erts_errors");
                             let is_exit =
@@ -28732,6 +28774,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => {
                                     (name, 0, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::CookieDistributionNotStarted => {
+                                    return Err(ResidentStatelessBifFailure::Dispatch);
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::NifError => {
                                     ("undefined", 0, false)

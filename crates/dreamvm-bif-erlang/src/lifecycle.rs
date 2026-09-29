@@ -90,9 +90,9 @@ use std::sync::{Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_error::{Exception, NativeOutcome};
 pub use dreamvm_resources::net_ticktime::{
     NetTicktimeReply, NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState,
@@ -2112,6 +2112,7 @@ pub fn bif_get_node_flag_1(flag: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/1` ->
 /// `lib/kernel/src/auth.erl` `set_cookie/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "set_cookie", arity = 1, cost = 1)]
 pub fn bif_set_cookie_1(cookie: Term) -> Result<Term, Exception> {
     match cookie.view() {
@@ -2139,12 +2140,86 @@ pub fn bif_set_cookie_1(cookie: Term) -> Result<Term, Exception> {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_cookie_atom(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<Option<erly_symbols::Atom>, ExceptionSpec> {
+    match args.with_term_ref(index, |value| value.as_atom()) {
+        Ok(Ok(atom)) => Ok(atom),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => Err(ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_cookie_string(atom: &erly_symbols::Atom) -> Result<String, ExceptionSpec> {
+    let mut value = String::new();
+    value
+        .try_reserve_exact(atom.as_str().len())
+        .map_err(|_| ExceptionSpec::SystemLimit)?;
+    value.push_str(atom.as_str());
+    Ok(value)
+}
+
+/// Install the default cookie from one selected, source-free atom argument.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "set_cookie", arity = 1, cost = 1)]
+pub fn bif_set_cookie_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let cookie = match selected_cookie_atom(args, 0) {
+        Ok(Some(cookie)) => cookie,
+        Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("cookie badarg terminal");
+        }
+        Err(spec) => return call.raise(spec).expect("cookie projection terminal"),
+    };
+    if !is_alive_override() {
+        return call
+            .raise(ExceptionSpec::CookieDistributionNotStarted)
+            .expect("cookie distribution terminal");
+    }
+    let cookie_value = match selected_cookie_string(&cookie) {
+        Ok(value) => value,
+        Err(spec) => return call.raise(spec).expect("cookie allocation terminal"),
+    };
+    if cookie_value.is_empty() {
+        tracing::warn!("erlang:set_cookie/1 called with an empty-string cookie");
+    }
+    let vm = current_or_fallback();
+    let Ok(mut store) = vm.cookies.write() else {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("poisoned cookie store terminal");
+    };
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("true")) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            drop(store);
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("cookie result terminal");
+        }
+    };
+    store.default_cookie = cookie_value;
+    drop(store);
+    outcome
+}
+
 /// `error(distribution_not_started)` -- the exception OTP's `auth` module raises
 /// from `set_cookie/{1,2}` when the `auth` gen_server is not registered (i.e. the
 /// node is not distributed). Class `error`, reason atom `distribution_not_started`.
 ///
 /// OTP source: `lib/kernel/src/auth.erl` `set_cookie/{1,2}`
 /// (`erlang:error(distribution_not_started)`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn distribution_not_started() -> Exception {
     Exception::error(atom(b"distribution_not_started"))
 }
@@ -2159,8 +2234,7 @@ fn distribution_not_started() -> Exception {
 ///
 /// OTP: `set_cookie(Node, C) when Node =/= nonode@nohost, is_atom(Node),
 ///   is_atom(C) -> auth:set_cookie(Node, C)`. Raises `badarg` when Node is
-/// `nonode@nohost` (OTP: `function_clause`; DREAM promotes to `badarg` for
-/// simplicity).
+/// `nonode@nohost`; OTP's fallback `badarg_with_info/1` owns this failure.
 ///
 /// `auth:set_cookie/2` has a first clause `set_cookie(Node, Cookie) when Node
 /// =:= node() -> set_cookie(Cookie)`, so naming the *local* node sets the
@@ -2178,6 +2252,7 @@ fn distribution_not_started() -> Exception {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/2` ->
 /// `lib/kernel/src/auth.erl` `set_cookie/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "set_cookie", arity = 2, cost = 1)]
 pub fn bif_set_cookie_2(node: Term, cookie: Term) -> Result<Term, Exception> {
     let node_str = match node.view() {
@@ -2212,6 +2287,76 @@ pub fn bif_set_cookie_2(node: Term, cookie: Term) -> Result<Term, Exception> {
         }
     }
     Ok(atom_true())
+}
+
+/// Set a selected node's override, or its default when it names this VM.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "set_cookie", arity = 2, cost = 1)]
+pub fn bif_set_cookie_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let node = match selected_cookie_atom(args, 0) {
+        Ok(Some(node)) if node.as_str() != "nonode@nohost" => node,
+        Ok(_) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("cookie node badarg terminal");
+        }
+        Err(spec) => return call.raise(spec).expect("cookie node projection terminal"),
+    };
+    let cookie = match selected_cookie_atom(args, 1) {
+        Ok(Some(cookie)) => cookie,
+        Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("cookie badarg terminal");
+        }
+        Err(spec) => return call.raise(spec).expect("cookie projection terminal"),
+    };
+    if !is_alive_override() {
+        return call
+            .raise(ExceptionSpec::CookieDistributionNotStarted)
+            .expect("cookie distribution terminal");
+    }
+    let node_value = match selected_cookie_string(&node) {
+        Ok(value) => value,
+        Err(spec) => return call.raise(spec).expect("cookie node allocation terminal"),
+    };
+    let cookie_value = match selected_cookie_string(&cookie) {
+        Ok(value) => value,
+        Err(spec) => return call.raise(spec).expect("cookie allocation terminal"),
+    };
+    let local = is_local_node(&node_value);
+    let vm = current_or_fallback();
+    let Ok(mut store) = vm.cookies.write() else {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("poisoned cookie store terminal");
+    };
+    if !local && store.per_node.try_reserve(1).is_err() {
+        drop(store);
+        return call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("cookie override allocation terminal");
+    }
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("true")) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            drop(store);
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("cookie result terminal");
+        }
+    };
+    if local {
+        store.per_node.remove(&node_value);
+        store.default_cookie = cookie_value;
+    } else {
+        store.per_node.insert(node_value, cookie_value);
+    }
+    drop(store);
+    outcome
 }
 
 /// Whether `node_str` names the node this VM is currently running as.

@@ -66,6 +66,7 @@ fn dream_bin() -> PathBuf {
 const PROBE_BODY: &str = r#"
     Pr = fun(K, V) -> io:format("~s=~p~n", [K, V]) end,
     S = fun(F) -> try F() catch C:E -> {C, E} end end,
+    SF = fun(F) -> try F() catch C:E:[Top|_] -> {C, E, Top} end end,
     Pr("node", node()),
     Pr("node_self", node(self())),
     Pr("node_ref", node(make_ref())),
@@ -94,10 +95,14 @@ const PROBE_BODY: &str = r#"
     Pr("get_cookie1_other", erlang:get_cookie('peer@host')),
     Pr("get_cookie1_badarg", S(fun() -> erlang:get_cookie(42) end)),
     Pr("set_cookie1", S(fun() -> erlang:set_cookie(mycookie) end)),
+    Pr("set_cookie1_auth_frame", SF(fun() -> erlang:set_cookie(mycookie) end)),
     Pr("get_cookie0_after_set", erlang:get_cookie()),
     Pr("set_cookie1_badarg", S(fun() -> erlang:set_cookie(42) end)),
     Pr("set_cookie2_real", S(fun() -> erlang:set_cookie('peer@host', c) end)),
+    Pr("set_cookie2_auth_frame", SF(fun() -> erlang:set_cookie('peer@host', c) end)),
     Pr("set_cookie2_nonode", S(fun() -> erlang:set_cookie('nonode@nohost', c) end)),
+    Pr("set_cookie2_nonode_bif_frame",
+       SF(fun() -> erlang:set_cookie('nonode@nohost', c) end)),
     Pr("disconnect_self", erlang:disconnect_node(node())),
     Pr("disconnect_bogus", erlang:disconnect_node('bogus@nohost')),
     Pr("ping_bogus", net_adm:ping('bogus@nohost')),
@@ -184,6 +189,14 @@ fn dream_node_introspection_matches_otp_non_distributed() {
         otp.contains("set_cookie1={error,distribution_not_started}\n"),
         "OTP sanity: set_cookie/1 must error distribution_not_started when not \
          distributed; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("set_cookie1_auth_frame={error,distribution_not_started,{auth,set_cookie,1,[{file,\"auth.erl\"},{line,174}]}}\n"),
+        "OTP sanity: set_cookie/1 must keep the auth source frame; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("set_cookie2_auth_frame={error,distribution_not_started,{auth,set_cookie,2,[{file,\"auth.erl\"},{line,187}]}}\n"),
+        "OTP sanity: set_cookie/2 must keep the auth source frame; got:\n{otp}"
     );
     assert!(
         otp.contains("get_cookie0_after_set=nocookie\n"),
