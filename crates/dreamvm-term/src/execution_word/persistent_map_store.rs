@@ -12292,6 +12292,7 @@ pub(super) struct OwnedSemanticNestedStoreDiscovery {
     current_checkpoint: Option<OtpHamtCursorCheckpoint>,
     scan_started: bool,
     side: u8,
+    complete: bool,
 }
 
 impl OwnedSemanticNestedStoreDiscovery {
@@ -12316,6 +12317,7 @@ impl OwnedSemanticNestedStoreDiscovery {
             current_checkpoint: None,
             scan_started: false,
             side: 0,
+            complete: false,
         })
     }
 
@@ -12418,6 +12420,9 @@ impl OwnedSemanticNestedStoreDiscovery {
         {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
+        if self.complete {
+            return Ok(OwnedSemanticNestedStoreProgress::Ready { work_charged: 0 });
+        }
         let mut charged = 0;
         while charged < work_budget {
             if let Some(opaque) = discovery.opaque_maps.get(self.initial_index) {
@@ -12439,6 +12444,7 @@ impl OwnedSemanticNestedStoreDiscovery {
                 continue;
             }
             let Some(store) = self.stores.get(self.current_store).cloned() else {
+                self.complete = true;
                 return Ok(OwnedSemanticNestedStoreProgress::Ready {
                     work_charged: charged,
                 });
@@ -12552,6 +12558,182 @@ impl OwnedSemanticNestedStoreDiscovery {
             charged += 1;
         }
         Ok(OwnedSemanticNestedStoreProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OwnedSemanticNestedStoreOrderCapacity {
+    orders: usize,
+    indices: usize,
+}
+
+pub(super) enum OwnedSemanticNestedStoreOrderProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required: OwnedSemanticNestedStoreOrderCapacity,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+/// Records the immutable Store's physical entry coordinates and its initial
+/// lineage order in charged steps. Dynamic HAMT orders still need the bounded
+/// semantic sort, and retained cross-backing Fragment roots still need their
+/// own schedules before a comparison can publish.
+pub(super) struct OwnedSemanticNestedStoreOrderBuilder {
+    discovery: OwnedSemanticNestedStoreDiscovery,
+    orders: Vec<NestedMapOrder>,
+    order_indices: Vec<usize>,
+    store_index: usize,
+    entry_index: usize,
+}
+
+impl OwnedSemanticNestedStoreOrderBuilder {
+    pub(super) fn new(
+        discovery: OwnedSemanticNestedStoreDiscovery,
+    ) -> Result<Self, PersistentMapRejection> {
+        if !discovery.complete {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store discovery is incomplete",
+            });
+        }
+        Ok(Self {
+            discovery,
+            orders: Vec::new(),
+            order_indices: Vec::new(),
+            store_index: 0,
+            entry_index: 0,
+        })
+    }
+
+    pub(super) fn reserve_capacity(
+        &mut self,
+        required: OwnedSemanticNestedStoreOrderCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        if required.orders > self.orders.len() {
+            let additional = required.orders - self.orders.len();
+            reserve_semantic_vec(
+                &mut self.orders,
+                additional,
+                false,
+                "owned semantic nested Store orders",
+            )?;
+        }
+        if required.indices > self.order_indices.len() {
+            let additional = required.indices - self.order_indices.len();
+            reserve_semantic_vec(
+                &mut self.order_indices,
+                additional,
+                false,
+                "owned semantic nested Store order indices",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticNestedStoreOrderProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store order needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            let Some(store) = self.discovery.stores.get(self.store_index) else {
+                return Ok(OwnedSemanticNestedStoreOrderProgress::Ready {
+                    work_charged: charged,
+                });
+            };
+            let start = *self
+                .discovery
+                .store_starts
+                .get(self.store_index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let end = self
+                .discovery
+                .store_starts
+                .get(self.store_index + 1)
+                .copied()
+                .unwrap_or(self.discovery.entry_checkpoints.len());
+            let len = end
+                .checked_sub(start)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if len != store.len() {
+                return Err(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "nested semantic checkpoint count differs from Store length",
+                });
+            }
+            if self.orders.len() == self.store_index {
+                let required = OwnedSemanticNestedStoreOrderCapacity {
+                    orders: self
+                        .orders
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    indices: self.order_indices.len(),
+                };
+                if self.orders.capacity() < required.orders {
+                    return Ok(OwnedSemanticNestedStoreOrderProgress::NeedCapacity {
+                        work_charged: charged,
+                        required,
+                    });
+                }
+                self.orders.push(NestedMapOrder {
+                    checkpoint_start: start,
+                    order_start: self.order_indices.len(),
+                    len,
+                });
+                charged += 1;
+                continue;
+            }
+            if self.entry_index < len {
+                let physical = match &store.order_lineage {
+                    PersistentMapOrderLineage::Flat(order) => {
+                        if order.len() != len {
+                            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                                message: "flat order lineage length differs from Store length",
+                            });
+                        }
+                        *order
+                            .get(self.entry_index)
+                            .filter(|index| **index < len)
+                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    }
+                    PersistentMapOrderLineage::HamtDynamic => self.entry_index,
+                };
+                let required = OwnedSemanticNestedStoreOrderCapacity {
+                    orders: self.orders.len(),
+                    indices: self
+                        .order_indices
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                };
+                if self.order_indices.capacity() < required.indices {
+                    return Ok(OwnedSemanticNestedStoreOrderProgress::NeedCapacity {
+                        work_charged: charged,
+                        required,
+                    });
+                }
+                self.order_indices.push(physical);
+                self.entry_index += 1;
+                charged += 1;
+                continue;
+            }
+            self.store_index += 1;
+            self.entry_index = 0;
+            charged += 1;
+        }
+        Ok(OwnedSemanticNestedStoreOrderProgress::Pending {
             work_charged: charged,
         })
     }
@@ -17274,6 +17456,82 @@ mod tests {
         };
         assert!(pending >= 4);
         assert_eq!(ordering, Ordering::Less);
+    }
+
+    #[test]
+    fn owned_semantic_nested_store_order_retains_cross_backing_source() {
+        let domains = TestDomains::new();
+        let (source_root, source_probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
+        let PersistentMapPairRoot::Fragment(source_root) = source_root.into_map_pair_root()
+        else {
+            panic!("fixture lost its Fragment root");
+        };
+        let mut source = OwnedSemanticMapDiscovery::new(
+            OwnedTerm::from_persistent_map_pair_fragment(source_root),
+        );
+        loop {
+            match source.resume(1).unwrap() {
+                OwnedSemanticMapDiscoveryProgress::Pending { .. } => {}
+                OwnedSemanticMapDiscoveryProgress::NeedCapacity { required, .. } => {
+                    source.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticMapDiscoveryProgress::Ready { .. } => break,
+            }
+        }
+
+        let (foreign_fragment, foreign_probe) =
+            domains.flat_map_of_small_pairs(&[(2, 20)]);
+        let leaf = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(4), small(40))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let outer = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(small(1), foreign_fragment), (small(3), leaf)],
+            )
+            .unwrap(),
+        );
+        source.opaque_maps.push(OwnedSemanticOpaqueMap {
+            locus: source.maps[0],
+            store: outer,
+        });
+
+        let mut nested = OwnedSemanticNestedStoreDiscovery::new(&source).unwrap();
+        loop {
+            match nested.resume(&source, 1).unwrap() {
+                OwnedSemanticNestedStoreProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticNestedStoreProgress::NeedCapacity { required, .. } => {
+                    nested.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticNestedStoreProgress::Ready { .. } => break,
+                _ => panic!("nested Store discovery exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(nested.stores.len(), 2);
+        assert_eq!(nested.fragment_roots.len(), 1);
+        let mut builder = OwnedSemanticNestedStoreOrderBuilder::new(nested).unwrap();
+        loop {
+            match builder.resume(1).unwrap() {
+                OwnedSemanticNestedStoreOrderProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticNestedStoreOrderProgress::NeedCapacity { required, .. } => {
+                    builder.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticNestedStoreOrderProgress::Ready { .. } => break,
+                _ => panic!("nested Store order exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(builder.orders.len(), 2);
+        assert_eq!(builder.order_indices.len(), 3);
+        assert_eq!(builder.order_indices[0..2], [0, 1]);
+        assert_eq!(builder.order_indices[2], 0);
+        drop(builder);
+        drop(source);
+        assert!(source_probe.upgrade().is_none());
+        assert!(foreign_probe.upgrade().is_none());
     }
 
     #[test]
