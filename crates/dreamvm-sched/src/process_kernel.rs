@@ -16470,8 +16470,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
             vm,
             &sender,
-            self.process().flags.tracer.as_ref(),
-            self.process().flags.effective_trace_flags(),
             dreamvm_trace::registry::SelectedMessageTraceClass::Send,
         );
         if routes.iter().any(|route| route.program.is_some()) {
@@ -17844,15 +17842,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Err(failure) => RunningResidentSendSettlement::Fatal(failure),
                     };
                 }
-                let (flags, tracer) = (
-                    self.process().flags.effective_trace_flags(),
-                    self.process().flags.tracer.clone(),
-                );
                 let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
                     vm,
                     &sender,
-                    tracer.as_ref(),
-                    flags,
                     dreamvm_trace::registry::SelectedMessageTraceClass::Send,
                 );
                 if routes.iter().any(|route| route.program.is_some()) {
@@ -17898,15 +17890,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 mut completion,
             } => {
                 let sender = self.process().pid.clone();
-                let (flags, tracer) = (
-                    self.process().flags.effective_trace_flags(),
-                    self.process().flags.tracer.clone(),
-                );
                 let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
                     vm,
                     &sender,
-                    tracer.as_ref(),
-                    flags,
                     dreamvm_trace::registry::SelectedMessageTraceClass::Send,
                 );
                 if routes.iter().any(|route| route.program.is_some()) {
@@ -48522,13 +48508,7 @@ impl ProcessKernel {
                 failure: Failure::ProgramGeneration,
             };
         };
-        let Some((sender, tracer, trace_flags)) = self.with_resident(pid, |process| {
-            (
-                process.pid.clone(),
-                process.flags.tracer.clone(),
-                process.flags.effective_trace_flags(),
-            )
-        }) else {
+        let Some(sender) = self.with_resident(pid, |process| process.pid.clone()) else {
             return RustHostResidentSendPreflightOutcome::Fatal {
                 target,
                 failure: Failure::StaleRequest,
@@ -48538,8 +48518,6 @@ impl ProcessKernel {
         let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
             vm,
             &sender,
-            tracer.as_ref(),
-            trace_flags,
             dreamvm_trace::registry::SelectedMessageTraceClass::Send,
         );
         if routes.iter().any(|route| route.program.is_some()) {
