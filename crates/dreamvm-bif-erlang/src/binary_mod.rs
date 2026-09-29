@@ -3685,67 +3685,247 @@ fn encode_unsigned_inner(unsigned: &Term, big_endian: bool) -> Result<Term, Exce
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_encode_unsigned<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+struct EncodeUnsignedSeed {
     has_endianness: bool,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let prepared = (|| {
-        let big_endian = if has_endianness {
-            let endian = args
-                .with_term_ref(1, |value| value.as_atom())
-                .map_err(crate::arith::selected_access_exception)?
-                .map_err(crate::arith::selected_projection_exception)?
-                .ok_or(ExceptionSpec::Badarg)?;
-            match endian.as_str() {
-                "big" => true,
-                "little" => false,
-                _ => return Err(ExceptionSpec::Badarg),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for EncodeUnsignedSeed {
+    fn root_seed_count(&self) -> usize {
+        if self.has_endianness { 2 } else { 1 }
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < self.root_seed_count()).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        maps: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if roots.len() != self.root_seed_count() || !maps.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(EncodeUnsignedContinuation {
+            integer: roots[0],
+            endianness: roots.get(1).copied(),
+            big_endian: true,
+            phase: EncodeUnsignedPhase::Init,
+            limb_count: 0,
+            cursor: 0,
+            high_bytes: 0,
+            output: Vec::new(),
+            return_copy: Vec::new(),
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum EncodeUnsignedPhase {
+    Init,
+    Encode,
+    Return,
+    Badarg,
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct EncodeUnsignedContinuation {
+    integer: YieldingRootId,
+    endianness: Option<YieldingRootId>,
+    big_endian: bool,
+    phase: EncodeUnsignedPhase,
+    limb_count: usize,
+    cursor: usize,
+    high_bytes: usize,
+    output: Vec<u8>,
+    return_copy: Vec<u8>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl EncodeUnsignedContinuation {
+    const LIMBS_PER_SLICE: usize = 64;
+    const BYTES_PER_SLICE: usize = Self::LIMBS_PER_SLICE * 8;
+
+    fn yielded() -> YieldingBifStep {
+        YieldingBifStep::Yielded { reductions: 1 }
+    }
+
+    fn retry(error: YieldingResumeFailure) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match error {
+            YieldingResumeFailure::Allocation
+            | YieldingResumeFailure::Build
+            | YieldingResumeFailure::RootInventory => Ok(Self::yielded()),
+            other => Err(other),
+        }
+    }
+
+    fn initialize(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if let Some(root) = self.endianness {
+            self.big_endian = match context
+                .atom_identity(root)?
+                .as_ref()
+                .map(|atom| atom.as_str())
+            {
+                Some("big") => true,
+                Some("little") => false,
+                _ => {
+                    self.phase = EncodeUnsignedPhase::Badarg;
+                    return self.finish(context);
+                }
+            };
+        }
+        match context.integer_sign_magnitude(self.integer)? {
+            dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(_)
+            | dreamvm_term::RegionSetIntegerSignMagnitude::PositiveOverflow => {}
+            _ => {
+                self.phase = EncodeUnsignedPhase::Badarg;
+                return self.finish(context);
             }
-        } else {
-            true
-        };
-        let number = args
-            .with_term_ref(0, |value| value.as_number())
-            .map_err(crate::arith::selected_access_exception)?
-            .map_err(crate::arith::selected_projection_exception)?
-            .ok_or(ExceptionSpec::Badarg)?;
-        let dreamvm_bif_traits::TermNumber::Integer(integer) = number else {
-            return Err(ExceptionSpec::Badarg);
-        };
-        if integer.sign() == Sign::Minus {
-            return Err(ExceptionSpec::Badarg);
         }
-        let (_, mut bytes) = integer.to_bytes_be();
-        if bytes.is_empty() {
-            bytes.push(0);
+        let limb_count = context
+            .copy_integer_limb_window(self.integer, 0, &mut [])?
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        if limb_count == 0 {
+            return Err(YieldingResumeFailure::BackendInvariant);
         }
-        if !big_endian {
-            bytes.reverse();
+        let mut high = [0_u64; 1];
+        if context.copy_integer_limb_window(self.integer, limb_count - 1, &mut high)?
+            != Some(limb_count)
+        {
+            return Err(YieldingResumeFailure::BackendInvariant);
         }
-        let bits = bytes
-            .len()
+        let high_bytes = ((64 - high[0].leading_zeros()) as usize).div_ceil(8).max(1);
+        let Some(byte_count) = (limb_count - 1)
             .checked_mul(8)
-            .ok_or(ExceptionSpec::SystemLimit)?;
-        let bits = u64::try_from(bits).map_err(|_| ExceptionSpec::SystemLimit)?;
-        if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
-            return Err(ExceptionSpec::SystemLimit);
+            .and_then(|bytes| bytes.checked_add(high_bytes))
+        else {
+            self.phase = EncodeUnsignedPhase::SystemLimit;
+            return self.finish(context);
+        };
+        let supported = byte_count
+            .checked_mul(8)
+            .and_then(|bits| u64::try_from(bits).ok())
+            .is_some_and(dreamvm_term::resident_binary_bit_extent_supported);
+        if !supported {
+            self.phase = EncodeUnsignedPhase::SystemLimit;
+            return self.finish(context);
         }
-        Ok::<_, ExceptionSpec>(bytes)
-    })();
-    match prepared {
-        Ok(bytes) => match call.return_built(args, &[], move |builder| {
-            let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
-            builder.select(binary)
-        }) {
-            Ok(result) => result,
-            Err(rejection) => call
-                .raise(crate::arith::selected_install_exception(rejection))
-                .expect("rejected unsigned encoding leaves the exception terminal available"),
-        },
-        Err(exception) => call
-            .raise(exception)
-            .expect("invalid unsigned encoding leaves the exception terminal available"),
+        self.output
+            .try_reserve_exact(byte_count)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        self.limb_count = limb_count;
+        self.cursor = if self.big_endian { limb_count } else { 0 };
+        self.high_bytes = high_bytes;
+        self.phase = EncodeUnsignedPhase::Encode;
+        Ok(Self::yielded())
+    }
+
+    fn encode(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let (start, width) = if self.big_endian {
+            let start = self.cursor.saturating_sub(Self::LIMBS_PER_SLICE);
+            (start, self.cursor - start)
+        } else {
+            (
+                self.cursor,
+                (self.limb_count - self.cursor).min(Self::LIMBS_PER_SLICE),
+            )
+        };
+        let mut limbs = [0_u64; Self::LIMBS_PER_SLICE];
+        if context.copy_integer_limb_window(self.integer, start, &mut limbs[..width])?
+            != Some(self.limb_count)
+        {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        if self.big_endian {
+            for (offset, limb) in limbs[..width].iter().enumerate().rev() {
+                let bytes = limb.to_be_bytes();
+                let count = if start + offset == self.limb_count - 1 {
+                    self.high_bytes
+                } else {
+                    8
+                };
+                self.output.extend_from_slice(&bytes[8 - count..]);
+            }
+            self.cursor = start;
+        } else {
+            for (offset, limb) in limbs[..width].iter().enumerate() {
+                let bytes = limb.to_le_bytes();
+                let count = if start + offset == self.limb_count - 1 {
+                    self.high_bytes
+                } else {
+                    8
+                };
+                self.output.extend_from_slice(&bytes[..count]);
+            }
+            self.cursor += width;
+        }
+        if self.cursor == if self.big_endian { 0 } else { self.limb_count } {
+            self.phase = EncodeUnsignedPhase::Return;
+        }
+        Ok(Self::yielded())
+    }
+
+    fn finish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.phase {
+            EncodeUnsignedPhase::Badarg => context.raise_badarg()?,
+            EncodeUnsignedPhase::SystemLimit => context.raise_system_limit()?,
+            EncodeUnsignedPhase::Return => {
+                let copied = self.return_copy.len();
+                let take = (self.output.len() - copied).min(Self::BYTES_PER_SLICE);
+                self.return_copy
+                    .try_reserve(take)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                self.return_copy
+                    .extend_from_slice(&self.output[copied..copied + take]);
+                if copied + take != self.output.len() {
+                    return Ok(Self::yielded());
+                }
+                let bytes = std::mem::take(&mut self.return_copy);
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let value = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| YieldingResumeFailure::Build)?;
+                context.return_prepared_term_plan(plan)?;
+            }
+            EncodeUnsignedPhase::Init | EncodeUnsignedPhase::Encode => {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+        }
+        Ok(YieldingBifStep::Complete { reductions: 1 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for EncodeUnsignedContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let result = match self.phase {
+            EncodeUnsignedPhase::Init => self.initialize(context),
+            EncodeUnsignedPhase::Encode => self.encode(context),
+            EncodeUnsignedPhase::Return
+            | EncodeUnsignedPhase::Badarg
+            | EncodeUnsignedPhase::SystemLimit => self.finish(context),
+        };
+        match result {
+            Err(error) => Self::retry(error),
+            step => step,
+        }
     }
 }
 
@@ -3753,20 +3933,24 @@ fn selected_encode_unsigned<'call>(
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 1, cost = 1)]
 pub fn bif_binary_encode_unsigned_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_encode_unsigned(call, args, false)
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(EncodeUnsignedSeed {
+        has_endianness: false,
+    }))
 }
 
 /// Encode a nonnegative integer using the requested big or little byte order.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 2, cost = 1)]
 pub fn bif_binary_encode_unsigned_2_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_encode_unsigned(call, args, true)
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(EncodeUnsignedSeed {
+        has_endianness: true,
+    }))
 }
 
 // ---------------------------------------------------------------------------
