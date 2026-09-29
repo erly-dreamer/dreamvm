@@ -917,6 +917,26 @@ pub enum SelectedTraceePublication {
     Remove,
 }
 
+/// Rejection while deriving one selected tracee's next session membership.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedTraceePrepareRejection<ProbeFailure> {
+    MissingSession,
+    MissingTracer,
+    AlreadyTraced,
+    Probe(ProbeFailure),
+}
+
+/// Source-free result of applying OTP's `start_trace` flag rule to one
+/// session, before any process or registry state is mutated.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedTraceePreparedChange {
+    pub publication: SelectedTraceePublication,
+    pub effective_session_flags: u32,
+    pub aggregate_process_flags: u32,
+}
+
 /// A refused publication returns its complete source for retirement after the
 /// caller releases the trace registry lock.
 #[derive(Debug)]
@@ -957,6 +977,87 @@ fn selected_tracee_reservation_matches(
 }
 
 impl SessionMap {
+    /// Prepare one exact selected process trace mutation under the trace
+    /// registry guard. The caller has already reserved the row and retains
+    /// the guard through destination installation and publication.
+    ///
+    /// OTP `start_trace` refuses a new tracer only when this session already
+    /// has tracee flags, its tracer differs, and that old tracer is still
+    /// enabled. Exact module-state comparison and tracer liveness are supplied
+    /// by the scheduler's source-free semantic and process/port authorities.
+    /// The result includes the hypothetical OR across all selected sessions;
+    /// the PCB stores only this derived event gate.
+    pub fn prepare_selected_tracee_change<ProbeFailure>(
+        &self,
+        session_id: u64,
+        target: &ErlPid,
+        enable: bool,
+        mask: u32,
+        proposed: Option<&SelectedTraceeAssociation>,
+        mut tracer_matches: impl FnMut(
+            &SelectedTraceeAssociation,
+            &SelectedTraceeAssociation,
+        ) -> Result<bool, ProbeFailure>,
+        mut old_tracer_enabled: impl FnMut(
+            &SelectedTraceeAssociation,
+            &ErlPid,
+        ) -> Result<bool, ProbeFailure>,
+    ) -> Result<SelectedTraceePreparedChange, SelectedTraceePrepareRejection<ProbeFailure>> {
+        let row = self
+            .0
+            .get(&session_id)
+            .ok_or(SelectedTraceePrepareRejection::MissingSession)?;
+        let previous = row.selected_tracees.get(target);
+        if enable {
+            let proposed = proposed.ok_or(SelectedTraceePrepareRejection::MissingTracer)?;
+            if let Some((previous_flags, old_tracer)) = previous
+                && previous_flags & crate::flags::TRACEE_FLAGS != 0
+                && !tracer_matches(old_tracer, proposed)
+                    .map_err(SelectedTraceePrepareRejection::Probe)?
+                && old_tracer_enabled(old_tracer, target)
+                    .map_err(SelectedTraceePrepareRejection::Probe)?
+            {
+                return Err(SelectedTraceePrepareRejection::AlreadyTraced);
+            }
+        }
+        let previous_flags = previous.map_or(0, |(flags, _)| *flags);
+        let effective_session_flags = if enable {
+            previous_flags | mask
+        } else {
+            previous_flags & !mask
+        };
+        let publication = if effective_session_flags == 0 {
+            SelectedTraceePublication::Remove
+        } else {
+            let association = if enable {
+                proposed.ok_or(SelectedTraceePrepareRejection::MissingTracer)?
+            } else {
+                &previous
+                    .ok_or(SelectedTraceePrepareRejection::MissingTracer)?
+                    .1
+            };
+            SelectedTraceePublication::Set {
+                flags: effective_session_flags,
+                association: (*association).clone(),
+            }
+        };
+        let aggregate_process_flags = self.0.iter().fold(0, |flags, (&id, row)| {
+            flags
+                | if id == session_id {
+                    effective_session_flags
+                } else {
+                    row.selected_tracees
+                        .get(target)
+                        .map_or(0, |(session_flags, _)| *session_flags)
+                }
+        });
+        Ok(SelectedTraceePreparedChange {
+            publication,
+            effective_session_flags,
+            aggregate_process_flags,
+        })
+    }
+
     /// Reserve the complete selected tracee transaction before any process
     /// flags or return terminal are published. The caller holds the trace
     /// write guard across this preparation and the later publication.

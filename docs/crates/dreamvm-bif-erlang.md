@@ -162,6 +162,13 @@ The selected `erts_internal:time_unit/0` and `perf_counter_unit/0`
 providers return the nanosecond frequency of DREAM's native clock through
 lexical scalar terminals. They replace the owning-term callbacks while
 preserving the values used by OTP's `erlang.erl` time conversions.
+Selected zero-argument `erlang` and `os` clock getters install exact signed
+clock values in the caller's destination. Unit-converting `/1` forms retain
+their separate validation and conversion contracts.
+
+Selected `erlang:pre_loaded/0` installs the pinned OTP image's exact list
+order, including the reverse preload-table construction order observed by
+the loaded `erlang.beam` wrapper.
 
 The selected `math:pi/0` and `tau/0` providers build OTP's literal floating
 constants in the destination heap. Their old owning-term callbacks are gone;
@@ -815,6 +822,9 @@ represented by magic references. DREAM's legacy pointer-identity
 stable cross-runtime value to call portable.
 
 ### Rustler NIF external-term decoding
+
+Selected `erlang:term_to_iovec/{1,2}` shares the bounded ETF encoder and
+installs the encoded bytes as one binary element of the returned iovec.
 
 The doc-hidden `decode_nif_external_term` helper adapts `dreamvm-etf` to
 Rustler 0.37.4's two `Env` decoders. It accepts one version-prefixed portable
