@@ -10690,6 +10690,7 @@ pub fn bif_os_cmd_2(cmd: Term, opts_term: Term) -> Result<NativeOutcome, Excepti
 /// `erlang:system_info(os_type)` which is a NIF backed by
 /// `erts/emulator/beam/erl_bif_info.c::os_type_1` using compile-time
 /// platform macros. DREAM uses `std::env::consts::OS` for the same detection.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "os", name = "type", arity = 0, cost = 1)]
 pub fn bif_os_type_0() -> Result<Term, Exception> {
     let (family, name): (&str, &str) = match std::env::consts::OS {
@@ -10711,6 +10712,44 @@ pub fn bif_os_type_0() -> Result<Term, Exception> {
     Ok(Term::tuple(vec![family_atom, name_atom]))
 }
 
+/// Selected `os:type/0` builds the host classification in the caller's
+/// destination. OTP's `os.erl` body delegates to `system_info(os_type)`; the
+/// selected runtime serves this existing BIF row directly until that general
+/// system-info query is a selected lexical provider.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "os", name = "type", arity = 0, cost = 1)]
+pub fn bif_os_type_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let (family, name) = match std::env::consts::OS {
+        "linux" => ("unix", "linux"),
+        "macos" => ("unix", "darwin"),
+        "freebsd" => ("unix", "freebsd"),
+        "openbsd" => ("unix", "openbsd"),
+        "netbsd" => ("unix", "netbsd"),
+        "solaris" => ("unix", "sunos"),
+        "windows" => ("win32", "nt"),
+        other => ("unix", other),
+    };
+    let family =
+        erly_symbols::Atom::from_utf8(family.as_bytes()).expect("OS family name is a valid atom");
+    let name =
+        erly_symbols::Atom::from_utf8(name.as_bytes()).expect("host OS name is a valid atom");
+    match call.return_built(args, &[], move |builder| {
+        let family = builder.atom(family)?;
+        let name = builder.atom(name)?;
+        let tuple = builder.tuple(&[family, name])?;
+        builder.select(tuple)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_os_identity_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // os:version/0 -- host OS kernel version {Major, Minor, Release}
 // ---------------------------------------------------------------------------
@@ -10725,6 +10764,7 @@ pub fn bif_os_type_0() -> Result<Term, Exception> {
 ///
 /// OTP source: `lib/kernel/src/os.erl::version/0`;
 /// `erts/emulator/sys/unix/sys.c::os_version`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "os", name = "version", arity = 0, cost = 1)]
 pub fn bif_os_version_0() -> Result<Term, Exception> {
     let (major, minor, release) = crate::os_info::os_version_triple();
@@ -10733,6 +10773,39 @@ pub fn bif_os_version_0() -> Result<Term, Exception> {
         Term::int(minor),
         Term::int(release),
     ]))
+}
+
+/// Selected `os:version/0` uses the same host version source as the previous
+/// callback and installs the triple in the caller's destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "os", name = "version", arity = 0, cost = 1)]
+pub fn bif_os_version_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let (major, minor, release) = crate::os_info::os_version_triple();
+    match call.return_built(args, &[], move |builder| {
+        let major = builder.small(major)?;
+        let minor = builder.small(minor)?;
+        let release = builder.small(release)?;
+        let tuple = builder.tuple(&[major, minor, release])?;
+        builder.select(tuple)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_os_identity_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_os_identity_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected OS identity result leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
