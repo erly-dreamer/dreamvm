@@ -523,10 +523,19 @@ a valid node identity.
 
 Queued connect work is scoped to one distribution incarnation. Dynamic stop
 drains every request, answers reply-bearing requests with `false`, and clears
-the auto-connect deduplication set before identity reset. The overload counter
+the weak work-deduplication index before identity reset. The overload counter
 remains monotonic across later restarts.
 
-The connect queue and its peer-deduplication set recover their plain container
+Each queued or drained request retains an exact pending lease from the VM's
+canonical node-entry directory. Dropping an in-flight dial releases that lease;
+completion releases it before delivering replies or failure notifications.
+The queue's weak index deduplicates work without owning node membership, and an
+old completion cannot remove a replacement's index entry. Selected preparation
+reserves queue, index, and directory storage without publishing a node. Commit
+rechecks live work, publishes a pending lease only for a new dial, and uses the
+reserved storage even if a previous dial completed in between.
+
+The connect queue and its weak work index recover their plain container
 state after mutex poisoning, as every non-`Resource` lock in this crate does.
 Their critical sections never invoke reply callbacks or expose a guard, so an
 unrelated contained panic cannot silently disable future dialing; replies still

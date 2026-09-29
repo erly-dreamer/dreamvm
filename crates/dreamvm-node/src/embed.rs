@@ -1106,19 +1106,16 @@ mod multi_scheduler_tests {
 
             let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
             let state = scheduler.connect_state();
-            assert!(
-                state.mark_pending(&peer),
-                "the worker owns the first auto-connect request"
-            );
             let connected = self.connected.clone();
-            state.push(ConnectReq {
-                node: peer.clone(),
-                reply: Some(Box::new(move |result| {
+            state.push(ConnectReq::new(
+                peer.clone(),
+                Some(Box::new(move |result| {
                     connected
                         .send(result)
                         .expect("test still awaits the connect result");
                 })),
-            });
+            ));
+            assert!(state.is_pending(&peer), "the worker owns the admitted dial");
             scheduler.test_with_resident_ops(|residents| {
                 residents.queue_dist_monitor(PendingDistMonitor {
                     watcher: watcher.clone(),
@@ -1671,19 +1668,16 @@ mod multi_scheduler_tests {
             self.queued = true;
             let peer = NodeName::parse(self.target.node_atom().as_str()).unwrap();
             let state = scheduler.connect_state();
-            assert!(
-                state.mark_pending(&peer),
-                "the worker owns the first auto-connect request"
-            );
             let connected = self.connected.clone();
-            state.push(ConnectReq {
-                node: peer,
-                reply: Some(Box::new(move |result| {
+            state.push(ConnectReq::new(
+                peer,
+                Some(Box::new(move |result| {
                     connected
                         .send(result)
                         .expect("test still awaits auto-connect completion");
                 })),
-            });
+            ));
+            assert!(state.is_pending(&NodeName::parse(self.target.node_atom().as_str()).unwrap()));
 
             let from = scheduler.test_admit_resident(SpawnOpts::default());
             let target = Term::pid(self.target.clone());

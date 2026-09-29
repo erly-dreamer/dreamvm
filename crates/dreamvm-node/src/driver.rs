@@ -2299,7 +2299,7 @@ async fn maybe_pump_dial<F: Future>(pump: bool, scheduler: &mut Scheduler, fut: 
 
 pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let connect_state = scheduler.connect_state();
-    for req in dreamvm_bif_erlang::lifecycle::drain_connect_requests_on(&connect_state) {
+    for mut req in dreamvm_bif_erlang::lifecycle::drain_connect_requests_on(&connect_state) {
         let peer_node = req.node.clone();
         let connected = if peer_node == *node.local_name() {
             // A connect to this node's own name is a no-op success. OTP's
@@ -2338,7 +2338,7 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
             }
         };
         // Stop buffering `[noconnect]` sends to this node now the dial resolved.
-        dreamvm_bif_erlang::lifecycle::clear_connect_pending_on(&connect_state, &req.node);
+        req.complete_pending();
         if !connected {
             // A failed dial is the one arm where `erlang:monitor_node(Node,
             // true)` owes an immediate `{nodedown, Node}`: OTP traps to
@@ -2595,7 +2595,7 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
 /// `[noconnect]` is unaffected: `erlang:send/3` resolves that option in the BIF
 /// and returns the atom `noconnect` without ever parking a send, so there is
 /// nothing here to dial for. The one case it does park -- a `[noconnect]` send
-/// riding an ALREADY-pending connection -- is deduped by `mark_pending`.
+/// riding an ALREADY-pending connection, is deduplicated by queue admission.
 ///
 /// A dial that fails leaves the peer out of the pool, and the flush then drops
 /// the message. That is BEAM's `!`-on-an-unreachable-node semantics: fire and
@@ -2605,8 +2605,7 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
 /// through `dreamvm_bif_erlang::lifecycle::enqueue_auto_connect`, which reads
 /// the thread-local VM: this driver runs off-slot, so the thread-local would
 /// name unrelated default state and the dial would never be drained. That is
-/// the same explicit-state discipline `drain_connect_requests_on` and
-/// `clear_connect_pending_on` already use.
+/// the same explicit-state discipline as `drain_connect_requests_on`.
 fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Scheduler) {
     use dreamvm_process::DistSendTarget;
 
@@ -2633,14 +2632,10 @@ fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Sche
         if peer == *node.local_name() || node.is_connected(&peer) {
             continue;
         }
-        // `mark_pending` is the dedupe: it returns false when an auto-connect
-        // to this node is already in flight, so a burst of sends to one cold
-        // node produces one dial, not one per message.
-        if connect_state.mark_pending(&peer) {
-            connect_state.push(dreamvm_bif_erlang::ConnectReq {
-                node: peer,
-                reply: None,
-            });
+        // Queue admission deduplicates work while the exact directory lease
+        // keeps the node pending through the dial and its cancellation.
+        if let Ok(admission) = connect_state.prepare_auto_connect(peer) {
+            admission.commit();
         }
     }
 }

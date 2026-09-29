@@ -1299,7 +1299,9 @@ impl VmRegistries {
             net_kernel_stop_queue: Arc::new(crate::lifecycle::NetKernelStopQueue::new()),
             net_ticktime_state: Arc::new(crate::lifecycle::NetTicktimeState::new(60_000)),
             dynamic_distribution_stop_allowed: std::sync::atomic::AtomicBool::new(false),
-            connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::new()),
+            connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::with_identity(
+                identity_domain.clone(),
+            )),
             environment,
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),

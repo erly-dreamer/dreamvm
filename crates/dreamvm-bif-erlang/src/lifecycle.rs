@@ -1127,12 +1127,12 @@ pub fn request_connect_node(node_name: &str) -> Option<tokio::sync::oneshot::Rec
     }
     let node_name = erly_symbols::NodeName::parse(node_name).ok()?;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    current_or_fallback().connect_state.push(ConnectReq {
-        node: node_name,
-        reply: Some(Box::new(move |connected| {
+    current_or_fallback().connect_state.push(ConnectReq::new(
+        node_name,
+        Some(Box::new(move |connected| {
             let _ = tx.send(connected);
         })),
-    });
+    ));
     Some(rx)
 }
 
@@ -1147,23 +1147,16 @@ pub fn enqueue_auto_connect(node_name: &str) {
     if !is_alive_override() {
         return;
     }
-    // Dedupe on the pending set; `mark_connect_pending` returns false if already
-    // present (or the lock is poisoned).
     let vm = current_or_fallback();
     let Ok(node_name) = erly_symbols::NodeName::parse(node_name) else {
         return;
     };
-    if !vm.connect_state.mark_pending(&node_name) {
-        return;
+    if let Ok(admission) = vm.connect_state.prepare_auto_connect(node_name) {
+        admission.commit();
     }
-    vm.connect_state.push(ConnectReq {
-        node: node_name,
-        reply: None,
-    });
 }
 
-/// Whether an auto-connect to `node_name` is currently in flight (the node is in
-/// the pending set).
+/// Whether an admitted connect to `node_name` retains a pending node entry.
 ///
 /// Drives `erlang:send/3 [noconnect]`'s buffer-vs-drop decision: a send to a
 /// node whose connection is being set up buffers rather than returning the atom
@@ -1171,14 +1164,6 @@ pub fn enqueue_auto_connect(node_name: &str) {
 pub(crate) fn is_connect_pending(node_name: &str) -> bool {
     erly_symbols::NodeName::parse(node_name)
         .is_ok_and(|name| current_or_fallback().connect_state.is_pending(&name))
-}
-
-/// Clear a pending auto-connect in an explicitly selected VM.
-pub fn clear_connect_pending_on(
-    state: &dreamvm_resources::connect_queue::ConnectState,
-    node_name: &erly_symbols::NodeName,
-) {
-    state.clear_pending(node_name);
 }
 
 /// Drain connect requests from an explicitly selected VM.

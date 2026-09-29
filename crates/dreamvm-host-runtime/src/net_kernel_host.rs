@@ -715,12 +715,12 @@ fn spawn_connect_reply(
         return;
     };
     let (otx, orx) = tokio::sync::oneshot::channel::<bool>();
-    connect_state.push(ConnectReq {
+    connect_state.push(ConnectReq::new(
         node,
-        reply: Some(Box::new(move |connected| {
+        Some(Box::new(move |connected| {
             let _ = otx.send(connected);
         })),
-    });
+    ));
 
     let host_op_tx = host_op_tx.clone();
     let pid_gen = Arc::clone(pid_gen);

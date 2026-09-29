@@ -105,14 +105,14 @@ async fn scheduler_driver_tears_down_peer_on_cleanup_overflow() {
     let (connect_reply, connected) = mpsc::sync_channel(1);
     scheduler
         .connect_state()
-        .push(dreamvm_resources::connect_queue::ConnectReq {
-            node: peer_name.clone(),
-            reply: Some(Box::new(move |is_connected| {
+        .push(dreamvm_resources::connect_queue::ConnectReq::new(
+            peer_name.clone(),
+            Some(Box::new(move |is_connected| {
                 connect_reply
                     .send(is_connected)
                     .expect("receive connect result");
             })),
-        });
+        ));
     node.drive_scheduler_once(&mut scheduler)
         .await
         .expect("drive fenced demand reconnect");

@@ -31,10 +31,11 @@
 //! [`crate::dist_inbox`] for the same discipline), while letting each producer
 //! correlate the result however it must.
 
+use dreamvm_term::{PreparedVmNodeEntry, VmIdentityDomain, VmNodePendingConnect};
 use erly_symbols::NodeName;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Hard cap on the number of BEAM-triggered connect requests that may sit
@@ -73,18 +74,57 @@ pub struct ConnectReq {
     /// The reply callback for `net_kernel:connect_node/1`, or `None` for an
     /// auto-connect (no synchronous caller waiting on the bool).
     pub reply: Option<ConnectReply>,
+    pending: Option<Arc<PendingConnectGuard>>,
+}
+
+impl ConnectReq {
+    /// Construct a request. Admission attaches its pending-node lifetime.
+    pub fn new(node: NodeName, reply: Option<ConnectReply>) -> Self {
+        Self {
+            node,
+            reply,
+            pending: None,
+        }
+    }
+
+    /// Release this dial's pending lifetime before publishing its result.
+    pub fn complete_pending(&mut self) {
+        drop(self.pending.take());
+    }
+}
+
+type PendingIndex = Mutex<HashMap<NodeName, Weak<PendingConnectGuard>>>;
+
+// This weak index routes duplicate work. The directory lease owns membership.
+struct PendingConnectGuard {
+    node: NodeName,
+    index: Arc<PendingIndex>,
+    _lease: VmNodePendingConnect,
+}
+
+impl Drop for PendingConnectGuard {
+    fn drop(&mut self) {
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        if index
+            .get(&self.node)
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), self))
+        {
+            index.remove(&self.node);
+        }
+    }
 }
 
 /// Per-VM outbound-connect request and response state.
 ///
 /// A VM owns one shared `Arc<ConnectState>`. Scheduler-thread BIF producers,
 /// native host tasks, and the daemon distribution driver all use that same
-/// explicit handle. Keeping the queue, pending-node set, and drop counter in
+/// explicit handle. Keeping the queue, work deduplication, and drop counter in
 /// one owner prevents one in-process VM from draining or resolving another
 /// VM's requests.
 pub struct ConnectState {
     queue: Mutex<Vec<ConnectReq>>,
-    pending_nodes: Mutex<HashSet<NodeName>>,
+    pending_nodes: Arc<PendingIndex>,
+    identity_domain: VmIdentityDomain,
     dropped: AtomicU64,
     prepared_auto_connects: AtomicUsize,
 }
@@ -95,21 +135,23 @@ pub struct ConnectState {
 pub enum AutoConnectPreparationRejection {
     /// The bounded request queue has no unreserved seat.
     Capacity,
-    /// Queue or pending-set storage could not be reserved.
+    /// Queue, work index, or node-entry storage could not be reserved.
     Allocation,
 }
 
 /// Private admission to the VM's existing auto-connect queue.
 ///
 /// Queue and deduplication capacity are reserved without marking the node
-/// pending. Dropping this admission rolls back the reservation; commit marks
-/// and queues the node together without allocation. An already-pending node
-/// needs no new seat and retains the existing dial's completion authority.
+/// pending. Dropping this admission rolls back the reservation; commit publishes
+/// the directory lease and queues the node together without growing storage.
+/// Commit deduplicates against work still live at that point. Reserving even
+/// when work currently exists lets commit requeue after a competing completion.
 #[doc(hidden)]
 pub struct PreparedAutoConnect {
     state: Arc<ConnectState>,
     node: Option<NodeName>,
     reserved: bool,
+    entry: Option<PreparedVmNodeEntry>,
 }
 
 impl PreparedAutoConnect {
@@ -126,8 +168,20 @@ impl PreparedAutoConnect {
                 .prepared_auto_connects
                 .fetch_sub(1, Ordering::Relaxed);
             self.reserved = false;
-            if pending.insert(node.clone()) {
-                queue.push(ConnectReq { node, reply: None });
+            if !ConnectState::has_work(&pending, &node) {
+                let guard = self.state.pending_guard(
+                    node.clone(),
+                    self.entry
+                        .take()
+                        .expect("reserved node admission")
+                        .commit_pending(),
+                );
+                pending.insert(node.clone(), Arc::downgrade(&guard));
+                queue.push(ConnectReq {
+                    node,
+                    reply: None,
+                    pending: Some(guard),
+                });
             }
         }
     }
@@ -156,7 +210,7 @@ impl ConnectState {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn pending_nodes(&self) -> MutexGuard<'_, HashSet<NodeName>> {
+    fn pending_nodes(&self) -> MutexGuard<'_, HashMap<NodeName, Weak<PendingConnectGuard>>> {
         self.pending_nodes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -165,12 +219,36 @@ impl ConnectState {
     /// Construct empty state for one VM.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_identity(VmIdentityDomain::new())
+    }
+
+    /// Construct a queue bound to the VM's canonical node-entry directory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_identity(identity_domain: VmIdentityDomain) -> Self {
         Self {
             queue: Mutex::new(Vec::new()),
-            pending_nodes: Mutex::new(HashSet::new()),
+            pending_nodes: Arc::new(Mutex::new(HashMap::new())),
+            identity_domain,
             dropped: AtomicU64::new(0),
             prepared_auto_connects: AtomicUsize::new(0),
         }
+    }
+
+    fn has_work(index: &HashMap<NodeName, Weak<PendingConnectGuard>>, node: &NodeName) -> bool {
+        index.get(node).is_some_and(|weak| weak.strong_count() != 0)
+    }
+
+    fn pending_guard(
+        &self,
+        node: NodeName,
+        lease: VmNodePendingConnect,
+    ) -> Arc<PendingConnectGuard> {
+        Arc::new(PendingConnectGuard {
+            node,
+            index: Arc::clone(&self.pending_nodes),
+            _lease: lease,
+        })
     }
 
     /// Reserve one selected auto-connect without publishing a request or mark.
@@ -184,24 +262,26 @@ impl ConnectState {
     ) -> Result<PreparedAutoConnect, AutoConnectPreparationRejection> {
         let mut queue = self.queue();
         let mut pending = self.pending_nodes();
-        let reserved = !pending.contains(&node);
-        if reserved {
-            let prepared = self.prepared_auto_connects.load(Ordering::Relaxed);
-            if queue.len() + prepared >= CONNECT_QUEUE_CAP {
-                return Err(AutoConnectPreparationRejection::Capacity);
-            }
-            queue
-                .try_reserve(prepared + 1)
-                .map_err(|_| AutoConnectPreparationRejection::Allocation)?;
-            pending
-                .try_reserve(prepared + 1)
-                .map_err(|_| AutoConnectPreparationRejection::Allocation)?;
-            self.prepared_auto_connects.fetch_add(1, Ordering::Relaxed);
+        let prepared = self.prepared_auto_connects.load(Ordering::Relaxed);
+        if queue.len() + prepared >= CONNECT_QUEUE_CAP {
+            return Err(AutoConnectPreparationRejection::Capacity);
         }
+        queue
+            .try_reserve(prepared + 1)
+            .map_err(|_| AutoConnectPreparationRejection::Allocation)?;
+        pending
+            .try_reserve(prepared + 1)
+            .map_err(|_| AutoConnectPreparationRejection::Allocation)?;
+        let entry = self
+            .identity_domain
+            .prepare_node_entry(node.as_atom().clone())
+            .map_err(|_| AutoConnectPreparationRejection::Allocation)?;
+        self.prepared_auto_connects.fetch_add(1, Ordering::Relaxed);
         Ok(PreparedAutoConnect {
             state: Arc::clone(self),
             node: Some(node),
-            reserved,
+            reserved: true,
+            entry: Some(entry),
         })
     }
 
@@ -226,37 +306,44 @@ impl ConnectState {
     ///   rather than blocking forever. The reply is deliberately not invoked
     ///   inline: it must run on the daemon serve-loop thread, not on this
     ///   producer thread.
-    /// - An auto-connect (`reply: None`) is best-effort. Dropping it means no
-    ///   dial right now, but the caller has already marked the node pending
-    ///   ([`ConnectState::mark_pending`]); left as-is the dedup set would wedge
-    ///   (the daemon never drains it, so it is never cleared, so a future
-    ///   reference never re-queues). A dropped auto-connect therefore clears its
-    ///   pending mark here, letting the next reference re-trigger the dial once
-    ///   the queue drains.
+    /// - An auto-connect (`reply: None`) is best-effort. Rejection publishes
+    ///   no pending lease, so a later reference can retry admission.
     ///
-    /// The producer thread never blocks and the reply is never called
-    /// cross-thread, so this cannot deadlock regardless of whether the caller
-    /// runs under the multi-thread daemon or the synchronous no-runtime path.
-    pub fn push(&self, req: ConnectReq) {
-        let mut q = self.queue();
+    /// Rejection drops the reply closure after releasing container locks.
+    pub fn push(&self, mut req: ConnectReq) {
+        req.complete_pending();
+        let mut queue = self.queue();
+        let mut pending = self.pending_nodes();
         let prepared = self.prepared_auto_connects.load(Ordering::Relaxed);
-        if q.len() + prepared >= CONNECT_QUEUE_CAP || q.try_reserve(prepared + 1).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            // Drop `req` (below). For an auto-connect, clear the pending mark so
-            // the dedup set does not wedge; a reply-bearing request needs no
-            // cleanup -- dropping its closure closes the caller's oneshot.
-            if req.reply.is_none() {
-                drop(q); // release the queue lock before taking the pending lock
-                self.clear_pending(&req.node);
-            }
+        if req.reply.is_none() && Self::has_work(&pending, &req.node) {
+            drop(pending);
+            drop(queue);
             return;
         }
-        q.push(req);
+        let entry = if queue.len() + prepared < CONNECT_QUEUE_CAP
+            && queue.try_reserve(prepared + 1).is_ok()
+            && pending.try_reserve(prepared + 1).is_ok()
+        {
+            self.identity_domain
+                .prepare_node_entry(req.node.as_atom().clone())
+                .ok()
+        } else {
+            None
+        };
+        let Some(entry) = entry else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            drop(pending);
+            drop(queue);
+            return;
+        };
+        let guard = self.pending_guard(req.node.clone(), entry.commit_pending());
+        pending.insert(req.node.clone(), Arc::downgrade(&guard));
+        req.pending = Some(guard);
+        queue.push(req);
     }
 
-    /// The number of connect requests dropped because the queue was at
-    /// [`CONNECT_QUEUE_CAP`]. Monotonic; a non-zero value means the resilience bound
-    /// tripped at least once.
+    /// The number of connect requests refused by the queue bound or storage.
+    /// Monotonic; a non-zero value means admission failed at least once.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -280,28 +367,11 @@ impl ConnectState {
         std::mem::replace(&mut *queue, replacement)
     }
 
-    /// Mark an auto-connect to `node` pending. Returns `true` if it was newly
-    /// inserted (the caller should enqueue the dial), `false` if one is already in
-    /// flight (dedupe).
-    pub fn mark_pending(&self, node: &NodeName) -> bool {
-        let mut pending = self.pending_nodes();
-        let prepared = self.prepared_auto_connects.load(Ordering::Relaxed);
-        if pending.try_reserve(prepared + 1).is_err() {
-            return false;
-        }
-        pending.insert(node.clone())
-    }
-
-    /// Whether an auto-connect to `node` is currently in flight (the node is in the
-    /// pending set). Drives `erlang:send/3 [noconnect]`'s buffer-vs-drop decision.
+    /// Whether any admitted dial to `node` retains a pending directory entry.
+    ///
+    /// Drives `erlang:send/3 [noconnect]`'s buffer-vs-drop decision.
     pub fn is_pending(&self, node: &NodeName) -> bool {
-        self.pending_nodes().contains(node)
-    }
-
-    /// Clear `node` from the pending-auto-connect set (the daemon calls this once a
-    /// dial resolves, success or failure).
-    pub fn clear_pending(&self, node: &NodeName) {
-        self.pending_nodes().remove(node);
+        self.identity_domain.node_connection_pending(node.as_atom())
     }
 
     /// Retire every request and deduplication mark owned by one distribution
@@ -315,7 +385,8 @@ impl ConnectState {
         let requests = self.drain();
         let count = requests.len();
         self.pending_nodes().clear();
-        for request in requests {
+        for mut request in requests {
+            request.complete_pending();
             if let Some(reply) = request.reply {
                 reply(false);
             }
@@ -328,7 +399,6 @@ impl ConnectState {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     fn node_name(name: &str) -> NodeName {
         NodeName::parse(name).unwrap()
@@ -338,17 +408,17 @@ mod tests {
     fn prepared_auto_connect_is_private_and_drop_restores_admission() {
         let state = Arc::new(ConnectState::new());
         let peer = node_name("prepared@host");
-        let admission = state
-            .prepare_auto_connect(peer.clone())
-            .expect("reserve dial");
+        let admission = state.prepare_auto_connect(peer.clone()).unwrap();
         assert_eq!(state.depth(), 0);
         assert!(!state.is_pending(&peer));
+        assert!(state
+            .identity_domain
+            .snapshot_node_entries(|_| {})
+            .unwrap()
+            .is_empty());
         drop(admission);
         assert_eq!(state.prepared_auto_connects.load(Ordering::Relaxed), 0);
-        state
-            .prepare_auto_connect(peer.clone())
-            .expect("reserve again")
-            .commit();
+        state.prepare_auto_connect(peer.clone()).unwrap().commit();
         assert_eq!(state.depth(), 1);
         assert!(state.is_pending(&peer));
     }
@@ -358,31 +428,34 @@ mod tests {
         let state = Arc::new(ConnectState::new());
         let first = node_name("first@host");
         let second = node_name("second@host");
-        state.push(ConnectReq {
-            node: first.clone(),
-            reply: None,
-        });
-        let admission = state
-            .prepare_auto_connect(second.clone())
-            .expect("reserve second dial");
+        state.push(ConnectReq::new(first.clone(), None));
+        let admission = state.prepare_auto_connect(second.clone()).unwrap();
         assert_eq!(state.drain()[0].node, first);
         assert!(
             state.queue().capacity() >= 1,
-            "drain preserves the reserved seat"
+            "drain preserves reserved seat"
         );
         admission.commit();
         assert_eq!(state.drain()[0].node, second);
-        let admission = state
-            .prepare_auto_connect(first.clone())
-            .expect("reserve first dial");
-        assert!(state.mark_pending(&first));
+        let admission = state.prepare_auto_connect(first.clone()).unwrap();
+        state.push(ConnectReq::new(first.clone(), None));
         admission.commit();
-        assert_eq!(
-            state.depth(),
-            0,
-            "a competing producer retains the one existing dial"
-        );
+        assert_eq!(state.depth(), 1, "competing producer retains one dial");
         assert_eq!(state.prepared_auto_connects.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn prepared_duplicate_requeues_when_previous_work_finishes_before_commit() {
+        let state = Arc::new(ConnectState::new());
+        let peer = node_name("completed-before-commit@host");
+        state.push(ConnectReq::new(peer.clone(), None));
+        let old = state.drain();
+        let admission = state.prepare_auto_connect(peer.clone()).unwrap();
+        drop(old);
+        assert!(!state.is_pending(&peer));
+        admission.commit();
+        assert_eq!(state.depth(), 1);
+        assert!(state.is_pending(&peer));
     }
 
     #[test]
@@ -390,24 +463,14 @@ mod tests {
         let a = ConnectState::new();
         let b = ConnectState::new();
         let peer = node_name("same-peer@host");
-
-        assert!(a.mark_pending(&peer));
-        assert!(b.mark_pending(&peer));
-        a.push(ConnectReq {
-            node: peer.clone(),
-            reply: None,
-        });
-        b.push(ConnectReq {
-            node: peer.clone(),
-            reply: None,
-        });
-
+        a.push(ConnectReq::new(peer.clone(), None));
+        b.push(ConnectReq::new(peer.clone(), None));
         let drained_a = a.drain();
         assert_eq!(drained_a.len(), 1);
-        assert_eq!(drained_a[0].node, peer);
-        assert_eq!(a.depth(), 0);
-        assert_eq!(b.depth(), 1, "draining A must not consume B's request");
-        assert!(b.is_pending(&peer), "A's drain must not resolve B's peer");
+        assert_eq!(b.depth(), 1);
+        drop(drained_a);
+        assert!(!a.is_pending(&peer));
+        assert!(b.is_pending(&peer));
     }
 
     #[test]
@@ -416,150 +479,103 @@ mod tests {
         let b = ConnectState::new();
         let fired_a = Arc::new(AtomicBool::new(false));
         let fired_b = Arc::new(AtomicBool::new(false));
-
         for (state, fired) in [(&a, &fired_a), (&b, &fired_b)] {
             let fired = Arc::clone(fired);
-            state.push(ConnectReq {
-                node: node_name("same-peer@host"),
-                reply: Some(Box::new(move |_| fired.store(true, Ordering::SeqCst))),
-            });
+            state.push(ConnectReq::new(
+                node_name("same-peer@host"),
+                Some(Box::new(move |_| fired.store(true, Ordering::SeqCst))),
+            ));
         }
-
-        let req = a.drain().pop().expect("A request");
-        (req.reply.expect("A reply"))(true);
+        let mut req = a.drain().pop().unwrap();
+        req.complete_pending();
+        (req.reply.unwrap())(true);
         assert!(fired_a.load(Ordering::SeqCst));
         assert!(!fired_b.load(Ordering::SeqCst));
         assert_eq!(b.depth(), 1);
+        assert!(a.drain().is_empty());
     }
 
     #[test]
-    fn distribution_reset_fails_pending_replies_and_clears_deduplication() {
-        let state = ConnectState::new();
+    fn distribution_reset_releases_queued_requests_before_reply() {
+        let state = Arc::new(ConnectState::new());
         let peer = node_name("old-peer@host");
         let replied = Arc::new(AtomicBool::new(false));
-        let replied_clone = Arc::clone(&replied);
-
-        assert!(state.mark_pending(&peer));
-        state.push(ConnectReq {
-            node: peer.clone(),
-            reply: Some(Box::new(move |connected| {
+        let reply_state = Arc::clone(&state);
+        let reply_peer = peer.clone();
+        let reply_flag = Arc::clone(&replied);
+        state.push(ConnectReq::new(
+            peer.clone(),
+            Some(Box::new(move |connected| {
                 assert!(!connected);
-                replied_clone.store(true, Ordering::SeqCst);
+                assert!(!reply_state.is_pending(&reply_peer));
+                reply_flag.store(true, Ordering::SeqCst);
             })),
-        });
-
+        ));
         assert_eq!(state.reset_distribution_incarnation(), 1);
         assert!(replied.load(Ordering::SeqCst));
-        assert_eq!(state.depth(), 0);
+        state.prepare_auto_connect(peer.clone()).unwrap().commit();
+        assert!(state.is_pending(&peer));
+    }
+
+    #[test]
+    fn old_inflight_completion_cannot_remove_reissued_work() {
+        let state = Arc::new(ConnectState::new());
+        let peer = node_name("reissued@host");
+        state.prepare_auto_connect(peer.clone()).unwrap().commit();
+        let old = state.drain();
+        assert_eq!(state.reset_distribution_incarnation(), 0);
+        state.prepare_auto_connect(peer.clone()).unwrap().commit();
+        drop(old);
+        assert!(state.is_pending(&peer));
+        state.prepare_auto_connect(peer.clone()).unwrap().commit();
+        assert_eq!(
+            state.depth(),
+            1,
+            "old completion cannot clear new weak index"
+        );
+        drop(state.drain());
         assert!(!state.is_pending(&peer));
-        assert!(
-            state.mark_pending(&peer),
-            "a later incarnation may dial again"
-        );
     }
 
     #[test]
-    fn push_then_drain_returns_request_and_invokes_reply() {
-        let state = ConnectState::new();
-        let answered = Arc::new(AtomicBool::new(false));
-        let a = Arc::clone(&answered);
-        state.push(ConnectReq {
-            node: node_name("drainme@host"),
-            reply: Some(Box::new(move |connected| {
-                a.store(connected, Ordering::SeqCst)
-            })),
-        });
-
+    fn drained_dial_cancellation_releases_membership_without_retaining_vm_state() {
+        let domain = VmIdentityDomain::new();
+        domain.set_node_table_gc_delay(Some(0));
+        let state = ConnectState::with_identity(domain.clone());
+        let peer = node_name("cancelled@host");
+        state.push(ConnectReq::new(peer.clone(), None));
         let drained = state.drain();
-        let mine: Vec<_> = drained
-            .into_iter()
-            .filter(|r| r.node.as_str() == "drainme@host")
-            .collect();
-        assert_eq!(mine.len(), 1, "the pushed request must drain exactly once");
-        // A second drain is empty for our node (mem::take cleared it).
-        assert!(
-            !state
-                .drain()
-                .iter()
-                .any(|r| r.node.as_str() == "drainme@host"),
-            "drain must consume the queue"
-        );
-
-        let req = mine.into_iter().next().expect("one request");
-        (req.reply.expect("reply present"))(true);
-        assert!(
-            answered.load(Ordering::SeqCst),
-            "reply callback ran with true"
-        );
-    }
-
-    #[test]
-    fn mark_pending_dedupes_until_cleared() {
-        let state = ConnectState::new();
-        let node = node_name("dedupe_unique_node@host");
-        assert!(state.mark_pending(&node), "first mark is newly inserted");
-        assert!(state.is_pending(&node), "node is now pending");
-        assert!(
-            !state.mark_pending(&node),
-            "second mark while pending dedupes to false"
-        );
-        state.clear_pending(&node);
-        assert!(
-            !state.is_pending(&node),
-            "cleared node is no longer pending"
-        );
-        assert!(
-            state.mark_pending(&node),
-            "after clear, a fresh mark inserts again"
-        );
-        state.clear_pending(&node);
+        drop(state);
+        assert!(domain.node_connection_pending(peer.as_atom()));
+        drop(drained);
+        assert!(!domain.node_connection_pending(peer.as_atom()));
+        assert!(domain.snapshot_node_entries(|_| {}).unwrap().is_empty());
     }
 
     #[test]
     fn poisoned_container_locks_do_not_disable_connect_state() {
         let state = Arc::new(ConnectState::new());
-
-        let queue_owner = Arc::clone(&state);
-        assert!(std::thread::spawn(move || {
-            let _queue = queue_owner.queue.lock().expect("queue lock");
-            panic!("poison queue lock");
-        })
-        .join()
-        .is_err());
-
-        state.push(ConnectReq {
-            node: node_name("queue-recovery@host"),
-            reply: None,
-        });
-        assert_eq!(state.depth(), 1);
-        assert_eq!(
-            state.drain().pop().expect("recovered queued request").node,
-            node_name("queue-recovery@host")
-        );
-
-        let pending_owner = Arc::clone(&state);
-        assert!(std::thread::spawn(move || {
-            let _pending = pending_owner
-                .pending_nodes
-                .lock()
-                .expect("pending-node lock");
-            panic!("poison pending-node lock");
-        })
-        .join()
-        .is_err());
-
-        let peer = node_name("pending-recovery@host");
-        assert!(state.mark_pending(&peer));
-        assert!(state.is_pending(&peer));
-        state.clear_pending(&peer);
-        assert!(!state.is_pending(&peer));
+        for poison_queue in [true, false] {
+            let owner = Arc::clone(&state);
+            assert!(std::thread::spawn(move || {
+                if poison_queue {
+                    let _guard = owner.queue.lock().unwrap();
+                    panic!("poison queue lock");
+                } else {
+                    let _guard = owner.pending_nodes.lock().unwrap();
+                    panic!("poison work index lock");
+                }
+            })
+            .join()
+            .is_err());
+            let peer = node_name("recovery@host");
+            state.prepare_auto_connect(peer.clone()).unwrap().commit();
+            assert!(state.is_pending(&peer));
+            drop(state.drain());
+            assert!(!state.is_pending(&peer));
+        }
     }
 
-    /// A reply closure captures this guard; its `Drop` counts how many reply
-    /// closures were released. Because the flood test never *invokes* a reply,
-    /// every drop here is a "released without being called" -- exactly what a
-    /// reject-newest drop of a `connect_node/1` request does (closing the
-    /// caller's oneshot so the trap resolves `false`).
     struct DropCounter(Arc<AtomicUsize>);
     impl Drop for DropCounter {
         fn drop(&mut self) {
@@ -567,98 +583,48 @@ mod tests {
         }
     }
 
-    /// The cap holds under a flood: pushing past [`CONNECT_QUEUE_CAP`] never
-    /// grows the queue beyond the cap, the overflow is counted, and every
-    /// rejected request's reply closure is released (never leaked, never
-    /// invoked). The test completing at all is the no-deadlock proof.
     #[test]
     fn queue_bound_holds_under_flood_and_counts_drops() {
         let state = ConnectState::new();
-
         const OVERFLOW: usize = 256;
         let released = Arc::new(AtomicUsize::new(0));
-        let dropped_before = state.dropped();
-
         for i in 0..(CONNECT_QUEUE_CAP + OVERFLOW) {
             let guard = DropCounter(Arc::clone(&released));
-            state.push(ConnectReq {
-                node: node_name(&format!("flood-{i}@host")),
-                // The closure captures `guard`; dropping the closure drops it.
-                reply: Some(Box::new(move |_connected| {
+            state.push(ConnectReq::new(
+                node_name(&format!("flood-{i}@host")),
+                Some(Box::new(move |_| {
                     let _keep = &guard;
                 })),
-            });
+            ));
         }
-
-        // The bound: the queue never exceeds the cap, no matter how much we push.
-        assert!(
-            state.depth() <= CONNECT_QUEUE_CAP,
-            "queue depth {} must not exceed cap {CONNECT_QUEUE_CAP}",
-            state.depth()
-        );
-        // Serialized + no daemon draining, so the counts are exact.
-        assert_eq!(
-            state.depth(),
-            CONNECT_QUEUE_CAP,
-            "queue fills exactly to the cap"
-        );
-        assert_eq!(
-            state.dropped() - dropped_before,
-            OVERFLOW as u64,
-            "every over-cap push is counted as a drop"
-        );
+        assert_eq!(state.depth(), CONNECT_QUEUE_CAP);
+        assert_eq!(state.dropped(), OVERFLOW as u64);
+        assert_eq!(released.load(Ordering::SeqCst), OVERFLOW);
+        drop(state.drain());
         assert_eq!(
             released.load(Ordering::SeqCst),
-            OVERFLOW,
-            "each rejected request released its reply closure"
-        );
-
-        // Draining releases the retained CAP requests' reply closures too.
-        let drained = state.drain();
-        assert_eq!(
-            drained.len(),
-            CONNECT_QUEUE_CAP,
-            "drain returns exactly the cap"
-        );
-        drop(drained);
-        assert_eq!(
-            released.load(Ordering::SeqCst),
-            CONNECT_QUEUE_CAP + OVERFLOW,
-            "all reply closures released after drain"
+            CONNECT_QUEUE_CAP + OVERFLOW
         );
     }
 
-    /// A dropped AUTO-connect (reply-less) request clears its pending mark, so
-    /// the dedup set does not wedge -- a later reference can re-trigger the dial.
     #[test]
-    fn dropped_auto_connect_clears_pending_mark() {
-        let state = ConnectState::new();
-
-        // Fill the queue to the cap with reply-bearing fillers.
+    fn rejected_auto_connect_publishes_no_pending_owner_and_can_retry() {
+        let state = Arc::new(ConnectState::new());
         for i in 0..CONNECT_QUEUE_CAP {
-            state.push(ConnectReq {
-                node: node_name(&format!("filler-{i}@host")),
-                reply: Some(Box::new(|_| {})),
-            });
+            state.push(ConnectReq::new(
+                node_name(&format!("filler-{i}@host")),
+                Some(Box::new(|_| {})),
+            ));
         }
-
-        // Mirror `enqueue_auto_connect`: mark pending, then enqueue a reply-less
-        // request. It is rejected (queue full) and must clear its own mark.
-        let node = node_name("auto_drop_unique@host");
-        assert!(
-            state.mark_pending(&node),
-            "auto-connect marks the node pending"
-        );
-        state.push(ConnectReq {
-            node: node.clone(),
-            reply: None,
-        });
-        assert!(
-            !state.is_pending(&node),
-            "a dropped auto-connect must clear its pending mark so it can re-trigger"
-        );
-
-        let _ = state.drain();
-        state.clear_pending(&node);
+        let peer = node_name("auto_drop@host");
+        assert!(matches!(
+            state.prepare_auto_connect(peer.clone()),
+            Err(AutoConnectPreparationRejection::Capacity)
+        ));
+        state.push(ConnectReq::new(peer.clone(), None));
+        assert!(!state.is_pending(&peer));
+        drop(state.drain());
+        state.prepare_auto_connect(peer.clone()).unwrap().commit();
+        assert!(state.is_pending(&peer));
     }
 }

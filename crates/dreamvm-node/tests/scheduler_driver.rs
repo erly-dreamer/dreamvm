@@ -27,12 +27,12 @@ async fn scheduler_drive_resolves_a_beam_connect_request() {
     .expect("construct node");
 
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    scheduler.connect_state().push(ConnectReq {
-        node: erly_symbols::NodeName::parse("missing@localhost").unwrap(),
-        reply: Some(Box::new(move |connected| {
+    scheduler.connect_state().push(ConnectReq::new(
+        erly_symbols::NodeName::parse("missing@localhost").unwrap(),
+        Some(Box::new(move |connected| {
             reply_tx.send(connected).expect("receive connect result");
         })),
-    });
+    ));
 
     let events = node
         .drive_scheduler_once(&mut scheduler)
@@ -70,12 +70,12 @@ async fn scheduler_drive_treats_the_local_node_as_connected_without_a_peer() {
     let creation = node.node_creation();
 
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    scheduler.connect_state().push(ConnectReq {
-        node: local_name.clone(),
-        reply: Some(Box::new(move |connected| {
+    scheduler.connect_state().push(ConnectReq::new(
+        local_name.clone(),
+        Some(Box::new(move |connected| {
             reply_tx.send(connected).expect("receive connect result");
         })),
-    });
+    ));
 
     let events = node
         .drive_scheduler_once(&mut scheduler)

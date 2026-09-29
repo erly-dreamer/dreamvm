@@ -99,18 +99,18 @@ fn schedulers_isolate_connect_state_and_waiters() {
 
     let (tx_a, mut rx_a) = tokio::sync::oneshot::channel();
     let (tx_b, mut rx_b) = tokio::sync::oneshot::channel();
-    state_a.push(ConnectReq {
-        node: erly_symbols::NodeName::parse(PEER).unwrap(),
-        reply: Some(Box::new(move |connected| {
+    state_a.push(ConnectReq::new(
+        erly_symbols::NodeName::parse(PEER).unwrap(),
+        Some(Box::new(move |connected| {
             let _ = tx_a.send(connected);
         })),
-    });
-    state_b.push(ConnectReq {
-        node: erly_symbols::NodeName::parse(PEER).unwrap(),
-        reply: Some(Box::new(move |connected| {
+    ));
+    state_b.push(ConnectReq::new(
+        erly_symbols::NodeName::parse(PEER).unwrap(),
+        Some(Box::new(move |connected| {
             let _ = tx_b.send(connected);
         })),
-    });
+    ));
 
     let request_a = state_a.drain().pop().expect("scheduler A request");
     (request_a.reply.expect("scheduler A reply"))(true);
