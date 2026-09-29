@@ -335,17 +335,6 @@ fn selected_timestamp_result<'call>(
 ///
 /// OTP source: `bif.c` `date_0` (NIF stub in `erlang.erl:5093`). Uses the
 /// host's timezone via `chrono::Local`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "date", arity = 0, cost = 1)]
-pub fn bif_erlang_date_0() -> Result<Term, Exception> {
-    let dt = Local::now();
-    Ok(date_tuple(
-        dt.year() as i64,
-        dt.month() as i64,
-        dt.day() as i64,
-    ))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "date", arity = 0, cost = 1)]
 pub fn bif_erlang_date_0_selected<'call>(
@@ -1047,29 +1036,6 @@ mod tests {
             mega * 1_000_000_000_000 + secs * 1_000_000 + us
         }
         assert!(to_us(&t2) > to_us(&t1), "now/0 must be strictly increasing");
-    }
-
-    // -- date/0 --
-
-    #[test]
-    fn date_returns_date_triple() {
-        let t = bif_erlang_date_0_inner().expect("date ok");
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!("expected tuple")
-        };
-        assert_eq!(elems.len(), 3, "date/0 must return a 3-tuple");
-        let ReprView::Int(y) = elems[0].view() else {
-            panic!("year")
-        };
-        let ReprView::Int(m) = elems[1].view() else {
-            panic!("month")
-        };
-        let ReprView::Int(d) = elems[2].view() else {
-            panic!("day")
-        };
-        assert!(y >= 2024, "year >= 2024");
-        assert!((1..=12).contains(&m), "month in 1-12");
-        assert!((1..=31).contains(&d), "day in 1-31");
     }
 
     // -- time/0 --
