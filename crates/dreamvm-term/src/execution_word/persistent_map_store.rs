@@ -3962,6 +3962,16 @@ where
     ) -> Result<Self, PersistentMapRejection> {
         FragmentMapSemanticSource::new(owner, plan, opaque_maps, root).map(|inner| Self { inner })
     }
+
+    fn new_view(
+        owner: &'owner Owner,
+        plan: FragmentMapScheduleView<'owner>,
+        opaque_maps: &'owner [FragmentOpaquePersistentMap],
+        root: FragmentPlanRoot,
+    ) -> Result<Self, PersistentMapRejection> {
+        FragmentMapSemanticSource::new_view(owner, plan, opaque_maps, root)
+            .map(|inner| Self { inner })
+    }
 }
 
 impl<Owner> ExactMapKeySemanticSource for FragmentLoaderMapSemanticSource<'_, Owner>
@@ -6205,6 +6215,19 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
             started: false,
             outcome: None,
         }
+    }
+
+    fn reset_after_ready(&mut self) -> Result<(), PersistentMapRejection> {
+        if self.outcome.is_none() {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic pair reset before result",
+            });
+        }
+        self.tasks.clear();
+        self.seen.clear();
+        self.started = false;
+        self.outcome = None;
+        Ok(())
     }
 
     pub(super) fn reserve_capacity(
@@ -12063,6 +12086,167 @@ impl OwnedSemanticMapSorter {
         Ok(OwnedSemanticMapSortProgress::Pending {
             work_charged: charged,
         })
+    }
+}
+
+pub(super) enum OwnedSemanticMapCompareProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required_tasks: usize,
+        required_seen: usize,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+/// Call-local adapter from one pending map sort request to the retained
+/// semantic pair cursor. The structural-only path is private while nested
+/// Store and cross-backing schedules are still being prepared; it rejects any
+/// opaque Store in the discovered source instead of treating it as a Flat map.
+pub(super) struct OwnedSemanticMapSortComparator {
+    active: Option<OwnedSemanticMapSortCompare>,
+    pair: OwnedSemanticPairCursor<FragmentPlanObject>,
+}
+
+impl OwnedSemanticMapSortComparator {
+    pub(super) fn new() -> Self {
+        Self {
+            active: None,
+            pair: OwnedSemanticPairCursor::new(),
+        }
+    }
+
+    pub(super) fn reserve_capacity(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        self.pair.reserve_capacity(required_tasks, required_seen)
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        sorter: &mut OwnedSemanticMapSorter,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticMapCompareProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map comparator needs work budget",
+            });
+        }
+        let request = sorter.awaiting.ok_or(PersistentMapRejection::SemanticContract {
+            message: "owned semantic map sorter has no comparison request",
+        })?;
+        if self.active.is_some_and(|active| active != request) {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map comparison request changed",
+            });
+        }
+        if !sorter.builder.discovery.opaque_maps.is_empty() {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map comparator needs nested Store schedule",
+            });
+        }
+        let result = {
+            let builder = &sorter.builder;
+            let edge = builder
+                .discovery
+                .edge
+                .as_ref()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let object = *builder
+                .discovery
+                .maps
+                .get(request.map)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let projection = edge.fragment_backing()?.structural_map_projection(object)?;
+            let left = projection
+                .pair(request.left_pair)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                .0;
+            let right = projection
+                .pair(request.right_pair)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                .0;
+            if request.loader_order && self.active.is_none() {
+                if let (
+                    DecodedFragmentStorageWord::Atom(left),
+                    DecodedFragmentStorageWord::Atom(right),
+                ) = (left.decode()?, right.decode()?) {
+                    Some(OwnedSemanticPairProgress::Ready {
+                        work_charged: 1,
+                        ordering: left.cmp(&right),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .map(Ok)
+            .unwrap_or_else(|| {
+                let view = builder.plan_view()?;
+                if request.loader_order {
+                    let left_source = FragmentLoaderMapSemanticSource::new_view(
+                        edge,
+                        view,
+                        &[],
+                        FragmentPlanRoot::Word(left),
+                    )?;
+                    let right_source = FragmentLoaderMapSemanticSource::new_view(
+                        edge,
+                        view,
+                        &[],
+                        FragmentPlanRoot::Word(right),
+                    )?;
+                    self.pair.resume(&left_source, &right_source, work_budget)
+                } else {
+                    let left_source = FragmentMapSemanticSource::new_view(
+                        edge,
+                        view,
+                        &[],
+                        FragmentPlanRoot::Word(left),
+                    )?;
+                    let right_source = FragmentMapSemanticSource::new_view(
+                        edge,
+                        view,
+                        &[],
+                        FragmentPlanRoot::Word(right),
+                    )?;
+                    self.pair.resume(&left_source, &right_source, work_budget)
+                }
+            })?
+        };
+        self.active = Some(request);
+        match result {
+            OwnedSemanticPairProgress::Pending { work_charged } => {
+                Ok(OwnedSemanticMapCompareProgress::Pending { work_charged })
+            }
+            OwnedSemanticPairProgress::NeedCapacity {
+                work_charged,
+                required_tasks,
+                required_seen,
+            } => Ok(OwnedSemanticMapCompareProgress::NeedCapacity {
+                work_charged,
+                required_tasks,
+                required_seen,
+            }),
+            OwnedSemanticPairProgress::Ready {
+                work_charged,
+                ordering,
+            } => {
+                sorter.supply_comparison(ordering)?;
+                if self.pair.outcome.is_some() {
+                    self.pair.reset_after_ready()?;
+                }
+                self.active = None;
+                Ok(OwnedSemanticMapCompareProgress::Ready { work_charged })
+            }
+        }
     }
 }
 
