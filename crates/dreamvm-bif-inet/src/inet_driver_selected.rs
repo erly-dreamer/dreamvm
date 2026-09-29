@@ -73,6 +73,17 @@ impl Default for InetDriverLocalOptions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnsupportedInetDriverOption;
 
+/// Failure while building a source-free linked-driver GETOPTS reply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InetDriverGetoptsError {
+    /// A valid option needs a host, event, or message-aware read path.
+    Unsupported,
+    /// OTP rejects the option ID or reply exceeds its 64 KiB bound.
+    Invalid,
+    /// Reply storage could not be reserved before returning to the caller.
+    Storage,
+}
+
 /// Borrowing transaction for descriptor-local SETOPTS fields.
 ///
 /// Parsing changes only this copied snapshot. `commit` publishes every field
@@ -172,6 +183,46 @@ impl InetDriverPort {
     #[must_use]
     pub fn local_options(&self) -> InetDriverLocalOptions {
         self.local_options
+    }
+
+    /// Build `INET_REQ_GETOPTS` for descriptor-local option IDs.
+    ///
+    /// OTP emits one status byte followed by five bytes per supported ID in
+    /// request order. Any invalid ID discards the partial reply. The host
+    /// option family remains a separate selected producer and is explicitly
+    /// rejected until its socket and error semantics are available.
+    pub fn local_getopts(&self, ids: &[u8]) -> Result<Vec<u8>, InetDriverGetoptsError> {
+        let reply_len = ids
+            .len()
+            .checked_mul(5)
+            .and_then(|bytes| bytes.checked_add(1))
+            .ok_or(InetDriverGetoptsError::Invalid)?;
+        if reply_len > 64 * 1024 {
+            return Err(InetDriverGetoptsError::Invalid);
+        }
+        let mut reply = Vec::new();
+        reply
+            .try_reserve_exact(reply_len)
+            .map_err(|_| InetDriverGetoptsError::Storage)?;
+        reply.push(1);
+        for &id in ids {
+            let value = match id {
+                20 => self.local_options.buffer as u32,
+                21 => self.local_options.header,
+                23 => self.local_options.packet as u32,
+                24 => self.local_options.mode as u32,
+                25 => self.local_options.deliver as u32,
+                26 => self.local_options.exit_on_close as u32,
+                32 => self.local_options.packet_size,
+                0..=28 | 30..=39 | 41..=54 | 99 => {
+                    return Err(InetDriverGetoptsError::Unsupported);
+                }
+                _ => return Err(InetDriverGetoptsError::Invalid),
+            };
+            reply.push(id);
+            reply.extend_from_slice(&value.to_be_bytes());
+        }
+        Ok(reply)
     }
 
     /// Prepare the fixed-width descriptor-local subset of `INET_REQ_SETOPTS`.

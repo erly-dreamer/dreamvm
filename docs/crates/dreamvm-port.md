@@ -53,6 +53,8 @@ header, mode, delivery, buffer, packet, packet-size, exit-on-close, and line
 delimiter fields in one copied state before committing its success reply. OTP
 ignores a trailing 1-4 option bytes, and the selected parser does too. An
 unknown complete option returns `einval` while committing its valid prefix.
+`INET_REQ_GETOPTS` reads back the supported descriptor-local fields in request
+order, with OTP's 64 KiB reply bound and full `einval` reply for an invalid ID.
 Socket and event options, later control commands, and port commands remain
 required before pure BEAM `prim_inet` can use these slots end to end.
 

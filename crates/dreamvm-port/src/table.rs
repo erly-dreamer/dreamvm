@@ -31,7 +31,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_inet::{
-    InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen, PreparedInetDriverSetopts,
+    InetDriverGetoptsError, InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen,
+    PreparedInetDriverSetopts,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
@@ -3244,8 +3245,8 @@ impl PortTable {
     /// `Ok(None)` means the port belongs to another driver. An inet command
     /// whose protocol is pending returns `Badarg`; this remains an explicit
     /// integration dependency for the full `prim_inet` protocol. The initial
-    /// cut covers `INET_REQ_OPEN` and descriptor-local fixed-width
-    /// `INET_REQ_SETOPTS` records.
+    /// cut covers `INET_REQ_OPEN` and descriptor-local fixed-width SETOPTS
+    /// and GETOPTS records.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn prepare_inet_driver_control(
@@ -3257,6 +3258,7 @@ impl PortTable {
         const INET_CONTROL_MAGIC: u32 = 0x03f1_a300;
         const INET_REQ_OPEN: u32 = 1;
         const INET_REQ_SETOPTS: u32 = 7;
+        const INET_REQ_GETOPTS: u32 = 8;
 
         let port_id = self
             .require_local_port(port)
@@ -3269,6 +3271,24 @@ impl PortTable {
         };
         let command = operation.checked_sub(INET_CONTROL_MAGIC);
         match command {
+            Some(INET_REQ_GETOPTS) => {
+                let reply = match driver.local_getopts(data) {
+                    Ok(reply) => reply,
+                    Err(InetDriverGetoptsError::Invalid) => {
+                        selected_inet_control_reply(Some(InetDriverOpenError::Invalid))?
+                    }
+                    Err(InetDriverGetoptsError::Unsupported) => {
+                        return Err(crate::ResidentPortControlError::Badarg);
+                    }
+                    Err(InetDriverGetoptsError::Storage) => {
+                        return Err(crate::ResidentPortControlError::SystemLimit);
+                    }
+                };
+                Ok(Some(PreparedInetPortControl {
+                    reply,
+                    effect: PreparedInetPortControlEffect::None,
+                }))
+            }
             Some(INET_REQ_SETOPTS) => {
                 let options = driver
                     .prepare_local_setopts(data)
@@ -6383,6 +6403,23 @@ mod tests {
         assert_eq!(prepared_bad.reply_bytes(), b"\0einval");
         prepared_bad.commit();
         assert_eq!(table.inet_drivers[&port_id].0.local_options().mode, 0);
+
+        let getopts = 0x03f1_a300 + 8;
+        let readback = table
+            .prepare_inet_driver_control(&port, getopts, &[24, 20, 24])
+            .expect("prepare local getopts")
+            .expect("inet control");
+        assert_eq!(
+            readback.reply_bytes(),
+            &[1, 24, 0, 0, 0, 0, 20, 0, 0, 0, 1, 24, 0, 0, 0, 0]
+        );
+        readback.commit();
+        let invalid_getopts = table
+            .prepare_inet_driver_control(&port, getopts, &[24, 255])
+            .expect("prepare invalid getopts")
+            .expect("inet control");
+        assert_eq!(invalid_getopts.reply_bytes(), b"\0einval");
+        invalid_getopts.commit();
 
         let malformed = table
             .prepare_inet_driver_control(&port, open, &[1])

@@ -39,7 +39,8 @@ socket, following pinned `inet_drv.c::tcp_inet_start` and `udp_inet_start`;
 BEAM Port identity. The selected open control prepares a socket without
 publishing it, so a refused caller result drops only the candidate socket.
 The selected SETOPTS descriptor-local fields also commit after the caller
-result. Socket and event options, later control and command operations still
+result, and GETOPTS reads those same fields from the port descriptor. Socket
+and event options, later control and command operations still
 need their selected producer and scheduler terminal before that route has
 public parity.
 Existing Rust-native public socket entry points remain their current owners

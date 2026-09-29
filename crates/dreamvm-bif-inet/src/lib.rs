@@ -141,8 +141,8 @@ pub(crate) mod udp;
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use inet_driver_selected::{
-    InetDriverOpenError, InetDriverPort, InetDriverProtocol, PreparedInetDriverOpen,
-    PreparedInetDriverSetopts, UnsupportedInetDriverOption,
+    InetDriverGetoptsError, InetDriverOpenError, InetDriverPort, InetDriverProtocol,
+    PreparedInetDriverOpen, PreparedInetDriverSetopts, UnsupportedInetDriverOption,
 };
 #[cfg(feature = "test-observability")]
 pub use list_observability::{
