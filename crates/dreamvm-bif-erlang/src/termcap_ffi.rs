@@ -24,6 +24,8 @@ pub(crate) enum TermcapFailure {
     HostTable,
     /// A bounded output or fallible allocation could not be reserved.
     Limit,
+    /// `tparm` would interpret a numeric parameter as a C string pointer.
+    UnsafeStringParameter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +116,90 @@ fn nul_terminated(bytes: &[u8]) -> Result<Vec<u8>, TermcapFailure> {
     result.extend_from_slice(bytes);
     result.push(0);
     Ok(result)
+}
+
+/// Reject `tparm` operations that dereference an argument as a C string.
+///
+/// OTP's NIF supplies nine `long` values. Its public Erlang wrapper never
+/// supplies string parameters, but the private NIF accepts caller-provided
+/// capability bytes, so `%s` and `%l` could dereference an arbitrary numeric
+/// value. This scanner skips well-formed escaped percents, numeric constants,
+/// and quoted character constants, then catches bare and printf-width string
+/// verbs. A malformed compound directive is rejected before C can reinterpret
+/// later bytes in an unexpected role.
+fn reads_string_parameter(capability: &[u8]) -> bool {
+    let mut index = 0;
+    while index < capability.len() {
+        if capability[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        let Some(&directive) = capability.get(index) else {
+            break;
+        };
+        match directive {
+            b'%' => index += 1,
+            b'{' => {
+                index += 1;
+                if capability.get(index) == Some(&b'-') {
+                    index += 1;
+                }
+                let digits = index;
+                while capability
+                    .get(index)
+                    .is_some_and(|byte| byte.is_ascii_digit())
+                {
+                    index += 1;
+                }
+                if index == digits || capability.get(index) != Some(&b'}') {
+                    return true;
+                }
+                index += 1;
+            }
+            b'\'' => {
+                if capability.get(index + 2) != Some(&b'\'') {
+                    return true;
+                }
+                index += 3;
+            }
+            b'p' => {
+                if !matches!(capability.get(index + 1).copied(), Some(b'1'..=b'9')) {
+                    return true;
+                }
+                index += 2;
+            }
+            b'P' | b'g' => {
+                if !capability
+                    .get(index + 1)
+                    .is_some_and(|byte| byte.is_ascii_alphabetic())
+                {
+                    return true;
+                }
+                index += 2;
+            }
+            b's' | b'l' => return true,
+            b':' | b'0'..=b'9' | b'.' => {
+                while capability.get(index).is_some_and(|byte| {
+                    matches!(*byte, b':' | b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.')
+                }) {
+                    index += 1;
+                }
+                if matches!(capability.get(index).copied(), Some(b's' | b'l')) {
+                    return true;
+                }
+                if !matches!(
+                    capability.get(index).copied(),
+                    Some(b'd' | b'o' | b'x' | b'X' | b'c')
+                ) {
+                    return true;
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    false
 }
 
 fn copy_c_bytes(ptr: *const c_char) -> Result<Vec<u8>, TermcapFailure> {
@@ -284,6 +370,9 @@ pub(crate) fn expand(capability: &[u8], params: &[i64]) -> Result<Vec<u8>, Termc
     if params.len() > 9 {
         return Err(TermcapFailure::Limit);
     }
+    if !params.is_empty() && reads_string_parameter(capability) {
+        return Err(TermcapFailure::UnsafeStringParameter);
+    }
     let capability = nul_terminated(capability)?;
     let _guard = TERM_GATE
         .lock()
@@ -336,4 +425,33 @@ pub(crate) fn expand(capability: &[u8], params: &[i64]) -> Result<Vec<u8>, Termc
             Ok(output.bytes)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_tparm_parameters_never_enter_string_pointer_directives() {
+        for unsafe_capability in [
+            b"%p1%s".as_slice(),
+            b"%p1%:02s".as_slice(),
+            b"%p1%Pq%gq%l".as_slice(),
+            b"%p1%'x%p2%s".as_slice(),
+            b"%p1%{1%p2%s".as_slice(),
+            b"%p%s".as_slice(),
+        ] {
+            assert!(reads_string_parameter(unsafe_capability));
+            assert_eq!(
+                expand(unsafe_capability, &[1]),
+                Err(TermcapFailure::UnsafeStringParameter)
+            );
+        }
+        assert!(!reads_string_parameter(b"\x1b[%i%p1%d;%p2%dH"));
+        assert!(!reads_string_parameter(b"%%s%{115}%c%'s'%c"));
+        assert!(!reads_string_parameter(b"a$<5>b"));
+        // OTP skips tparm entirely when the argument list is empty, so this
+        // is literal tputs data and cannot dereference a numeric parameter.
+        assert_eq!(expand(b"%p1%s", &[]), Ok(b"%p1%s".to_vec()));
+    }
 }

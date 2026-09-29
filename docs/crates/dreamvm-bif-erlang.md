@@ -1308,6 +1308,9 @@ Selected `tputs_nif/2` validates the nine-long argument list, then uses host
 Each host operation runs once; destination refusal retries its saved result.
 The direct iolist input and expansion output have explicit 32 MiB and 64 MiB
 limits, respectively, and raise `system_limit` at those bounds.
+The numeric-only `tparm` entry rejects string-pointer directives with
+`badarg` before host FFI, so a private caller cannot make ncurses dereference
+an integer as a C string.
 
 The selected process-pole exit path remains pending at its argument boundary
 and is not admitted by the selected process table. Its future lexical row must

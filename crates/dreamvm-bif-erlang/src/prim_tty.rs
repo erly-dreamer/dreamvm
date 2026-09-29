@@ -2391,7 +2391,8 @@ impl dreamvm_error::ResumeRecipe for SetuptermResumeRecipe {
             }
             Err(
                 crate::termcap_ffi::TermcapFailure::Limit
-                | crate::termcap_ffi::TermcapFailure::HostTable,
+                | crate::termcap_ffi::TermcapFailure::HostTable
+                | crate::termcap_ffi::TermcapFailure::UnsafeStringParameter,
             ) => {
                 context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
                     debug_assert!(roots.is_empty());
@@ -2747,12 +2748,14 @@ impl dreamvm_error::ResumeRecipe for TermcapLookupResumeRecipe {
         use crate::termcap_ffi::{StringCapability, TermcapFailure};
         let reply = Arc::clone(&self.reply);
         match reply.as_ref() {
-            Ok(TermcapLookupReply::String(StringCapability::Invalid)) => context
-                .raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+            Ok(TermcapLookupReply::String(StringCapability::Invalid))
+            | Err(TermcapFailure::UnsafeStringParameter) => {
+                context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
                     debug_assert!(roots.is_empty());
                     let badarg = builder.atom(erly_symbols::Atom::known("badarg"))?;
                     builder.select_result(badarg)
-                }),
+                })
+            }
             Err(TermcapFailure::Host(errno)) if matches!(self.kind, TermcapLookupKind::Output) => {
                 let posix = erly_file_host_core::posix::io_error_to_posix(
                     &std::io::Error::from_raw_os_error(*errno),
