@@ -2439,28 +2439,6 @@ pub fn bif_erts_internal_port_control(
     Ok(atom_named("badarg"))
 }
 
-/// `erts_internal:port_call(Port, Operation, Data) -> {ok, Result} | Ref | Error`.
-///
-/// Requests a synchronous driver call operation.
-///
-/// DREAM's supported ports have no call callback, so this returns the atom
-/// `badarg`, matching OTP for a driver that does not implement `call`.
-///
-/// The `erlang:port_call/2,3` wrappers map `Error` from this BIF to
-/// `error_with_info` for the caller.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:216` (NIF stub);
-/// `erts/preloaded/src/erlang.erl:12164,12215` (calling wrappers).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_call", arity = 3, cost = 1)]
-pub fn bif_erts_internal_port_call(
-    _port: Term,
-    _operation: Term,
-    _data: Term,
-) -> Result<Term, Exception> {
-    Ok(atom_named("badarg"))
-}
-
 /// The supported port drivers have no call callback; return OTP's raw
 /// `badarg` sentinel for the preloaded `erlang:port_call` wrapper.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3706,22 +3684,6 @@ mod tests {
         let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
         let result =
             bif_erts_internal_port_control_inner(port_term, int(0), Term::binary(Vec::new()));
-        assert_eq!(result.unwrap(), atom_named("badarg"));
-    }
-
-    /// The raw call BIF returns OTP's `badarg` sentinel. The public wrappers
-    /// turn it into an exception.
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl:216`.
-    #[test]
-    fn port_call_returns_badarg_sentinel() {
-        let fake_erl_port = erly_symbols::Port::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            1,
-            0,
-        );
-        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
-        let result = bif_erts_internal_port_call_inner(port_term, int(0), nil());
         assert_eq!(result.unwrap(), atom_named("badarg"));
     }
 
