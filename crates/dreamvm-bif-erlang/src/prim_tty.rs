@@ -2784,6 +2784,95 @@ impl dreamvm_error::ResumeRecipe for TermcapLookupResumeRecipe {
     }
 }
 
+/// Publish the host ncurses capability-name inventory in OTP's list order.
+/// The C NIF prepends each table row while scanning forward, so each result
+/// list is the reverse of the C array. Metadata strings are Latin-1 charlists.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tinfo_nif", arity = 0, cost = 1)]
+pub fn bif_prim_tty_tinfo_nif_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::TrapFuture(Box::pin(async move {
+        let reply = tokio::task::spawn_blocking(crate::termcap_ffi::capability_names)
+            .await
+            .unwrap_or(Err(crate::termcap_ffi::TermcapFailure::Limit));
+        dreamvm_error::TrapCompletion::Resume(Box::new(TinfoResumeRecipe {
+            reply: Arc::new(reply),
+        }))
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_termcap_charlist<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    bytes: &[u8],
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut result = builder.nil()?;
+    for byte in bytes.iter().rev() {
+        let integer = builder.small(i64::from(*byte))?;
+        result = builder.cons(integer, result)?;
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_termcap_name_list<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    rows: &[crate::termcap_ffi::CapabilityName],
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut result = builder.nil()?;
+    for row in rows {
+        let code = build_termcap_charlist(builder, &row.code)?;
+        let full_name = build_termcap_charlist(builder, &row.full_name)?;
+        let name = build_termcap_charlist(builder, &row.name)?;
+        let map = builder.ordered_atom_map(&[
+            (erly_symbols::Atom::known("code"), code),
+            (erly_symbols::Atom::known("full_name"), full_name),
+            (erly_symbols::Atom::known("name"), name),
+        ])?;
+        result = builder.cons(map, result)?;
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TinfoResumeRecipe {
+    reply: Arc<Result<crate::termcap_ffi::CapabilityNames, crate::termcap_ffi::TermcapFailure>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for TinfoResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let reply = Arc::clone(&self.reply);
+        match reply.as_ref() {
+            Err(_) => context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let limit = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                builder.select_result(limit)
+            }),
+            Ok(_) => context.return_term_or_retry(self, move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let Ok(names) = reply.as_ref() else {
+                    unreachable!("error reply handled above")
+                };
+                let bools = build_termcap_name_list(builder, &names.bools)?;
+                let nums = build_termcap_name_list(builder, &names.nums)?;
+                let strs = build_termcap_name_list(builder, &names.strs)?;
+                let result = builder.ordered_atom_map(&[
+                    (erly_symbols::Atom::known("bool"), bools),
+                    (erly_symbols::Atom::known("num"), nums),
+                    (erly_symbols::Atom::known("str"), strs),
+                ])?;
+                builder.select_result(result)
+            }),
+        }
+    }
+}
+
 // The remaining raw terminfo callbacks below are retired as their selected
 // output and introspection continuations are installed.
 //
@@ -2956,6 +3045,7 @@ pub fn bif_prim_tty_tigetstr_nif(name: Term) -> Result<Term, Exception> {
 /// shape with empty lists so callers that pattern-match on the keys do
 /// not crash.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tinfo_nif", arity = 0, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_prim_tty_tinfo_nif() -> Result<Term, Exception> {
     let bool_atom = cached_atom!(BOOL, b"bool");
     let num_atom = cached_atom!(NUM, b"num");
