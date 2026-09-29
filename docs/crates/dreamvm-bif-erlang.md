@@ -1535,12 +1535,16 @@ shapes must remain comparable with the pinned OTP build.
 
 ## FFI and safety
 
-Safe Rust is the default. Two modules contain narrowly scoped necessary FFI
-under ADR 0021:
+Safe Rust is the default. The zlib and terminal paths use narrowly scoped
+necessary FFI under ADR 0021:
 
 - `zlib_deflate_ffi` holds a live `libz-sys::z_stream` so
   `zlib:deflateParams/3` can change a stream without breaking continuity. The
   safe flate2 API cannot provide that operation with OTP-compatible bytes.
+- `zlib_inflate_ffi` holds a live `libz-sys::z_stream` for OTP's exact
+  `inflateInit2` window and framing modes, including the minimum window and
+  automatic gzip/zlib detection. Its bounded step clears borrowed input and
+  output pointers after every call.
 - `wcwidth_ffi` calls the host libc `wcwidth(3)` and locale setup used by OTP's
   terminal code. Pure Unicode width tables do not match the host libc contract.
 

@@ -58,10 +58,11 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Safe Rust is the default; the crate uses `unsafe_code = "deny"`. Three modules
-//! open narrowly scoped, audited FFI blocks: `zlib_deflate_ffi` holds a live
+//! Safe Rust is the default; the crate uses `unsafe_code = "deny"`. Audited
+//! modules open narrowly scoped FFI blocks: `zlib_deflate_ffi` holds a live
 //! `libz-sys` stream so `zlib:deflateParams/3` can change a stream mid-flight
-//! without breaking byte identity with OTP, and `wcwidth_ffi` calls the host
+//! without breaking byte identity with OTP; `zlib_inflate_ffi` preserves OTP's
+//! exact inflate window and framing modes; and `wcwidth_ffi` calls the host
 //! libc `wcwidth(3)` used by OTP's terminal code. `math_libm_ffi` calls the host
 //! `erf` and `erfc` functions that OTP uses. `time_calendar_ffi` calls the
 //! host `mktime` and `gmtime_r` for OTP-compatible local-time conversion.
@@ -197,6 +198,7 @@ mod unicode;
 pub mod vm_registries;
 mod wcwidth_ffi;
 mod zlib_deflate_ffi;
+mod zlib_inflate_ffi;
 mod zlib_mod;
 
 /// Retain every selected stateless provider module in the final executable.
