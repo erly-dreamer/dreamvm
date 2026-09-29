@@ -387,6 +387,24 @@ fn tpkt_battery() {
     );
 }
 
+#[test]
+fn ssl_tls_record_and_v2_hello() {
+    // Pinned OTP 29.0.5: a TLS record leaves its body intact; an SSLv2
+    // client hello is rewritten to a four-byte handshake header.
+    expect(
+        type_atom("ssl_tls"),
+        &[22, 3, 3, 0, 2, 1, 2, 9],
+        Term::nil(),
+        "{ok,{ssl_tls,[],22,{3,3},<<1,2>>},<<9>>}",
+    );
+    expect(
+        type_atom("ssl_tls"),
+        &[0x80, 8, 1, 46, 224, 101, 22, 203, 54, 175, 123],
+        Term::nil(),
+        "{ok,{ssl_tls,[],22,{46,224},<<1,0,0,7,46,224,101,22,203,54,175>>},<<123>>}",
+    );
+}
+
 // ===========================================================================
 // line -- delimiter-terminated, with line_length / packet_size / delimiter.
 // ===========================================================================
@@ -629,6 +647,17 @@ fn http_request_target_variants() {
             "{{ok,{{http_request,'GET',{{absoluteURI,http,{},8080,{}}},{{1,1}}}},<<>>}}",
             bin_text(b"example.com"),
             bin_text(b"/path")
+        ),
+    );
+    expect(
+        type_atom("http_bin"),
+        b"GET http://[FEDC:BA98:7654:3210:FEDC:BA98:7654:3210]:4000/echo_components HTTP/1.1\r\nhost: orange\r\n\r\n",
+        Term::nil(),
+        &format!(
+            "{{ok,{{http_request,'GET',{{absoluteURI,http,{},4000,{}}},{{1,1}}}},{}}}",
+            bin_text(b"[FEDC:BA98:7654:3210:FEDC:BA98:7654:3210]"),
+            bin_text(b"/echo_components"),
+            bin_text(b"host: orange\r\n\r\n")
         ),
     );
     // No path -> default "/".
@@ -945,6 +974,18 @@ fn httph_unknown_header() {
         b"X-Custom: value\r\nX",
         Term::nil(),
         "{ok,{http_header,0,\"X-Custom\",\"X-Custom\",\"value\"},<<88>>}",
+    );
+    expect(
+        type_atom("httph"),
+        b"Content--Type: value\r\nX",
+        Term::nil(),
+        "{ok,{http_header,0,\"Content--type\",\"Content--Type\",\"value\"},<<88>>}",
+    );
+    expect(
+        type_atom("httph"),
+        b"Content---Type: value\r\nX",
+        Term::nil(),
+        "{ok,{http_header,0,\"Content---Type\",\"Content---Type\",\"value\"},<<88>>}",
     );
 
     // Case 2: all-uppercase wire bytes ("AB-CD") -> Name is title-cased

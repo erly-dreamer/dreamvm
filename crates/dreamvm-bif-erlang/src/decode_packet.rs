@@ -54,7 +54,7 @@ use dreamvm_term::{ReprView, Term};
 /// Type-dispatch + delegate to one of the per-type parsers below.
 ///
 /// `Type` may be an atom (`raw`, `line`, `asn1`, `sunrm`, `cdr`, `fcgi`,
-/// `tpkt`, `http`, `httph`, `http_bin`, `httph_bin`) or an integer
+/// `tpkt`, `ssl_tls`, `http`, `httph`, `http_bin`, `httph_bin`) or an integer
 /// (`0`, `1`, `2`, `4`).
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_port.c:decode_packet_3`
@@ -101,6 +101,7 @@ pub fn bif_decode_packet_3(
         PacketType::Cdr => parse_cdr(bytes, &opts),
         PacketType::Fcgi => parse_fcgi(bytes, &opts),
         PacketType::Tpkt => parse_tpkt(bytes, &opts),
+        PacketType::SslTls => parse_ssl_tls(bytes, &opts),
         PacketType::Line => parse_line(bytes, &opts),
         PacketType::Http | PacketType::HttpBin => {
             parse_http_start_line(bytes, &opts, ptype == PacketType::HttpBin)
@@ -183,8 +184,8 @@ fn parse_options(opts: &Term, ptype: PacketType) -> Result<Options, Exception> {
 /// The set of packet types supported by `erlang:decode_packet/3`.
 ///
 /// OTP source: `erl_bif_port.c:decode_packet_3` switch on `BIF_ARG_1`.
-/// `ssl_tls` is intentionally omitted: it requires the SSL distribution
-/// callback and is not reachable through this BIF in practice.
+/// The SSL/TLS packet form uses the same OTP packet callback as HTTP and is
+/// exercised directly by `decode_packet_SUITE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PacketType {
     Raw,      // 0 or `raw`
@@ -196,6 +197,7 @@ enum PacketType {
     Cdr,      // `cdr`
     Fcgi,     // `fcgi`
     Tpkt,     // `tpkt`
+    SslTls,   // `ssl_tls`
     Line,     // `line`
     Http,     // `http`
     HttpBin,  // `http_bin`
@@ -213,6 +215,7 @@ impl PacketType {
             "cdr" => Some(Self::Cdr),
             "fcgi" => Some(Self::Fcgi),
             "tpkt" => Some(Self::Tpkt),
+            "ssl_tls" => Some(Self::SslTls),
             "http" => Some(Self::Http),
             "http_bin" => Some(Self::HttpBin),
             "httph" => Some(Self::Httph),
@@ -471,6 +474,59 @@ fn parse_tpkt(bytes: &[u8], opts: &Options) -> Term {
     finish_as_is(bytes, verdict, 0)
 }
 
+/// Decode either an SSLv2 client hello or a five-byte TLS record header.
+///
+/// OTP source: `packet_parser.c` `TCP_PB_SSL_TLS` and `packet_parse_ssl`,
+/// `erl_bif_port.c::ssl_tls_erl`. SSLv2 is rewritten into a handshake payload
+/// with a four-byte handshake header, while TLS keeps the record body.
+fn parse_ssl_tls(bytes: &[u8], opts: &Options) -> Term {
+    const HEADER: usize = 5;
+    if bytes.len() < HEADER {
+        return more_undefined();
+    }
+    let ssl_v2_hello = bytes[0] & 0x80 != 0 && bytes[2] == 1;
+    let body_len = if ssl_v2_hello {
+        let record_len = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]) & 0x7fff);
+        let Some(body_len) = record_len.checked_sub(3) else {
+            return error_tuple(atom_named("invalid"));
+        };
+        body_len
+    } else {
+        usize::from(u16::from_be_bytes([bytes[3], bytes[4]]))
+    };
+    let total = match remain(bytes.len(), HEADER, body_len, opts.packet_size) {
+        LengthVerdict::Error => return error_tuple(atom_named("invalid")),
+        LengthVerdict::More(Some(total)) => return more_known(total),
+        LengthVerdict::More(None) => return more_undefined(),
+        LengthVerdict::Complete(total) => total,
+    };
+    let (content_type, major, minor, payload) = if ssl_v2_hello {
+        let handshake_len = total - 3;
+        let mut payload = Vec::with_capacity(handshake_len + 4);
+        payload.push(1);
+        payload.extend_from_slice(&[
+            ((handshake_len >> 16) & 0xff) as u8,
+            ((handshake_len >> 8) & 0xff) as u8,
+            (handshake_len & 0xff) as u8,
+        ]);
+        payload.extend_from_slice(&bytes[3..total]);
+        (22, bytes[3], bytes[4], payload)
+    } else {
+        (bytes[0], bytes[1], bytes[2], bytes[HEADER..total].to_vec())
+    };
+    let packet = Term::tuple(vec![
+        atom_named("ssl_tls"),
+        Term::nil(),
+        Term::int(i64::from(content_type)),
+        Term::tuple(vec![
+            Term::int(i64::from(major)),
+            Term::int(i64::from(minor)),
+        ]),
+        Term::binary(payload),
+    ]);
+    ok_packet(packet, &bytes[total..])
+}
+
 // ---------------------------------------------------------------------------
 // line (Type = `line`)
 // ---------------------------------------------------------------------------
@@ -606,14 +662,14 @@ fn http_header_title_case(name: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(name.len());
     let mut after_dash = true;
     for &b in name {
-        if b == b'-' {
-            out.push(b'-');
-            after_dash = true;
-        } else if after_dash {
+        if after_dash {
             out.push(b.to_ascii_uppercase());
             after_dash = false;
         } else {
             out.push(b.to_ascii_lowercase());
+            if b == b'-' {
+                after_dash = true;
+            }
         }
     }
     out
@@ -857,18 +913,27 @@ fn absolute_uri(scheme: &str, after: &[u8], binary_form: bool) -> Term {
     } else {
         b"/"
     };
-    let (host_bytes, port_term) = match authority.iter().position(|&b| b == b':') {
-        Some(i) => {
-            let host = &authority[..i];
-            let port_str = std::str::from_utf8(&authority[i + 1..]).unwrap_or("");
-            let port_term = port_str
-                .parse::<u32>()
-                .map(|p| Term::int(i64::from(p)))
-                .unwrap_or_else(|_| atom_named("undefined"));
-            (host, port_term)
+    let colon = authority.iter().position(|&b| b == b':');
+    let closing_bracket = authority.iter().position(|&b| b == b']');
+    let (host_bytes, port_bytes) = match (colon, closing_bracket) {
+        (Some(_), Some(close)) if authority.first() == Some(&b'[') => {
+            let end = close + 1;
+            let port = if authority.get(end) == Some(&b':') {
+                Some(&authority[end + 1..])
+            } else {
+                None
+            };
+            (&authority[..end], port)
         }
-        None => (authority, atom_named("undefined")),
+        (Some(colon), _) => (&authority[..colon], Some(&authority[colon + 1..])),
+        (None, _) => (authority, None),
     };
+    let port_term = port_bytes
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .filter(|&port| port != 0)
+        .map(|port| Term::int(i64::from(port)))
+        .unwrap_or_else(|| atom_named("undefined"));
     Term::tuple(vec![
         atom_named("absoluteURI"),
         atom_named(scheme),

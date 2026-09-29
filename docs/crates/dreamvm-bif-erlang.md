@@ -564,7 +564,10 @@ OTP's file layout exactly:
   zlib's zero-length XOR result for CRC32 and OTP's Adler-32 shortcut.
   `erlang:decode_packet/3` requires a whole-byte binary subject:
   OTP guards `is_bitstring/1` and then byte alignment, so both `[]` and a
-  partial-byte bitstring are `badarg`. `is_integer/1` is true for bignums, so
+  partial-byte bitstring are `badarg`. Its SSL/TLS packet type follows
+  `packet_parser.c` for TLS records and rewritten SSLv2 client hellos. HTTP
+  header casing and bracketed IPv6 absolute URI hosts follow the same parser.
+  `is_integer/1` is true for bignums, so
   an argument guarded that way is *entered* rather than rejected, and what the
   boxed case then meets is the argument's own bound: a `rand:bytes/1` count no
   host can allocate is `system_limit`, an `io:get_chars/2,3` count reaches the
