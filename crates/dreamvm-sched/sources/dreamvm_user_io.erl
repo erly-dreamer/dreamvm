@@ -58,7 +58,8 @@
          start_user_drv/0,
          ensure_init_relay/0,
          start_init_sink/0,
-         loop/2, user_drv_loop/1, init_sink_loop/0]).
+         loop/2, user_drv_loop/1, init_sink_loop/0,
+         host_write/2]).
 
 %% Default io_server opts that mirror group.erl::getopts/1 for a fresh noshell
 %% server on a non-tty.
@@ -239,9 +240,8 @@ start_link() ->
 %%
 %% OTP's `standard_error` server registers under the `standard_error` name and
 %% writes to fd 2. We mirror the name + the fd-2 routing without the prim_tty
-%% NIF stack: the loop's `write_chars` routes to `standard_error` (fd 2) via
-%% DREAM's `io:put_chars/2` BIF intercept, which classifies the `standard_error`
-%% device straight to host stderr (no io_server round-trip, so no self-loop).
+%% NIF stack: the loop's `write_chars` calls the private `host_write/2` BIF
+%% after encoding, which writes to host stderr without an io_server round-trip.
 %%
 %% OTP source: `lib/kernel/src/standard_error.erl` `server/0`
 %% (`register(standard_error, self())`).
@@ -723,12 +723,9 @@ handle_requests([_ | Rest], From, ReplyAs, Opts, Device) ->
 %% then `receive {io_reply, Mref, Reply}`.
 %%
 %% The reply MUST target `From` (the caller pid), NOT `ReplyAs` (the opaque
-%% ref tag). DREAM's `io:format` BIF registers the reply rendezvous keyed by
-%% the ref under the *caller's* process entry (`io_reply_waiters`), and
-%% `ProcessTable::send_with_token` intercepts an `{io_reply, Ref, _}` addressed
-%% to that pid and fills the trap slot. A reply sent to the bare ref instead
-%% routes through the alias table (where the ref is not registered) and is
-%% silently dropped, leaving the caller's I/O request waiting forever.
+%% ref tag). OTP `io:execute_request/3` waits in that caller for an
+%% `{io_reply, ReplyAs, Reply}` message. A reply sent to the bare ref routes
+%% through the alias table and never satisfies that receive.
 reply(From, ReplyAs, Reply) ->
     try From ! {io_reply, ReplyAs, Reply} catch _:_ -> ok end,
     ok.
@@ -761,24 +758,22 @@ put_chars_reply(Device, Chars, DeviceEncoding, RequestEncoding) ->
 %% Write IoData (binary, charlist, iolist) to the configured host sink.
 %% Returns `ok`, or `error` when `Chars` is not valid character data.
 %%
-%% This no-TTY server writes through one of the
-%% DREAM-private sentinels `dreamvm_host_stdout` / `dreamvm_host_stderr`, which
-%% `classify_device` (io_format.rs) maps straight to `std::io::stdout` /
-%% `std::io::stderr`.
+%% This no-TTY server writes through one of the DREAM-private sentinels
+%% `dreamvm_host_stdout` / `dreamvm_host_stderr`, which `host_write/2` maps to
+%% host stdout / stderr.
 %%
 %% No self-loop: `io:put_chars/2` on a *named device* (`standard_io`,
 %% `standard_error`, `user`) now resolves through the io_protocol -- `standard_io`
 %% aliases `group_leader()` and the others resolve via `whereis/1` -- so writing
 %% this server's host output via those names would route the request back into
 %% an io_server (this one, or its GL) and dead-lock. The private sentinels are
-%% NOT registered names and are NOT the `standard_io` alias, so they bypass the
-%% resolution and reach the raw host fd directly. The `Bytes` have already been
-%% down-coded to the device encoding by `encode_for_device`, so the raw write is
-%% byte-correct.
+%% NOT registered names and are NOT the `standard_io` alias. The private BIF
+%% accepts only these two atoms. The `Bytes` have already been down-coded to
+%% the device encoding by `encode_for_device`, so the host write is byte-correct.
 write_chars(Device, Chars, Encoding) ->
     case encode_for_device(Chars, Encoding) of
         {ok, Bytes} ->
-            try io:put_chars(Device, Bytes) catch _:_ -> ok end,
+            try ?MODULE:host_write(Device, Bytes) catch _:_ -> ok end,
             ok;
         error ->
             error
@@ -796,7 +791,7 @@ write_formatted_chars(Device, Chars, Encoding) ->
                 latin1 -> downcode_latin1(Chars, <<>>);
                 _ -> Utf8
             end,
-            try io:put_chars(Device, Bytes) of
+            try ?MODULE:host_write(Device, Bytes) of
                 _ -> ok
             catch
                 _:_ -> error
@@ -804,6 +799,12 @@ write_formatted_chars(Device, Chars, Encoding) ->
         _ ->
             error
     end.
+
+%% The selected VM installs this private BIF for the two host sinks. A remote
+%% self-call uses the export table so the BIF owns the terminal; an absent BIF
+%% fails loudly instead of routing a private sentinel through normal io.erl.
+host_write(_Device, _Bytes) ->
+    erlang:nif_error(undefined).
 
 %% The effective output encoding of this server, read from its stored opts.
 %% Defaults to `latin1` (the OTP `-noshell` standard_io default) when no

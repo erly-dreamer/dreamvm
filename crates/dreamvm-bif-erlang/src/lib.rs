@@ -301,6 +301,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erl_debugger::bif_erl_debugger_supported_selected_shim as *const (),
         io_format::bif_io_printable_range_0_selected_shim as *const (),
         io_format::bif_prim_tty_isatty_selected_shim as *const (),
+        io_format::bif_dreamvm_user_io_host_write_selected_shim as *const (),
         prim_tty::bif_prim_tty_sizeof_wchar_selected_shim as *const (),
         prim_tty::bif_prim_tty_tty_create_selected_shim as *const (),
         prim_tty::bif_prim_tty_tty_init_selected_shim as *const (),

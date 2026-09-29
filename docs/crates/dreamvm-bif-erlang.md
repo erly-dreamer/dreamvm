@@ -833,8 +833,9 @@ OTP's file layout exactly:
   `ETS_DBG_FORCE_TRAP`, because DREAM has no force-trap mode either; `wait`
   answers `badarg` because DREAM has no thread-progress or deferred-
   deallocation barrier to wait on.
-- `re`, `zlib_mod`, `prim_buffer`, `prim_tty`, and `io_format` implement
-  stateful or host-facing runtime modules using explicit resources.
+- `re`, `zlib_mod`, `prim_buffer`, and `prim_tty` implement stateful or
+  host-facing runtime modules using explicit resources. `io_format` supplies
+  VM-backed I/O leaves and the private no-TTY host sink.
   Selected `prim_buffer:new/0` installs a typed buffer resource directly in
   the caller destination, and `size/1` reads its byte count from that resource.
   Selected `skip/2` prepares its fixed `ok` result before removing bytes.
@@ -855,22 +856,17 @@ OTP's file layout exactly:
   leaves the lock available for retry.
   Selected `unlock/1` installs `ok` before releasing that bit and raises
   `lock_order_violation` when no advisory lock is held.
-  `io_format` converts DREAM terms through the generic erly formatter with an
-  explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
-  environments, and native-record fields do not consume native stack before
-  rendering. Its string boundary rejects raw formatter output containing a
-  negative integer, surrogate, or value above U+10FFFF rather than silently
-  narrowing it. When a device error resumes a trapped output request, the
-  exception retains the public `io` function, exact original arguments, and
-  EEP-54 `#{cause => {device, Reason}, module => erl_stdlib_errors}` metadata.
-  DREAM-only resource leaves become display-only synthetic ports without
-  discarding their containing structure.
+  Selected `io:format`, `io:fwrite`, `io:put_chars`, input, and option calls
+  run the pinned OTP `io.beam` request and error bodies. `io_format` provides
+  only the VM-backed `io:printable_range/0` and `prim_tty:isatty/1` NIFs and
+  a private `dreamvm_user_io:host_write/2` sink. The no-TTY server encodes
+  character data and preserves its distinct stdout and stderr error replies
+  before invoking that sink. The sink copies one rooted binary in bounded
+  slices and writes its bytes off the scheduler thread.
   Under the selected heap, passthrough I/O replies and cross-scheduler sibling
   acknowledgements resume through owned terms. Geometry replies carry the
   source-resident positive-integer classification and build `{ok, N}` only at
-  the destination. The output-request error arm remains pending with the
-  process-pole argument cohort because its EEP-54 frame must retain the exact
-  original public arguments; it does not fall back to an off-heap adapter.
+  the destination.
 - `prepared_code` and `export_registry` hold the typed seams used by code
   loading and native import validation.
 
@@ -1202,10 +1198,10 @@ disarming a live profiler.
 no breakpoint, and a value means it is armed. Existence spans two tables: some
 loaded module defines the function (exported or private), or a native BIF
 provides it. The second half is required because DREAM serves whole modules
-natively without ever loading their `.beam`: `io:format/2` is a BIF, so it
-exists here even though no loaded module defines it. The item name is validated
-before the function is looked up, so an unknown item raises `badarg` whether or
-not the target exists.
+natively without ever loading their `.beam`: `io:printable_range/0` is a NIF
+stub, so it exists through the selected native registration. The item name is
+validated before the function is looked up, so an unknown item raises `badarg`
+whether or not the target exists.
 
 Session-scoped tracing BIFs resolve only live custom sessions. Invalid terms
 and destroyed handles raise `badarg` before they can touch legacy trace state;
