@@ -414,6 +414,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         dreamvm_test::unfreeze_selected_shim as *const (),
         dreamvm_test::compress_selected_shim as *const (),
         phash2::bif_phash2_1_selected_shim as *const (),
+        phash2::bif_phash2_2_selected_shim as *const (),
+        phash2::bif_phash_2_selected_shim as *const (),
         records_mod::bif_records_get_module_selected_shim as *const (),
         records_mod::bif_records_get_name_selected_shim as *const (),
         records_mod::bif_records_get_field_names_selected_shim as *const (),

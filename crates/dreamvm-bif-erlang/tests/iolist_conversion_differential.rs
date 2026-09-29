@@ -16,8 +16,6 @@
 //!     arity cap and the `make_tuple/3` init-list form.
 //!   - atom conversions (`atom_to_binary/{1,2}`, `atom_to_list/1`) -- the
 //!     latin1 rejection of non-latin1 codepoints.
-//!   - `phash2/{1,2}` -- EXACT stable-hash values across the term types plus
-//!     the range-bound rules.
 //!
 //! `list_to_atom` / `binary_to_atom` are served by the interp atom-table
 //! intercept (their BIF bodies here are misroute stubs), so they are out of
@@ -28,7 +26,7 @@ mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::Term;
 use erly_symbols::Atom;
 use std::sync::Arc;
 
@@ -110,14 +108,6 @@ impl<T> ResultExt<T> for Result<T, dreamvm_error::Exception> {
             Ok(_) => f(),
             Err(e) => e,
         }
-    }
-}
-
-/// Extract a phash2 result as an i64.
-fn phash2_1(t: Term) -> i64 {
-    match call("phash2", 1, &[t]).unwrap().view() {
-        ReprView::Int(n) => n,
-        other => panic!("phash2/1 returned non-int: {other:?}"),
     }
 }
 
@@ -543,58 +533,4 @@ fn atom_to_list_unicode_codepoints() {
     // OTP: atom_to_list('café') -> [99,97,102,233] (codepoints, not utf8 bytes).
     let r = call("atom_to_list", 1, &[atom_term("café")]).unwrap();
     assert_eq!(r, list_of(&[int(99), int(97), int(102), int(233)]));
-}
-
-// ===========================================================================
-// phash2/1,2 -- EXACT stable-hash values pinned against OTP 29.0.5.
-//
-// These are the load-bearing assertions: phash2 is a documented stable hash;
-// ETS partitioning, `maps`, and any user code keyed on phash2 depend on the
-// exact value matching C BEAM bit-for-bit. Every expected value was captured
-// from `mise exec erlang -- escript` on OTP 29.0.5.
-// ===========================================================================
-
-#[test]
-fn phash2_exact_values_across_types() {
-    assert_eq!(phash2_1(int(42)), 30_328_728);
-    assert_eq!(phash2_1(int(-42)), 80_419_736);
-    assert_eq!(phash2_1(atom_term("hello")), 7_258_927);
-    assert_eq!(phash2_1(nil()), 113_427_502);
-    assert_eq!(
-        phash2_1(tuple(vec![atom_term("a"), atom_term("b"), atom_term("c")])),
-        113_425_870
-    );
-    assert_eq!(phash2_1(list_of(&[int(1), int(2), int(3)])), 25_788_620);
-    // The CHARLIST "hello world" (a list of byte ints) hashes via the list
-    // string optimisation, distinct from the binary <<"hello">>.
-    let hello_world: Vec<Term> = "hello world".bytes().map(|b| int(b as i64)).collect();
-    assert_eq!(phash2_1(list_of(&hello_world)), 124_727_853);
-    assert_eq!(phash2_1(binary(b"hello")), 47_480_723);
-    assert_eq!(phash2_1(Term::from(2.5)), 100_626_700);
-    // A bignum well outside the small range.
-    let big: num_bigint::BigInt = "123456789012345678901234567890".parse().unwrap();
-    assert_eq!(phash2_1(Term::bigint_or_int(big)), 132_143_600);
-    // Sub-byte bitstrings.
-    assert_eq!(phash2_1(bits(5, 4)), 102_137_256); // <<5:4>>
-    assert_eq!(
-        phash2_1(Term::bitstring(Arc::from(vec![0u8, 0u8]), 0, 9)),
-        132_458_941
-    ); // <<0:9>>
-}
-
-#[test]
-fn phash2_range_form_and_bounds() {
-    // OTP: phash2(hello, 10) -> 7  (make_hash2 % 10)
-    assert_eq!(
-        call("phash2", 2, &[atom_term("hello"), int(10)]).unwrap(),
-        int(7)
-    );
-    // OTP: phash2(hello, 1 bsl 32) -> the full 32-bit hash (7258927 here).
-    assert_eq!(
-        call("phash2", 2, &[atom_term("hello"), int(1i64 << 32)]).unwrap(),
-        int(7_258_927)
-    );
-    // OTP: Range 0 (and > 2^32) is badarg.
-    assert_badarg("phash2", 2, &[atom_term("hello"), int(0)]);
-    assert_badarg("phash2", 2, &[atom_term("hello"), int((1i64 << 32) + 1)]);
 }

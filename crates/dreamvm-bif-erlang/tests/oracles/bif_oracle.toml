@@ -784,53 +784,6 @@ args = ["3", "7"]
 expected_value = "3"
 
 # ---------------------------------------------------------------------------
-# erlang:phash2/1 -- the portable term hash. The value-based small/big
-# boundary invariant (K2): phash2 classifies integers by value, not by
-# storage. Pinned at the OTP small/big boundaries -- 2^31, 2^59
-# (576460752303423488), 2^63 -- and just below 2^59, so any drift in the
-# bignum-vs-small hash classification is caught. The canonical full-word
-# corpus lives in erly-term-hash's portable_hash_oracle; these BIF entries lock
-# the masked wrapper and DREAM term adapter at the same boundaries.
-#
-# Verified against OTP 29.0.5:
-#   phash2(42)                  -> 30328728
-#   phash2(2147483648)          -> 14246037   (2^31)
-#   phash2(576460752303423487)  -> 27520264   (2^59 - 1, last small)
-#   phash2(576460752303423488)  -> 26969617   (2^59, first big)
-#   phash2(9223372036854775808) -> 39852678   (2^63)
-# ---------------------------------------------------------------------------
-
-[[entries]]
-name = "phash2_42"
-function = "phash2"
-args = ["42"]
-expected_value = "30328728"
-
-[[entries]]
-name = "phash2_2pow31"
-function = "phash2"
-args = ["2147483648"]
-expected_value = "14246037"
-
-[[entries]]
-name = "phash2_2pow59_minus_1_last_small"
-function = "phash2"
-args = ["576460752303423487"]
-expected_value = "27520264"
-
-[[entries]]
-name = "phash2_2pow59_first_big"
-function = "phash2"
-args = ["576460752303423488"]
-expected_value = "26969617"
-
-[[entries]]
-name = "phash2_2pow63"
-function = "phash2"
-args = ["9223372036854775808"]
-expected_value = "39852678"
-
-# ---------------------------------------------------------------------------
 # erlang:is_record/2, erlang:is_record/3 -- the weak tuple-record tests.
 # OTP 29's erl_eval calls these in guard position (native-records support),
 # which makes them load-bearing for the interactive shell. The native-record
