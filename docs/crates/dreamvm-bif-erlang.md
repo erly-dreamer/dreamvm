@@ -163,8 +163,10 @@ providers return the nanosecond frequency of DREAM's native clock through
 lexical scalar terminals. They replace the owning-term callbacks while
 preserving the values used by OTP's `erlang.erl` time conversions.
 Selected zero-argument `erlang` and `os` clock getters install exact signed
-clock values in the caller's destination. Unit-converting `/1` forms retain
-their separate validation and conversion contracts.
+clock values in the caller's destination. Unit-converting `/1` getters retain
+one native tick sample and the unit root through a bounded yielding
+conversion. They admit positive arbitrary-size frequencies, floor signed
+results exactly, and install the result before retiring the source.
 Selected `io:printable_range/0` reads the VM's `+pc` setting and installs
 `latin1` or `unicode` as a scalar atom in the caller's destination.
 The pinned preloaded `erts_internal:dynamic_node_name/{0,1}` BEAM bodies own

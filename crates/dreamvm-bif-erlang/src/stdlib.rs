@@ -3876,34 +3876,13 @@ pub fn bif_monotonic_time_1_selected<'call>(
     }))
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 1, cost = 1)]
-pub fn bif_monotonic_time_1(unit: Term) -> Result<Term, Exception> {
-    let now_ns = monotonic_time_ns();
-    let result = match unit.view() {
-        ReprView::Atom(idx) => match idx.atom().as_str() {
-            "second" | "seconds" => now_ns / 1_000_000_000,
-            "millisecond" | "milli_seconds" => now_ns / 1_000_000,
-            "microsecond" | "micro_seconds" => now_ns / 1_000,
-            "nanosecond" | "nano_seconds" | "native" | "perf_counter" => now_ns,
-            _ => return Err(Exception::badarg_no_interner()),
-        },
-        ReprView::Int(n) if n > 0 => {
-            let ticks = (now_ns as i128) * (n as i128) / 1_000_000_000_i128;
-            ticks as i64
-        }
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    Ok(Term::int(result))
-}
-
 /// `erlang:monotonic_time/0` -- monotonic clock in native time units.
 ///
 /// OTP doc (`erlang:monotonic_time/0`): "Returns the current Erlang monotonic
 /// time in `native` time unit. This is a monotonically increasing time."
 /// It is exactly `monotonic_time(native)`. DREAM's native unit is nanosecond
 /// (1e9 Hz, matching OTP 28 on 64-bit), so `/0` returns the same value as the
-/// `nanosecond`/`native` branch of [`bif_monotonic_time_1`].
+/// `nanosecond`/`native` branch of [`bif_monotonic_time_1_selected`].
 ///
 /// Elixir's `System.monotonic_time/0` dispatches here, and `:telemetry` uses
 /// it for span timing on the LiveView path -- a latent `undef` without `/0`.
@@ -3933,34 +3912,6 @@ pub fn bif_monotonic_time_0_selected<'call>(
 // `erlang:convert_time_unit(1, second, native) = 1000000000`). `perf_counter`
 // resolves to the same unit (`erts_internal:perf_counter_unit() = 1000000000`).
 const NATIVE_TIME_UNIT: i64 = 1_000_000_000;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn time_unit_hz(unit: &Term) -> Option<i64> {
-    match unit.view() {
-        ReprView::Atom(idx) => match idx.atom().as_str() {
-            "native" | "perf_counter" => Some(NATIVE_TIME_UNIT),
-            "second" | "seconds" => Some(1),
-            "millisecond" | "milli_seconds" => Some(1_000),
-            "microsecond" | "micro_seconds" => Some(1_000_000),
-            "nanosecond" | "nano_seconds" => Some(1_000_000_000),
-            _ => None,
-        },
-        ReprView::Int(n) if n > 0 => Some(n),
-        _ => None,
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn convert_time(time: i64, from_hz: i64, to_hz: i64) -> i64 {
-    let product = (to_hz as i128) * (time as i128);
-    let numerator = if time < 0 {
-        product - (from_hz as i128 - 1)
-    } else {
-        product
-    };
-    let result = numerator / (from_hz as i128);
-    result.clamp(i64::MIN as i128, i64::MAX as i128) as i64
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct ClockSeed {
@@ -4252,17 +4203,6 @@ pub fn bif_system_time_1_selected<'call>(
     }))
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 1, cost = 1)]
-pub fn bif_system_time_1(unit: Term) -> Result<Term, Exception> {
-    let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term::int(convert_time(
-        os_system_time_ns(),
-        NATIVE_TIME_UNIT,
-        hz,
-    )))
-}
-
 /// `os:system_time/0` -- OS wall-clock time in native units (nanoseconds).
 ///
 /// OTP `os.erl:224` defines this as a NIF stub (`erlang:nif_error(undef)`);
@@ -4304,17 +4244,6 @@ pub fn bif_os_system_time_1_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ClockSeed {
         native_ticks: os_system_time_ns(),
     }))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "os", name = "system_time", arity = 1, cost = 1)]
-pub fn bif_os_system_time_1(unit: Term) -> Result<Term, Exception> {
-    let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term::int(convert_time(
-        os_system_time_ns(),
-        NATIVE_TIME_UNIT,
-        hz,
-    )))
 }
 
 /// `erlang:posixtime_to_universaltime/1` -- convert POSIX seconds to
@@ -4653,17 +4582,6 @@ pub fn bif_time_offset_1_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ClockSeed {
         native_ticks: time_epoch().offset_ns,
     }))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 1, cost = 1)]
-pub fn bif_time_offset_1(unit: Term) -> Result<Term, Exception> {
-    let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term::int(convert_time(
-        time_epoch().offset_ns,
-        NATIVE_TIME_UNIT,
-        hz,
-    )))
 }
 
 /// Process-global, strictly-increasing source for `unique_integer`.
