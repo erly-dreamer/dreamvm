@@ -545,15 +545,15 @@ fn escript_create_extract_archive_section_round_trips() {
 }
 
 // ---------------------------------------------------------------------------
-// zlib:set_controlling_process/2 -- the fixed gap
+// zlib:set_controlling_process/2
 // ---------------------------------------------------------------------------
 
 /// `zlib:set_controlling_process/2` returns `ok` for a valid zlib stream + pid,
 /// and raises `error:badarg` for a non-pid second argument.
 ///
-/// Before the fix, DREAM fell through to `zlib:set_controller_nif/2`'s Erlang
-/// stub body (`erlang:nif_error(undef)`) because the BIF was not registered,
-/// raising `error:undef` where OTP returns `ok`.
+/// The preloaded BEAM wrapper calls the selected private
+/// `zlib:set_controller_nif/2` leaf. The second leg checks transfer between
+/// live processes and argument validation before the owner check.
 #[test]
 fn zlib_set_controlling_process_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -576,6 +576,44 @@ fn zlib_set_controlling_process_matches_otp() {
          \x20\x20ok = zlib:close(Z),\n\
          \x20\x20ok = zlib:set_controlling_process(Z, self()),\n\
          \x20\x20io:format(\"set_ctrl_closed: ok~n\").\n",
+    );
+    assert_escript_matches(
+        &otp_root,
+        "zlib_ctrl_transfer.escript",
+        r#"main(_) ->
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z),
+    Parent = self(),
+    Result = fun(F) ->
+        try F() of Value -> Value catch error:Reason -> {error, Reason} end
+    end,
+    Child = spawn(fun() ->
+        Nonowner = Result(fun() -> zlib:deflate(Z, <<"x">>, finish) end),
+        NonownerTransfer = Result(fun() -> zlib:set_controlling_process(Z, self()) end),
+        BadPid = Result(fun() -> zlib:set_controlling_process(Z, bad_pid) end),
+        Parent ! {before, Nonowner, NonownerTransfer, BadPid},
+        receive
+            transferred ->
+                Output = zlib:deflate(Z, <<"x">>, finish),
+                End = zlib:deflateEnd(Z),
+                Close = zlib:close(Z),
+                Parent ! {after_transfer, is_list(Output), End, Close}
+        end
+    end),
+    receive
+        {before, A, B, C} -> io:format("before: ~p~n", [{A, B, C}])
+    after 2000 -> exit(timeout_before)
+    end,
+    ok = zlib:set_controlling_process(Z, Child),
+    OldOwner = Result(fun() -> zlib:deflateEnd(Z) end),
+    io:format("old_owner: ~p~n", [OldOwner]),
+    Child ! transferred,
+    receive
+        {after_transfer, D, E, F} ->
+            io:format("new_owner: ~p~n", [{D, E, F}])
+    after 2000 -> exit(timeout_after)
+    end.
+"#,
     );
 }
 

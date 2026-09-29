@@ -493,12 +493,10 @@ impl ErasedResource for ZlibStreamResource {
 // ---------------------------------------------------------------------------
 
 /// Borrow `&ZlibStreamResource` from a `Term`, enforcing the controlling-process
-/// contract first. Every user-facing stream op routes through here, so this is
-/// the single point where OTP's `not_on_controlling_process` guard is applied
-/// (`zlib_nif.c`: every op calls `zlib_process_check` before touching the
-/// stream). `set_controlling_process/2` reaches the resource via
-/// [`with_stream_transfer`], which applies the same guard and then rebinds the
-/// owner.
+/// contract first. The remaining inverse raw stream callbacks route through
+/// here for OTP's `not_on_controlling_process` guard (`zlib_nif.c`: every op
+/// calls `zlib_process_check` before touching the stream). The selected
+/// `set_controller_nif/2` checks and rebinds the owner.
 fn with_stream<F, R>(term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(&ZlibStreamResource) -> Result<R, Exception>,
@@ -509,9 +507,8 @@ where
     })
 }
 
-/// Borrow `&ZlibStreamResource` from a `Term` WITHOUT the controlling-process
-/// check. Only the two ownership-aware entry points ([`with_stream`],
-/// [`with_stream_transfer`]) build on this.
+/// Borrow `&ZlibStreamResource` from a `Term` without the controlling-process
+/// check. The inverse raw callbacks apply that check through [`with_stream`].
 fn with_stream_raw<F, R>(term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(&ZlibStreamResource) -> Result<R, Exception>,
@@ -3758,64 +3755,6 @@ pub fn bif_zlib_inflate_get_dictionary(z: Term) -> Result<Term, Exception> {
             StreamState::Uninit => Err(not_initialized()),
             _ => Err(not_initialized()),
         }
-    })
-}
-
-/// `zlib:set_controlling_process(Z, Pid) -> ok`
-///
-/// Transfers ownership of a zlib stream to `Pid`. Ownership is a real,
-/// per-process contract (not per-scheduler): every stream op is guarded by
-/// [`check_controller`], and this call rebinds the owner. Contract, matching
-/// OTP `zlib_nif.c::zlib_set_controller`:
-///
-/// - `error:badarg` if `Z` is not a zlib resource OR `Pid` is not a local pid
-///   (both are in OTP's single `badarg` guard, evaluated before the owner check).
-/// - `error:not_on_controlling_process` if the caller is not the current owner.
-/// - Otherwise the owner is set to `Pid` and `ok` is returned -- including after
-///   `close/1` (the resource term is still resolvable).
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `set_controlling_process/2` ->
-/// `set_controller_nif/2` -> `zlib_nif.c::zlib_set_controller`. DREAM intercepts
-/// at the public `zlib:set_controlling_process/2` level so the `nif_error(undef)`
-/// stub path is never reached.
-///
-/// OTP probe (29.0.5) -- verified against the pinned build:
-/// ```erlang
-/// Z = zlib:open(),
-/// ok = zlib:set_controlling_process(Z, self()),         %% -> ok
-/// %% a non-owner process raises on any op AND on the transfer itself:
-/// %%   zlib:deflateInit(Z)                    -> error:not_on_controlling_process
-/// %%   zlib:set_controlling_process(Z, self)  -> error:not_on_controlling_process
-/// try zlib:set_controlling_process(Z, not_a_pid)         %% -> error:badarg
-/// catch error:badarg -> ok end,
-/// ok = zlib:close(Z),
-/// ok = zlib:set_controlling_process(Z, self()).         %% -> ok even after close
-/// ```
-#[dreamvm_bif_macro::bif(module = "zlib", name = "set_controlling_process", arity = 2, cost = 2)]
-pub fn bif_zlib_set_controlling_process(z: Term, pid: Term) -> Result<Term, Exception> {
-    // OTP's guard is a single `badarg` over (bad resource | bad pid), evaluated
-    // before the controller check. `as_pid` accepts only a pid term; extracting
-    // it first reproduces "bad pid wins over not_on_controlling_process".
-    let new_owner = match z.as_pid() {
-        // Guard against the (invalid) `set_controlling_process(Pid, Pid)` shape:
-        // z must be the resource, not a pid.
-        Some(_) => return Err(badarg()),
-        None => match pid.as_pid() {
-            Some(p) => p.clone(),
-            None => return Err(badarg()),
-        },
-    };
-    with_stream_transfer(&z, new_owner)
-}
-
-/// The ownership-transfer entry point: resolve `Z`, apply the controlling-process
-/// guard, then rebind the owner. Kept separate from [`with_stream`] because the
-/// transfer is the one op that WRITES the owner after the check.
-fn with_stream_transfer(z: &Term, new_owner: Pid) -> Result<Term, Exception> {
-    with_stream_raw(z, |stream| {
-        check_controller(stream)?;
-        *stream.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_owner);
-        Ok(atom_ok())
     })
 }
 
