@@ -1,5 +1,5 @@
-//! Focused OTP differential for monitor flushing, registration liveness, and
-//! timer-access option validation.
+//! Focused OTP differential for monitor flushing, PID locality, registration
+//! liveness, and timer-access option validation.
 
 mod support;
 
@@ -41,6 +41,23 @@ main(_) ->
     end,
     io:format("register_observed_dead|~p~n", [Register]),
 
+    %% NEW_PID_EXT with this node's atom and another creation is an old local
+    %% incarnation. A different node atom names a genuinely remote PID.
+    <<131, 88, 119, NodeLen:8, Node:NodeLen/binary,
+      Id:32, Serial:32, Creation:32>> = term_to_binary(self()),
+    Stale = binary_to_term(<<131, 88, 119, NodeLen:8, Node/binary,
+                             Id:32, Serial:32, (Creation bxor 1):32>>),
+    RemoteNode = <<"other@nowhere">>,
+    Remote = binary_to_term(<<131, 88, 119, (byte_size(RemoteNode)):8,
+                              RemoteNode/binary, Id:32, Serial:32, Creation:32>>),
+    Alive = fun(Pid) ->
+        try is_process_alive(Pid) of Value -> Value
+        catch error:badarg -> badarg end
+    end,
+    io:format("pid_locality|~p~n",
+              [{node(Stale) =:= node(), Alive(Stale),
+                node(Remote) =/= node(), Alive(Remote)}]),
+
     Timer = erlang:start_timer(60000, self(), never),
     Read = try erlang:read_timer(Timer, [{info, false}]) of
         _ -> unexpected_success
@@ -77,6 +94,7 @@ fn process_edge_semantics_match_otp() {
         vec![
             "custom_tag_flush|flushed",
             "register_observed_dead|badarg",
+            "pid_locality|{true,false,true,badarg}",
             "timer_option_split|{badarg,ok}",
             "read_timer_async|true",
         ],
