@@ -736,8 +736,6 @@ impl std::future::Future for IoReplyPassthrough {
 ///   `error:conv_reason(Reason)` on an `{error, Reason}` device reply and
 ///   returns `ok` otherwise.
 /// - `Passthrough` (`io:getopts`): the reply body is returned verbatim.
-/// - `Geometry` (`io:rows` / `io:columns`): a positive integer becomes
-///   `{ok, N}` and any other reply becomes `{error, enotsup}`.
 struct ORequestContext {
     function: String,
     original_args: dreamvm_term::OffHeapTerm,
@@ -746,7 +744,6 @@ struct ORequestContext {
 enum IoReplyMode {
     ORequest(ORequestContext),
     Passthrough,
-    Geometry,
 }
 
 fn undelivered_io_request(mode: IoReplyMode) -> Result<NativeOutcome, Exception> {
@@ -758,98 +755,6 @@ fn undelivered_io_request(mode: IoReplyMode) -> Result<NativeOutcome, Exception>
             term_atom("error"),
             term_atom("terminated"),
         ]))),
-        IoReplyMode::Geometry => Ok(NativeOutcome::Return(enotsup_tuple())),
-    }
-}
-
-/// Convert a `{get_geometry, rows | columns}` io_server reply to the public
-/// `io:rows` / `io:columns` result. OTP accepts only a positive integer and
-/// maps every other reply to `{error, enotsup}`.
-struct IoReplyGeometry {
-    slot: dreamvm_process::IoReplyCell,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl std::future::Future for IoReplyGeometry {
-    type Output = Result<Term, Exception>;
-
-    fn poll(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let mut guard = match self.slot.lock() {
-            Ok(guard) => guard,
-            Err(_) => return std::task::Poll::Pending,
-        };
-        match guard.take() {
-            Some(reply) if reply.as_int().is_some_and(|value| value > 0) => {
-                std::task::Poll::Ready(Ok(Term::tuple(vec![term_atom("ok"), reply.into_term()])))
-            }
-            Some(_) => std::task::Poll::Ready(Ok(enotsup_tuple())),
-            None => std::task::Poll::Pending,
-        }
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct OwnedGeometryReply {
-    positive_integer: bool,
-    reply: dreamvm_term::OwnedTerm,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl dreamvm_error::ResumeRecipe for OwnedGeometryReply {
-    fn resume(
-        self: Box<Self>,
-        context: &mut dreamvm_error::ResumeContext<'_>,
-    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
-        if self.positive_integer {
-            return context.return_owned_term_build(self.reply, |builder, roots| {
-                let value = builder.existing(
-                    roots
-                        .get(0)
-                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?;
-                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
-                let result = builder.tuple(&[ok, value])?;
-                builder.select_result(result)
-            });
-        }
-        drop(self.reply);
-        context.return_term(|builder, roots| {
-            debug_assert!(roots.is_empty());
-            let error = builder.atom(erly_symbols::Atom::known("error"))?;
-            let enotsup = builder.atom(erly_symbols::Atom::known("enotsup"))?;
-            let result = builder.tuple(&[error, enotsup])?;
-            builder.select_result(result)
-        })
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl std::future::Future for IoReplyGeometry {
-    type Output = dreamvm_error::TrapCompletion;
-
-    fn poll(
-        self: Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let mut guard = match self.slot.lock() {
-            Ok(guard) => guard,
-            Err(_) => return std::task::Poll::Pending,
-        };
-        let Some(reply) = guard.take() else {
-            return std::task::Poll::Pending;
-        };
-        let (positive_integer, reply) = reply.into_parts();
-        let recipe: Box<dyn dreamvm_error::ResumeRecipe + Send> = match reply.into_owned() {
-            Ok(reply) => Box::new(OwnedGeometryReply {
-                positive_integer,
-                reply,
-            }),
-            Err(_) => Box::new(crate::OwnedTrapReplyFailure),
-        };
-        std::task::Poll::Ready(dreamvm_error::TrapCompletion::Resume(recipe))
     }
 }
 
@@ -1138,14 +1043,13 @@ fn deliver_io_request_to_local_pid(
 ///
 /// `caller` is the `dreamvm_term::Pid` of the calling BIF process.
 /// `io_pid_term` must be a `Repr::Pid` term; `Err(badarg)` otherwise.
-/// If delivery fails, request-style calls return `{error, terminated}`, output
-/// helpers raise `terminated`, and geometry returns `{error, enotsup}`.
+/// If delivery fails, request-style calls return `{error, terminated}` and
+/// output helpers raise `terminated`.
 ///
 /// `mode` selects how the trap future interprets the reply (see
 /// [`IoReplyMode`]): `ORequest` raises `error:conv_reason(Reason)` on an
 /// `{error, Reason}` reply (`io:format` / `io:fwrite` / `io:put_chars`),
-/// `Passthrough` returns the reply body verbatim (`io:setopts` / `io:getopts`),
-/// and `Geometry` validates and wraps a terminal dimension.
+/// `Passthrough` returns the reply body verbatim (`io:setopts` / `io:getopts`).
 ///
 /// Implements OTP `io.erl::execute_request/3` (`lib/stdlib/src/io.erl:1654`):
 ///   `Mref = erlang:monitor(process, Pid); Pid ! {io_request, self(), Mref, Req};
@@ -1222,7 +1126,6 @@ fn send_io_request_to_pid(
         let fut: IoReplyFuture = match mode {
             IoReplyMode::Passthrough => Box::pin(IoReplyPassthrough { slot }),
             IoReplyMode::ORequest(context) => Box::pin(IoReplyORequest { slot, context }),
-            IoReplyMode::Geometry => Box::pin(IoReplyGeometry { slot }),
         };
         return Ok(NativeOutcome::Trap(fut));
     }
@@ -1231,8 +1134,7 @@ fn send_io_request_to_pid(
     if !delivered {
         // OTP's execute_request/3 receives a monitor DOWN and returns
         // `{error, terminated}`. Output helpers convert that result to an
-        // exception; request-style helpers return it as a value; geometry maps
-        // it to `{error, enotsup}`.
+        // exception; request-style helpers return it as a value.
         return undelivered_io_request(mode);
     }
 
@@ -1248,9 +1150,6 @@ fn send_io_request_to_pid(
         // io:format / io:fwrite: `ok` on success, else raise
         // error:conv_reason(Reason) on an `{error, Reason}` device reply.
         IoReplyMode::ORequest(context) => Box::pin(IoReplyORequest { slot, context }),
-        // io:rows / io:columns: wrap a positive integer, map anything else
-        // to {error, enotsup}.
-        IoReplyMode::Geometry => Box::pin(IoReplyGeometry { slot }),
     };
     Ok(NativeOutcome::Trap(fut))
 }
@@ -2655,15 +2554,6 @@ pub fn bif_io_get_chars_3(
     // ignored and every request went to the GL, so io:get_chars on a file
     // device wrongly returned `eof` (the GL had no bytes to give).
     send_input_request_to_device(caller, &device, table, request_inner)
-}
-
-/// Construct the io_protocol fallback when a geometry request has no terminal.
-fn enotsup_tuple() -> Term {
-    // Build {error, enotsup}.
-    let error = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("error is valid atom"));
-    let enotsup =
-        Term::atom(erly_symbols::Atom::from_utf8(b"enotsup").expect("enotsup is valid atom"));
-    Term::tuple(vec![error, enotsup])
 }
 
 // ---------------------------------------------------------------------------
