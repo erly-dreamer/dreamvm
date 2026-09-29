@@ -2253,20 +2253,6 @@ pub fn bif_xor_selected<'call>(
     }
 }
 
-/// Extract a boolean from a `Term`, raising `badarg` on non-booleans.
-#[inline]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn bool_val(t: &Term) -> Result<bool, Exception> {
-    match t.view() {
-        ReprView::Atom(idx) => match idx.atom().as_str() {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            _ => Err(Exception::badarg_no_interner()),
-        },
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Lexical decision for one selected `erlang:raise/3` call.
 ///
 /// OTP's C BIF returns the atom `badarg` for an invalid class or stacktrace;
@@ -12551,24 +12537,6 @@ pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
 // validates a boolean and returns `true`; restore accepts only that `true`
 // token and also returns `true`.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag", arity = 0, cost = 1)]
-pub fn bif_dt_get_tag_0() -> Result<Term, Exception> {
-    Ok(atom_undefined())
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag_data", arity = 0, cost = 1)]
-pub fn bif_dt_get_tag_data_0() -> Result<Term, Exception> {
-    Ok(atom_undefined())
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_put_tag", arity = 1, cost = 1)]
-pub fn bif_dt_put_tag_1(_iodata: Term) -> Result<Term, Exception> {
-    Ok(atom_undefined())
-}
-
 /// With VM probes disabled, OTP ignores the tag value and returns
 /// `undefined`. DREAM has no VM probe substrate, so all selected tag getters
 /// and the setter share this exact fixed result.
@@ -12610,22 +12578,6 @@ pub fn bif_dt_put_tag_1_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     selected_dt_undefined(call, args)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_restore_tag", arity = 1, cost = 1)]
-pub fn bif_dt_restore_tag_1(tag: Term) -> Result<Term, Exception> {
-    match tag.view() {
-        ReprView::Atom(atom) if atom.atom().as_str() == "true" => Ok(atom_true()),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_spread_tag", arity = 1, cost = 1)]
-pub fn bif_dt_spread_tag_1(boolean: Term) -> Result<Term, Exception> {
-    bool_val(&boolean)?;
-    Ok(atom_true())
 }
 
 /// Selected lexical `erlang:dt_restore_tag/1` implementation.
@@ -12680,23 +12632,6 @@ pub fn bif_dt_spread_tag_1_selected<'call>(
         call.raise(ExceptionSpec::SystemLimit)
             .expect("a rejected tracing-tag return leaves the exception terminal available")
     })
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "dt_prepend_vm_tag_data",
-    arity = 1,
-    cost = 1
-)]
-pub fn bif_dt_prepend_vm_tag_data_1(iodata: Term) -> Result<Term, Exception> {
-    Ok(iodata)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_append_vm_tag_data", arity = 1, cost = 1)]
-pub fn bif_dt_append_vm_tag_data_1(iodata: Term) -> Result<Term, Exception> {
-    Ok(iodata)
 }
 
 /// The no-probe branch of OTP returns the original argument unchanged for
