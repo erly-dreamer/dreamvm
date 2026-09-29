@@ -95,6 +95,8 @@ use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, NativeCall};
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken};
@@ -1090,9 +1092,25 @@ fn read_once(fd: BorrowedFd<'_>, n_req: usize) -> (Term, bool) {
 /// `wchar_t` width. On Linux glibc + musl this is 4 (UTF-32-style).
 /// macOS / FreeBSD also use 4. Windows uses 2 (UTF-16), but DREAM
 /// targets Unix only in v0.6.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "sizeof_wchar", arity = 0, cost = 1)]
 pub fn bif_prim_tty_sizeof_wchar() -> Result<Term, Exception> {
     Ok(Term::int(4))
+}
+
+/// Report the pinned Unix wchar width in the selected caller destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "sizeof_wchar", arity = 0, cost = 1)]
+pub fn bif_prim_tty_sizeof_wchar_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match call.return_small(args, 4) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("a rejected wchar width leaves a terminal"),
+    }
 }
 
 // ---------------------------------------------------------------------------

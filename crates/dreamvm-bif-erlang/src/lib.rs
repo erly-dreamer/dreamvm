@@ -294,6 +294,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erl_debugger::bif_erl_debugger_supported_selected_shim as *const (),
         io_format::bif_io_printable_range_0_selected_shim as *const (),
         io_format::bif_prim_tty_isatty_selected_shim as *const (),
+        prim_tty::bif_prim_tty_sizeof_wchar_selected_shim as *const (),
         erts_debug::bif_erts_debug_same_2_selected_shim as *const (),
         erts_internal::bif_erts_internal_cmp_term_selected_shim as *const (),
         erts_internal::bif_erts_internal_erase_persistent_terms_selected_shim as *const (),
