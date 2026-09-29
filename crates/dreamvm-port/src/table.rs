@@ -254,6 +254,82 @@ pub struct PreparedSelectedIpTraceBatch {
     entries: Vec<PreparedSelectedIpTraceBatchEntry>,
 }
 
+/// One completely admitted ordered NIF trace fanout to local OS, RAM, and IP
+/// ports. It owns each ETF source until commit and holds no port-table borrow.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared trace port batch must commit or retire"]
+pub struct PreparedSelectedTracePortBatch {
+    // Built in reverse by popping input; commit restores source order.
+    entries: Vec<PreparedSelectedTracePortBatchEntry>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PreparedSelectedTracePortBatchEntry {
+    Skipped(DreamPort, Vec<u8>),
+    Ip(DreamPort, u64, crate::ip_tracer::PreparedEncodedIpTrace),
+    Ram(DreamPort, u64, Vec<u8>),
+    Os(DreamPort, u64, crate::port::PreparedSelectedTraceOsWrite),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedTracePortBatchEntry {
+    fn into_source(self) -> (DreamPort, Vec<u8>) {
+        match self {
+            Self::Skipped(port, payload) | Self::Ram(port, _, payload) => (port, payload),
+            Self::Ip(port, _, frame) => (port, frame.into_payload()),
+            Self::Os(port, _, write) => (port, write.into_payload()),
+        }
+    }
+}
+
+/// Refusal before any destination has seen a selected trace Port event.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedTracePortBatchError {
+    Identity(PortIdentityError),
+    InvalidPayload,
+    Storage,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedTracePortBatch {
+    /// Commit one route in the frozen session order. `false` means its local
+    /// Port closed before publication or the IP driver dropped the frame.
+    pub fn commit_next(&mut self, table: &mut PortTable) -> Option<bool> {
+        match self.entries.pop()? {
+            PreparedSelectedTracePortBatchEntry::Skipped(_, _) => Some(false),
+            PreparedSelectedTracePortBatchEntry::Ip(_, id, frame) => {
+                let Some((tracer, _, _, _)) = table.ip_tracers.get_mut(&id) else {
+                    return Some(false);
+                };
+                Some(frame.commit(tracer))
+            }
+            PreparedSelectedTracePortBatchEntry::Ram(_, id, payload) => {
+                if !table.ram_files.contains_key(&id) {
+                    return Some(false);
+                }
+                // ETF starts with 131, which has no ram_file_drv command arm.
+                // OTP accepts this output signal but sends no reply.
+                table.io_accounting.record_output(payload.len());
+                Some(true)
+            }
+            PreparedSelectedTracePortBatchEntry::Os(_, id, write) => {
+                if !table.ports.get(&id).is_some_and(|port| !port.closed) {
+                    return Some(false);
+                }
+                Some(write.commit())
+            }
+        }
+    }
+
+    /// Publish every route in frozen order without another allocation point.
+    pub fn commit(mut self, table: &mut PortTable) {
+        while self.commit_next(table).is_some() {}
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedSelectedIpTraceBatchEntry {
     Skipped(DreamPort, Vec<u8>),
@@ -2118,6 +2194,104 @@ impl PortTable {
             }
         }
         Ok(PreparedSelectedIpTraceBatch { entries })
+    }
+
+    /// Admit a complete mixed fanout of versioned ETF trace commands before
+    /// any OS descriptor, RAM driver, or IP queue observes an event. Every
+    /// refusal restores the exact input bytes and source order. A local Port
+    /// that has already closed is an ordinary skipped route.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_trace_port_batch(
+        &mut self,
+        mut payloads: Vec<(DreamPort, Vec<u8>)>,
+    ) -> Result<
+        PreparedSelectedTracePortBatch,
+        (SelectedTracePortBatchError, Vec<(DreamPort, Vec<u8>)>),
+    > {
+        let mut ip_counts = HashMap::<u64, usize>::new();
+        if ip_counts.try_reserve(payloads.len()).is_err() {
+            return Err((SelectedTracePortBatchError::Storage, payloads));
+        }
+        for (port, payload) in &payloads {
+            if payload.first() != Some(&131) {
+                return Err((SelectedTracePortBatchError::InvalidPayload, payloads));
+            }
+            let id = match self.require_local_port(port) {
+                Ok(id) => id,
+                Err(error) => {
+                    return Err((SelectedTracePortBatchError::Identity(error), payloads));
+                }
+            };
+            if self.ip_tracers.contains_key(&id) {
+                let count = ip_counts.entry(id).or_default();
+                let Some(next) = count.checked_add(1) else {
+                    return Err((SelectedTracePortBatchError::Storage, payloads));
+                };
+                *count = next;
+            }
+        }
+        for (id, count) in ip_counts {
+            let (tracer, _, _, _) = self
+                .ip_tracers
+                .get_mut(&id)
+                .expect("one preflighted IP tracer remains under the table borrow");
+            if tracer.reserve_encoded_batch(count).is_err() {
+                return Err((SelectedTracePortBatchError::Storage, payloads));
+            }
+        }
+        let mut entries = Vec::new();
+        if entries.try_reserve_exact(payloads.len()).is_err() {
+            return Err((SelectedTracePortBatchError::Storage, payloads));
+        }
+        while let Some((port, payload)) = payloads.pop() {
+            let id = self
+                .require_local_port(&port)
+                .expect("one preflighted local Port retains its identity");
+            let prepared = if let Some((tracer, _, _, _)) = self.ip_tracers.get_mut(&id) {
+                tracer
+                    .prepare_encoded(payload)
+                    .map(|frame| PreparedSelectedTracePortBatchEntry::Ip(port.clone(), id, frame))
+                    .map_err(|payload| (SelectedTracePortBatchError::Storage, payload))
+            } else if self.ram_files.contains_key(&id) {
+                Ok(PreparedSelectedTracePortBatchEntry::Ram(
+                    port.clone(),
+                    id,
+                    payload,
+                ))
+            } else if let Some(os_port) = self.ports.get(&id).filter(|port| !port.closed) {
+                os_port
+                    .prepare_selected_trace_write(payload)
+                    .map(|write| PreparedSelectedTracePortBatchEntry::Os(port.clone(), id, write))
+                    .map_err(|(error, payload)| {
+                        let reason = match error {
+                            crate::SelectedPortWriteError::Badarg => {
+                                SelectedTracePortBatchError::InvalidPayload
+                            }
+                            crate::SelectedPortWriteError::SystemLimit => {
+                                SelectedTracePortBatchError::Storage
+                            }
+                        };
+                        (reason, payload)
+                    })
+            } else {
+                Ok(PreparedSelectedTracePortBatchEntry::Skipped(
+                    port.clone(),
+                    payload,
+                ))
+            };
+            match prepared {
+                Ok(entry) => entries.push(entry),
+                Err((reason, payload)) => {
+                    payloads.push((port, payload));
+                    while let Some(entry) = entries.pop() {
+                        payloads.push(entry.into_source());
+                    }
+                    return Err((reason, payloads));
+                }
+            }
+        }
+        Ok(PreparedSelectedTracePortBatch { entries })
     }
 
     /// `true` if the VM-owned identifier names a registered IP-tracer port.

@@ -284,6 +284,68 @@ impl PreparedSelectedPortWrite {
     }
 }
 
+/// One dormant NIF trace command to a generic OS port. The exact ETF source
+/// remains here until the complete trace fanout admits; dropping this value
+/// leaves the child descriptor and queue counters untouched.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[must_use = "a prepared trace write must commit or return its source"]
+pub(crate) struct PreparedSelectedTraceOsWrite {
+    start: oneshot::Sender<(SelectedPortWriteTurn, Vec<u8>)>,
+    framed: Vec<u8>,
+    packet_header_len: usize,
+    payload_len: usize,
+    order: Arc<SelectedPortWriteOrder>,
+    turn: PreparedSelectedPortWriteTurn,
+    io_accounting: Arc<IoAccounting>,
+    out_queue_bytes: Arc<AtomicU64>,
+    busy: Arc<AtomicBool>,
+    limits: BusyLimits,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedTraceOsWrite {
+    pub(crate) fn into_payload(mut self) -> Vec<u8> {
+        if self.packet_header_len != 0 {
+            let len = self.payload_len;
+            self.framed.copy_within(self.packet_header_len.., 0);
+            self.framed.truncate(len);
+        }
+        self.framed
+    }
+
+    pub(crate) fn commit(self) -> bool {
+        let Self {
+            start,
+            framed,
+            packet_header_len: _,
+            payload_len,
+            order,
+            turn,
+            io_accounting,
+            out_queue_bytes,
+            busy,
+            limits,
+        } = self;
+        let queued_len = framed.len() as u64;
+        let turn = turn.commit(&order);
+        io_accounting.record_output(payload_len);
+        let queued = out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
+        if !limits.is_disabled() && queued > limits.high {
+            busy.store(true, Ordering::Release);
+        }
+        if start.send((turn, framed)).is_err() {
+            let remaining = out_queue_bytes
+                .fetch_sub(queued_len, Ordering::AcqRel)
+                .saturating_sub(queued_len);
+            if !limits.is_disabled() && remaining <= limits.low {
+                busy.store(false, Ordering::Release);
+            }
+            return false;
+        }
+        true
+    }
+}
+
 /// A source-free ordering link shared by ordinary commands and NIF trace
 /// commands to the same OS port. Only the short tail swap takes the mutex;
 /// descriptor I/O happens after the predecessor has completed.
@@ -880,6 +942,72 @@ pub struct Port {
 }
 
 impl Port {
+    /// Prepare a generic local OS port as one `enif_port_command` trace sink.
+    /// No process attribution or lexical trap is needed for this NIF command.
+    /// The host worker stays behind a private start latch until the complete
+    /// mixed Process/Port trace cohort has admitted.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_selected_trace_write(
+        &self,
+        mut payload: Vec<u8>,
+    ) -> Result<PreparedSelectedTraceOsWrite, (SelectedPortWriteError, Vec<u8>)> {
+        if self.closed || self.command_closed.load(Ordering::Acquire) {
+            return Err((SelectedPortWriteError::Badarg, payload));
+        }
+        let payload_len = payload.len();
+        let packet_header_len =
+            match frame_packet_output_in_place_selected(self.packet, &mut payload) {
+                Ok(header) => header,
+                Err(error) => return Err((error, payload)),
+            };
+        let (start, ready) = oneshot::channel::<(SelectedPortWriteTurn, Vec<u8>)>();
+        let stdin = Arc::clone(&self.stdin);
+        let bytes_out = Arc::clone(&self.bytes_out);
+        let out_queue_bytes = Arc::clone(&self.out_queue_bytes);
+        let busy = Arc::clone(&self.busy);
+        let busy_notify = Arc::clone(&self.busy_notify);
+        let command_closed = Arc::clone(&self.command_closed);
+        let limits = self.busy_limits;
+        self.close_handle.spawn(async move {
+            let Ok((mut turn, framed)) = ready.await else {
+                return;
+            };
+            let queued_len = framed.len() as u64;
+            turn.wait().await;
+            if !command_closed.load(Ordering::Acquire) {
+                let mut guard = stdin.lock().await;
+                if let Some(output) = guard.as_mut() {
+                    if output.write_all(&framed).await.is_ok() && output.flush().await.is_ok() {
+                        bytes_out.fetch_add(payload_len as u64, Ordering::Relaxed);
+                    } else {
+                        *guard = None;
+                    }
+                }
+            }
+            let remaining = out_queue_bytes
+                .fetch_sub(queued_len, Ordering::AcqRel)
+                .saturating_sub(queued_len);
+            if !limits.is_disabled()
+                && remaining <= limits.low
+                && busy.swap(false, Ordering::AcqRel)
+            {
+                busy_notify.notify_waiters();
+            }
+        });
+        Ok(PreparedSelectedTraceOsWrite {
+            start,
+            framed: payload,
+            packet_header_len,
+            payload_len,
+            order: Arc::clone(&self.selected_write_order),
+            turn: PreparedSelectedPortWriteTurn::new(),
+            io_accounting: Arc::clone(&self.io_accounting),
+            out_queue_bytes: Arc::clone(&self.out_queue_bytes),
+            busy: Arc::clone(&self.busy),
+            limits,
+        })
+    }
+
     /// Spawn a child process and return a [`Port`] + the background reader task
     /// via the message channel.
     ///
@@ -2229,8 +2357,18 @@ fn frame_packet_output_owned_selected(
     mode: PacketMode,
     mut payload: Vec<u8>,
 ) -> Result<Vec<u8>, SelectedPortWriteError> {
+    frame_packet_output_in_place_selected(mode, &mut payload)?;
+    Ok(payload)
+}
+
+/// Fallible in-place framing retains the exact unframed source on refusal.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn frame_packet_output_in_place_selected(
+    mode: PacketMode,
+    payload: &mut Vec<u8>,
+) -> Result<usize, SelectedPortWriteError> {
     let pb = match mode {
-        PacketMode::Raw | PacketMode::Line(_) => return Ok(payload),
+        PacketMode::Raw | PacketMode::Line(_) => return Ok(0),
         PacketMode::N1 => 1_usize,
         PacketMode::N2 => 2,
         PacketMode::N4 => 4,
@@ -2251,7 +2389,7 @@ fn frame_packet_output_owned_selected(
     payload.resize(len + pb, 0);
     payload.copy_within(..len, pb);
     payload[..pb].copy_from_slice(&be[4 - pb..]);
-    Ok(payload)
+    Ok(pb)
 }
 
 // ---------------------------------------------------------------------------
