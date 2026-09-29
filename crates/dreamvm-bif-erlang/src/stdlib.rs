@@ -9571,13 +9571,10 @@ fn selected_os_getenv_exception<'call>(
         .expect("a rejected getenv terminal leaves the exception terminal available")
 }
 
-/// `os:getenv/2` -- look up `VarName` returning the host value as a
-/// charlist, or `DefaultValue` on miss.
-///
-/// OTP defines this in pure Erlang at `os.erl:351` as a `try` over
-/// `os:getenv/1`, falling back to `DefaultValue`. DREAM short-circuits the
-/// detour by reading the env directly; observable behaviour matches the
-/// pure-Erlang shape.
+/// The old `os:getenv/2` BIF overrides OTP's pure Erlang wrapper. Selected
+/// dispatch leaves that wrapper in charge, so its `os:getenv/1` call and
+/// `badarg_with_info` error remapping remain visible to BEAM callers.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 2, cost = 1)]
 pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception> {
     let name = term_to_env_name(&var_name)?;
