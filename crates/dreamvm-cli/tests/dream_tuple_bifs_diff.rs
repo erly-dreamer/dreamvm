@@ -26,6 +26,10 @@ main(_) ->
     Pr("SET", erlang:setelement(2, {a, b}, {nested, [c]})),
     Pr("BAD_DELETE", Result(fun() -> erlang:delete_element(0, {a}) end)),
     Pr("BAD_INSERT", Result(fun() -> erlang:insert_element(3, {}, x) end)),
+    Pr("TO_LIST", erlang:tuple_to_list({a, {nested, [b]}, 3})),
+    Pr("TO_TUPLE", erlang:list_to_tuple([a, {nested, [b]}, 3])),
+    Pr("BAD_TO_LIST", Result(fun() -> erlang:tuple_to_list([a]) end)),
+    Pr("BAD_TO_TUPLE", Result(fun() -> erlang:list_to_tuple([a | bad]) end)),
     halt(0).
 "#;
 

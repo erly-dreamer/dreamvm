@@ -363,6 +363,9 @@ Selected `erlang:make_tuple/3` validates a proper list of indexed overrides
 and applies the last value named for each position. Its two lexical passes
 retain at most one value per result field before the destination build, even
 when the input repeats a position many times.
+Selected `erlang:tuple_to_list/1` pins each tuple field and builds the proper
+list tail first in one caller destination. `erlang:list_to_tuple/1` walks only
+a proper list and builds the corresponding tuple under the same root owner.
 Selected `erlang:append_element/2` pins each existing tuple field in order,
 then appends the second argument under one destination build. A non-tuple or
 result beyond OTP's tuple arity limit raises `badarg`; pin or build storage

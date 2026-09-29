@@ -5927,18 +5927,71 @@ pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/bif.c` `tuple_to_list_1`.
 /// The OTP implementation walks the tuple backwards building a list via CONS
 /// to avoid a reverse pass; DREAM does the same by iterating in reverse.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTupleToListRejection {
+    Badarg,
+    SystemLimit,
+    Projection(RegionSetTermProjectionRejection),
+    Install(NativeCallInstallRejection),
+    Invariant,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "tuple_to_list", arity = 1, cost = 1)]
-pub fn bif_tuple_to_list(tuple: Term) -> Result<Term, Exception> {
-    match tuple.view() {
-        ReprView::Tuple(elems) => {
-            // Build the list tail-first (same order as OTP's backwards CONS loop).
-            let mut list = Term::nil();
-            for elem in elems.iter().rev() {
-                list = Term::cons(elem.clone(), list);
+pub fn bif_tuple_to_list_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let pins = args.with_term_ref(0, |tuple| {
+        let Some(arity) = tuple.tuple_arity().map_err(SelectedTupleToListRejection::Projection)?
+        else {
+            return Err(SelectedTupleToListRejection::Badarg);
+        };
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(arity)
+            .map_err(|_| SelectedTupleToListRejection::SystemLimit)?;
+        for index in 0..arity {
+            match tuple.with_tuple_element(index, |child| call.pin(child)) {
+                Ok(Some(Ok(pin))) => pins.push(pin),
+                Ok(Some(Err(failure))) => {
+                    return Err(SelectedTupleToListRejection::Install(failure));
+                }
+                Err(error) => return Err(SelectedTupleToListRejection::Projection(error)),
+                Ok(None) => return Err(SelectedTupleToListRejection::Invariant),
             }
-            Ok(list)
         }
-        _ => Err(Exception::badarg_no_interner()),
+        Ok(pins)
+    });
+    let pins = match pins {
+        Ok(Ok(pins)) => pins,
+        Ok(Err(SelectedTupleToListRejection::Badarg)) => {
+            return selected_setelement_exception(call, ExceptionSpec::Badarg);
+        }
+        Ok(Err(SelectedTupleToListRejection::SystemLimit))
+        | Ok(Err(SelectedTupleToListRejection::Projection(
+            RegionSetTermProjectionRejection::Allocation,
+        )))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_setelement_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(SelectedTupleToListRejection::Install(failure))) => {
+            return selected_setelement_install_failure(call, failure);
+        }
+        Ok(Err(SelectedTupleToListRejection::Projection(_)))
+        | Ok(Err(SelectedTupleToListRejection::Invariant))
+        | Err(_) => return selected_setelement_exception(call, ExceptionSpec::RustPanic),
+    };
+    let outcome = call.return_built_with_pins(args, &[], &pins, |builder| {
+        let mut list = builder.nil()?;
+        for index in (0..pins.len()).rev() {
+            let head = builder.pinned(index)?;
+            list = builder.cons(head, list)?;
+        }
+        builder.select(list)
+    });
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_setelement_install_failure(call, failure),
     }
 }
 
@@ -5955,29 +6008,6 @@ pub fn bif_tuple_to_list(tuple: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/bif.c` `list_to_tuple_1`.
 /// OTP calls `erts_list_length` which returns -1 for improper lists; DREAM
 /// mirrors this by returning `badarg` on any non-Nil/Cons tail.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_tuple", arity = 1, cost = 1)]
-pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
-    let mut elems: Vec<Term> = Vec::new();
-    let mut cur = list;
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return Ok(Term::tuple(elems)),
-            ReprOwned::Cons(cell_h, cell_t) => {
-                // OTP `list_to_tuple_1` (`bif.c:3787`) rejects a list whose length
-                // exceeds ERTS_MAX_TUPLE_SIZE before allocating the tuple.
-                if elems.len() as i64 >= ERTS_MAX_TUPLE_SIZE {
-                    return Err(Exception::badarg_no_interner());
-                }
-                elems.push(cell_h);
-                cur = cell_t;
-            }
-            // Improper list tail or non-list type: badarg.
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
 /// Selected lexical `erlang:list_to_tuple/1` implementation.
 ///
 /// One bounded list walk retains every element as a transaction-local pin in
