@@ -1098,12 +1098,6 @@ fn read_once(fd: BorrowedFd<'_>, n_req: usize) -> (Term, bool) {
 /// `wchar_t` width. On Linux glibc + musl this is 4 (UTF-32-style).
 /// macOS / FreeBSD also use 4. Windows uses 2 (UTF-16), but DREAM
 /// targets Unix only in v0.6.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "sizeof_wchar", arity = 0, cost = 1)]
-pub fn bif_prim_tty_sizeof_wchar() -> Result<Term, Exception> {
-    Ok(Term::int(4))
-}
-
 /// Report the pinned Unix wchar width in the selected caller destination.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "sizeof_wchar", arity = 0, cost = 1)]
@@ -1127,17 +1121,6 @@ pub fn bif_prim_tty_sizeof_wchar_selected<'call>(
 ///
 /// OTP source: `prim_tty_nif.c::isprint_nif`. The C NIF narrows the integer
 /// to a `char` and calls the host libc `isprint` in its active locale.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "isprint", arity = 1, cost = 1)]
-pub fn bif_prim_tty_isprint(cp: Term) -> Result<Term, Exception> {
-    let ReprView::Int(n) = cp.view() else {
-        return Err(badarg());
-    };
-    let i = i32::try_from(n).map_err(|_| badarg())?;
-    let printable = crate::wcwidth_ffi::isprint_byte(i);
-    Ok(if printable { atom_true() } else { atom_false() })
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "isprint", arity = 1, cost = 1)]
 pub fn bif_prim_tty_isprint_selected<'call>(
@@ -1192,24 +1175,6 @@ pub fn bif_prim_tty_isprint_selected<'call>(
 /// OTP-faithful `LC_CTYPE` locale, so the width comes from the SAME glibc tables
 /// the host's C BEAM uses -- not a Rust-side UAX#11 table, which disagrees with
 /// glibc on regional-indicator / heavy-heart / combining codepoints.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcwidth", arity = 1, cost = 1)]
-pub fn bif_prim_tty_wcwidth(cp: Term) -> Result<Term, Exception> {
-    let ReprView::Int(n) = cp.view() else {
-        return Err(badarg());
-    };
-    // OTP `wcwidth_nif` reads the codepoint with `enif_get_int` (a C `int`):
-    // values that do not fit are a badarg, anything else is passed straight to
-    // `wcwidth((wchar_t)i)` with no codepoint filtering.
-    let Ok(i) = i32::try_from(n) else {
-        return Err(badarg());
-    };
-    match crate::wcwidth_ffi::wcwidth(i) {
-        -1 => Ok(err_tuple(cached_atom!(NOT_PRINTABLE, b"not_printable"))),
-        w => Ok(Term::int(w as i64)),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcwidth", arity = 1, cost = 1)]
 pub fn bif_prim_tty_wcwidth_selected<'call>(
@@ -1632,45 +1597,8 @@ mod tests {
         assert_eq!(a.atom().as_str(), "utf8");
     }
 
-    #[test]
-    fn sizeof_wchar_is_four() {
-        let r = bif_prim_tty_sizeof_wchar_inner().expect("BIF return");
-        assert_eq!(r, Term::int(4));
-    }
-
-    #[test]
-    fn isprint_ascii_letter_true() {
-        let r = bif_prim_tty_isprint_inner(Term::int('A' as i64)).expect("BIF return");
-        assert_eq!(r, atom_true());
-    }
-
-    #[test]
-    fn isprint_control_char_false() {
-        let r = bif_prim_tty_isprint_inner(Term::int(0x01)).expect("BIF return");
-        assert_eq!(r, atom_false());
-    }
-
-    #[test]
-    fn wcwidth_ascii_is_bare_one() {
-        // The C NIF returns a BARE int (npwcwidth does arithmetic on it).
-        let r = bif_prim_tty_wcwidth_inner(Term::int('a' as i64)).expect("BIF return");
-        assert_eq!(r, Term::int(1));
-    }
-
-    /// Assert a `wcwidth` BIF return is `{error, not_printable}`.
-    fn assert_not_printable(r: &Term, label: &str) {
-        let ReprView::Tuple(elems) = r.view() else {
-            panic!("{label}: expected {{error, not_printable}}, got {r:?}");
-        };
-        let (ReprView::Atom(e), ReprView::Atom(reason)) = (elems[0].view(), elems[1].view()) else {
-            panic!("{label}: expected {{error, not_printable}}, got {r:?}");
-        };
-        assert_eq!(e.atom().as_str(), "error", "{label}");
-        assert_eq!(reason.atom().as_str(), "not_printable", "{label}");
-    }
-
-    /// The `wcwidth/1` BIF returns the SAME host's C BEAM widths because both
-    /// call libc `wcwidth(3)` in the OTP-faithful `LC_CTYPE` locale.
+    /// The selected BIF and this host's C BEAM both call libc `wcwidth(3)`
+    /// in the OTP-faithful `LC_CTYPE` locale.
     ///
     /// The coarse pre-FFI table this replaced got combining marks and
     /// zero-width characters wrong (returned 1 where glibc returns 0) and had
@@ -1694,35 +1622,17 @@ mod tests {
         ];
         let utf8 = crate::wcwidth_ffi::locale_is_utf8();
         for (cp, utf8_width, label) in cases {
-            let r = bif_prim_tty_wcwidth_inner(Term::int(cp as i64)).expect("BIF return");
+            let width = crate::wcwidth_ffi::wcwidth(cp as i32);
             if utf8 {
-                assert_eq!(r, Term::int(utf8_width), "{label} under UTF-8 locale");
+                assert_eq!(width, utf8_width, "{label} under UTF-8 locale");
             } else if cp < 0x80 {
                 // ASCII keeps width 1 even in the "C" locale.
-                assert_eq!(r, Term::int(1), "{label} under C locale");
+                assert_eq!(width, 1, "{label} under C locale");
             } else {
                 // C-locale glibc returns -1 for non-ASCII; so does C BEAM here.
-                assert_not_printable(&r, label);
+                assert_eq!(width, -1, "{label} under C locale");
             }
         }
-    }
-
-    #[test]
-    fn wcwidth_control_char_is_not_printable_error() {
-        // POSIX wcwidth(-1) -> {error, not_printable}; npwcwidth's first
-        // clause matches exactly this tuple.
-        let r = bif_prim_tty_wcwidth_inner(Term::int(0x01)).expect("BIF return");
-        let ReprView::Tuple(elems) = r.view() else {
-            panic!()
-        };
-        let ReprView::Atom(e) = elems[0].view() else {
-            panic!()
-        };
-        let ReprView::Atom(reason) = elems[1].view() else {
-            panic!()
-        };
-        assert_eq!(e.atom().as_str(), "error");
-        assert_eq!(reason.atom().as_str(), "not_printable");
     }
 
     #[test]
