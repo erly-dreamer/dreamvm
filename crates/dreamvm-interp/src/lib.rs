@@ -63256,6 +63256,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if module_name == "erlang" && func_name == "system_flag" && arity == 2 {
+            let error_logger = {
+                let ctx = self.proc_ctx.as_deref()?;
+                let terms = ctx.term_context?;
+                with_selected_resident_term(terms, *self.process.x_regs.first()?, |value| {
+                    value.atom_name_is("error_logger").map_err(|_| ())
+                })
+                .ok()?
+            };
+            if error_logger {
+                trace_call_ext_intercept(site.is_tail(), "erlang", "system_flag", dest_arity);
+                return Some(Err(self
+                    .process
+                    .request_bif_badopt_materialization("erlang", "system_flag", 2)
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+            }
             if let Some(result) = self.try_intercept_selected_system_logger_swap(site, dest_arity) {
                 return Some(result);
             }

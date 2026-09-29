@@ -353,3 +353,40 @@ fn dream_emulator_log_event_shape_matches_otp() {
          OTP output:\n{otp}"
     );
 }
+
+/// OTP has no `error_logger` system flag; the similarly named max-heap option
+/// and emulator report metadata do not create one.
+#[test]
+fn dream_removed_error_logger_flag_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: error_logger flag differential requires mise OTP 29.0.5");
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("error_logger_flag.escript");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20   try erlang:system_flag(error_logger, false) of\n\
+         \x20       Value -> io:format(\"RES:value=~p~n\", [Value])\n\
+         \x20   catch error:badarg:Stack ->\n\
+         \x20       {_, _, _, Extra} = hd(Stack),\n\
+         \x20       Info = proplists:get_value(error_info, Extra),\n\
+         \x20       io:format(\"RES:cause=~p~n\", [maps:get(cause, Info)])\n\
+         \x20   end.\n",
+    )
+    .expect("write error_logger flag probe");
+
+    let result = |output: &str| {
+        output
+            .lines()
+            .find(|line| line.starts_with("RES:"))
+            .map(str::to_string)
+    };
+    let otp = run_otp_escript(&otp_root, &script);
+    let dream = run_dream_escript(&otp_root, &script);
+    assert_eq!(result(&otp).as_deref(), Some("RES:cause=badopt"));
+    assert_eq!(result(&dream), result(&otp), "DREAM output: {dream}");
+}
