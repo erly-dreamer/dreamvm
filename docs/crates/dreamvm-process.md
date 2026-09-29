@@ -628,6 +628,11 @@ can bypass that type boundary.
 ## Inbox and signal ordering
 
 `Inbox` is one arrival-ordered stream of messages and ordinary process signals.
+Selected staged user messages retain their typed sender origin through
+prevalidation, retry restoration, and publication preparation. A local send
+uses its exact sender PID; a timer uses OTP's `clock_service` atom. The
+receiver-side ordinary receive event belongs at enqueue publication, before
+the next signal, rather than at mailbox removal.
 Signals such as link, unlink, monitor, monitor-down, and exit remain typed until
 the receiver drains them. A signal that becomes a visible BEAM message is
 converted in its original queue slot, preserving its order relative to messages

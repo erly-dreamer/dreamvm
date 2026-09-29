@@ -295,7 +295,11 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
             return false;
         }
         let staged = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message)
-            .into_local_message_with_storage(false, roles);
+            .into_local_message_with_storage(
+                false,
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("undefined")),
+                roles,
+            );
         let delivery = match route.prepare_user_message_recover(staged) {
             Ok(delivery) => delivery,
             Err((_route, _staged)) => return false,

@@ -2235,10 +2235,14 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         priority: bool,
         intent: ResidentMessageTokenIntent,
     ) -> Result<ResidentStagedMessage, RegionSetFragmentDetachRejection> {
+        let from = dreamvm_resources::SelectedMessageFrom::Process(process.pid.clone());
         let mut detach = |label, scalar| {
             let batch = self.detach_message_root_batch(lease, payload, label, io_reply_tag)?;
             Ok(ResidentStagedMessage::from_exact_current_source(
-                batch, scalar, priority,
+                batch,
+                scalar,
+                priority,
+                from.clone(),
             ))
         };
         match intent {

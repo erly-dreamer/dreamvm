@@ -538,6 +538,20 @@ pub enum OwnedMessagePayload {
     Etf(Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>),
 }
 
+/// Source identity carried by one selected message to its receiver.
+///
+/// This is OTP's `ERL_MESSAGE_FROM` identity at receiver admission. A local
+/// sender contributes its PID, distribution contributes its peer node atom,
+/// and a port may contribute its port identity. Match-spec evaluation must
+/// preserve the variant rather than infer an origin from the destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedMessageFrom {
+    Process(Pid),
+    Atom(Atom),
+    Port(Port),
+}
+
 /// Selected message graph and metadata retained between runtime owners.
 #[derive(Debug, Clone)]
 #[doc(hidden)]
@@ -545,16 +559,23 @@ pub struct OwnedMessageEnvelope {
     payload: OwnedMessagePayload,
     token: StagedToken,
     priority: bool,
+    from: SelectedMessageFrom,
 }
 
 impl OwnedMessageEnvelope {
     /// Retain one complete message until its destination owner imports it.
     #[doc(hidden)]
-    pub fn new(payload: OwnedTerm, token: StagedToken, priority: bool) -> Self {
+    pub fn new(
+        payload: OwnedTerm,
+        token: StagedToken,
+        priority: bool,
+        from: SelectedMessageFrom,
+    ) -> Self {
         Self {
             payload: OwnedMessagePayload::Owned(payload),
             token,
             priority,
+            from,
         }
     }
 
@@ -564,11 +585,13 @@ impl OwnedMessageEnvelope {
         recipe: OwnedMessageBuildRecipe,
         token: StagedToken,
         priority: bool,
+        from: SelectedMessageFrom,
     ) -> Self {
         Self {
             payload: OwnedMessagePayload::Recipe(Arc::new(recipe)),
             token,
             priority,
+            from,
         }
     }
 
@@ -578,11 +601,13 @@ impl OwnedMessageEnvelope {
         recipe: dreamvm_etf::SelectedEtfTermBuildRecipe,
         token: StagedToken,
         priority: bool,
+        from: SelectedMessageFrom,
     ) -> Self {
         Self {
             payload: OwnedMessagePayload::Etf(Arc::new(recipe)),
             token,
             priority,
+            from,
         }
     }
 
@@ -629,6 +654,13 @@ impl OwnedMessageEnvelope {
         self.priority
     }
 
+    /// Borrow the exact receiver-side message origin.
+    #[must_use]
+    #[doc(hidden)]
+    pub const fn from(&self) -> &SelectedMessageFrom {
+        &self.from
+    }
+
     /// Gate wire-priority intent at the exact receiver-side alias authority.
     ///
     /// Distribution decoding cannot decide whether an alias is an active
@@ -644,8 +676,8 @@ impl OwnedMessageEnvelope {
 
     /// Consume the carrier at the destination import boundary.
     #[doc(hidden)]
-    pub fn into_parts(self) -> (OwnedMessagePayload, StagedToken, bool) {
-        (self.payload, self.token, self.priority)
+    pub fn into_parts(self) -> (OwnedMessagePayload, StagedToken, bool, SelectedMessageFrom) {
+        (self.payload, self.token, self.priority, self.from)
     }
 
     /// Compile-time ownership contract for the selected message carrier.
@@ -655,6 +687,7 @@ impl OwnedMessageEnvelope {
             payload,
             token,
             priority,
+            from,
         } = self;
         match payload {
             OwnedMessagePayload::Owned(payload) => {
@@ -669,6 +702,7 @@ impl OwnedMessageEnvelope {
         }
         let _: &StagedToken = token;
         let _: &bool = priority;
+        let _: &SelectedMessageFrom = from;
         if let StagedToken::Install(token) = token {
             token.assert_owned_root_contract();
         }
@@ -3875,6 +3909,7 @@ mod tests {
                 OwnedTerm::portable_atom(erly_symbols::Atom::from_utf8(b"hello").expect("valid")),
                 StagedToken::Reset,
                 false,
+                SelectedMessageFrom::Process(p.clone()),
             ),
         };
         assert_eq!(sig.target(), &p);

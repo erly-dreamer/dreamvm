@@ -454,9 +454,13 @@ impl ResidentOwnedSendPayload {
 
     /// Convert this destination-neutral source into one local user message.
     #[doc(hidden)]
-    pub fn into_local_message(self, priority: bool) -> ResidentStagedMessage {
+    pub fn into_local_message(
+        self,
+        priority: bool,
+        from: dreamvm_resources::SelectedMessageFrom,
+    ) -> ResidentStagedMessage {
         let roles = Vec::with_capacity(2);
-        self.into_local_message_with_storage(priority, roles)
+        self.into_local_message_with_storage(priority, from, roles)
     }
 
     /// Convert this source with destination-reserved role storage.
@@ -464,6 +468,7 @@ impl ResidentOwnedSendPayload {
     pub fn into_local_message_with_storage(
         self,
         priority: bool,
+        from: dreamvm_resources::SelectedMessageFrom,
         mut roles: Vec<OwnedTerm>,
     ) -> ResidentStagedMessage {
         let Self { message, token } = self;
@@ -477,7 +482,7 @@ impl ResidentOwnedSendPayload {
                 ResidentStagedSeqTrace::Live(metadata)
             }
         };
-        ResidentStagedMessage::from_owned_source(roles, token, priority)
+        ResidentStagedMessage::from_owned_source(roles, token, priority, from)
             .expect("one destination-neutral send retains its declared roles")
     }
 
@@ -864,6 +869,7 @@ pub struct ResidentStagedMessage {
     source: ResidentStagedMessageSource,
     token: ResidentStagedSeqTrace,
     priority: bool,
+    from: dreamvm_resources::SelectedMessageFrom,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -891,13 +897,14 @@ impl ResidentStagedMessage {
     #[doc(hidden)]
     pub fn try_from_selected_system_payload(
         payload: dreamvm_term::OwnedTerm,
+        from: dreamvm_resources::SelectedMessageFrom,
     ) -> Result<Self, dreamvm_term::OwnedTerm> {
         let mut source = Vec::new();
         if source.try_reserve_exact(1).is_err() {
             return Err(payload);
         }
         source.push(payload);
-        match Self::from_owned_source(source, ResidentStagedSeqTrace::Preserve, false) {
+        match Self::from_owned_source(source, ResidentStagedSeqTrace::Preserve, false, from) {
             Ok(message) => Ok(message),
             Err(mut source) => Err(source
                 .pop()
@@ -914,7 +921,10 @@ impl ResidentStagedMessage {
     pub fn try_from_selected_timer_payload(
         payload: dreamvm_term::OwnedTerm,
     ) -> Result<Self, dreamvm_term::OwnedTerm> {
-        Self::try_from_selected_system_payload(payload)
+        Self::try_from_selected_system_payload(
+            payload,
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("clock_service")),
+        )
     }
 
     /// Couple one source-detached payload batch to its exact scalar token state.
@@ -929,6 +939,7 @@ impl ResidentStagedMessage {
         batch: ProcessDetachedMessageRootBatch,
         token: ResidentStagedSeqTrace,
         priority: bool,
+        from: dreamvm_resources::SelectedMessageFrom,
     ) -> Self {
         let cohort = batch.into_mailbox();
         assert_eq!(
@@ -940,6 +951,7 @@ impl ResidentStagedMessage {
             source: ResidentStagedMessageSource::ExactCurrent(cohort),
             token,
             priority,
+            from,
         }
     }
 
@@ -951,6 +963,7 @@ impl ResidentStagedMessage {
         source: Vec<dreamvm_term::OwnedTerm>,
         token: ResidentStagedSeqTrace,
         priority: bool,
+        from: dreamvm_resources::SelectedMessageFrom,
     ) -> Result<Self, Vec<dreamvm_term::OwnedTerm>> {
         let expected = 1 + usize::from(matches!(token, ResidentStagedSeqTrace::Live(_)));
         if source.len() != expected {
@@ -960,7 +973,14 @@ impl ResidentStagedMessage {
             source: ResidentStagedMessageSource::Owned(source),
             token,
             priority,
+            from,
         })
+    }
+
+    /// Borrow OTP's exact message origin while this source remains staged.
+    #[doc(hidden)]
+    pub fn from(&self) -> &dreamvm_resources::SelectedMessageFrom {
+        &self.from
     }
 
     fn root_count(&self) -> usize {
@@ -4359,6 +4379,7 @@ pub struct PreparedResidentInboxPublication {
     payload: ExecutionWord,
     token: ResidentInboxMsgToken,
     priority: bool,
+    from: dreamvm_resources::SelectedMessageFrom,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -4394,6 +4415,7 @@ pub struct PrevalidatedResidentInboxPublication {
     payload: ExecutionWord,
     token: ResidentInboxMsgToken,
     priority: bool,
+    from: dreamvm_resources::SelectedMessageFrom,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -4405,6 +4427,7 @@ enum SchedulerResidentInboxPostcommitKind {
         credit: ResidentInboxPublicationCredit,
         entry: InboxEntry,
         priority: bool,
+        from: Option<dreamvm_resources::SelectedMessageFrom>,
     },
     Signal {
         credit: ResidentSignalPublicationCredit,
@@ -4427,6 +4450,18 @@ pub struct SchedulerResidentInboxPostcommitPublication {
     kind: SchedulerResidentInboxPostcommitKind,
     retirement_incident: bool,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SchedulerResidentInboxPostcommitPublication {
+    /// Borrow a staged message's exact source identity before publication.
+    #[doc(hidden)]
+    pub fn selected_message_from(&self) -> Option<&dreamvm_resources::SelectedMessageFrom> {
+        match &self.kind {
+            SchedulerResidentInboxPostcommitKind::Message { from, .. } => from.as_ref(),
+            SchedulerResidentInboxPostcommitKind::Signal { .. } => None,
+        }
+    }
 }
 
 /// Exact inbox authority for one allocation-complete postcommit publication.
@@ -4602,6 +4637,7 @@ fn restore_prevalidated_message(
     source: ResidentStagedMessageSource,
     token: ResidentInboxMsgToken,
     priority: bool,
+    from: dreamvm_resources::SelectedMessageFrom,
 ) -> ResidentStagedMessage {
     drop(credit);
     let token = match token {
@@ -4616,6 +4652,7 @@ fn restore_prevalidated_message(
         source,
         token,
         priority,
+        from,
     }
 }
 
@@ -4642,9 +4679,10 @@ fn restore_prepared_message(
         payload: _,
         token,
         priority,
+        from,
         _thread_bound: _,
     } = publication;
-    restore_prevalidated_message(credit, source, token, priority)
+    restore_prevalidated_message(credit, source, token, priority, from)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4846,10 +4884,11 @@ impl PrevalidatedResidentStagedPublication {
                     payload: _,
                     token,
                     priority,
+                    from,
                     _thread_bound: _,
                 } = publication;
                 StagedEntry::ResidentMessage(restore_prevalidated_message(
-                    credit, source, token, priority,
+                    credit, source, token, priority, from,
                 ))
             }
             Self::Signal(publication) => {
@@ -4948,6 +4987,7 @@ impl PrevalidatedResidentInboxPublication {
             mut payload,
             mut token,
             priority,
+            from,
             _thread_bound: _,
         } = self;
         let retirement_incident = match source {
@@ -4963,6 +5003,7 @@ impl PrevalidatedResidentInboxPublication {
                                 ResidentStagedMessageSource::ExactCurrent(cohort),
                                 token,
                                 priority,
+                                from,
                             ),
                         });
                     }
@@ -4976,6 +5017,7 @@ impl PrevalidatedResidentInboxPublication {
                                 ResidentStagedMessageSource::ExactCurrent(cohort),
                                 token,
                                 priority,
+                                from,
                             ),
                         });
                     }
@@ -5015,6 +5057,7 @@ impl PrevalidatedResidentInboxPublication {
                                 ),
                                 token,
                                 priority,
+                                from,
                             ),
                         });
                     }
@@ -5030,6 +5073,7 @@ impl PrevalidatedResidentInboxPublication {
                                 ),
                                 token,
                                 priority,
+                                from,
                             ),
                         });
                     }
@@ -5062,6 +5106,7 @@ impl PrevalidatedResidentInboxPublication {
                     token,
                 },
                 priority,
+                from: Some(from),
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5163,6 +5208,7 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
                     token: ResidentInboxMsgToken::Undefined,
                 },
                 priority,
+                from: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5276,6 +5322,7 @@ impl PrevalidatedResidentCallTracePublication {
                     token: ResidentInboxMsgToken::Undefined,
                 },
                 priority,
+                from: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5373,6 +5420,7 @@ impl PrevalidatedResidentExitTracePublication {
                     token: ResidentInboxMsgToken::Undefined,
                 },
                 priority,
+                from: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5471,6 +5519,7 @@ impl PrevalidatedResidentSendTracePublication {
                     token: ResidentInboxMsgToken::Undefined,
                 },
                 priority,
+                from: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5571,6 +5620,7 @@ impl PrevalidatedResidentSeqTraceSendPublication {
                     token: ResidentInboxMsgToken::Undefined,
                 },
                 priority,
+                from: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -5681,6 +5731,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
                     token: ResidentInboxMsgToken::Undefined,
                 },
                 priority,
+                from: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -9943,6 +9994,7 @@ impl Inbox {
             source,
             token,
             priority,
+            from,
         } = message;
         let token = match token {
             ResidentStagedSeqTrace::Preserve => ResidentInboxMsgToken::Undefined,
@@ -9964,6 +10016,7 @@ impl Inbox {
             payload: placeholder,
             token,
             priority,
+            from,
             _thread_bound: std::marker::PhantomData,
         })
     }
@@ -10728,6 +10781,7 @@ impl Inbox {
             payload,
             token,
             priority,
+            from,
             _thread_bound: _,
         } = publication;
         Ok(PrevalidatedResidentInboxPublication {
@@ -10736,6 +10790,7 @@ impl Inbox {
             payload,
             token,
             priority,
+            from,
             _thread_bound: std::marker::PhantomData,
         })
     }
@@ -10818,6 +10873,7 @@ impl Inbox {
                 credit,
                 entry,
                 priority,
+                from: _,
             } => {
                 if priority {
                     self.priority_messages.push_back(entry);
@@ -12726,6 +12782,7 @@ mod migration_tests {
     fn selected_system_payload_preserves_the_destination_sequence_token() {
         let message = ResidentStagedMessage::try_from_selected_system_payload(
             OwnedTerm::portable_atom(erly_symbols::Atom::known("sigterm")),
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
         )
         .expect("one selected system payload reserves its exact role");
 
@@ -13596,6 +13653,7 @@ mod migration_tests {
                     token: ResidentInboxMsgToken::Nil,
                 },
                 priority,
+                from: None,
             },
             retirement_incident: false,
             _thread_bound: std::marker::PhantomData,

@@ -133,6 +133,9 @@ scheduler consumes one durable inbox head at a time and materializes both
 recipes only under the exact destination inventory. The standalone
 `ProcessTable` polling and apply APIs are absent from this selected
 composition, so there is no second message-delivery authority.
+Each compiled message retains the authenticated peer node atom as its
+`ERL_MESSAGE_FROM`, including `SEND_SENDER`: OTP overwrites the wire sender
+with the peer node before receive tracing.
 
 Selected exit producers apply the same boundary to `EXIT`, `EXIT2`, their
 payload forms, alternative-action exits, and monitor-down reasons. Canonical

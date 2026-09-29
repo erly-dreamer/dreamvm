@@ -1199,6 +1199,7 @@ mod tests {
                 dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("hello")),
                 crate::StagedToken::Preserve,
                 false,
+                crate::SelectedMessageFrom::Process(pid(0)),
             ),
         }
     }

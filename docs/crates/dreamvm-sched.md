@@ -2446,6 +2446,13 @@ while importing an owner or building a closed native recipe, and wakes through
 the existing resident disposition. Default drains retain the legacy
 detached-term ABI.
 
+Selected local sends now attach the exact sending PID to staged messages.
+Distribution envelopes carry the peer node atom, and processless NIF sends
+carry `undefined`, matching OTP's message-origin field. The enqueue-side
+ordinary receive trace terminal is still pending: it must consume this
+origin after mailbox visibility and before the next arrival, with all session
+match specs and destinations admitted before publication.
+
 Selected BEAM sends use one destination transaction for the `Send` opcode and
 `erlang:send/2,3`. It retains the authored target for ordinary tracing while
 sequential tracing names the resolved receiver, and admits the payload, return

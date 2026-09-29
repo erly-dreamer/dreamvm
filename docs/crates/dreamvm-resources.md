@@ -77,6 +77,9 @@ flags, serials, and sender identity beside the payload. The destination owner
 therefore remains the only authority that can materialize either graph, while
 the distribution coordinator can retain or restore the exact FIFO head without
 inventing a temporary heap owner.
+The selected envelope also retains OTP's `ERL_MESSAGE_FROM` as a canonical
+process PID, port identity, or atom. Producers must supply that identity
+explicitly; a destination cannot reconstruct it from the message payload.
 
 Inbound exits use the same ownership law. `normal` and `kill` remain rootless
 sentinels, while every other exit or monitor-down reason is an immutable

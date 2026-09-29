@@ -29,7 +29,7 @@ use dreamvm_resources::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{
     OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason, SelectedEtfSeqTraceToken,
-    StagedToken,
+    SelectedMessageFrom, StagedToken,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
@@ -572,6 +572,7 @@ fn compile_selected_message(
     atom_table: &Arc<AtomTable>,
     domain: &dreamvm_term::VmIdentityDomain,
     priority: bool,
+    peer_node: &NodeName,
 ) -> Result<Option<OwnedMessageEnvelope>, DistError> {
     let token = decode_selected_trace_token(trace_token, atom_table, domain)?
         .map_or(StagedToken::Reset, StagedToken::InstallEtf);
@@ -579,7 +580,10 @@ fn compile_selected_message(
         return Ok(None);
     };
     Ok(Some(OwnedMessageEnvelope::from_etf_recipe(
-        payload, token, priority,
+        payload,
+        token,
+        priority,
+        SelectedMessageFrom::Atom(peer_node.as_atom().clone()),
     )))
 }
 
@@ -1002,6 +1006,7 @@ pub fn collect_dist_events_for_recipient(
                     atom_table,
                     identity_domain,
                     false,
+                    peer_node,
                 )?
                 else {
                     return Ok(false);
@@ -1057,6 +1062,7 @@ pub fn collect_dist_events_for_recipient(
                     atom_table,
                     identity_domain,
                     false,
+                    peer_node,
                 )?
                 else {
                     return Ok(false);
@@ -1129,6 +1135,7 @@ pub fn collect_dist_events_for_recipient(
                     atom_table,
                     identity_domain,
                     false,
+                    peer_node,
                 ) {
                     Ok(Some(message)) => {
                         inbox.push(DistEvent::RegSend {
@@ -1713,6 +1720,7 @@ pub fn collect_dist_events_for_recipient(
                     atom_table,
                     identity_domain,
                     false,
+                    peer_node,
                 ) {
                     Ok(Some(message)) => {
                         inbox.push(DistEvent::AliasSend { alias, message });
@@ -2036,6 +2044,7 @@ pub fn collect_dist_events_for_recipient(
                             atom_table,
                             identity_domain,
                             *prio,
+                            peer_node,
                         )?
                         else {
                             return Ok(false);
@@ -2083,6 +2092,7 @@ pub fn collect_dist_events_for_recipient(
                             atom_table,
                             identity_domain,
                             *prio,
+                            peer_node,
                         )?
                         else {
                             return Ok(false);
@@ -2134,6 +2144,7 @@ pub fn collect_dist_events_for_recipient(
                             atom_table,
                             identity_domain,
                             *prio,
+                            peer_node,
                         )?
                         else {
                             return Ok(false);

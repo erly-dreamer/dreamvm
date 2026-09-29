@@ -18033,7 +18033,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return RunningResidentSendSettlement::Fatal(failure);
                     }
                 };
-                let payload = destination.bind_payload(payload_message);
+                let payload = destination.bind_payload(sender, payload_message);
                 PendingResidentSend::Prepared {
                     completion: crate::task::PendingResidentSendCompletion::Beam(request),
                     provider_generation: current_provider_generation,
@@ -18331,7 +18331,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     provider_generation,
                     ordinary,
                     seq_trace,
-                    payload: destination.bind_payload(payload_message),
+                    payload: destination.bind_payload(sender, payload_message),
                 }
             }
             PendingResidentSend::RuntimeDebuggerPreparing {
@@ -18452,7 +18452,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     provider_generation,
                     ordinary,
                     seq_trace: None,
-                    payload: destination.bind_payload(payload_message),
+                    payload: destination.bind_payload(sender, payload_message),
                 }
             }
             PendingResidentSend::NativePreparing {
@@ -18667,7 +18667,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return RunningResidentSendSettlement::Fatal(failure);
                     }
                 };
-                let payload = destination.bind_payload(payload_message);
+                let payload = destination.bind_payload(sender, payload_message);
                 PendingResidentSend::Prepared {
                     completion,
                     provider_generation,
@@ -19130,7 +19130,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     provider_generation,
                     ordinary,
                     seq_trace,
-                    payload: destination.bind_payload(payload_source),
+                    payload: destination.bind_payload(sender.clone(), payload_source),
                 }
             }
             prepared @ PendingResidentSend::Prepared { .. } => prepared,
@@ -38156,7 +38156,10 @@ impl ProcessKernel {
         message: OwnedMessageEnvelope,
         wake_target: bool,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
-        let (payload, staged_token, priority) = message.into_parts();
+        // The receiver's enqueue-side trace transaction must consume this
+        // identity before mailbox publication. That terminal is pending; the
+        // origin is explicit here so this interim drop remains visible.
+        let (payload, staged_token, priority, _from) = message.into_parts();
         let (payload, token) = match (payload, staged_token) {
             (OwnedMessagePayload::Etf(payload), StagedToken::InstallEtf(token)) => {
                 let (
@@ -39777,7 +39780,7 @@ impl ProcessKernel {
             Ok(None) => return SelectedInboundChannelAliasPublication::Missing,
             Err(()) => return SelectedInboundChannelAliasPublication::Retry,
         };
-        let (payload, token, _priority) = message.into_parts();
+        let (payload, token, _priority, _from) = message.into_parts();
         let payload = match payload {
             OwnedMessagePayload::Etf(payload) => payload,
             other => {
@@ -41704,7 +41707,11 @@ impl ProcessKernel {
                 return Err(Rejection::retry(request));
             }
             let staged = ResidentOwnedSendPayload::from_owned_message(message)
-                .into_local_message_with_storage(false, roles);
+                .into_local_message_with_storage(
+                    false,
+                    dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+                    roles,
+                );
             let delivery = match route.prepare_user_message_recover(staged) {
                 Ok(delivery) => delivery,
                 Err((_route, _message)) => return Err(Rejection::retry(request)),
@@ -41849,7 +41856,11 @@ impl ProcessKernel {
                     return Err(Rejection::retry(request));
                 }
                 let staged = ResidentOwnedSendPayload::from_owned_message(message)
-                    .into_local_message_with_storage(false, roles);
+                    .into_local_message_with_storage(
+                        false,
+                        dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+                        roles,
+                    );
                 Some(match route.prepare_user_message_recover(staged) {
                     Ok(delivery) => delivery,
                     Err((_route, _message)) => return Err(Rejection::retry(request)),
@@ -47526,7 +47537,11 @@ impl ProcessKernel {
                 }
             }
         } else {
-            let staged = payload.into_local_message_with_storage(false, roles);
+            let staged = payload.into_local_message_with_storage(
+                false,
+                dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+                roles,
+            );
             match route.prepare_user_message_recover(staged) {
                 Ok(delivery) => delivery,
                 Err((route, staged)) => {
@@ -47572,7 +47587,12 @@ impl ProcessKernel {
         target: DreamPid,
         message: OwnedTerm,
     ) -> bool {
-        let envelope = OwnedMessageEnvelope::new(message.clone(), StagedToken::Reset, false);
+        let envelope = OwnedMessageEnvelope::new(
+            message.clone(),
+            StagedToken::Reset,
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+        );
         match self.publish_selected_message_envelope(&target, envelope, true) {
             Ok(_) => true,
             Err(_) => {
@@ -48131,7 +48151,11 @@ impl ProcessKernel {
             return true;
         }
         let payload = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
-        let staged = payload.into_local_message_with_storage(false, roles);
+        let staged = payload.into_local_message_with_storage(
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+            roles,
+        );
         let delivery = match route.prepare_user_message_recover(staged) {
             Ok(delivery) => delivery,
             Err((route, staged)) => {
@@ -48214,7 +48238,12 @@ impl ProcessKernel {
                 return true;
             }
         }
-        let envelope = OwnedMessageEnvelope::new(message.clone(), StagedToken::Reset, false);
+        let envelope = OwnedMessageEnvelope::new(
+            message.clone(),
+            StagedToken::Reset,
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
+        );
         match self.publish_selected_message_envelope(&target, envelope, true) {
             Ok(Some(outcome)) => {
                 if outcome.retirement_incident {
@@ -59403,7 +59432,11 @@ impl ProcessKernel {
             }
         } else {
             match route.prepare_user_message_recover(
-                payload.into_local_message_with_storage(false, roles),
+                payload.into_local_message_with_storage(
+                    false,
+                    dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+                    roles,
+                ),
             ) {
                 Ok(delivery) => delivery,
                 Err((route, staged)) => {
@@ -60543,7 +60576,11 @@ impl ProcessKernel {
                         "native-only GenCall has no BEAM trace provider");
                     PendingNativeGenCallSource::Staged {
                         route,
-                        message: payload.into_local_message_with_storage(false, roles),
+                        message: payload.into_local_message_with_storage(
+                            false,
+                            dreamvm_resources::SelectedMessageFrom::Process(caller.clone()),
+                            roles,
+                        ),
                     }
                 }
                 PendingNativeGenCallSource::Staged { route, message } => {

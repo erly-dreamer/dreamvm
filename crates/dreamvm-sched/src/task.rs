@@ -1763,6 +1763,7 @@ pub(crate) enum PendingResidentSendDestination {
 impl PendingResidentSendDestination {
     pub(crate) fn bind_payload(
         self,
+        sender: Pid,
         payload: dreamvm_process::ResidentOwnedSendPayload,
     ) -> PendingResidentSendPayload {
         match self {
@@ -1773,7 +1774,11 @@ impl PendingResidentSendDestination {
                 roots,
             } => PendingResidentSendPayload::LocalMessage {
                 route,
-                message: payload.into_local_message_with_storage(priority, roots),
+                message: payload.into_local_message_with_storage(
+                    priority,
+                    dreamvm_resources::SelectedMessageFrom::Process(sender),
+                    roots,
+                ),
             },
             Self::LocalAlias {
                 alias,
