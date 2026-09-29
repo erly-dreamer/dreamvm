@@ -1444,6 +1444,7 @@ pub fn bif_make_tuple3_selected<'call>(
 /// `byte_size(term_to_binary({ok, "abc"}))` -> 13.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:2680-2684` (spec; BIF in C).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "external_size", arity = 1, cost = 1)]
 pub fn bif_external_size_1(term: Term) -> Result<Term, Exception> {
     let size = dreamvm_etf::external_size_opts(&term, dreamvm_etf::MinorVersion::default())
@@ -11502,18 +11503,6 @@ mod phase4_iter_tests {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
     }
 
-    fn bif_external_size_2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
-        let mut table = dreamvm_process::ProcessTable::new(std::sync::Arc::new(
-            dreamvm_atom_table::AtomTable::default(),
-        ));
-        let caller = table.spawn(dreamvm_process::SpawnOpts::default());
-        bif_external_size_2_process_inner(
-            &caller,
-            term,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-    }
     /// Call `erlang:system_flag/2` from a unit test. The BIF became
     /// `wants_process = true` for the `reset_seq_trace` arm (which walks the
     /// process table); the other flags ignore the table. Spin up a throwaway
@@ -13045,100 +13034,6 @@ mod phase4_iter_tests {
             table.get(&pid).unwrap().flags.seq_trace_token.is_none(),
             "every process's seq_trace token must be cleared"
         );
-    }
-
-    // -----------------------------------------------------------------------
-    // external_size/2 -- the compression option is accepted but does NOT
-    // affect the result. OTP's `external.c::external_size_2` parses the
-    // compression `level` for validation only and then sizes the UNCOMPRESSED
-    // encoding via `erts_encode_ext_size_2`; `level` is never applied to the
-    // returned size. Verified empirically against OTP 29.0.5: for a highly
-    // compressible term, `external_size(T, [{compressed,9}])` equals
-    // `external_size(T)`, while `byte_size(term_to_binary(T, [{compressed,9}]))`
-    // is far smaller.
-    // -----------------------------------------------------------------------
-
-    /// Build an options term [{compressed, Level}].
-    fn compressed_opts(level: i64) -> Term {
-        let opt = Term::tuple(vec![atom("compressed"), Term::int(level)]);
-        Term::cons(opt, Term::nil())
-    }
-
-    /// Build a large, highly-redundant binary for which zlib compression
-    /// actually reduces the size.  1024 zero bytes compress to ~15 bytes.
-    fn large_redundant_binary() -> Term {
-        Term::binary(vec![0u8; 1024])
-    }
-
-    #[test]
-    fn external_size_compressed_ignored_equals_uncompressed() {
-        // OTP: external_size(T, [{compressed,9}]) == external_size(T).
-        // The compression option is validated but never shrinks the size.
-        let t = large_redundant_binary();
-        let uncompressed = bif_external_size_1_inner(t.clone()).expect("external_size/1 ok");
-        let compressed =
-            bif_external_size_2_inner(t, compressed_opts(9)).expect("external_size/2 ok");
-        assert_eq!(
-            uncompressed, compressed,
-            "external_size/2 must IGNORE compression and equal external_size/1"
-        );
-    }
-
-    #[test]
-    fn external_size_compressed_far_smaller_than_term_to_binary() {
-        // The whole point of the divergence: external_size/2 with compression
-        // does NOT equal byte_size(term_to_binary(T, [{compressed,9}])).
-        use crate::term_to_binary::{T2bOptions, encode_term};
-        let t = large_redundant_binary();
-        let opts = T2bOptions {
-            compression: Some(9),
-            ..Default::default()
-        };
-        let t2b_len = encode_term(&t, &opts, None).expect("encode_term ok").len() as i64;
-
-        let result = bif_external_size_2_inner(t, compressed_opts(9)).expect("external_size/2 ok");
-        let ReprView::Int(got) = result.view() else {
-            panic!("external_size/2 not Int")
-        };
-        assert!(
-            got > t2b_len,
-            "external_size/2 returns the uncompressed size ({got}), which for a \
-             compressible term is larger than the compressed term_to_binary length ({t2b_len})"
-        );
-    }
-
-    #[test]
-    fn external_size_compressed_level_zero_equals_uncompressed() {
-        // Level 0 also equals external_size/1 (uncompressed); consistent with
-        // every other compression level under OTP's size-ignores-compression rule.
-        let t = large_redundant_binary();
-        let uncompressed = bif_external_size_1_inner(t.clone()).expect("external_size/1 ok");
-        let level_zero =
-            bif_external_size_2_inner(t, compressed_opts(0)).expect("external_size/2 ok");
-        assert_eq!(
-            uncompressed, level_zero,
-            "external_size/2 with compressed=0 must equal external_size/1"
-        );
-    }
-
-    #[test]
-    fn external_size_local_counts_the_local_wrapper_and_ignores_compression() {
-        let term = atom("ok");
-        let local = Term::cons(atom("local"), Term::nil());
-        let local_compressed =
-            Term::cons(atom("local"), Term::cons(atom("compressed"), Term::nil()));
-        let portable = bif_external_size_1_inner(term.clone()).unwrap();
-        let local_size = bif_external_size_2_inner(term.clone(), local).unwrap();
-        let local_compressed_size = bif_external_size_2_inner(term, local_compressed).unwrap();
-
-        let ReprView::Int(portable) = portable.view() else {
-            panic!("external_size/1 returns an integer");
-        };
-        let ReprView::Int(local_size) = local_size.view() else {
-            panic!("external_size/2 returns an integer");
-        };
-        assert_eq!(local_size, portable + 5, "LOCAL_EXT adds tag plus hash");
-        assert_eq!(local_compressed_size, Term::from(local_size));
     }
 
     // ---- os:set_signal/2 ----

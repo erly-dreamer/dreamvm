@@ -516,6 +516,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_erlang_universaltime_to_localtime_1_selected_shim as *const (),
         term_to_binary::bif_term_to_binary_1_selected_shim as *const (),
         term_to_binary::bif_term_to_binary_2_selected_shim as *const (),
+        term_to_binary::bif_external_size_1_selected_shim as *const (),
+        term_to_binary::bif_external_size_2_selected_shim as *const (),
         term_to_binary::bif_binary_to_term_1_selected_shim as *const (),
         term_to_binary::bif_binary_to_term_2_selected_shim as *const (),
         term_to_binary::bif_term_to_iovec_1_selected_shim as *const (),
