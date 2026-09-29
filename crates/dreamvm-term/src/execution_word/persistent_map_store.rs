@@ -13433,6 +13433,208 @@ impl OwnedSemanticCrossBackingDiscovery {
     }
 }
 
+pub(super) enum OwnedSemanticFragmentCohortProgress {
+    Pending { work_charged: usize },
+    NeedCapacity {
+        work_charged: usize,
+        required_sorted: usize,
+    },
+    NeedOrderCapacity {
+        work_charged: usize,
+        required: OwnedSemanticMapOrderCapacity,
+    },
+    NeedScratch {
+        work_charged: usize,
+        required: usize,
+    },
+    NeedPairCapacity {
+        work_charged: usize,
+        required_tasks: usize,
+        required_seen: usize,
+    },
+    Ready { work_charged: usize },
+}
+
+/// Builds one bounded sorted Fragment schedule per distinct backing after the
+/// Store/Fragment fixed point. The first slot is the exact detached source;
+/// later slots follow the foreign backing index recorded by the census. A
+/// scalar initial source remains retained independently and needs no map plan.
+pub(super) struct OwnedSemanticFragmentScheduleCohort {
+    nested: OwnedSemanticNestedStoreDiscovery,
+    scalar_initial: Option<OwnedSemanticMapDiscovery>,
+    initial: Option<OwnedSemanticMapDiscovery>,
+    initial_identity: Option<UniqueFragmentIdentity>,
+    foreign: std::vec::IntoIter<OwnedSemanticMapDiscovery>,
+    foreign_indices: SemanticTable<UniqueFragmentIdentity, usize>,
+    active: Option<OwnedSemanticFragmentScheduleSlot>,
+    sorted: Vec<OwnedSemanticMapSorter>,
+}
+
+impl OwnedSemanticFragmentScheduleCohort {
+    pub(super) fn new(
+        cross: OwnedSemanticCrossBackingDiscovery,
+    ) -> Result<Self, PersistentMapRejection> {
+        if !matches!(cross.phase, OwnedSemanticCrossBackingPhase::Complete) {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic cross-backing census is incomplete",
+            });
+        }
+        let foreign = cross
+            .foreign
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let initial_identity = cross.initial.edge.as_ref().map(|edge| edge.identity());
+        let (scalar_initial, initial) = if initial_identity.is_some() {
+            (None, Some(cross.initial))
+        } else {
+            (Some(cross.initial), None)
+        };
+        Ok(Self {
+            nested: cross.nested,
+            scalar_initial,
+            initial,
+            initial_identity,
+            foreign: foreign.sources.into_iter(),
+            foreign_indices: foreign.indices,
+            active: None,
+            sorted: Vec::new(),
+        })
+    }
+
+    pub(super) fn reserve_sorted(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        if required > self.sorted.len() {
+            let additional = required - self.sorted.len();
+            reserve_semantic_vec(
+                &mut self.sorted,
+                additional,
+                false,
+                "owned semantic Fragment schedule cohort",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_order_capacity(
+        &mut self,
+        required: OwnedSemanticMapOrderCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        self.active
+            .as_mut()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .reserve_order_capacity(required)
+    }
+
+    pub(super) fn reserve_scratch(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        self.active
+            .as_mut()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .reserve_scratch(required)
+    }
+
+    pub(super) fn reserve_pair_capacity(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        self.active
+            .as_mut()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .reserve_pair_capacity(required_tasks, required_seen)
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticFragmentCohortProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Fragment cohort needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            if self.active.is_none() {
+                if self.initial.is_none() && self.foreign.as_slice().is_empty() {
+                    return Ok(OwnedSemanticFragmentCohortProgress::Ready {
+                        work_charged: charged,
+                    });
+                }
+                let required = self
+                    .sorted
+                    .len()
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                if self.sorted.capacity() < required {
+                    return Ok(OwnedSemanticFragmentCohortProgress::NeedCapacity {
+                        work_charged: charged,
+                        required_sorted: required,
+                    });
+                }
+                let source = self.initial.take().or_else(|| self.foreign.next()).ok_or(
+                    PersistentMapRejection::InvalidFragmentProjection,
+                )?;
+                self.active = Some(OwnedSemanticFragmentScheduleSlot::new(source)?);
+                charged += 1;
+                continue;
+            }
+            let slot = self.active.as_mut().expect("checked Fragment slot");
+            match slot.resume(1)? {
+                OwnedSemanticFragmentScheduleProgress::Pending { work_charged } => {
+                    charged += work_charged;
+                }
+                OwnedSemanticFragmentScheduleProgress::NeedOrderCapacity {
+                    work_charged,
+                    required,
+                } => {
+                    return Ok(OwnedSemanticFragmentCohortProgress::NeedOrderCapacity {
+                        work_charged: charged + work_charged,
+                        required,
+                    });
+                }
+                OwnedSemanticFragmentScheduleProgress::NeedScratch {
+                    work_charged,
+                    required,
+                } => {
+                    return Ok(OwnedSemanticFragmentCohortProgress::NeedScratch {
+                        work_charged: charged + work_charged,
+                        required,
+                    });
+                }
+                OwnedSemanticFragmentScheduleProgress::NeedPairCapacity {
+                    work_charged,
+                    required_tasks,
+                    required_seen,
+                } => {
+                    return Ok(OwnedSemanticFragmentCohortProgress::NeedPairCapacity {
+                        work_charged: charged + work_charged,
+                        required_tasks,
+                        required_seen,
+                    });
+                }
+                OwnedSemanticFragmentScheduleProgress::Ready { work_charged } => {
+                    charged += work_charged;
+                    let slot = self.active.take().expect("checked Fragment slot");
+                    let sorter = slot.into_sorter().map_err(|_| {
+                        PersistentMapRejection::SemanticContract {
+                            message: "owned semantic Fragment slot was not ready",
+                        }
+                    })?;
+                    self.sorted.push(sorter);
+                    charged += usize::from(work_charged == 0);
+                }
+            }
+        }
+        Ok(OwnedSemanticFragmentCohortProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct OwnedSemanticNestedStoreOrderCapacity {
     orders: usize,
@@ -18800,7 +19002,34 @@ mod tests {
         assert_eq!(cross.nested.fragment_roots.len(), 1);
         assert_eq!(cross.foreign.as_ref().unwrap().sources.len(), 1);
         assert_eq!(cross.foreign.as_ref().unwrap().sources[0].maps.len(), 1);
-        drop(cross);
+        let mut cohort = OwnedSemanticFragmentScheduleCohort::new(cross).unwrap();
+        loop {
+            match cohort.resume(1).unwrap() {
+                OwnedSemanticFragmentCohortProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticFragmentCohortProgress::NeedCapacity {
+                    required_sorted, ..
+                } => cohort.reserve_sorted(required_sorted).unwrap(),
+                OwnedSemanticFragmentCohortProgress::NeedOrderCapacity { required, .. } => {
+                    cohort.reserve_order_capacity(required).unwrap();
+                }
+                OwnedSemanticFragmentCohortProgress::NeedScratch { required, .. } => {
+                    cohort.reserve_scratch(required).unwrap();
+                }
+                OwnedSemanticFragmentCohortProgress::NeedPairCapacity {
+                    required_tasks,
+                    required_seen,
+                    ..
+                } => cohort
+                    .reserve_pair_capacity(required_tasks, required_seen)
+                    .unwrap(),
+                OwnedSemanticFragmentCohortProgress::Ready { .. } => break,
+                _ => panic!("Fragment cohort exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(cohort.sorted.len(), 2);
+        assert_eq!(cohort.sorted[0].builder.pair_indices, [0]);
+        assert_eq!(cohort.sorted[1].builder.pair_indices, [0]);
+        drop(cohort);
         assert!(initial_probe.upgrade().is_none());
         assert!(foreign_probe.upgrade().is_none());
     }
