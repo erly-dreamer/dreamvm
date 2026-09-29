@@ -1321,17 +1321,17 @@ pub fn snapshot_selected_message_routes(
     vm: &crate::vm_registries::VmRegistries,
     tracee: &DreamPid,
     class: SelectedMessageTraceClass,
-) -> Vec<SelectedMessageTraceRoute> {
+) -> Result<Vec<SelectedMessageTraceRoute>, std::collections::TryReserveError> {
     let generation = selected_trace_pattern_generation(vm);
     let mut routes = vm
         .trace
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .selected_message_routes(tracee, class);
+        .selected_message_routes(tracee, class)?;
     for route in &mut routes {
         route.generation = generation;
     }
-    routes
+    Ok(routes)
 }
 
 /// Snapshot every process-event session in the tracee's registration order.

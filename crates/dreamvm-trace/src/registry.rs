@@ -1526,12 +1526,13 @@ impl SessionMap {
         &self,
         tracee: &ErlPid,
         class: SelectedMessageTraceClass,
-    ) -> Vec<SelectedMessageTraceRoute> {
+    ) -> Result<Vec<SelectedMessageTraceRoute>, std::collections::TryReserveError> {
         let flag = match class {
             SelectedMessageTraceClass::Send => crate::flags::TRACE_SEND,
             SelectedMessageTraceClass::Receive => crate::flags::TRACE_RECEIVE,
         };
         let mut routes = Vec::new();
+        routes.try_reserve_exact(self.0.len())?;
         for (session_id, registry) in &self.0 {
             let (flags, destination) = match registry.selected_tracees.get(tracee) {
                 Some((flags, association, _)) if flags & flag != 0 => {
@@ -1567,7 +1568,7 @@ impl SessionMap {
                 std::cmp::Reverse(route.session_id),
             )
         });
-        routes
+        Ok(routes)
     }
 }
 

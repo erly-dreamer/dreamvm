@@ -7771,15 +7771,18 @@ fn prepare_selected_receive_trace_routes(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     process: &mut dreamvm_process::Process,
 ) -> Result<Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>, ()> {
-    let routes = vm
-        .map(|vm| {
-            dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
-                vm,
-                &process.pid,
-                dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
-            )
-        })
-        .unwrap_or_default();
+    let routes = match vm {
+        Some(vm) => dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+            vm,
+            &process.pid,
+            dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
+        )
+        .map_err(|_| ())?,
+        None if process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_RECEIVE != 0 => {
+            return Err(());
+        }
+        None => Vec::new(),
+    };
     if !routes.is_empty() {
         process
             .prepare_selected_receive_trace_holder()
@@ -16849,11 +16852,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let provider_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
         let sender = self.process().pid.clone();
-        let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+        let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
             vm,
             &sender,
             dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-        );
+        ) {
+            Ok(routes) => routes,
+            Err(_) => return RustHostResidentSendPreflightOutcome::Retry(target),
+        };
         if routes.iter().any(|route| route.program.is_some()) {
             return RustHostResidentSendPreflightOutcome::Fatal {
                 target,
@@ -18224,11 +18230,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Err(failure) => RunningResidentSendSettlement::Fatal(failure),
                     };
                 }
-                let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
                     vm,
                     &sender,
                     dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-                );
+                ) {
+                    Ok(routes) => routes,
+                    Err(_) => {
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::RuntimeDebuggerUnprepared { request },
+                        );
+                    }
+                };
                 if routes.iter().any(|route| route.program.is_some()) {
                     let failure = task
                         .interp
@@ -18272,11 +18285,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 mut completion,
             } => {
                 let sender = self.process().pid.clone();
-                let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
                     vm,
                     &sender,
                     dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-                );
+                ) {
+                    Ok(routes) => routes,
+                    Err(_) => {
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::NativeUnprepared {
+                                target,
+                                source,
+                                completion,
+                            },
+                        );
+                    }
+                };
                 if routes.iter().any(|route| route.program.is_some()) {
                     let failure = self.abort_selected_send_completion(
                         task,
@@ -49749,11 +49773,14 @@ impl ProcessKernel {
             };
         };
         let provider_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
-        let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+        let routes = match dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
             vm,
             &sender,
             dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-        );
+        ) {
+            Ok(routes) => routes,
+            Err(_) => return RustHostResidentSendPreflightOutcome::Retry(target),
+        };
         if routes.iter().any(|route| route.program.is_some()) {
             return RustHostResidentSendPreflightOutcome::Fatal {
                 target,

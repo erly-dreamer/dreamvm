@@ -77338,7 +77338,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             vm,
             &self.process.pid,
             dreamvm_trace::registry::SelectedMessageTraceClass::Send,
-        );
+        )
+        .map_err(|_| InterpError::Yielded {
+            resume_ip: self.process.ip,
+        })?;
         if routes.iter().any(|route| route.program.is_some()) {
             return Err(SelectedSendFailure::UnsupportedPattern.into());
         }
