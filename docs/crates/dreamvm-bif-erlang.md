@@ -662,11 +662,13 @@ OTP's file layout exactly:
   physical sharing test; structural equality would give a different answer
   for equal but separately allocated compound values. Other raw `erts_debug`
   BIF bodies remain inverse-only pending selected lexical replacements.
-  Selected `erl_debugger:supported/0` installs its boolean through the lexical
-  destination. Its remaining raw owning-term BIF bodies are inverse-only;
-  selected breakpoint and enumeration calls use interpreter-owned intercepts,
-  while the attach, instrumentation, and stack-inspection BIFs still need
-  selected providers. This is an explicit debugger compatibility gap.
+  Selected `erl_debugger:supported/0` reads the VM's exact `+D` boot mode and
+  installs its boolean through the lexical destination. With debugger support
+  disabled, selected breakpoint and enumeration intercepts leave the call to
+  OTP's preloaded `undef` body before argument validation. Its remaining raw
+  owning-term BIF bodies are inverse-only; attach, instrumentation, and
+  stack-inspection BIFs still need selected providers. Late debugger enablement
+  and per-module instrumentation snapshots remain compatibility gaps.
   The scheduler wall-time counters and enable state remain source-free in the
   selected build. Their former owning-Term statistics renderer is inverse-only;
   selected statistics publication must build the BEAM result at its destination.
