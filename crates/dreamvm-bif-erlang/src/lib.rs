@@ -213,6 +213,7 @@ mod zlib_mod;
 pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
         binary_mod::bif_binary_compile_pattern_1_selected_shim as *const (),
+        process::bif_processes_iterator_0_selected_shim as *const (),
         binary_mod::bif_binary_copy_1_selected_shim as *const (),
         binary_mod::bif_binary_copy_2_selected_shim as *const (),
         binary_mod::bif_binary_encode_unsigned_1_selected_shim as *const (),

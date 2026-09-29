@@ -7462,16 +7462,26 @@ fn bif_erts_internal_processes_next(
 // erlang:processes_iterator/0 + erlang:processes_next/1 (OTP 28+)
 // ---------------------------------------------------------------------------
 
-/// `erlang:processes_iterator/0` -- returns the initial opaque iterator.
-///
-/// OTP: pure-Erlang in `erts/preloaded/src/erlang.erl` -- returns `{0, []}`.
-/// We register the BIF to short-circuit the auto-load path (DREAM intercepts
-/// many `erlang:*` exports natively rather than loading erlang.beam).
+/// Install the initial `{0, []}` process iterator in the caller's destination.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::processes_iterator/0`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erlang", name = "processes_iterator", arity = 0, cost = 1)]
-pub fn bif_processes_iterator_0() -> Result<Term, Exception> {
-    Ok(Term::tuple(vec![Term::int(0), Term::nil()]))
+pub fn bif_processes_iterator_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match call.return_built(args, &[], |builder| {
+        let index = builder.signed_integer(0)?;
+        let pids = builder.nil()?;
+        let iterator = builder.tuple(&[index, pids])?;
+        builder.select(iterator)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected iterator return leaves the exception terminal available"),
+    }
 }
 
 /// `erlang:processes_next/1(IterRef)` -- consume the OTP-shaped iterator

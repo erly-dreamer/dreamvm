@@ -24,6 +24,8 @@ wait_monitor_message(Ref, Left) ->
     end.
 
 main(_) ->
+    io:format("process_iterator_initial|~p~n", [erlang:processes_iterator()]),
+
     Target1 = spawn(fun() -> receive stop -> ok end end),
     Ref1 = monitor(process, Target1, [{tag, custom_down}]),
     exit(Target1, kill),
