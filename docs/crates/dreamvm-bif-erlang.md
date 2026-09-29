@@ -991,6 +991,14 @@ prior count, and changes the value read by `system_info`; normal-scheduler
 online changes apply OTP's proportional adjustment. These transitions do not
 claim or alter a dirty execution topology.
 
+The old `SystemFlagState` CPU-topology value is an inverse-only detached
+`Term` store for the old `system_flag/2` callback. Selected `VmRegistries`
+does not retain that store. The selected topology boundary still needs the
+OTP `erlang:set_cpu_topology/1` wrapper and `internal_cpu_topology` validation,
+a typed defined/used/detected topology read for `system_info/1`, and a single
+scheduler binding owner shared with boot `+sct`. A raw term swap cannot stand
+in for those effects or their prior-value and `badarg` behavior.
+
 Trace-session fast-path counters are VM-owned derived state. Pattern updates
 maintain them on empty/non-empty transitions, and destroying a custom session
 retires every counter that session contributed while holding the trace-map

@@ -56,16 +56,18 @@ pub enum SystemLoggerDestination {
 /// Mutable `erlang:system_flag/2` values that belong to one VM.
 ///
 /// The system logger retains only a rootless scalar or PID identity. The
-/// remaining legacy CPU-topology flag detaches its boxed value.
+/// inverse-only CPU-topology compatibility flag detaches its boxed value.
 pub struct SystemFlagState {
     system_logger: std::sync::Mutex<SystemLoggerDestination>,
     identity_domain: dreamvm_term::VmIdentityDomain,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     cpu_topology: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
     outstanding_system_requests_limit: AtomicUsize,
 }
 
 impl SystemFlagState {
     fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Self {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let atom = |name: &[u8]| {
             dreamvm_term::Term::atom(
                 erly_symbols::Atom::from_utf8(name).expect("system flag default atom"),
@@ -79,6 +81,7 @@ impl SystemFlagState {
             // `erts_atomic_init_nob(&system_logger, am_logger)`.
             system_logger: std::sync::Mutex::new(SystemLoggerDestination::Registered),
             identity_domain,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             cpu_topology: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
                 b"undefined",
             ))),
@@ -180,6 +183,7 @@ impl SystemFlagState {
     ///
     /// Panics if the `cpu_topology` `Mutex` is poisoned, i.e. a prior holder
     /// of the lock panicked while holding it.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn swap_cpu_topology(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
         let detached = dreamvm_term::OffHeapTerm::detach(value);
         std::mem::replace(
