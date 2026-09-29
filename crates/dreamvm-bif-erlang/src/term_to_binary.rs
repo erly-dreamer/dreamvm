@@ -70,19 +70,6 @@ fn atom_is(term: &Term, name: &str) -> bool {
     matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == name)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn ascii_atom(name: &'static [u8]) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn binary_to_term_2_badopt() -> Exception {
-    Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
-        (ascii_atom(b"cause"), ascii_atom(b"badopt")),
-        (ascii_atom(b"module"), ascii_atom(b"erl_erts_errors")),
-    ]))
-}
-
 /// Extract a small integer from a term, if it is one.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn as_int(term: &Term) -> Option<i64> {
@@ -383,23 +370,6 @@ pub fn term_to_external(term: &Term, opts: &EncodeOptions) -> Result<Vec<u8>, En
 // ---------------------------------------------------------------------------
 // BIFs
 // ---------------------------------------------------------------------------
-
-/// Input bytes per extra reduction charged by the inverse `binary_to_term/2`.
-/// OTP decodes the external-term payload byte-by-byte, decrementing
-/// a `reds` budget and charging `BUMP_REDS(p, consumed / B2T_BYTES_PER_REDUCTION)`
-/// where `B2T_BYTES_PER_REDUCTION = 128` (`erts/emulator/beam/external.c:1914`).
-/// DREAM mirrors the proportionality by charging `input_byte_len / 128`
-/// post-hoc -- derived from the payload the decode walk already consumed, so
-/// there is no separate pre-dispatch sizing walk. A payload below the divisor
-/// charges 0 extra (the flat base cost still applies), matching OTP's baseline
-/// for tiny terms.
-///
-/// The selected `term_to_binary/1,2` resident continuation charges bounded
-/// traversal, bulk-copy, and compression work as each phase advances. Its
-/// continuation owns the charge, so retrying a published phase never executes
-/// or charges the phase twice.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-const B2T_BYTES_PER_REDUCTION: usize = 128;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 const SELECTED_ETF_WORK_PER_SLICE: u32 = 256;
@@ -2326,13 +2296,11 @@ impl SelectedEtfContinuation {
                                 };
                                 // OTP's safe EXPORT_EXT accepts a builtin
                                 // without a loaded code-index entry. Match
-                                // the NIF adapter and the inverse decoder's
-                                // active-export walk before querying that
-                                // separate registry.
+                                // the NIF adapter before querying the
+                                // separate active-export registry.
                                 if crate::process::is_builtin_atoms(module, function, *arity)
-                                    || context.resolve_etf_export(
-                                        module, function, *arity, admission,
-                                    )?
+                                    || context
+                                        .resolve_etf_export(module, function, *arity, admission)?
                                 {
                                     Resolution::Accepted
                                 } else {
@@ -2568,16 +2536,6 @@ pub fn bif_binary_to_term_2_selected<'call>(
     ))
 }
 
-/// Record the post-hoc reduction charge for a `binary_to_term` decode over
-/// `byte_len` input bytes. The interpreter's process-BIF dispatch path drains
-/// and charges it after the body returns (see
-/// `dreamvm_error::extra_reductions`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn charge_b2t_reductions(byte_len: usize) {
-    let reds = (byte_len / B2T_BYTES_PER_REDUCTION).min(u32::MAX as usize) as u32;
-    dreamvm_error::extra_reductions::charge_extra_reductions(reds);
-}
-
 // ---------------------------------------------------------------------------
 // erlang:term_to_iovec/1,2
 // ---------------------------------------------------------------------------
@@ -2681,219 +2639,9 @@ pub fn bif_term_to_iovec_2_process(
     Ok(Term::cons(bin, Term::nil()))
 }
 
-/// Extract the byte slice from a binary term, or `badarg`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
-    match term.view() {
-        ReprView::Binary(bytes) => Ok(bytes),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 // ---------------------------------------------------------------------------
-// binary_to_term [safe] enforcement + limits
+// Rustler NIF compatibility safe-export walk
 // ---------------------------------------------------------------------------
-//
-// OTP's `safe` option (`am_safe` in `external.c`) restricts decoding along two
-// independent axes (NOT a blanket "no funs" rule -- modern OTP `[safe]` decodes
-// funs fine as long as these two constraints hold):
-//
-//   1. **No new atoms.** Every atom reference must resolve to an atom already in
-//      the atom table. `dec_atom` under `ERTS_DIST_EXT_BTT_SAFE` uses
-//      `erts_atom_get` (lookup-only) instead of `erts_atom_put`
-//      (create-or-lookup), so a novel atom aborts the decode
-//      (`external.c` `dec_atom`). This applies to every tag that carries an
-//      atom, including the module/function atoms of NEW_FUN_EXT and EXPORT_EXT.
-//
-//   2. **EXPORT_EXT active-code-index entry.** An `fun M:F/A` external reference
-//      (EXPORT_EXT, tag 113) is rejected when
-//      `erts_active_export_entry(mod, name, arity)` returns NULL
-//      (`external.c:5011-5014`). Despite its name, that lookup may find an
-//      inactive error-handler/import entry, not only a currently loaded
-//      function. The check applies only to EXPORT_EXT; NEW_FUN_EXT carries no
-//      such requirement (`external.c:5081-5155`).
-//
-// DREAM's approach:
-//
-//   - Axis 1 lives in dreamvm-etf: `binary_to_term_with_opts` runs a byte-level
-//     prescan BEFORE the full decode, walking all atom tags in the raw ETF bytes
-//     and rejecting any atom name not already in the node atom table (via
-//     `ProcessTable::atom_table()`). This mirrors `erts_atom_get` vs
-//     `erts_atom_put`.
-//
-//   - Axis 2 lives HERE, in the BIF tier: dreamvm-etf has no code table. DREAM
-//     recognizes builtins plus the VM's monotonic active export-entry table.
-//     Trusted decoding stages valid EXPORT_EXT MFAs in wire order; successful
-//     code-index seams promote the staged set. Safe decoding only reads the
-//     active view, then walks the decoded term for external funs and rejects an
-//     absent MFA with `badarg`. This table is deliberately distinct from
-//     callable exports, matching OTP's inactive error-handler stubs/imports.
-//
-// `max_term_depth` and `max_term_size` are DREAM-specific extensions: callers
-// can cap the decoded term's byte width and its nesting depth before decode
-// begins. The default
-// retains the 32 MiB COMPRESSED_EXT correctness bound
-// (`dest_len > 32*1024*1024` in `external.c`) but applies no depth policy.
-//
-// OTP source: `external.c` `binary_to_term_2` -- `opts |= ERTS_DIST_EXT_BTT_SAFE`;
-// `dec_term` depth bounded by C-stack; size guard at `dest_len > 32*1024*1024`.
-
-/// `erlang:binary_to_term/2` -- decode with options.
-///
-/// Recognised options:
-///
-/// - `safe`: restrict decoding to (1) atoms already present in the node atom
-///   table -- pre-scanned via `erts_atom_get`-equivalent lookup in dreamvm-etf,
-///   no new atoms created -- and (2) external `fun M:F/A` references
-///   (EXPORT_EXT) whose MFA has an active ETF export-table entry. Modern OTP `[safe]`
-///   does NOT blanket-reject funs. Its `erts_active_export_entry` name is
-///   surprising: the lookup may return an inactive error-handler/import entry
-///   from the active code index, not only a currently loaded function. DREAM
-///   mirrors that separation with a monotonic active/staged table; callable
-///   exports remain a distinct registry. `dreamvm-etf` itself has no code state.
-///   OTP source: `external.c:5011-5014`, `export.h:175-183`, and
-///   `export.c::erts_find_export_entry`.
-///
-/// - `{max_term_depth, N}`: reject the payload if its nesting depth exceeds `N`.
-///   A DREAM extension, and therefore gated behind the `dream_extensions`
-///   capability (ADR 0037): OTP's option list is exactly `safe | used`, and
-///   `erlang:binary_to_term(B, [{max_term_depth, 10}])` is `error:badarg` on
-///   the pinned OTP 29.0.5. On a default VM DREAM rejects it the same way, so
-///   code written against DREAM cannot silently "work" here and crash on
-///   production OTP.
-///
-/// - `{max_term_size, M}`: reject the payload if the width of the decoded term
-///   (the version byte plus that term's body) exceeds `M`. Bytes trailing the
-///   first complete term are outside the bound, because `binary_to_term/2`
-///   stops there and never reads them. Same status and the same gate as
-///   `max_term_depth`. OTP's nearest analogue is the 32 MB `COMPRESSED_EXT`
-///   guard (`dest_len > 32*1024*1024` in `external.c`), which is not
-///   caller-settable.
-///
-/// - `used`: return `{Term, BytesUsed}` instead of `Term`, where `BytesUsed` is
-///   the number of input bytes the decode consumed (the version byte plus the
-///   term body, excluding any trailing bytes). For a COMPRESSED_EXT payload the
-///   count is the *compressed* outer length, not the decompressed size --
-///   matching OTP, which reports the bytes physically read from the binary.
-///   OTP source: `external.c` `binary_to_term_int` with `ERTS_DIST_EXT_BTT_USED`.
-///
-/// `[]` or missing options: same as `binary_to_term/1`, including its 32 MiB
-/// default size bound and default-unbounded nesting depth.
-/// Any other option or a non-proper option list is `badarg`, matching OTP's
-/// `else { goto error; }` on the first unrecognised element.
-///
-/// OTP source: `external.c` `binary_to_term_2`.
-///
-/// `wants_process = true`, so the `#[bif]` macro does not submit it to the BIF
-/// inventory; the generated `bif_binary_to_term_2_shim` is wired into
-/// `PROCESS_BIF_REGISTRY` (in `process.rs`) so the BIF is reachable from BEAM
-/// bytecode.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "binary_to_term",
-    arity = 2,
-    cost = 1,
-    charge_owner = "body",
-    wants_process = true
-)]
-pub fn bif_binary_to_term_2(
-    _caller: &Pid,
-    bin: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let options = proper_list(&opts).ok_or_else(binary_to_term_2_badopt)?;
-    let mut safe = false;
-    let mut used = false;
-    let mut limits = DecodeLimits::default();
-    for opt in &options {
-        if atom_is(opt, "safe") {
-            safe = true;
-        } else if atom_is(opt, "used") {
-            // `used` makes the result `{Term, BytesUsed}` -- the count of input
-            // bytes the decode consumed (OTP `ERTS_DIST_EXT_BTT_USED`).
-            used = true;
-        } else if let ReprView::Tuple(elems) = opt.view()
-            && elems.len() == 2
-            && dream_extensions_enabled()
-        {
-            if atom_is(&elems[0], "max_term_depth") {
-                match as_int(&elems[1]) {
-                    Some(n) if n > 0 && n <= u32::MAX as i64 => {
-                        limits.max_depth = n as u32;
-                    }
-                    _ => return Err(binary_to_term_2_badopt()),
-                }
-            } else if atom_is(&elems[0], "max_term_size") {
-                match as_int(&elems[1]) {
-                    Some(n) if n > 0 => {
-                        limits.max_size_bytes = n as usize;
-                    }
-                    _ => return Err(binary_to_term_2_badopt()),
-                }
-            } else {
-                return Err(binary_to_term_2_badopt());
-            }
-        } else {
-            return Err(binary_to_term_2_badopt());
-        }
-    }
-    let bytes = binary_bytes(&bin)?;
-    // K3 Gap B: charge size-proportional reductions for the decode walk (see
-    // the inverse decoder. OTP `BUMP_REDS(p, consumed / 128)`.
-    charge_b2t_reductions(bytes.len());
-    // Both decoder forms share option validation in dreamvm-etf. Keeping the
-    // gates there prevents `used` from drifting away from the ordinary path.
-    let (decoded, used_count) = if !safe {
-        let lookup = table.export_lookup().map(|lookup| lookup.as_ref());
-        let mut admit = |atom: &Atom| table.atom_table().intern(atom.as_str()).is_ok();
-        let mut stage = |module: Atom, function: Atom, arity: u32| {
-            if let Some(lookup) = lookup {
-                lookup.stage_etf_export_entries(&[(module, function, arity)]);
-            }
-        };
-        dreamvm_etf::binary_to_term_used_trusted_with_hooks_in_domain(
-            bytes,
-            table.atom_table(),
-            limits,
-            &mut admit,
-            &mut stage,
-            table.identity_domain(),
-            None,
-        )
-        .map_err(|error| match error {
-            dreamvm_etf::EtfError::AtomTableCapExceeded => Exception::system_limit_no_interner(),
-            _ => Exception::badarg_no_interner(),
-        })?
-    } else {
-        dreamvm_etf::binary_to_term_used_with_opts_in_domain(
-            bytes,
-            true,
-            table.atom_table(),
-            limits,
-            table.identity_domain(),
-            None,
-        )
-        .map_err(|_| Exception::badarg_no_interner())?
-    };
-
-    if safe
-        && !all_external_mfas_active(
-            &decoded,
-            table.export_lookup().map(|lookup| lookup.as_ref()),
-        )
-    {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    if used {
-        // OTP returns `{Term, BytesUsed}` for the `used` option.
-        Ok(Term::tuple(vec![decoded, Term::from(used_count as i64)]))
-    } else {
-        Ok(decoded)
-    }
-}
 
 /// Walk `term` and return `false` if any external `fun M:F/A` value
 /// (`FunKind::External`, produced by an EXPORT_EXT tag) names an MFA that is not
@@ -3689,62 +3437,14 @@ mod tests {
         assert!(super::decode_nif_external_term(&bytes, false, &atoms, None, &domain).is_none());
     }
 
-    /// Build a minimal `ProcessTable` for tests that exercise the
-    /// `wants_process`-gated `binary_to_term/2` inner function.
+    /// Build a process table for NIF ETF admission tests.
     fn make_proc_table() -> ProcessTable {
         let at = Arc::new(AtomTable::default());
         ProcessTable::new(at)
     }
 
-    fn reason_atom(exc: &Exception) -> Option<&str> {
-        match exc.value.view() {
-            ReprView::Atom(atom) => Some(atom.atom().as_str()),
-            _ => None,
-        }
-    }
-
-    /// A process table and provenance-bearing caller for process-context tests.
-    fn proc_context() -> (ProcessTable, Pid) {
-        let mut table = make_proc_table();
-        let pid = spawn_caller(&mut table);
-        (table, pid)
-    }
-
-    fn spawn_caller(table: &mut ProcessTable) -> Pid {
-        let key = table.spawn(dreamvm_process::SpawnOpts::default());
-        table
-            .resident_pid(&key)
-            .expect("spawned caller belongs to this process table")
-    }
-
-    /// Decode with `binary_to_term/2` and empty options in a fresh process.
-    fn decode_default_for_test(bin: Term) -> Result<Term, Exception> {
-        let (mut pt, pid) = proc_context();
-        super::bif_binary_to_term_2_inner(
-            &pid,
-            bin,
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-    }
-
-    /// Call `bif_binary_to_term_2_inner` with a fresh process table.
-    fn b2t_2(bin: Term, opts: Term) -> Result<Term, Exception> {
-        let (mut pt, pid) = proc_context();
-        bif_binary_to_term_2_inner(
-            &pid,
-            bin,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-    }
-
     fn atom(name: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
-    }
-
-    fn nonode() -> Atom {
-        Atom::from_utf8(b"nonode@nohost").expect("nonode@nohost is a valid atom")
     }
 
     fn list(elems: Vec<Term>) -> Term {
@@ -4030,9 +3730,8 @@ mod tests {
     }
 
     #[test]
-    fn bif_and_nif_round_trip_export_ext_arity_256() {
-        let mut table = proc_table_with_lists_exports();
-        let pid = spawn_caller(&mut table);
+    fn nif_round_trip_export_ext_arity_256() {
+        let table = proc_table_with_lists_exports();
         let lookup = Arc::clone(table.export_lookup().expect("test registry installed"));
 
         let (nif_term, _) = decode_nif_test(
@@ -4046,18 +3745,6 @@ mod tests {
             dreamvm_etf::term_to_binary(&nif_term).unwrap(),
             EXPORT_EXT_LISTS_MODULE_INFO_256,
         );
-
-        let bif_term = super::bif_binary_to_term_2_inner(
-            &pid,
-            Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_256.to_vec()),
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .expect("default decode accepts EXPORT_EXT arity 256");
-        let ReprView::Fun(closure) = bif_term.view() else {
-            panic!("expected external fun");
-        };
-        assert_eq!(closure.arity, 256);
 
         lookup.commit_etf_export_entries(&[]);
         assert!(
@@ -4180,130 +3867,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_default_decode_stages_export_entry() {
-        let mut table = proc_table_with_lists_exports();
-        let pid = spawn_caller(&mut table);
-        let trusted = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
-        bif_binary_to_term_2_inner(
-            &pid,
-            trusted,
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .expect("default decode accepts trusted EXPORT_EXT");
-
-        assert!(
-            bif_binary_to_term_2_inner(
-                &pid,
-                Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec()),
-                list(vec![atom("safe")]),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err(),
-            "trusted decoding stages but does not immediately activate"
-        );
-
-        let lookup = Arc::clone(table.export_lookup().expect("test registry installed"));
-        lookup.commit_etf_export_entries(&[(
-            Atom::from_utf8(b"unrelated").unwrap(),
-            Atom::from_utf8(b"flip").unwrap(),
-            0,
-        )]);
-        assert!(
-            bif_binary_to_term_2_inner(
-                &pid,
-                Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec()),
-                list(vec![atom("safe")]),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_ok(),
-            "the next unrelated successful flip promotes the staged stub"
-        );
-        assert!(!lookup.is_exported(
-            &Atom::from_utf8(b"lists").unwrap(),
-            &Atom::from_utf8(b"module_info").unwrap(),
-            3,
-        ));
-    }
-
-    #[test]
-    fn trusted_bif_structural_truncation_does_not_stage_an_earlier_export() {
-        let mut table = proc_table_with_lists_exports();
-        let pid = spawn_caller(&mut table);
-        let mut truncated = vec![131, 104, 2];
-        truncated.extend_from_slice(&EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
-
-        assert!(
-            super::bif_binary_to_term_2_inner(
-                &pid,
-                Term::binary(truncated),
-                Term::nil(),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
-        table
-            .export_lookup()
-            .expect("test registry installed")
-            .commit_etf_export_entries(&[]);
-        assert!(
-            bif_binary_to_term_2_inner(
-                &pid,
-                Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec()),
-                list(vec![atom("safe")]),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn trusted_bif_admits_atoms_only_until_a_semantic_failure() {
-        let mut table = make_proc_table();
-        let pid = spawn_caller(&mut table);
-        let mut bytes = vec![131, 104, 3, 119, 22];
-        bytes.extend_from_slice(b"ordered_atom_first_xyz");
-        bytes.push(113);
-        for name in [
-            b"ordered_export_mod_xyz".as_slice(),
-            b"ordered_export_fun_xyz",
-        ] {
-            bytes.extend_from_slice(&[119, name.len() as u8]);
-            bytes.extend_from_slice(name);
-        }
-        let bad_arity = b"ordered_bad_arity_xyz";
-        bytes.extend_from_slice(&[119, bad_arity.len() as u8]);
-        bytes.extend_from_slice(bad_arity);
-        let unreached = b"ordered_unreached_xyz";
-        bytes.extend_from_slice(&[119, unreached.len() as u8]);
-        bytes.extend_from_slice(unreached);
-
-        assert!(
-            super::bif_binary_to_term_2_inner(
-                &pid,
-                Term::binary(bytes),
-                Term::nil(),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
-        for admitted in [
-            "ordered_atom_first_xyz",
-            "ordered_export_mod_xyz",
-            "ordered_export_fun_xyz",
-            "ordered_bad_arity_xyz",
-        ] {
-            assert!(table.atom_table().by_name(admitted).is_some());
-        }
-        assert!(
-            table
-                .atom_table()
-                .by_name("ordered_unreached_xyz")
-                .is_none()
-        );
-    }
-
-    #[test]
     fn active_export_walk_reaches_native_record_fields() {
         let table = proc_table_with_lists_exports();
         let external_fun = dreamvm_etf::binary_to_term(EXPORT_EXT_LISTS_MODULE_INFO_3).unwrap();
@@ -4327,35 +3890,15 @@ mod tests {
     }
 
     #[test]
-    fn default_bif_and_nif_decoders_accept_deep_terms_and_malformed_cleanup_on_a_small_stack() {
+    fn nif_decoder_accepts_deep_terms_and_malformed_cleanup_on_a_small_stack() {
         const DEPTH: usize = 20_000;
         let valid = deep_unary_tuple_etf(DEPTH, &[97, 7]);
         let truncated = deep_unary_tuple_etf(DEPTH, &[]);
 
         std::thread::Builder::new()
-            .name("deep-default-bif-nif-etf".into())
+            .name("deep-default-nif-etf".into())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let mut table = make_proc_table();
-                let pid = spawn_caller(&mut table);
-                let decoded = super::bif_binary_to_term_2_inner(
-                    &pid,
-                    Term::binary(valid.clone()),
-                    Term::nil(),
-                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                )
-                .expect("default decode has no depth ceiling");
-                drop(decoded);
-
-                let decoded = bif_binary_to_term_2_inner(
-                    &pid,
-                    Term::binary(valid.clone()),
-                    Term::nil(),
-                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                )
-                .expect("binary_to_term(Bin, []) has no default depth ceiling");
-                drop(decoded);
-
                 let atoms = AtomTable::default();
                 for safe in [true, false] {
                     let (decoded, used) = decode_nif_test(&valid, safe, &atoms, None)
@@ -4371,60 +3914,6 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
-    }
-
-    // --- ETF encoder round-trips through the default inverse decoder ---
-
-    fn rt(term: Term) {
-        let bin = encode_default_for_test(term.clone()).unwrap();
-        let ReprView::Binary(bytes) = bin.view() else {
-            panic!("term_to_binary must return a binary, got {:?}", bin);
-        };
-        assert_eq!(bytes[0], 131, "external format must carry the 131 prefix");
-        let out = decode_default_for_test(bin).unwrap();
-        assert_eq!(out, term, "round-trip must preserve the term");
-    }
-
-    #[test]
-    fn round_trip_int_boundary() {
-        rt(Term::from(0i64));
-        rt(Term::from(255i64));
-        rt(Term::from(256i64));
-        rt(Term::from(-1i64));
-        rt(Term::from(i64::MAX));
-    }
-
-    #[test]
-    fn round_trip_bigint() {
-        let n = num_bigint::BigInt::from(1u64) << 100;
-        rt(Term::bigint(n));
-    }
-
-    #[test]
-    fn round_trip_float_atom_binary() {
-        rt(Term::float(-1.5));
-        rt(atom("hello"));
-        rt(Term::binary(vec![1, 2, 3, 255, 0]));
-    }
-
-    #[test]
-    fn round_trip_tuple_list_nested() {
-        rt(tuple(vec![Term::from(1i64), atom("ok"), Term::from(2i64)]));
-        rt(list(vec![Term::from(10i64), Term::from(20i64)]));
-        rt(tuple(vec![
-            list(vec![Term::from(1i64), Term::from(2i64)]),
-            atom("nested"),
-        ]));
-    }
-
-    #[test]
-    fn round_trip_map() {
-        // Phoenix stores maps via term_to_binary; this is the headline case.
-        let m = Term::map_from_pairs(vec![
-            (atom("a"), Term::from(1i64)),
-            (atom("b"), list(vec![Term::from(2i64), Term::from(3i64)])),
-        ]);
-        rt(m);
     }
 
     /// `term_to_binary/2` with `[deterministic]` must emit canonical term-sorted
@@ -4518,59 +4007,6 @@ mod tests {
         );
     }
 
-    /// A compressed encode round-trips back through `binary_to_term` and carries
-    /// the COMPRESSED_EXT (80) tag for a compressible input.
-    #[test]
-    fn term_to_external_compressed_round_trips() {
-        let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
-        let term = Term::binary(big);
-        let opts = EncodeOptions {
-            compressed: Some(6),
-            ..EncodeOptions::default()
-        };
-        let bytes = super::term_to_external(&term, &opts).unwrap();
-        assert_eq!(bytes[0], 131, "ETF version prefix");
-        assert_eq!(bytes[1], 80, "COMPRESSED_EXT tag for compressible input");
-        let out = decode_default_for_test(Term::binary(bytes)).unwrap();
-        assert_eq!(out, term, "compressed encode must round-trip");
-    }
-
-    // --- binary_to_term badarg on malformed bytes ---
-
-    #[test]
-    fn binary_to_term_malformed_is_badarg() {
-        // Empty binary, wrong version, truncated.
-        for bad in [vec![], vec![130, 97, 1], vec![131, 97]] {
-            let r = decode_default_for_test(Term::binary(bad));
-            assert!(r.is_err(), "malformed bytes must be badarg");
-        }
-    }
-
-    #[test]
-    fn binary_to_term_non_binary_is_badarg() {
-        assert!(decode_default_for_test(Term::from(42i64)).is_err());
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_term_2_bad_options_carry_badopt_cause() {
-        let bytes = dreamvm_etf::term_to_binary(&atom("ok")).unwrap();
-        let expected = Term::map_from_pairs(vec![
-            (atom("cause"), atom("badopt")),
-            (atom("module"), atom("erl_erts_errors")),
-        ]);
-        for options in [
-            list(vec![atom("unknown")]),
-            list(vec![tuple(vec![atom("max_term_depth"), Term::from(0i64)])]),
-            Term::cons(atom("safe"), atom("improper")),
-        ] {
-            let error = b2t_2(Term::binary(bytes.clone()), options)
-                .expect_err("invalid binary_to_term/2 options must raise badarg");
-            assert_eq!(error.value, atom("badarg"));
-            assert_eq!(error.top_frame_error_info.as_deref(), Some(&expected));
-        }
-    }
-
     // --- term_to_binary/2 option handling ---
 
     #[test]
@@ -4639,255 +4075,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn t2b_2_round_trips_with_compressed_requested() {
-        // With `compressed` requested on a sufficiently large term, output is
-        // compressed and round-trips correctly.
-        // Use a large repeated binary to ensure compression actually wins.
-        let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
-        let term = Term::binary(big);
-        let bin = encode_with_options_for_test(
-            term.clone(),
-            list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
-        )
-        .unwrap();
-        let out = decode_default_for_test(bin.clone()).unwrap();
-        assert_eq!(out, term, "compressed round-trip must preserve the term");
-        // The output should be shorter than the uncompressed form for a
-        // compressible input; verify the COMPRESSED_EXT tag is present.
-        let ReprView::Binary(bytes) = bin.view() else {
-            panic!("expected binary");
-        };
-        assert_eq!(bytes[0], 131, "must carry ETF version prefix");
-        // For a large compressible term, byte[1] should be 80 (COMPRESSED).
-        assert_eq!(
-            bytes[1], 80,
-            "expected COMPRESSED_EXT tag (80) for compressible input"
-        );
-    }
-
-    #[test]
-    fn t2b_2_small_term_uncompressed_fallback() {
-        // Very small terms don't compress meaningfully; output stays uncompressed.
-        let term = atom("ok");
-        let bin =
-            encode_with_options_for_test(term.clone(), list(vec![atom("compressed")])).unwrap();
-        let out = decode_default_for_test(bin.clone()).unwrap();
-        assert_eq!(
-            out, term,
-            "small term with compressed opt must still round-trip"
-        );
-        // Output may be compressed or uncompressed; the important thing is
-        // that the round-trip works (already verified above).
-    }
-
-    // --- binary_to_term/2 option handling ---
-
-    #[test]
-    fn b2t_2_accepts_empty_opts_list() {
-        // Empty options list behaves identically to binary_to_term/1.
-        // Use a non-atom payload (integer) so no atom-table check is involved.
-        let bin = encode_default_for_test(Term::from(42i64)).unwrap();
-        assert!(b2t_2(bin.clone(), list(vec![])).is_ok());
-    }
-
-    #[test]
-    fn b2t_2_accepts_safe_for_known_atom() {
-        // safe must accept a payload whose atom is already in the process table.
-        // Pre-intern "ok" before encoding.
-        let mut pt = make_proc_table();
-        let pid = spawn_caller(&mut pt);
-        pt.atom_table().intern("ok").unwrap();
-        let bin = encode_default_for_test(atom("ok")).unwrap();
-        assert!(
-            bif_binary_to_term_2_inner(
-                &pid,
-                bin,
-                list(vec![atom("safe")]),
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn b2t_2_rejects_unknown_option() {
-        let bin = encode_default_for_test(Term::from(42i64)).unwrap();
-        assert!(b2t_2(bin, list(vec![atom("unsafe_opt")])).is_err());
-    }
-
-    /// `[used]` returns `{Term, BytesUsed}`. For `term_to_binary({hello, 1})`
-    /// OTP 29.0.5 reports 12 bytes used; trailing padding does not inflate the
-    /// count.
-    ///
-    /// OTP probe: `binary_to_term(<<(term_to_binary({hello,1}))/binary,0,0,0>>,
-    /// [used])` => `{{hello,1}, 12}`.
-    #[test]
-    fn b2t_2_used_returns_term_and_byte_count() {
-        let term = tuple(vec![atom("hello"), Term::from(1i64)]);
-        let bin = encode_default_for_test(term.clone()).unwrap();
-        let ReprView::Binary(plain) = bin.view() else {
-            panic!("term_to_binary must return a binary");
-        };
-        let plain_len = plain.len() as i64;
-        assert_eq!(plain_len, 12, "OTP 29.0.5 golden: {{hello,1}} is 12 bytes");
-
-        // Append trailing padding; `used` must report only the term's bytes.
-        let mut padded = plain.to_vec();
-        padded.extend_from_slice(&[0, 0, 0]);
-        let out = b2t_2(Term::binary(padded), list(vec![atom("used")])).unwrap();
-
-        let ReprView::Tuple(elems) = out.view() else {
-            panic!("[used] must return a 2-tuple, got {out:?}");
-        };
-        assert_eq!(elems.len(), 2, "[used] tuple must be {{Term, BytesUsed}}");
-        assert_eq!(elems[0], term, "[used] first element must be the term");
-        assert_eq!(
-            elems[1],
-            Term::from(plain_len),
-            "[used] byte count must exclude trailing padding"
-        );
-    }
-
-    /// `[used]` on a COMPRESSED_EXT payload reports the *compressed* outer
-    /// length, not the decompressed size (OTP parity).
-    #[test]
-    fn b2t_2_used_counts_compressed_outer_length() {
-        // A large repeated binary so compression actually fires.
-        let big: Vec<u8> = std::iter::repeat_n(b'a', 200).collect();
-        let term = Term::binary(big);
-        let bin = encode_with_options_for_test(
-            term.clone(),
-            list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
-        )
-        .unwrap();
-        let ReprView::Binary(compressed) = bin.view() else {
-            panic!("expected binary");
-        };
-        assert_eq!(compressed[1], 80, "precondition: payload is COMPRESSED_EXT");
-        let compressed_len = compressed.len() as i64;
-
-        let mut padded = compressed.to_vec();
-        padded.extend_from_slice(&[0, 0, 0, 0, 0]);
-        let out = b2t_2(Term::binary(padded), list(vec![atom("used")])).unwrap();
-        let ReprView::Tuple(elems) = out.view() else {
-            panic!("[used] must return a 2-tuple");
-        };
-        assert_eq!(elems[0], term, "decompressed term must round-trip");
-        assert_eq!(
-            elems[1],
-            Term::from(compressed_len),
-            "[used] must report the compressed outer length, not the inflated size"
-        );
-    }
-
-    #[test]
-    fn b2t_2_used_honours_depth_limit() {
-        let mut term = Term::from(1i64);
-        for _ in 0..6 {
-            term = tuple(vec![term]);
-        }
-        let bin = encode_default_for_test(term).unwrap();
-        let opts = list(vec![
-            atom("used"),
-            tuple(vec![atom("max_term_depth"), Term::from(5i64)]),
-        ]);
-
-        assert!(b2t_2(bin, opts).is_err());
-    }
-
-    #[test]
-    fn b2t_2_used_honours_inflated_size_limit() {
-        let bin = encode_with_options_for_test(
-            Term::binary(vec![b'a'; 4 * 1024]),
-            list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
-        )
-        .unwrap();
-        let ReprView::Binary(bytes) = bin.view() else {
-            panic!("expected binary");
-        };
-        assert!(bytes.len() < 128, "fixture must fit as compressed input");
-        let opts = list(vec![
-            atom("used"),
-            tuple(vec![atom("max_term_size"), Term::from(128i64)]),
-        ]);
-
-        assert!(b2t_2(bin, opts).is_err());
-    }
-
-    #[test]
-    fn non_safe_decode_reports_atom_table_capacity() {
-        let mut table = ProcessTable::new(Arc::new(AtomTable::new(0)));
-        let pid = spawn_caller(&mut table);
-        let bin = encode_default_for_test(atom("new_atom")).unwrap();
-
-        let error = super::bif_binary_to_term_2_inner(
-            &pid,
-            bin,
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .unwrap_err();
-        assert_eq!(reason_atom(&error), Some("system_limit"));
-    }
-
-    /// `[used]` composes with `[safe]`: a known atom decodes and reports its
-    /// byte count; the safe atom-gate still rejects a novel atom.
-    #[test]
-    fn b2t_2_used_with_safe() {
-        let mut pt = make_proc_table();
-        let pid = spawn_caller(&mut pt);
-        pt.atom_table().intern("ok").unwrap();
-        let bin = encode_default_for_test(atom("ok")).unwrap();
-        let ReprView::Binary(plain) = bin.view() else {
-            panic!("expected binary");
-        };
-        let plain_len = plain.len() as i64;
-
-        let out = bif_binary_to_term_2_inner(
-            &pid,
-            bin.clone(),
-            list(vec![atom("safe"), atom("used")]),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("[safe, used] must accept a known atom");
-        let ReprView::Tuple(elems) = out.view() else {
-            panic!("[used] must return a 2-tuple");
-        };
-        assert_eq!(elems[0], atom("ok"));
-        assert_eq!(elems[1], Term::from(plain_len));
-
-        // A novel atom is still rejected under [safe, used].
-        let novel = encode_default_for_test(atom("novel_used_safe_xyzzy")).unwrap();
-        assert!(
-            bif_binary_to_term_2_inner(
-                &pid,
-                novel,
-                list(vec![atom("safe"), atom("used")]),
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-            )
-            .is_err(),
-            "[safe, used] must still reject a novel atom"
-        );
-    }
-
-    /// safe=true rejects an ETF binary containing a novel atom (not in the
-    /// process atom table at call time).
-    ///
-    /// OTP source: `external.c` `binary_to_term_2` ERTS_DIST_EXT_BTT_SAFE:
-    /// `if (!erts_atom_get((char*)ep, len, objp, char_enc)) goto error`.
-    #[test]
-    fn b2t_2_safe_rejects_novel_atom() {
-        // Encode an atom that the fresh ProcessTable has never seen.
-        let bin = encode_default_for_test(atom("totally_novel_atom_xyzzy")).unwrap();
-        let result = b2t_2(bin, list(vec![atom("safe")]));
-        assert!(
-            result.is_err(),
-            "safe must reject novel atom, got: {result:?}"
-        );
-    }
-
-    // --- binary_to_term/2 [safe] active export-entry view ---
+    // --- NIF [safe] active export-entry view ---
     //
     // These hand-built EXPORT_EXT encodings exercise DREAM's current
     // active code-index registry after the existing-atom gate:
@@ -4951,46 +4139,6 @@ mod tests {
         }
         table.set_export_lookup(Arc::new(crate::export_registry::ExportRegistry::new()));
         table
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bif_safe_decode_requires_an_active_export_entry_for_private_nif_funs() {
-        let module = Atom::from_utf8(b"prim_file").unwrap();
-        let function = Atom::from_utf8(b"get_device_cwd_nif").unwrap();
-        assert!(
-            crate::dispatch::BIF_REGISTRY.iter().any(|entry| {
-                entry.module == "prim_file"
-                    && entry.function == "get_device_cwd_nif"
-                    && entry.arity == 1
-                    && entry.visibility == dreamvm_error::BifVisibility::PrivateNif
-            }),
-            "the supported-host private helper must be linked into this test"
-        );
-        assert!(!crate::process::is_builtin_atoms(&module, &function, 1));
-
-        let mut table = proc_table_for_private_nif_export();
-        let pid = spawn_caller(&mut table);
-        let safe_decode = |table: &mut ProcessTable| {
-            bif_binary_to_term_2_inner(
-                &pid,
-                Term::binary(EXPORT_EXT_PRIM_FILE_DEVICE_CWD_1.to_vec()),
-                list(vec![atom("safe")]),
-                &mut dreamvm_process::ResidentOps::bind(table, None),
-            )
-        };
-        assert!(safe_decode(&mut table).is_err());
-        super::bif_binary_to_term_2_inner(
-            &pid,
-            Term::binary(EXPORT_EXT_PRIM_FILE_DEVICE_CWD_1.to_vec()),
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .expect("trusted BEAM decode stages the private external fun");
-        let lookup = Arc::clone(table.export_lookup().expect("test registry installed"));
-        lookup.commit_etf_export_entries(&[]);
-        assert!(safe_decode(&mut table).is_ok());
-        assert!(!lookup.is_exported(&module, &function, 1));
     }
 
     #[cfg(unix)]
@@ -5131,47 +4279,6 @@ mod tests {
         bytes
     }
 
-    /// `[safe]` decodes an EXPORT_EXT whose MFA has an active export entry.
-    #[test]
-    fn b2t_2_safe_accepts_loaded_export_ext_fun() {
-        let mut pt = proc_table_with_lists_exports();
-        let pid = spawn_caller(&mut pt);
-        let bin = Term::binary(EXPORT_EXT_LISTS_REVERSE_1.to_vec());
-        let out = bif_binary_to_term_2_inner(
-            &pid,
-            bin,
-            list(vec![atom("safe")]),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("[safe] must accept fun lists:reverse/1 -- a loaded export");
-        let ReprView::Fun(closure) = out.view() else {
-            panic!("expected an external fun, got {out:?}");
-        };
-        assert_eq!(closure.kind, FunKind::External);
-        assert_eq!(closure.arity, 1);
-    }
-
-    /// `[safe]` rejects an EXPORT_EXT whose atoms all exist but whose MFA is NOT
-    /// an active export entry. This is the crux divergence from a pure
-    /// atom-gate: `lists` and `module_info` are both interned, so the atom-gate
-    /// passes; only the active-code-index check can reject.
-    #[test]
-    fn b2t_2_safe_rejects_unloaded_export_ext_fun() {
-        let mut pt = proc_table_with_lists_exports();
-        let pid = spawn_caller(&mut pt);
-        let bin = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
-        let result = bif_binary_to_term_2_inner(
-            &pid,
-            bin,
-            list(vec![atom("safe")]),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        assert!(
-            result.is_err(),
-            "[safe] must reject fun lists:module_info/3 (atoms exist but MFA is not a loaded export), got: {result:?}"
-        );
-    }
-
     #[test]
     fn safe_export_walk_short_circuits_at_the_first_inactive_sibling() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5300,33 +4407,6 @@ mod tests {
     }
 
     #[test]
-    fn bif_safe_default_walks_deep_active_and_inactive_exports_on_a_small_stack() {
-        const DEPTH: usize = 20_000;
-        let active = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_REVERSE_1[1..]);
-        let inactive = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_MODULE_INFO_3[1..]);
-
-        std::thread::Builder::new()
-            .name("deep-bif-safe-export".into())
-            .stack_size(128 * 1024)
-            .spawn(move || {
-                for (bytes, accepted) in [(active, true), (inactive, false)] {
-                    let mut table = proc_table_with_lists_exports();
-                    let pid = spawn_caller(&mut table);
-                    let result = bif_binary_to_term_2_inner(
-                        &pid,
-                        Term::binary(bytes),
-                        list(vec![atom("safe")]),
-                        &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                    );
-                    assert_eq!(result.is_ok(), accepted);
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
     fn nif_safe_default_walks_deep_active_and_inactive_exports_on_a_small_stack() {
         const DEPTH: usize = 20_000;
         let active = deep_external_fun_etf(DEPTH, &EXPORT_EXT_LISTS_REVERSE_1[1..]);
@@ -5348,355 +4428,6 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
-    }
-
-    /// WITHOUT `[safe]`, the same unloaded-export EXPORT_EXT decodes to the fun
-    /// -- the export-entry gate is `[safe]`-only.
-    #[test]
-    fn b2t_2_non_safe_decodes_unloaded_export_ext_fun() {
-        let mut pt = proc_table_with_lists_exports();
-        let pid = spawn_caller(&mut pt);
-        let bin = Term::binary(EXPORT_EXT_LISTS_MODULE_INFO_3.to_vec());
-        let out = bif_binary_to_term_2_inner(
-            &pid,
-            bin,
-            list(vec![]),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("non-[safe] must decode fun lists:module_info/3 unchanged");
-        let ReprView::Fun(closure) = out.view() else {
-            panic!("expected an external fun, got {out:?}");
-        };
-        assert_eq!(closure.kind, FunKind::External);
-        assert_eq!(closure.arity, 3);
-    }
-
-    /// A non-safe `binary_to_term` interns its decoded atoms into the node
-    /// table, so a later `[safe]` decode of the same novel atom -- on the SAME
-    /// process table -- then succeeds.
-    ///
-    /// This is the OTP safe/non-safe ordering: `dec_atom` calls `erts_atom_put`
-    /// when the safe flag is clear (`external.c` ~3060), making the atom a
-    /// permanent table member that the next `[safe]` decode's `erts_atom_get`
-    /// resolves.  Before the fix, the non-safe decode never populated the node
-    /// table, so the `[safe]` step would always reject.
-    #[test]
-    fn non_safe_decode_interns_atom_for_later_safe_decode() {
-        let mut pt = make_proc_table();
-        let pid = spawn_caller(&mut pt);
-        let bin = encode_default_for_test(atom("novel_then_safe_xyzzy")).unwrap();
-
-        // [safe] up front rejects -- the atom is not yet in the node table.
-        assert!(
-            bif_binary_to_term_2_inner(
-                &pid,
-                bin.clone(),
-                list(vec![atom("safe")]),
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_err(),
-            "precondition: [safe] must reject before the non-safe decode interns the atom"
-        );
-
-        // A non-safe default decode interns the atom.
-        super::bif_binary_to_term_2_inner(
-            &pid,
-            bin.clone(),
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            pt.atom_table().by_name("novel_then_safe_xyzzy").is_some(),
-            "non-safe default decode must intern the atom (erts_atom_put)"
-        );
-
-        // Now the [safe] decode of the same bytes succeeds.
-        assert!(
-            bif_binary_to_term_2_inner(
-                &pid,
-                bin,
-                list(vec![atom("safe")]),
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_ok(),
-            "after a non-safe decode interns the atom, a [safe] decode must succeed"
-        );
-    }
-
-    #[test]
-    fn non_safe_decode_interns_atom_from_compressed_payload() {
-        let mut pt = make_proc_table();
-        let pid = spawn_caller(&mut pt);
-        let name = "compressed_novel_then_safe_xyzzy";
-        let mut elems = Vec::new();
-        for _ in 0..256 {
-            elems.push(atom(name));
-        }
-        let term = list(elems);
-        let bin = encode_with_options_for_test(
-            term,
-            list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
-        )
-        .unwrap();
-        let ReprView::Binary(bytes) = bin.view() else {
-            panic!("expected binary");
-        };
-        assert_eq!(bytes[1], 80, "test payload must use COMPRESSED_EXT");
-
-        assert!(
-            bif_binary_to_term_2_inner(
-                &pid,
-                bin.clone(),
-                list(vec![atom("safe")]),
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_err(),
-            "precondition: [safe] must reject before non-safe decode interns the atom"
-        );
-
-        super::bif_binary_to_term_2_inner(
-            &pid,
-            bin.clone(),
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            pt.atom_table().by_name(name).is_some(),
-            "non-safe decode must intern atoms from compressed payloads"
-        );
-        assert!(
-            bif_binary_to_term_2_inner(
-                &pid,
-                bin,
-                list(vec![atom("safe")]),
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_ok(),
-            "after non-safe decode, [safe] must accept the compressed payload"
-        );
-    }
-
-    /// safe=true accepts an ETF binary whose atom was pre-interned in the
-    /// process atom table.
-    ///
-    /// OTP source: same as above -- `erts_atom_get` succeeds for known atoms.
-    #[test]
-    fn b2t_2_safe_accepts_known_atom() {
-        let mut pt = make_proc_table();
-        let pid = spawn_caller(&mut pt);
-        // Pre-intern the atom into the process table.
-        pt.atom_table().intern("pre_interned_atom").unwrap();
-        let bin = encode_default_for_test(atom("pre_interned_atom")).unwrap();
-        let result = bif_binary_to_term_2_inner(
-            &pid,
-            bin,
-            list(vec![atom("safe")]),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        assert!(
-            result.is_ok(),
-            "safe must accept pre-interned atom, got: {result:?}"
-        );
-    }
-
-    /// Install a thread-local VM context with the `dream_extensions`
-    /// capability set (ADR 0037), so the read path
-    /// (`vm_settings::with_current_or_fallback`) observes it. Each libtest
-    /// test runs on its own thread and the slot is thread-local, so this is
-    /// test-local.
-    fn install_extensions_vm(enabled: bool) {
-        use std::sync::Arc;
-        let settings = Arc::new(dreamvm_resources::vm_settings::VmSettings::new());
-        settings.set_dream_extensions(enabled);
-        dreamvm_resources::vm_settings::set_current(
-            settings,
-            Arc::new(dreamvm_resources::vm_services::VmServices::new()),
-            Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
-            Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
-        );
-    }
-
-    /// A default VM is OTP-faithful: OTP's `binary_to_term/2` option list is
-    /// exactly `safe | used`, and anything else is `badarg` (`external.c`
-    /// `binary_to_term_2`, whose loop ends `else { goto error; }`). Probed on
-    /// the pinned OTP 29.0.5:
-    /// `erlang:binary_to_term(term_to_binary(hello), [{max_term_depth, 10}])`
-    /// is `error:badarg`.
-    #[test]
-    fn b2t_2_extension_options_are_badarg_on_a_default_vm() {
-        install_extensions_vm(false);
-        for key in ["max_term_depth", "max_term_size"] {
-            let bin = encode_default_for_test(atom("hello")).unwrap();
-            let result = b2t_2(bin, list(vec![tuple(vec![atom(key), Term::from(64i64)])]));
-            assert!(
-                result.is_err(),
-                "{{{key}, N}} must be badarg without dream_extensions, got: {result:?}"
-            );
-        }
-    }
-
-    /// `{max_term_depth, N}` accepts exactly N nested containers and rejects
-    /// N+1 even though the default path is unbounded.
-    ///
-    /// Gated behind `dream_extensions` (ADR 0037) -- see the default-VM test
-    /// above for the ungated behaviour.
-    #[test]
-    fn b2t_2_max_term_depth_accepts_n_and_rejects_n_plus_one() {
-        install_extensions_vm(true);
-        const LIMIT: usize = 64;
-        let options = || {
-            list(vec![tuple(vec![
-                atom("max_term_depth"),
-                Term::from(LIMIT as i64),
-            ])])
-        };
-
-        assert!(
-            b2t_2(
-                Term::binary(deep_unary_tuple_etf(LIMIT, &[97, 1])),
-                options(),
-            )
-            .is_ok(),
-            "an explicit depth limit accepts exactly N nested containers"
-        );
-        assert!(
-            b2t_2(
-                Term::binary(deep_unary_tuple_etf(LIMIT + 1, &[97, 1])),
-                options(),
-            )
-            .is_err(),
-            "an explicit depth limit rejects N+1 nested containers"
-        );
-    }
-
-    /// {max_term_size, M} rejects a term whose encoded width exceeds M.
-    ///
-    /// Gated behind `dream_extensions` (ADR 0037). OTP analogy:
-    /// `dest_len > 32*1024*1024` in external.c for COMPRESSED_EXT.
-    #[test]
-    fn b2t_2_max_term_size_rejects_large_binary() {
-        install_extensions_vm(true);
-        // 100 KB binary.
-        let big: Vec<u8> = vec![0u8; 100 * 1024];
-        let bin = encode_default_for_test(Term::binary(big)).unwrap();
-        let result = b2t_2(
-            bin,
-            list(vec![tuple(vec![atom("max_term_size"), Term::from(64i64)])]),
-        );
-        assert!(
-            result.is_err(),
-            "100KB binary must be rejected at max_term_size=64, got: {result:?}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Pid / Ref / Port roundtrip
-    //
-    // OTP's ETF spec (erl_ext_dist) defines wire tags for all three identity
-    // types. DREAM's dreamvm-etf crate encodes/decodes all three: Pid via
-    // NEW_PID_EXT (88), Ref via NEWER_REFERENCE_EXT (90), Port via
-    // V4_PORT_EXT (120). These tests lock the BIF-surface round-trip.
-    // -----------------------------------------------------------------------
-
-    /// A test `Pid` term (`nonode@nohost`, id=1, serial=0, creation=0).
-    fn test_pid() -> Term {
-        let erl_pid = ErlPid::new(nonode(), 1, 0, 0);
-        Term::pid(Pid::external(erl_pid))
-    }
-
-    /// A test `Ref` term (`nonode@nohost`, creation=0, ids=[42, 0, 0]).
-    fn test_ref() -> Term {
-        let erl_ref = ErlRef::new(nonode(), 0, &[42, 0, 0]).expect("valid ref construction");
-        Term::reference(Ref::external(erl_ref))
-    }
-
-    /// A test `Port` term (`nonode@nohost`, id=7, creation=0).
-    fn test_port() -> Term {
-        let erl_port = ErlPort::new(nonode(), 7, 0);
-        Term::port(Port::external(erl_port))
-    }
-
-    #[test]
-    fn round_trip_pid() {
-        // A Pid (e.g. from `self()`) must survive term_to_binary -> binary_to_term
-        // unchanged. OTP: `NEW_PID_EXT` tag (88) in erl_ext_dist.
-        let pid = test_pid();
-        let bin = encode_default_for_test(pid.clone()).unwrap();
-        let ReprView::Binary(bytes) = bin.view() else {
-            panic!("term_to_binary must return a binary");
-        };
-        assert_eq!(bytes[0], 131, "must carry the ETF version prefix");
-        let out = decode_default_for_test(bin).unwrap();
-        assert_eq!(
-            out, pid,
-            "Pid must survive term_to_binary -> binary_to_term"
-        );
-    }
-
-    #[test]
-    fn round_trip_ref() {
-        // A Ref (e.g. from `make_ref()` or a monitor) must survive the roundtrip.
-        // OTP: `NEWER_REFERENCE_EXT` tag (90) in erl_ext_dist.
-        let r = test_ref();
-        let bin = encode_default_for_test(r.clone()).unwrap();
-        let ReprView::Binary(bytes) = bin.view() else {
-            panic!("term_to_binary must return a binary");
-        };
-        assert_eq!(bytes[0], 131, "must carry the ETF version prefix");
-        let out = decode_default_for_test(bin).unwrap();
-        assert_eq!(out, r, "Ref must survive term_to_binary -> binary_to_term");
-    }
-
-    /// A Port (e.g. from `open_port/2`) must survive the BIF round-trip.
-    /// OTP: `V4_PORT_EXT` tag (120) in erl_ext_dist -- node atom + u64 id +
-    /// u32 creation. Golden bytes are the OTP-29.0.5 differential for a port
-    /// `#Port<0.7>` on `nonode@nohost` (id=7, creation=0), probed via
-    /// `term_to_binary(Port)` against the pinned OTP.
-    #[test]
-    fn round_trip_port() {
-        let port = test_port();
-        let bin = encode_default_for_test(port.clone()).unwrap();
-        let ReprView::Binary(bytes) = bin.view() else {
-            panic!("term_to_binary must return a binary");
-        };
-        // OTP-29.0.5 golden for #Port<0.7> on nonode@nohost (creation 0).
-        // Layout: VERSION_MAGIC(131) | V4_PORT_EXT(120) | node atom
-        // (SMALL_ATOM_UTF8_EXT 119, len 13, "nonode@nohost") | u64-BE id |
-        // u32-BE creation.
-        let mut expected: Vec<u8> = vec![131, 120, 119, 13];
-        expected.extend_from_slice(b"nonode@nohost");
-        expected.extend_from_slice(&7u64.to_be_bytes()); // id = 7
-        expected.extend_from_slice(&0u32.to_be_bytes()); // creation = 0
-        assert_eq!(bytes, expected, "V4_PORT_EXT bytes must match OTP exactly");
-        let out = decode_default_for_test(bin).unwrap();
-        assert_eq!(
-            out, port,
-            "Port must survive term_to_binary -> binary_to_term"
-        );
-    }
-
-    #[test]
-    fn round_trip_port_inside_tuple() {
-        // A Port embedded in a tuple round-trips: locks that the ETF codec
-        // handles Ports recursively (e.g. an `{ok, Port}` reply).
-        let port = test_port();
-        let tup = Term::tuple(vec![atom("ok"), port]);
-        let bin = encode_default_for_test(tup.clone()).unwrap();
-        let out = decode_default_for_test(bin).unwrap();
-        assert_eq!(out, tup);
-    }
-
-    #[test]
-    fn round_trip_pid_inside_tuple() {
-        // A Pid embedded in a tuple also round-trips: locks that the ETF codec
-        // handles Pids recursively (important for monitor DOWN messages etc.).
-        let pid = test_pid();
-        let tup = Term::tuple(vec![atom("ok"), pid]);
-        let bin = encode_default_for_test(tup.clone()).unwrap();
-        let out = decode_default_for_test(bin).unwrap();
-        assert_eq!(out, tup);
     }
 
     // -----------------------------------------------------------------------
@@ -5788,30 +4519,6 @@ mod tests {
         assert!(r.is_err());
     }
 
-    /// `term_to_binary/2` with `deterministic` is valid (OTP 26+; the `beam_asm`
-    /// literal-table pass uses `term_to_binary(Lit, [{minor_version,2},
-    /// deterministic])`, so rejecting it broke `dreamvm erlc` end-to-end compiles).
-    /// Verified against OTP 29.0.5: `term_to_binary(T,[{minor_version,2},
-    /// deterministic])` returns a binary; the flag does not change DREAM's
-    /// already-deterministic output. OTP source: `external.c::parse_t2b_opts`.
-    #[test]
-    fn term_to_binary_2_deterministic_option_accepted() {
-        let bin = encode_with_options_for_test(
-            tuple(vec![atom("a"), atom("b")]),
-            list(vec![
-                tuple(vec![atom("minor_version"), Term::from(2i64)]),
-                atom("deterministic"),
-            ]),
-        )
-        .expect("term_to_binary/2 must accept {minor_version,2} + deterministic");
-        let ReprView::Binary(bytes) = bin.view() else {
-            panic!("term_to_binary must return a binary");
-        };
-        // Round-trips back to the original term.
-        let back = decode_default_for_test(Term::binary(bytes.to_vec())).unwrap();
-        assert_eq!(back, tuple(vec![atom("a"), atom("b")]));
-    }
-
     /// `term_to_binary/2` emits a same-VM `LOCAL_EXT` value for `local`.
     #[test]
     fn term_to_binary_2_local_option_accepted() {
@@ -5855,21 +4562,6 @@ mod tests {
             r.is_err(),
             "deterministic + local together must raise badarg (OTP parity)"
         );
-    }
-
-    /// Roundtrip: `binary_to_term(iolist_to_binary(term_to_iovec(T)))` == T.
-    #[test]
-    fn term_to_iovec_roundtrip() {
-        let term = tuple(vec![
-            Term::from(1i64),
-            atom("ok"),
-            Term::binary(vec![7, 8, 9]),
-        ]);
-        let iovec = bif_term_to_iovec_1_inner(term.clone()).unwrap();
-        let flat = flatten_iovec(iovec);
-        let bin = Term::binary(flat);
-        let decoded = decode_default_for_test(bin).unwrap();
-        assert_eq!(decoded, term);
     }
 }
 
