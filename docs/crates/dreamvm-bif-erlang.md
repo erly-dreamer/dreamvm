@@ -1409,8 +1409,11 @@ module-tracer writers, and slot-local module and IP trace queues are inverse
 only. Selected per-session membership and typed destinations reside in
 `SessionMap`; the selected exit snapshot still has a retired side-map read
 until its scheduler terminal can carry every session route. Private
-`erts_internal:trace/4` awaits a complete VM-wide bulk and future-process
-settlement before registration. Selected `trace_pattern` compiles
+`erts_internal:trace/4` parses a custom session and exact process target
+through selected native calls. Its yielding scheduler terminal admits the
+count before updating the target PCB and session membership under the trace
+registry guard. Bulk targets and future-process inheritance still need a
+complete VM-wide settlement. Selected `trace_pattern` compiles
 nonempty source through one process-owned cohort detach and the owned ETS
 compiler, then publishes it only when the program is the live rootless
 local-call subset. The source remains in the complete scheduler root inventory
