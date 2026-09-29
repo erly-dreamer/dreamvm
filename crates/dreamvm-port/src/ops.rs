@@ -1142,11 +1142,25 @@ pub fn port_control(
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn port_control_identity(
-    _port: &DreamPort,
-    _operation: u32,
+    port: &DreamPort,
+    operation: u32,
     _data: Vec<u8>,
-    _table: &PortTable,
+    table: &PortTable,
 ) -> Result<Vec<u8>, crate::ResidentPortControlError> {
+    if operation == u32::from(b'p') {
+        let listen_port = table
+            .ip_tracer_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if let Some(listen_port) = listen_port {
+            let mut reply = Vec::new();
+            reply
+                .try_reserve_exact(3)
+                .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+            reply.push(0);
+            reply.extend_from_slice(&listen_port.to_be_bytes());
+            return Ok(reply);
+        }
+    }
     Err(crate::ResidentPortControlError::Badarg)
 }
 

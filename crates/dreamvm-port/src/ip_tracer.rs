@@ -59,14 +59,11 @@
 //! Timestamp}` when a timestamp flag is set). The shapes are the same ones the
 //! process-tracer path already delivers.
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 use std::collections::VecDeque;
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 use std::io::Write;
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 use std::net::{TcpListener, TcpStream};
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -76,21 +73,18 @@ use dreamvm_term::Term;
 /// Frame opcode: a trace term in external format follows the header.
 ///
 /// OTP: `OP_BINARY` (`#define OP_BINARY 0`).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 pub const OP_BINARY: u8 = 0;
 
 /// Frame opcode: a dropped-message indicator. `Size` carries the dropped count
 /// and there is no payload.
 ///
 /// OTP: `OP_DROP` (`#define OP_DROP 1`).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 pub const OP_DROP: u8 = 1;
 
 /// Encode a 32-bit value big-endian (network byte order) into 4 bytes.
 ///
 /// OTP: `put_be32`.
 #[inline]
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 fn put_be32(n: u32) -> [u8; 4] {
     n.to_be_bytes()
 }
@@ -104,7 +98,6 @@ fn put_be32(n: u32) -> [u8; 4] {
 /// header, then `Size` payload bytes, then `binary_to_term`s them.
 ///
 /// OTP: `trywrite` / `make_buffer`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 pub fn frame_binary(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(OP_BINARY);
@@ -117,7 +110,6 @@ pub fn frame_binary(payload: &[u8]) -> Vec<u8> {
 /// dropped count) with no payload.
 ///
 /// OTP: `make_buffer(0, OP_DROP, count)`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 pub fn frame_drop(count: u32) -> [u8; 5] {
     let mut out = [0u8; 5];
     out[0] = OP_DROP;
@@ -132,7 +124,6 @@ pub fn frame_drop(count: u32) -> [u8; 5] {
 /// One record sitting in the IP-tracer's send queue: either a binary trace
 /// frame or a drop indicator. Kept structured so the drop path can increment a
 /// trailing drop count in place, mirroring OTP's `enque_message`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QueuedFrame {
     /// A trace term held in the message's framed wire buffer.
@@ -145,7 +136,6 @@ enum QueuedFrame {
 ///
 /// OTP carries the same cursor as `TraceIpMessage::written` and resumes at
 /// `bin + written` after a non-blocking short write.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TraceIpMessage {
     frame: QueuedFrame,
@@ -153,9 +143,7 @@ struct TraceIpMessage {
     written: usize,
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 impl TraceIpMessage {
-    #[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
     fn binary(mut payload: Vec<u8>) -> Self {
         let payload_len = payload.len();
         payload.reserve(5);
@@ -171,7 +159,35 @@ impl TraceIpMessage {
         }
     }
 
-    #[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_binary(mut payload: Vec<u8>) -> Result<Self, Vec<u8>> {
+        let payload_len = payload.len();
+        if payload_len > u32::MAX as usize || payload.try_reserve_exact(5).is_err() {
+            return Err(payload);
+        }
+        payload.resize(payload_len + 5, 0);
+        payload.copy_within(..payload_len, 5);
+        payload[0] = OP_BINARY;
+        payload[1..5].copy_from_slice(&put_be32(payload_len as u32));
+        Ok(Self {
+            frame: QueuedFrame::Binary,
+            wire: payload,
+            written: 0,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_drop() -> Option<Self> {
+        let mut wire = Vec::new();
+        wire.try_reserve_exact(5).ok()?;
+        wire.extend_from_slice(&frame_drop(1));
+        Some(Self {
+            frame: QueuedFrame::Drop(1),
+            wire,
+            written: 0,
+        })
+    }
+
     fn drop(count: u32) -> Self {
         Self {
             frame: QueuedFrame::Drop(count),
@@ -210,7 +226,6 @@ impl TraceIpMessage {
     }
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 #[derive(Debug)]
 struct QueueFlushError {
     completed: usize,
@@ -220,7 +235,6 @@ struct QueueFlushError {
 /// Write queued frames until the writer blocks, the queue drains, or a hard
 /// error occurs. A short write advances the front message's cursor before the
 /// next `write`, so a later call cannot replay the accepted prefix.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 fn flush_queue<W: Write>(
     queue: &mut VecDeque<TraceIpMessage>,
     writer: &mut W,
@@ -252,7 +266,6 @@ fn flush_queue<W: Write>(
     Ok(completed)
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 fn rewind_queue(queue: &mut VecDeque<TraceIpMessage>) {
     for message in queue {
         message.rewind();
@@ -289,7 +302,6 @@ fn rewind_queue(queue: &mut VecDeque<TraceIpMessage>) {
 /// When the queue holds `queue_limit` records, further `feed` calls do not
 /// enqueue a binary; they bump a trailing `OP_DROP` frame's count (installing
 /// one if the tail is a binary). This is OTP's `enque_message` policy.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
 pub struct IpTracerPort {
     /// Listener kept for the port's lifetime. OTP returns to it when a trace
     /// client disconnects so a replacement client can attach. Direct-connected
@@ -304,9 +316,45 @@ pub struct IpTracerPort {
     /// is NOT permitted -- OTP requires a positive queue size; the BIF surface
     /// validates this before construction.
     queue_limit: usize,
+    fill_always: bool,
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+/// Source-free selected IP trace held before its queue mutation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[must_use = "an admitted encoded trace must commit or retire"]
+pub(crate) struct PreparedEncodedIpTrace<'tracer> {
+    tracer: &'tracer mut IpTracerPort,
+    binary: TraceIpMessage,
+    drop_frame: TraceIpMessage,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedEncodedIpTrace<'_> {
+    /// Publish one complete frame or one coalesced drop without allocation.
+    pub(crate) fn commit(self) -> bool {
+        let Self {
+            tracer,
+            binary,
+            drop_frame,
+        } = self;
+        if tracer.client.is_none() && !tracer.fill_always {
+            return false;
+        }
+        if tracer.queue.len() >= tracer.queue_limit {
+            if !tracer
+                .queue
+                .back_mut()
+                .is_some_and(TraceIpMessage::increment_unwritten_drop)
+            {
+                tracer.queue.push_back(drop_frame);
+            }
+            return false;
+        }
+        tracer.queue.push_back(binary);
+        true
+    }
+}
+
 impl IpTracerPort {
     /// Build an IP-tracer port over an already-connected socket.
     ///
@@ -319,7 +367,6 @@ impl IpTracerPort {
     ///
     /// Returns `std::io::Error` if the socket cannot be switched to
     /// non-blocking mode.
-    #[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
     pub fn new(sock: TcpStream, queue_limit: usize) -> std::io::Result<Self> {
         sock.set_nonblocking(true)?;
         Ok(Self {
@@ -327,6 +374,7 @@ impl IpTracerPort {
             client: Some(sock),
             queue: VecDeque::new(),
             queue_limit: queue_limit.max(1),
+            fill_always: true,
         })
     }
 
@@ -345,7 +393,6 @@ impl IpTracerPort {
     ///
     /// Returns `std::io::Error` if the listener cannot be switched to
     /// non-blocking mode.
-    #[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
     pub fn listen(listener: TcpListener, queue_limit: usize) -> std::io::Result<Self> {
         listener.set_nonblocking(true)?;
         Ok(Self {
@@ -353,6 +400,41 @@ impl IpTracerPort {
             client: None,
             queue: VecDeque::new(),
             queue_limit: queue_limit.max(1),
+            fill_always: true,
+        })
+    }
+
+    /// Build the selected IP listener with OTP's `FLAG_FILL_ALWAYS` value.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn listen_selected(
+        listener: TcpListener,
+        queue_limit: usize,
+        fill_always: bool,
+    ) -> std::io::Result<Self> {
+        let mut tracer = Self::listen(listener, queue_limit)?;
+        tracer.fill_always = fill_always;
+        Ok(tracer)
+    }
+
+    /// Reserve a complete source-free ETF frame and possible drop notice.
+    ///
+    /// Failure returns the original encoded bytes unchanged for retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_encoded(
+        &mut self,
+        payload: Vec<u8>,
+    ) -> Result<PreparedEncodedIpTrace<'_>, Vec<u8>> {
+        if payload.first() != Some(&131) || self.queue.try_reserve(1).is_err() {
+            return Err(payload);
+        }
+        let Some(drop_frame) = TraceIpMessage::try_drop() else {
+            return Err(payload);
+        };
+        let binary = TraceIpMessage::try_binary(payload)?;
+        Ok(PreparedEncodedIpTrace {
+            tracer: self,
+            binary,
+            drop_frame,
         })
     }
 
@@ -486,7 +568,6 @@ impl IpTracerPort {
     /// For a listener-backed port, client errors drop the client and return
     /// `Ok(completed_so_far)`. For a direct-connected port (no listener), the
     /// underlying I/O error is returned.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn flush(&mut self) -> std::io::Result<usize> {
         self.try_accept()?;
         let Some(sock) = &mut self.client else {
@@ -877,5 +958,43 @@ mod tests {
             Decoded::Drop(count) => assert_eq!(count, 2, "two consecutive drops coalesced"),
             Decoded::Term(_) => panic!("expected the drop frame second"),
         }
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let client = TcpStream::connect(listener.local_addr().expect("listener address"))
+            .expect("loopback client");
+        let (server, _) = listener.accept().expect("loopback accept");
+        (server, client)
+    }
+
+    #[test]
+    fn selected_encoded_trace_preserves_refusal_and_drop_count() {
+        let (socket, _peer) = loopback_pair();
+        let mut tracer = IpTracerPort::new(socket, 1).expect("selected tracer");
+        let encoded = vec![131, 97, 7];
+
+        drop(
+            tracer
+                .prepare_encoded(encoded.clone())
+                .expect("reserve frame"),
+        );
+        assert_eq!(
+            tracer.queued(),
+            0,
+            "abandoned preparation publishes nothing"
+        );
+
+        assert!(tracer.prepare_encoded(encoded.clone()).unwrap().commit());
+        assert!(!tracer.prepare_encoded(encoded.clone()).unwrap().commit());
+        assert!(!tracer.prepare_encoded(encoded).unwrap().commit());
+        assert_eq!(tracer.queued(), 2);
+        assert_eq!(tracer.queue[0].wire, frame_binary(&[131, 97, 7]));
+        assert_eq!(tracer.queue[1].wire, frame_drop(2));
     }
 }

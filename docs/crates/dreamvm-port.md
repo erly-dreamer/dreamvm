@@ -47,10 +47,10 @@ connect, info, opaque data, bang/send, monitor, demonitor, unlink, and exit are
 distinct variants. The open call further distinguishes spawned children,
 inherited descriptors, and RAM files, returning only a port identity or scalar
 `badarg`/`system_limit` disposition. A fully valid reserved
-`trace_ip_drv P Q F` spawn command instead returns `notsup` after option
-validation and before port reservation or host spawn. Selected tracing accepts
-process tracers only; IP and module tracer enablement returns `notsup` before
-trace state changes. Host command
+`trace_ip_drv P Q F` spawn command reserves an IP-tracer slot and binds its
+listener after the lexical port return is prepared. Selected trace-session
+event routing to a port remains an upper trace and scheduler integration
+boundary. Host command
 options and bytes remain ordinary Rust values; set-data and exit reasons use
 `OwnedTerm`; terminals that return a caller argument retain only its ordinal.
 A send that can park is the exception: its exact message return is detached
@@ -353,9 +353,13 @@ Two OTP linked-in drivers have native DREAM implementations:
 - `trace_ip_drv` backs `dbg:trace_port(ip, ...)`. It accepts a trace client over
   TCP and writes OTP's five-byte IP-tracer frames. Its bounded queue coalesces
   drops, survives partial nonblocking writes, and does not stall the scheduler
-  when a client is slow. The live driver currently belongs to the default term
-  composition. The selected composition rejects IP-tracer enablement and does
-  not compile a parallel encoded-trace transport or raw pending-term drain.
+  when a client is slow. The selected listener, port identity, and owner-close
+  paths share the ordinary port table. Selected trace delivery accepts a
+  source-free complete ETF payload, prepares its binary frame and possible
+  drop notice before queue mutation, and commits the frame without allocation.
+  The upper trace emitter still needs to encode its selected event and retain
+  the prepared delivery through the scheduler's multi-route terminal. The
+  inverse raw-term trace drain remains inverse-only.
 
 Both drivers use ordinary port identities, ownership, introspection, control,
 close, and owner-exit cleanup even though they do not own OS child processes.

@@ -91,7 +91,6 @@
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub mod ip_tracer;
 pub mod ops;
 mod port;
@@ -144,9 +143,10 @@ pub use table::{
     PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet, PreparedPortDemonitor,
     PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
     PreparedPortOpenIdentity, PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink,
-    SelectedClosedPort, SelectedPortCommandPreparation, SelectedPortDataPreparation,
-    SelectedPortDataSet, SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
-    SelectedPortOwnerCloseCommit, SelectedPortRemoval,
+    PreparedSelectedIpTrace, SelectedClosedPort, SelectedPortCommandPreparation,
+    SelectedPortDataPreparation, SelectedPortDataSet, SelectedPortDataSnapshot,
+    SelectedPortDataUpdate, SelectedPortDelivery, SelectedPortOwnerCloseCommit,
+    SelectedPortRemoval,
 };
 pub use table::{
     PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortSnapshot, PortTable,

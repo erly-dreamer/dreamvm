@@ -190,6 +190,12 @@ fn prepare_selected_busy_monitor_plan(
 #[doc(hidden)]
 pub enum ResidentPortOpen {
     Spawn(PortConfig),
+    IpTracer {
+        listen_port: u16,
+        queue_size: usize,
+        fill_always: bool,
+        name: String,
+    },
     FileDescriptor {
         input: i64,
         output: i64,
@@ -720,22 +726,22 @@ fn owned_port_open_list<'value>(
     }
 }
 
-fn is_valid_trace_ip_drv_command(command: &str) -> bool {
+fn parse_trace_ip_drv_command(command: &str) -> Option<(u16, usize, bool)> {
     let mut fields = command.split_whitespace();
-    fields.next() == Some("trace_ip_drv")
-        && fields
-            .next()
-            .and_then(|value| value.parse::<u16>().ok())
-            .is_some()
-        && fields
-            .next()
-            .and_then(|value| value.parse::<usize>().ok())
-            .is_some()
-        && fields
-            .next()
-            .and_then(|value| value.parse::<u32>().ok())
-            .is_some()
-        && fields.next().is_none()
+    if fields.next() != Some("trace_ip_drv") {
+        return None;
+    }
+    // OTP's `sscanf(..., "%d %d %d")` reads signed C ints, then the
+    // driver rejects negative port/queue values and flags outside 0..3.
+    let listen_port = fields.next()?.parse::<i32>().ok()?;
+    let queue_size = fields.next()?.parse::<i32>().ok()?;
+    let flags = fields.next()?.parse::<i32>().ok()?;
+    let listen_port = u16::try_from(listen_port).ok()?;
+    let queue_size = usize::try_from(queue_size).ok()?;
+    if !(0..=3).contains(&flags) {
+        return None;
+    }
+    Some((listen_port, queue_size, flags & 2 != 0))
 }
 
 /// Decode detached `open_port/2` arguments after the lexical resident read.
@@ -891,8 +897,15 @@ pub fn decode_owned_port_open(
         (false, true) => Direction::WriteOnly,
         _ => Direction::ReadWrite,
     };
-    if kind == NameKind::Spawn && is_valid_trace_ip_drv_command(&command) {
-        return Err(ResidentPortCallError::Notsup);
+    if kind == NameKind::Spawn && command.starts_with("trace_ip_drv") {
+        let (listen_port, queue_size, fill_always) =
+            parse_trace_ip_drv_command(&command).ok_or(ResidentPortCallError::Badarg)?;
+        return Ok(ResidentPortOpen::IpTracer {
+            listen_port,
+            queue_size,
+            fill_always,
+            name: command,
+        });
     }
     if kind == NameKind::Spawn && command == "ram_file_drv" {
         return Ok(ResidentPortOpen::RamFile {
@@ -911,12 +924,12 @@ pub fn decode_owned_port_open(
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_trace_ip_drv_command;
+    use super::parse_trace_ip_drv_command;
 
     #[test]
     fn selected_ip_tracer_recognition_matches_the_default_driver_parser() {
-        for valid in ["trace_ip_drv 0 1 2", "trace_ip_drv 65535 0 4294967295"] {
-            assert!(is_valid_trace_ip_drv_command(valid), "{valid}");
+        for valid in ["trace_ip_drv 0 1 2", "trace_ip_drv 65535 0 3"] {
+            assert!(parse_trace_ip_drv_command(valid).is_some(), "{valid}");
         }
         for malformed in [
             "trace_ip_drv",
@@ -924,10 +937,14 @@ mod tests {
             "trace_ip_drv 65536 1 2",
             "trace_ip_drv 1 -1 2",
             "trace_ip_drv 1 1 -1",
-            "trace_ip_drv 1 1 2 trailing",
+            "trace_ip_drv 1 1 4",
+            "trace_ip_drv 1 1 2147483648",
             "other 1 1 2",
         ] {
-            assert!(!is_valid_trace_ip_drv_command(malformed), "{malformed}");
+            assert!(
+                parse_trace_ip_drv_command(malformed).is_none(),
+                "{malformed}"
+            );
         }
     }
 }
