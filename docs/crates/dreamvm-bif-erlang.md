@@ -1080,16 +1080,16 @@ root; a partial-bit value raises `badarg` as in OTP.
 The selected binary conversion and selected `erlang:iolist_size/1` walk with
 the same explicit frames, mirroring the `ESTACK` in OTP's `erts_iolist_to_buf`
 and `erts_iolist_size`. The size path counts bytes without making an output
-binary and can publish a bignum. OTP imposes no nesting limit there, so neither can DREAM:
+binary and can publish a bignum. OTP imposes no nesting limit there, so neither
+can DREAM:
 carrying the input's nesting on the scheduler thread's stack would reject
 input OTP accepts, and would do it by aborting the OS process rather than
 raising something a BEAM program can catch.
 
-The current `iolist_size/1` reports the cons cells it visited and charges
-OTP's `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` (eight cells per reduction,
-floor of one), including the exit that found a bad element. A `len(argN)`
-descriptor sees only the top-level spine of a nested iolist and cannot supply
-that count.
+The selected size continuation charges its bounded walk by visited work,
+equivalent to OTP's eight cons cells per reduction, with a one-reduction
+terminal floor. A `len(argN)` descriptor sees only the top-level spine of a
+nested iolist and cannot supply that count.
 
 Selected `erlang:iolist_to_binary/1`, `iolist_to_iovec/1`,
 `list_to_binary/1`, and `binary:list_to_bin/1` share a bounded two-pass walk
@@ -1508,10 +1508,11 @@ iovec in bounded slices and queues source-free bytes only after its `ok`
 result installs. Selected `deflate_nif/4` consumes that queue in bounded
 libz steps and retains its completed reply across destination refusal.
 Selected stash, inflate, and end leaves hold their resource state and exact
-terminal across refusal. Other codec leaves remain before all public
-streaming BEAM wrappers can execute through this path. The raw public
-callbacks still serve the inverse composition until the producer and consumer
-cut is complete.
+terminal across refusal. Together these private leaves run the preloaded
+`zlib.erl` one-shot `compress`, `uncompress`, `zip`, `unzip`, `gzip`, and
+`gunzip` wrappers; their displaced raw callbacks are deleted. Other private
+leaves remain before all public streaming BEAM wrappers can execute through
+this path, so their raw callbacks still serve the inverse composition.
 
 Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters
@@ -1533,9 +1534,10 @@ tag means the current input queue was drained; it does not necessarily mean the
 compressed stream reached EOS.
 
 The native tests exercise fragmented headers, resets, dictionaries, reused
-streams, and incomplete endings. `dream_file_compressed_diff` compares the
-same streaming state machines with the pinned OTP release, including gzip and
-zlib reuse on one auto-detect resource.
+streams, and incomplete endings. `dream_compression_pkg_diff` compares the
+one-shot BEAM wrappers with pinned OTP, including byte-exact zlib, raw deflate,
+and gzip output. `dream_file_compressed_diff` compares streaming state machines,
+including gzip and zlib reuse on one auto-detect resource.
 
 Argument rejection follows `zlib.erl`'s `arg_*/1` family, not `badarg`. Each of
 `arg_level`, `arg_method`, `arg_bitsz`, `arg_mem`, `arg_strategy`, `arg_flush`,

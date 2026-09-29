@@ -30,10 +30,7 @@ use dreamvm_bif_traits::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-use dreamvm_error::{
-    Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep,
-    extra_reductions::charge_extra_reductions,
-};
+use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
@@ -7405,36 +7402,6 @@ impl YieldingBifContinuation for ListToBinaryContinuation {
     }
 }
 
-/// `erlang:iolist_size/1` -- return the byte count of an iolist or binary.
-///
-/// Walks the same structure as `iolist_to_binary` but counts bytes
-/// instead of accumulating them. Bare binaries are accepted at top
-/// level (matching OTP, which short-circuits in `iolist_size_1` for
-/// bitstring inputs).
-///
-/// OTP source: `erts/emulator/beam/erl_iolist.c:1029` (`iolist_size_1`):
-/// validates structure via `erts_iolist_size`, returns a small or
-/// bignum byte count.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_size", arity = 1, cost = 1)]
-pub fn bif_iolist_size(iolist: Term) -> Result<Term, Exception> {
-    let mut total: u64 = 0;
-    let mut cells = 0;
-    let walked = count_iolist_counted(&iolist, &mut total, &mut cells);
-    charge_iolist_walk(cells);
-    walked?;
-    // OTP promotes to bignum when the size exceeds the small-int
-    // range. Practically a u64 byte count is always within i64
-    // range (max iolist size is RAM-bounded), but go through
-    // `bigint_or_int` for defensive correctness: an `as i64` cast
-    // would silently wrap to negative for `total > i64::MAX`.
-    if total <= i64::MAX as u64 {
-        Ok(Term::int(total as i64))
-    } else {
-        Ok(Term::bigint_or_int(num_bigint::BigInt::from(total)))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // erlang:list_to_bitstring/1
 // ---------------------------------------------------------------------------
@@ -8266,8 +8233,8 @@ pub(crate) fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Excep
 
 /// [`collect_iolist`], additionally reporting the cons cells it visited.
 ///
-/// The count is what OTP's yield counter counts, so it is the input to
-/// [`charge_iolist_walk`]. Callers that do not charge use the plain wrapper.
+/// The count mirrors OTP's yield counter for inverse callers that retain
+/// the raw collector. The selected size BIF uses the rooted walk above.
 ///
 /// OTP's `erts_iolist_to_buf` (`erl_iolist.c`) walks this structure with an
 /// explicit `ESTACK`, pushing the tail and continuing into a nested head.
@@ -8305,64 +8272,6 @@ pub(crate) fn collect_iolist_counted(
             ReprView::Nil | ReprView::Binary(_) => {
                 if let ReprView::Binary(bytes) = cur.view() {
                     buf.extend_from_slice(bytes);
-                }
-                *cells += 1;
-                match pending.pop() {
-                    Some(next) => cur = next,
-                    None => return Ok(()),
-                }
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
-/// Charge OTP's iolist-walk reductions for `cells` visited cons cells.
-///
-/// `erts_iolist_size` decrements one yield count per cons cell and converts
-/// the total with `(yc - 1) / ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED + 1`
-/// (`erl_iolist.c`), so eight cells per reduction with a one-reduction floor.
-/// `iolist_to_binary/1` reaches the same machinery through
-/// `list_to_bitstring_bif(..., 8)`, which is also where `list_to_binary/1`'s
-/// `len(arg1) / 8` descriptor comes from.
-///
-/// The count comes from the body rather than from a `len(argN)` descriptor
-/// because the descriptor cannot see either shape that matters: it counts
-/// only the top-level spine of a nested iolist, and it counts a binary
-/// argument's *bytes* where OTP visits one element and charges one reduction.
-fn charge_iolist_walk(cells: u64) {
-    let reds = cells.saturating_sub(1) / 8 + 1;
-    charge_extra_reductions(u32::try_from(reds).unwrap_or(u32::MAX));
-}
-
-/// Iolist byte counter (mirror of [`collect_iolist_counted`] for size), also
-/// reporting the cons cells it visited.
-///
-/// Validates the same structure but accumulates a byte count rather than
-/// copying. Same explicit-stack discipline and same reason as
-/// [`collect_iolist_counted`]. Used by `erlang:iolist_size/1`.
-fn count_iolist_counted(term: &Term, total: &mut u64, cells: &mut u64) -> Result<(), Exception> {
-    let mut pending: Vec<&Term> = Vec::new();
-    let mut cur = term;
-    loop {
-        match cur.view() {
-            ReprView::Cons(cell_h, cell_t) => {
-                *cells += 1;
-                match cell_h.view() {
-                    ReprView::Int(n) if (0..=255).contains(&n) => *total += 1,
-                    ReprView::Binary(bytes) => *total += bytes.len() as u64,
-                    ReprView::Cons(_, _) | ReprView::Nil => {
-                        pending.push(cell_t);
-                        cur = cell_h;
-                        continue;
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = cell_t;
-            }
-            ReprView::Nil | ReprView::Binary(_) => {
-                if let ReprView::Binary(bytes) = cur.view() {
-                    *total += bytes.len() as u64;
                 }
                 *cells += 1;
                 match pending.pop() {
@@ -12338,35 +12247,7 @@ mod phase4_iter_tests {
             .fold(Term::nil(), |acc, &n| Term::cons(Term::int(n), acc))
     }
 
-    // ---- iolist_size / list_to_binary / binary_to_list (bif-gap-sweep batch) ----
-
-    #[test]
-    fn iolist_size_counts_flat_bytes() {
-        let r = bif_iolist_size_inner(list_of_ints(&[1, 2, 3])).unwrap();
-        assert_eq!(r, Term::int(3));
-    }
-
-    #[test]
-    fn iolist_size_counts_binary_and_nested() {
-        // ["hello", [<<" world">>, [<<"!">>]]]  -> 12 bytes
-        let inner = Term::cons(bin("!"), Term::nil());
-        let mid = Term::cons(bin(" world"), Term::cons(inner, Term::nil()));
-        let outer = Term::cons(bin("hello"), Term::cons(mid, Term::nil()));
-        let r = bif_iolist_size_inner(outer).unwrap();
-        assert_eq!(r, Term::int(12));
-    }
-
-    #[test]
-    fn iolist_size_bare_binary_accepted() {
-        let r = bif_iolist_size_inner(bin("hello")).unwrap();
-        assert_eq!(r, Term::int(5));
-    }
-
-    #[test]
-    fn iolist_size_bad_byte_raises_badarg() {
-        let r = bif_iolist_size_inner(list_of_ints(&[256]));
-        assert!(r.is_err());
-    }
+    // ---- list_to_binary / binary_to_list ----
 
     #[test]
     fn list_to_binary_flat_bytes() {
@@ -12391,14 +12272,6 @@ mod phase4_iter_tests {
         let outer = Term::cons(bin("he"), Term::cons(mid, Term::nil()));
         let r = bif_list_to_binary_inner(outer).unwrap();
         assert_eq!(r, bin("hello"));
-    }
-
-    #[test]
-    fn iolist_size_stack_safe_on_long_flat_list() {
-        let bytes: Vec<i64> = (0..10_000).map(|i| (i % 256) as i64).collect();
-        let list = list_of_ints(&bytes);
-        let r = bif_iolist_size_inner(list).unwrap();
-        assert_eq!(r, Term::int(10_000));
     }
 
     #[test]
