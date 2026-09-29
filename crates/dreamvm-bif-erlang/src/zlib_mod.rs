@@ -67,14 +67,10 @@
 use std::any::Any;
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::collections::VecDeque;
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use adler::{Adler32, adler32_slice};
-use flate2::read::MultiGzDecoder;
-use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::{Compression, Decompress, FlushDecompress, Status};
-use std::io::Read;
 use std::os::raw::c_int;
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -592,148 +588,6 @@ fn iolist_term(bytes: Vec<u8>) -> Term {
     } else {
         Term::cons(Term::binary(bytes), Term::nil())
     }
-}
-
-// ---------------------------------------------------------------------------
-// One-shot operations
-// ---------------------------------------------------------------------------
-
-/// `zlib:compress(Data) -> Compressed`
-///
-/// Compress using zlib format (with header + Adler-32 checksum).
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `compress/1`.
-#[dreamvm_bif_macro::bif(module = "zlib", name = "compress", arity = 1, cost = 20)]
-pub fn bif_zlib_compress(data: Term) -> Result<Term, Exception> {
-    let input = flatten_iodata(&data)?;
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&input).map_err(|_| badarg())?;
-    let out = encoder.finish().map_err(|_| badarg())?;
-    Ok(binary_term(out))
-}
-
-/// `zlib:uncompress(Compressed) -> Data`
-///
-/// Decompress zlib-format data (with header + Adler-32 checksum).
-///
-/// Truncated or corrupt compressed input raises `error:data_error`; it never
-/// answers the bytes decoded so far.
-///
-/// `uncompress/1` refuses anything under eight bytes outright, and both it and
-/// `unzip/1` finish with `inflateEnd/1`, which raises `data_error` unless the
-/// stream reached `Z_STREAM_END`. DREAM used to hand the input to a streaming
-/// reader and return whatever came out, so `zlib:uncompress(<<>>)` answered
-/// `<<>>` -- corrupt input silently became empty output, which is the worst
-/// shape available: a caller cannot tell it from a legitimately empty payload.
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `uncompress/1`, `unzip/1`.
-fn one_shot_inflate(input: &[u8], zlib_wrapped: bool) -> Result<Vec<u8>, Exception> {
-    let mut dec = Decompress::new(zlib_wrapped);
-    match decompress_with_dec_need_dict(&mut dec, input) {
-        // `Z_STREAM_END` not reached: `inflateEnd/1` raises `data_error`.
-        Ok((_, false)) => Err(data_error()),
-        Ok((out, true)) => Ok(out),
-        // `Z_NEED_DICT` too: neither one-shot supplies a dictionary, so the
-        // stream cannot finish.
-        Err(InflateError::NeedDict(_)) => Err(data_error()),
-        Err(InflateError::Other(e)) => Err(e),
-    }
-}
-
-/// OTP source: `erts/preloaded/src/zlib.erl` `uncompress/1`.
-#[dreamvm_bif_macro::bif(module = "zlib", name = "uncompress", arity = 1, cost = 20)]
-pub fn bif_zlib_uncompress(data: Term) -> Result<Term, Exception> {
-    let input = flatten_iodata(&data)?;
-    // `if Size >= 8 -> ... ; true -> erlang:error(data_error)`. A zlib stream
-    // is a 2-byte header, a payload, and a 4-byte Adler-32, so anything shorter
-    // cannot be one.
-    if input.len() < 8 {
-        return Err(data_error());
-    }
-    Ok(binary_term(one_shot_inflate(&input, true)?))
-}
-
-/// `zlib:zip(Data) -> Compressed`
-///
-/// Compress using raw deflate (no zlib header).
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `zip/1`.
-#[dreamvm_bif_macro::bif(module = "zlib", name = "zip", arity = 1, cost = 20)]
-pub fn bif_zlib_zip(data: Term) -> Result<Term, Exception> {
-    let input = flatten_iodata(&data)?;
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&input).map_err(|_| badarg())?;
-    let out = encoder.finish().map_err(|_| badarg())?;
-    Ok(binary_term(out))
-}
-
-/// `zlib:unzip(Compressed) -> Data`
-///
-/// Decompress raw deflate data (no zlib header).
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `unzip/1`.
-#[dreamvm_bif_macro::bif(module = "zlib", name = "unzip", arity = 1, cost = 20)]
-pub fn bif_zlib_unzip(data: Term) -> Result<Term, Exception> {
-    let input = flatten_iodata(&data)?;
-    // No length floor here: a raw deflate stream has no header, so `unzip/1`
-    // relies entirely on the `inflateEnd/1` completeness check inside
-    // [`one_shot_inflate`] (probed OTP 29.0.5: `zlib:unzip(<<>>)` ->
-    // `error:data_error`).
-    Ok(binary_term(one_shot_inflate(&input, false)?))
-}
-
-/// `zlib:gzip(Data) -> Compressed`
-///
-/// Compress using gzip format.
-///
-/// OTP gzip header OS byte: `3` ("assume Unix").
-///
-/// OTP's bundled zlib defaults `OS_CODE` to `3` when no platform macro matches
-/// (`erts/emulator/zlib/zutil.h:188`), and `zlib:gzip/1` / the streaming gzip
-/// path set no `gz_header`, so OTP always writes `03` at this offset. flate2's
-/// `GzEncoder` defaults the byte to `255` ("unknown"), which would make DREAM's
-/// gzip output diverge from OTP's by exactly one byte. Pin it to `3` for
-/// byte-identity.
-const OTP_GZIP_OS_BYTE: u8 = 3;
-
-/// Build a gzip encoder whose header byte-matches OTP's `zlib:gzip/1`.
-///
-/// Only the OS byte differs from flate2's default; the XFL byte (best→2,
-/// fast→4, default→0) and MTIME (`0`) already agree with OTP.
-fn otp_gz_encoder(level: Compression) -> GzEncoder<Vec<u8>> {
-    flate2::GzBuilder::new()
-        .operating_system(OTP_GZIP_OS_BYTE)
-        .write(Vec::new(), level)
-}
-
-/// OTP source: `erts/preloaded/src/zlib.erl` `gzip/1`.
-#[dreamvm_bif_macro::bif(module = "zlib", name = "gzip", arity = 1, cost = 20)]
-pub fn bif_zlib_gzip(data: Term) -> Result<Term, Exception> {
-    let input = flatten_iodata(&data)?;
-    let mut encoder = otp_gz_encoder(Compression::default());
-    encoder.write_all(&input).map_err(|_| badarg())?;
-    let out = encoder.finish().map_err(|_| badarg())?;
-    Ok(binary_term(out))
-}
-
-/// `zlib:gunzip(Compressed) -> Data`
-///
-/// Decompress gzip data.
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `gunzip/1`.
-#[dreamvm_bif_macro::bif(module = "zlib", name = "gunzip", arity = 1, cost = 20)]
-pub fn bif_zlib_gunzip(data: Term) -> Result<Term, Exception> {
-    let input = flatten_iodata(&data)?;
-    // RFC 1952: "A gzip file consists of a series of members [...] one after
-    // another [...] with no additional information before, between, or after
-    // them", and OTP decodes every one of them
-    // (`?m(Concatenated, zlib:gunzip([Comp, Comp]))`). A single-member decoder
-    // stops after the first, so a two-member file silently lost half its
-    // content -- `MultiGzDecoder` is the same decoder over the whole series.
-    let mut decoder = MultiGzDecoder::new(input.as_slice());
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out).map_err(|_| data_error())?;
-    Ok(binary_term(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -3884,91 +3738,36 @@ fn not_initialized() -> Exception {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
-    #[test]
-    fn compress_uncompress_roundtrip() {
-        let input = b"hello zlib world!";
-        let compressed = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
-        let decompressed = bif_zlib_uncompress_inner(compressed).unwrap();
-        assert_eq!(iolist_bytes(&decompressed), input);
+    /// Independent byte fixture for the remaining direct streaming tests.
+    /// Public one-shot behavior runs through pinned `zlib.erl` in the CLI
+    /// differential, so this helper is never a BIF registration.
+    fn zlib_fixture(input: &[u8]) -> Term {
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(input).expect("fixture write");
+        Term::binary(encoder.finish().expect("fixture finish"))
     }
 
-    #[test]
-    fn zip_unzip_roundtrip() {
-        let input = b"raw deflate test";
-        let zipped = bif_zlib_zip_inner(Term::binary(input.to_vec())).unwrap();
-        let unzipped = bif_zlib_unzip_inner(zipped).unwrap();
-        match unzipped.view() {
-            ReprView::Binary(b) => assert_eq!(b, input.as_slice()),
-            _ => panic!("expected binary"),
-        }
+    fn gzip_fixture(input: &[u8]) -> Term {
+        let mut encoder = flate2::GzBuilder::new()
+            .operating_system(3)
+            .write(Vec::new(), Compression::default());
+        encoder.write_all(input).expect("fixture write");
+        Term::binary(encoder.finish().expect("fixture finish"))
     }
 
-    #[test]
-    fn gzip_gunzip_roundtrip() {
-        let input = b"gzip test content";
-        let gzipped = bif_zlib_gzip_inner(Term::binary(input.to_vec())).unwrap();
-        let gunzipped = bif_zlib_gunzip_inner(gzipped).unwrap();
-        match gunzipped.view() {
-            ReprView::Binary(b) => assert_eq!(b, input.as_slice()),
-            _ => panic!("expected binary"),
-        }
-    }
-
-    /// `zlib:gzip/1` must produce byte-for-byte the same output as OTP, header
-    /// included. The gzip header's OS byte (offset 9) is `3` (Unix) in OTP
-    /// because its bundled zlib defaults `OS_CODE` to `3`
-    /// (`erts/emulator/zlib/zutil.h:188`, "assume Unix") and `gzip/1` sets no
-    /// `gz_header` struct. flate2's `GzEncoder` defaults that byte to `255`
-    /// ("unknown"), so DREAM's gzip output diverged from OTP by exactly one
-    /// header byte until `gz_encoder` was switched to `operating_system(3)`.
-    ///
-    /// The XFL byte (offset 8) is `0` at default compression in both (best→2,
-    /// fast→4, default→0; OTP `deflate.c` and flate2 agree).
-    ///
-    /// OTP 29.0.5 oracle (`mise exec -- escript`, `zlib:gzip(Input)`), with a
-    /// space marking the OS byte:
-    /// - `<<>>` -> `1f8b08000000000000 03 03000000000000000000`
-    /// - `<<"a">>` -> `1f8b08000000000000 03 4b040043beb7e801000000`
-    /// - `<<"hello, world">>` ->
-    ///   `1f8b08000000000000 03 cb48cdc9c9d75128cf2fca4901003a72abff0c000000`
-    ///
-    /// This is a pure byte-identity differential: gunzip ignores the OS byte, so
-    /// round-trip tests never caught it. A DREAM-produced gzip file dropped into
-    /// a reproducible-build / content-addressed pipeline alongside an
-    /// OTP-produced one would mismatch on this byte.
-    #[test]
-    fn gzip_bytes_match_otp_header_and_body() {
-        let cases: [(&[u8], &str); 3] = [
-            (b"", "1f8b080000000000000303000000000000000000"),
-            (b"a", "1f8b080000000000000 34b040043beb7e801000000"),
-            (
-                b"hello, world",
-                "1f8b080000000000000 3cb48cdc9c9d75128cf2fca4901003a72abff0c000000",
-            ),
-        ];
-        for (input, golden_spaced) in cases {
-            // The spaces above only mark the OS-byte boundary for the reader;
-            // strip them before comparison.
-            let golden: String = golden_spaced
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            let gz = bif_zlib_gzip_inner(Term::binary(input.to_vec())).unwrap();
-            let got = match gz.view() {
-                ReprView::Binary(b) => b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
-                other => panic!("gzip returned non-binary: {other:?}"),
-            };
-            assert_eq!(
-                got, golden,
-                "zlib:gzip({input:?}) bytes diverge from OTP 29.0.5 (OS byte / body)"
-            );
-        }
+    fn zlib_decode_fixture(compressed: &Term) -> Term {
+        let bytes = iolist_bytes(compressed);
+        let mut decoder = flate2::read::ZlibDecoder::new(bytes.as_slice());
+        let mut output = Vec::new();
+        decoder.read_to_end(&mut output).expect("fixture decode");
+        Term::binary(output)
     }
 
     /// The streaming gzip path (`deflateInit/6` with WindowBits = 16+15, then
     /// `deflate/3` with `finish`) must also emit OTP's gzip header. Same OS-byte
-    /// concern as the one-shot `gzip/1` path -- both go through `gz_encoder`.
+    /// concern as the public `gzip/1` wrapper, which uses the same libz stream.
     ///
     /// OTP 29.0.5 oracle: `deflateInit(Z,default,deflated,31,8,default)` +
     /// `deflate(Z,<<"hello, world">>,finish)` ==
@@ -4082,9 +3881,9 @@ mod tests {
     /// when `Z_STREAM_END` and no bytes remain.
     #[test]
     fn safe_inflate_returns_finished_on_complete_stream() {
-        // Prepare compressed data using one-shot compress.
+        // Prepare compressed data with an independent fixture encoder.
         let input = b"HPACK-style header data goes here, repeated repeated repeated";
-        let compressed_term = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
+        let compressed_term = zlib_fixture(input);
         let compressed_bytes = match compressed_term.view() {
             ReprView::Binary(b) => b.to_vec(),
             _ => panic!("expected binary"),
@@ -4140,7 +3939,9 @@ mod tests {
     #[test]
     fn safe_inflate_drains_output_after_consuming_input() {
         let input = b"DREAM-safe-inflate-boundary-".repeat(8192);
-        let mut encoder = otp_gz_encoder(Compression::default());
+        let mut encoder = flate2::GzBuilder::new()
+            .operating_system(3)
+            .write(Vec::new(), Compression::default());
         encoder.write_all(&input).unwrap();
         let compressed = encoder.finish().unwrap();
 
@@ -4200,7 +4001,7 @@ mod tests {
     fn safe_inflate_continue_on_empty_input() {
         // Compress something to get valid zlib bytes.
         let input = b"incremental test";
-        let compressed_term = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
+        let compressed_term = zlib_fixture(input);
         let compressed_bytes = match compressed_term.view() {
             ReprView::Binary(b) => b.to_vec(),
             _ => panic!("expected binary"),
@@ -4300,7 +4101,7 @@ mod tests {
         bif_zlib_close_inner(z).unwrap();
 
         // The compressed output must be a valid independent zlib stream.
-        let decompressed = bif_zlib_uncompress_inner(compressed).unwrap();
+        let decompressed = zlib_decode_fixture(&compressed);
         match decompressed.view() {
             ReprView::Binary(b) => assert_eq!(b, b"second message"),
             _ => panic!("expected binary after deflateReset round-trip"),
@@ -4332,8 +4133,8 @@ mod tests {
     /// inflateReset -> inflate(stream2) -> "second stream".
     #[test]
     fn inflate_reset_decompresses_independent_streams() {
-        let c1 = bif_zlib_compress_inner(Term::binary(b"first stream".to_vec())).unwrap();
-        let c2 = bif_zlib_compress_inner(Term::binary(b"second stream".to_vec())).unwrap();
+        let c1 = zlib_fixture(b"first stream");
+        let c2 = zlib_fixture(b"second stream");
 
         let z = bif_zlib_open_inner().unwrap();
         bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
@@ -4360,8 +4161,8 @@ mod tests {
     #[test]
     fn inflate_auto_detects_fragmented_wrappers_after_reset() {
         let input = b"auto-detect native state";
-        let gzip = bif_zlib_gzip_inner(Term::binary(input.to_vec())).unwrap();
-        let zlib = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
+        let gzip = gzip_fixture(input);
+        let zlib = zlib_fixture(input);
         let bytes = |term: &Term| match term.view() {
             ReprView::Binary(value) => value.to_vec(),
             other => panic!("expected compressed binary, got {other:?}"),
@@ -4504,7 +4305,7 @@ mod tests {
 
     /// A ready-to-use inflate stream plus a valid zlib payload.
     fn inflate_stream_and_payload() -> (Term, Term) {
-        let compressed = bif_zlib_compress_inner(Term::binary(b"hi".to_vec())).unwrap();
+        let compressed = zlib_fixture(b"hi");
         let z = bif_zlib_open_inner().unwrap();
         bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
         (z, compressed)
@@ -5001,7 +4802,7 @@ mod tests {
     #[test]
     fn inflate_init_3_allows_inflate_after_init() {
         let input = b"inflate_init_3 test";
-        let compressed = bif_zlib_compress_inner(Term::binary(input.to_vec())).unwrap();
+        let compressed = zlib_fixture(input);
 
         let z = bif_zlib_open_inner().unwrap();
         bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("cut")).unwrap();

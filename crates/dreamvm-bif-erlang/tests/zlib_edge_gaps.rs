@@ -1,82 +1,13 @@
-//! Edge-gap differential battery for the `zlib` / checksum surface vs OTP 29.0.5.
+//! Direct inverse streaming and checksum edge tests against pinned OTP.
 //!
-//! Complements `zlib_oracle.rs` (the byte-exact one-shot oracle) and the unit
-//! tests in `zlib_mod.rs`. This file targets the remaining differential edge
-//! cases the broad sweep surfaced -- the ones small fixtures and happy-path
-//! round-trips never exercised:
-//!
-//! 1. **Raw-deflate `deflateSetDictionary` Adler-32 SEED.** OTP returns
-//!    `adler32(0, Dict)` (seed 0) for raw streams but `adler32(1, Dict)`
-//!    (seed 1, == `erlang:adler32/1`) for zlib streams. DREAM previously
-//!    returned seed 1 for both, diverging on raw streams by the seed offset.
-//!    `erts/emulator/nifs/common/zlib_nif.c:655-664`.
-//!
-//! 2. **Cross-VM >64KB round-trips.** OTP-produced `compress`/`gzip`/`zip`
-//!    streams whose plaintext AND compressed form both exceed 64KB must
-//!    `uncompress`/`gunzip`/`unzip` on DREAM to byte-identical plaintext. This
-//!    is the regression guard for the prior 4096-byte truncation class, driven
-//!    through the one-shot decompressors with an incompressible input so the
-//!    compressed form stays large too.
-//!
-//! 3. **crc32/adler32 continuation form exact values.** `erlang:crc32/2` and
-//!    `erlang:adler32/2` continued from a split checksum must equal the
-//!    one-shot over the whole input -- and both must match OTP's exact integers
-//!    (checksums are deterministic, so byte-equality is the hard anchor).
-//!
-//! 4. **`zlib:close/1` double-close.** A second `close/1` on an already-closed
-//!    stream raises `error:not_initialized` (the resource is gone), not `ok`.
-//!
-//! 5. **`inflateEnd` on incomplete streams raises `data_error`.** OTP's NIF
-//!    raises `Z_DATA_ERROR` when `inflateEnd` is called on a stream that has not
-//!    seen `Z_STREAM_END` (i.e., the stream was never used or was only partially
-//!    inflated). DREAM previously returned `ok` for these cases.
-//!    `erts/emulator/nifs/common/zlib_nif.c:919-923`.
-//!
-//! 6. **`deflateEnd` with buffered (unfinished) input raises `data_error`.** OTP
-//!    raises `Z_DATA_ERROR` from `deflateEnd` when there is still buffered input
-//!    that was not flushed with `finish`. DREAM previously returned `ok`.
-//!    `erts/emulator/nifs/common/zlib_nif.c:706-708`.
-//!
-//! 7. **Dictionary round-trip via `inflate/2`.** After `inflate/2` raises
-//!    `error:{need_dictionary, Adler32}`, the caller calls `inflateSetDictionary`
-//!    then `inflate(Z, <<>>)`. DREAM previously lost the pending compressed bytes
-//!    on the `need_dictionary` exception, so the follow-up inflate produced empty
-//!    or wrong output. Fixed by restoring the unconsumed pending bytes to
-//!    `is.pending` when `Z_NEED_DICT` fires.
-//!
-//! 8. **Dictionary round-trip via `safeInflate/2`.** The `safeInflate` path
-//!    already stored the pending bytes correctly, but this test guards the
-//!    complete flow: `{need_dictionary, Adler, []}` then `inflateSetDictionary`
-//!    then `safeInflate(Z, <<>>)` -> `{finished, [Data]}`.
-//!
-//! 9. **Multi-chunk deflate-then-inflate streaming.** Multiple `deflate(Z, Data,
-//!    sync)` calls followed by `deflate(Z, <<>>, finish)`, all chunks
-//!    concatenated, inflate round-trips to the original in a single
-//!    `inflate(Z, All)` call. Guards the `FlushCompress::Sync` stream-continuity
-//!    property.
-//!
-//! 10. **`deflateReset` / `inflateReset` produce independent streams.** After
-//!     reset, the next deflate/inflate operates on a fresh stream; previously
-//!     produced output can still be inflated independently.
-//!
-//! 11. **`deflateParams` mid-stream.** Changing level mid-stream (`sync` flush
-//!     then `deflateParams` then `finish`) produces a valid inflatable stream.
-//!
-//! 12. **WindowBits: raw (negative) and gzip (+16) streaming round-trips.**
-//!     `deflateInit/6` with `window_bits = -15` (raw deflate) and `window_bits =
-//!     31` (gzip = 16+15) produce streams that inflate back via the matching
-//!     `inflateInit/2` window-bits path.
-//!
-//! 13. **`erlang:crc32_combine/3` and `erlang:adler32_combine/3` exact values.**
-//!     The BIF-table dispatch path returns the OTP-golden integers for
-//!     `crc32_combine` and `adler32_combine` on a short fixture.
-//!
-//! All golden values were produced under `mise x erlang@29.0.5 -- escript`.
-//! See `tests/oracles/zlib_edge_gaps.txt` for the committed OTP byte streams.
+//! Public one-shot zlib wrappers run through preloaded zlib.beam in the real
+//! CLI compression differential. This file retains the direct stream-state
+//! cases, including dictionary, reset, end, and checksum behavior.
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::{NativeOutcome, YieldingBifStep};
 use dreamvm_term::{ReprView, Term};
+use std::io::Write;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -185,6 +116,12 @@ fn oracle() -> std::collections::HashMap<String, Vec<u8>> {
         .collect()
 }
 
+fn zlib_fixture(input: &[u8]) -> Term {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(input).expect("fixture write");
+    Term::binary(encoder.finish().expect("fixture finish"))
+}
+
 // ---------------------------------------------------------------------------
 // 1. Raw-deflate deflateSetDictionary uses Adler-32 seed 0 (the fixed bug)
 // ---------------------------------------------------------------------------
@@ -264,56 +201,6 @@ fn deflate_set_dictionary_raw_uses_adler_seed_zero() {
         zlib_adler, 1718096012,
         "zlib deflateSetDictionary must return adler32(1, Dict) (seed 1)"
     );
-}
-
-// ---------------------------------------------------------------------------
-// 2. Cross-VM >64KB round-trips (the truncation-class regression guard)
-// ---------------------------------------------------------------------------
-
-/// DREAM must decompress OTP-produced `compress`/`gzip`/`zip` streams whose
-/// plaintext is 70000 bytes (over 64KB) back to byte-identical plaintext. The
-/// input is incompressible pseudo-random data, so the compressed forms are ALSO
-/// over 64KB, stressing both the input-buffering and output-flushing paths past
-/// the prior 4096-byte working-buffer truncation boundary.
-#[test]
-fn cross_vm_large_oneshot_roundtrips_no_truncation() {
-    let oracle = oracle();
-    let orig = oracle.get("big_orig").expect("big_orig");
-    assert!(orig.len() > 65536, "fixture must exceed 64KB to be a guard");
-
-    let bif = BifTable::new();
-
-    for (compressed_key, decomp_fn) in [
-        ("big_compress", "uncompress"),
-        ("big_gzip", "gunzip"),
-        ("big_zip", "unzip"),
-    ] {
-        let otp_compressed = oracle
-            .get(compressed_key)
-            .unwrap_or_else(|| panic!("oracle missing {compressed_key}"));
-        assert!(
-            otp_compressed.len() > 65536,
-            "{compressed_key}: incompressible input must keep compressed form >64KB"
-        );
-
-        let decomp_ref = bif
-            .lookup("zlib", decomp_fn, 1)
-            .unwrap_or_else(|| panic!("zlib:{decomp_fn}/1"));
-        let out = as_binary(&ok_term(
-            bif.dispatch(decomp_ref, &[Term::binary(otp_compressed.clone())]),
-        ));
-        assert_eq!(
-            out.len(),
-            orig.len(),
-            "zlib:{decomp_fn} of OTP {compressed_key}: length {} != {} (truncation?)",
-            out.len(),
-            orig.len()
-        );
-        assert_eq!(
-            &out, orig,
-            "zlib:{decomp_fn} of OTP {compressed_key}: bytes diverge from plaintext"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -490,10 +377,8 @@ fn inflate_end_on_complete_stream_returns_ok() {
         .lookup("zlib", "inflateEnd", 1)
         .expect("zlib:inflateEnd/1");
     let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
-    let compress_ref = bif.lookup("zlib", "compress", 1).expect("zlib:compress/1");
 
-    let input = Term::binary(b"inflate end complete stream test".to_vec());
-    let compressed = ok_term(bif.dispatch(compress_ref, std::slice::from_ref(&input)));
+    let compressed = zlib_fixture(b"inflate end complete stream test");
 
     let z = ok_term(bif.dispatch(open_ref, &[]));
     ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z)));
@@ -1673,50 +1558,6 @@ fn streaming_results_are_iolists() {
     );
     assert_eq!(as_binary(&inflated), payload);
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
-}
-
-/// Corrupt or truncated one-shot input raises `data_error`; it never answers
-/// the bytes decoded so far. `zlib:uncompress/1` refuses anything under eight
-/// bytes outright, and both one-shots finish with `inflateEnd/1`, which raises
-/// unless the stream reached `Z_STREAM_END`. DREAM answered `<<>>`, which turns
-/// corrupt input into empty output -- indistinguishable from a legitimately
-/// empty payload.
-///
-/// OTP 29.0.5: every call below raises `error:data_error`.
-#[test]
-fn one_shot_decompress_refuses_incomplete_input() {
-    let bif = BifTable::new();
-    let uncompress_ref = bif
-        .lookup("zlib", "uncompress", 1)
-        .expect("zlib:uncompress/1");
-    let unzip_ref = bif.lookup("zlib", "unzip", 1).expect("zlib:unzip/1");
-
-    for bytes in [
-        vec![],
-        vec![120],
-        vec![120, 156],
-        vec![120, 156, 3],
-        vec![120, 156, 3, 0],
-        vec![171, 171, 171, 171, 171],
-        vec![0, 156, 3, 0, 0, 0, 0, 1],
-    ] {
-        assert_eq!(
-            error_reason(
-                bif.dispatch(uncompress_ref, &[Term::binary(bytes.clone())]),
-                "uncompress",
-            ),
-            "data_error",
-            "uncompress({bytes:?})"
-        );
-    }
-    assert_eq!(
-        error_reason(
-            bif.dispatch(unzip_ref, &[Term::binary(Vec::new())]),
-            "unzip"
-        ),
-        "data_error",
-        "unzip(<<>>)"
-    );
 }
 
 /// Misuse is named rather than reported as a bare `badarg` or accepted.

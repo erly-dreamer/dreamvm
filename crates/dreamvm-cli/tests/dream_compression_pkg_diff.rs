@@ -1,18 +1,17 @@
-//! Differential: the compression surfaces real workloads lean on -- `zstd`
+//! Differential: the compression surfaces real workloads lean on, `zstd`
 //! (OTP 28+ stdlib module; DREAM ships a native Rust kernel) and `zlib`
-//! (deflate / gzip) -- vs OTP 29.0.5.
+//! (deflate, raw deflate, and gzip), against OTP 29.0.5.
 //!
 //! DREAM serves the `zstd` module's `compress` / `decompress` from
 //! `dreamvm-bif-zstd` (the same native kernel that shadows the `ezstd` hex
-//! package's NIF), and `zlib` from its native deflate. Both are checked two
-//! ways: a round-trip (decompress . compress = identity) AND a SHA-256 of the
-//! COMPRESSED bytes -- so this asserts DREAM does not merely produce *a* valid
-//! stream but the *byte-identical* stream OTP's kernel produces at the same
-//! level. A drifting frame header, dictionary, or level default would surface
+//! package's NIF), and `zlib` through the pinned preloaded BEAM wrappers and
+//! selected private NIFs. Both are checked two ways: a round-trip and a SHA-256
+//! of the compressed bytes. This asserts the byte-identical stream OTP produces
+//! at the same level. A drifting frame header, dictionary, or level default would surface
 //! as a compressed-SHA mismatch even when the round-trip still succeeds.
 //!
 //! The battery runs identically under OTP escript and `dreamvm escript`; the
-//! `tag|value` projection must match line-for-line.
+//! `tag|value` projection must match line for line.
 
 mod support;
 use support::{otp_root, result_lines, run_dream_escript, run_otp_escript, tempdir};
@@ -26,6 +25,8 @@ main(_) ->
     zstd(Data),
     zlib_deflate(Data),
     zlib_gzip(Data),
+    zlib_raw(Data),
+    zlib_large(),
     ok.
 
 emit(Tag, Val) -> io:format("~s|~s~n", [Tag, Val]).
@@ -51,9 +52,32 @@ zlib_gzip(Data) ->
     Gz = b(zlib:gzip(Data)),
     emit("gzip_roundtrip", atom_to_list(b(zlib:gunzip(Gz)) =:= Data)),
     emit("gzip_compressed_sha", hex(crypto:hash(sha256, Gz))).
+
+%% Raw deflate, as used by zip members.
+zlib_raw(Data) ->
+    Z = b(zlib:zip(Data)),
+    emit("zip_roundtrip", atom_to_list(b(zlib:unzip(Z)) =:= Data)),
+    emit("zip_compressed_sha", hex(crypto:hash(sha256, Z))).
+
+%% Deterministic high-entropy bytes cross a 64 KiB compressed-input boundary.
+zlib_large() ->
+    Data = iolist_to_binary([crypto:hash(sha256, integer_to_binary(N)) ||
+                             N <- lists:seq(0, 4095)]),
+    C = b(zlib:compress(Data)),
+    Gz = b(zlib:gzip(Data)),
+    Z = b(zlib:zip(Data)),
+    emit("large_over_64k", atom_to_list(
+        byte_size(Data) > 65536 andalso byte_size(C) > 65536 andalso
+        byte_size(Gz) > 65536 andalso byte_size(Z) > 65536)),
+    emit("large_zlib_roundtrip", atom_to_list(b(zlib:uncompress(C)) =:= Data)),
+    emit("large_gzip_roundtrip", atom_to_list(b(zlib:gunzip(Gz)) =:= Data)),
+    emit("large_zip_roundtrip", atom_to_list(b(zlib:unzip(Z)) =:= Data)),
+    emit("large_zlib_sha", hex(crypto:hash(sha256, C))),
+    emit("large_gzip_sha", hex(crypto:hash(sha256, Gz))),
+    emit("large_zip_sha", hex(crypto:hash(sha256, Z))).
 "##;
 
-/// `zstd` and `zlib` (deflate + gzip) round-trip cleanly AND produce
+/// `zstd` and `zlib` (zlib, raw deflate, and gzip) round-trip cleanly AND produce
 /// byte-identical compressed output on DREAM (native kernels) and OTP 29.0.5.
 /// A divergence routes into `dreamvm-bif-zstd` / DREAM's native zlib.
 #[test]
@@ -72,6 +96,11 @@ fn dream_compression_matches_otp() {
         otp.iter().any(|l| l == "zstd_roundtrip|true")
             && otp.iter().any(|l| l == "zlib_roundtrip|true")
             && otp.iter().any(|l| l == "gzip_roundtrip|true")
+            && otp.iter().any(|l| l == "zip_roundtrip|true")
+            && otp.iter().any(|l| l == "large_over_64k|true")
+            && otp.iter().any(|l| l == "large_zlib_roundtrip|true")
+            && otp.iter().any(|l| l == "large_gzip_roundtrip|true")
+            && otp.iter().any(|l| l == "large_zip_roundtrip|true")
             && otp.iter().any(|l| l == "zstd_shrinks|true"),
         "OTP 29.0.5 compression oracle did not round-trip cleanly:\n{}",
         otp.join("\n")
@@ -80,7 +109,7 @@ fn dream_compression_matches_otp() {
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &[]));
     assert_eq!(
         dream, otp,
-        "DREAM compression diverged from OTP 29.0.5 -- a compressed-SHA mismatch \
+        "DREAM compression diverged from OTP 29.0.5: a compressed-SHA mismatch \
          means DREAM's native zstd/zlib kernel emits a different stream than \
          OTP's at the same level"
     );
