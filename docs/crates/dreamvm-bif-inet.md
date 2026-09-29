@@ -38,9 +38,10 @@ socket, following pinned `inet_drv.c::tcp_inet_start` and `udp_inet_start`;
 `INET_REQ_OPEN` opens the socket later. `dreamvm-port` retains it under the
 BEAM Port identity. The selected open control prepares a socket without
 publishing it, so a refused caller result drops only the candidate socket.
-The nonempty option, later control, command, and reply protocol still needs
-its selected producer and scheduler terminal before that route has public
-parity.
+The selected SETOPTS descriptor-local fields also commit after the caller
+result. Socket and event options, later control and command operations still
+need their selected producer and scheduler terminal before that route has
+public parity.
 Existing Rust-native public socket entry points remain their current owners
 until the linked protocol can replace their complete consumer path.
 

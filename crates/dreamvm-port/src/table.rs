@@ -30,7 +30,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_inet::{InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen};
+use dreamvm_bif_inet::{
+    InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen, PreparedInetDriverSetopts,
+};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -463,7 +465,14 @@ pub struct PreparedPortRamCommand<'table, 'command> {
 #[must_use = "install the reply before committing its driver effect"]
 pub struct PreparedInetPortControl<'table> {
     reply: Vec<u8>,
-    open: Option<PreparedInetDriverOpen<'table>>,
+    effect: PreparedInetPortControlEffect<'table>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PreparedInetPortControlEffect<'table> {
+    None,
+    Open(PreparedInetDriverOpen<'table>),
+    Setopts(PreparedInetDriverSetopts<'table>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -476,8 +485,10 @@ impl PreparedInetPortControl<'_> {
 
     /// Publish the previously prepared socket after destination installation.
     pub fn commit(self) {
-        if let Some(open) = self.open {
-            open.commit();
+        match self.effect {
+            PreparedInetPortControlEffect::None => {}
+            PreparedInetPortControlEffect::Open(open) => open.commit(),
+            PreparedInetPortControlEffect::Setopts(options) => options.commit(),
         }
     }
 }
@@ -3233,8 +3244,8 @@ impl PortTable {
     /// `Ok(None)` means the port belongs to another driver. An inet command
     /// whose protocol is pending returns `Badarg`; this remains an explicit
     /// integration dependency for the full `prim_inet` protocol. The initial
-    /// cut covers `INET_REQ_OPEN` and the empty `INET_REQ_SETOPTS` sent by
-    /// `prim_inet:open/6` when its option list is empty.
+    /// cut covers `INET_REQ_OPEN` and descriptor-local fixed-width
+    /// `INET_REQ_SETOPTS` records.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn prepare_inet_driver_control(
@@ -3258,10 +3269,16 @@ impl PortTable {
         };
         let command = operation.checked_sub(INET_CONTROL_MAGIC);
         match command {
-            Some(INET_REQ_SETOPTS) if data.is_empty() => Ok(Some(PreparedInetPortControl {
-                reply: selected_inet_control_reply(None)?,
-                open: None,
-            })),
+            Some(INET_REQ_SETOPTS) => {
+                let options = driver
+                    .prepare_local_setopts(data)
+                    .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+                let error = (!options.accepted()).then_some(InetDriverOpenError::Invalid);
+                Ok(Some(PreparedInetPortControl {
+                    reply: selected_inet_control_reply(error)?,
+                    effect: PreparedInetPortControlEffect::Setopts(options),
+                }))
+            }
             Some(INET_REQ_OPEN) => {
                 let (open, error) = match driver.prepare_open(data) {
                     Ok(open) => (Some(open), None),
@@ -3269,7 +3286,10 @@ impl PortTable {
                 };
                 Ok(Some(PreparedInetPortControl {
                     reply: selected_inet_control_reply(error)?,
-                    open,
+                    effect: open.map_or(
+                        PreparedInetPortControlEffect::None,
+                        PreparedInetPortControlEffect::Open,
+                    ),
                 }))
             }
             _ => Err(crate::ResidentPortControlError::Badarg),
@@ -6336,6 +6356,33 @@ mod tests {
         let port_id = table.require_local_port(&port).expect("local port");
         let open = 0x03f1_a300 + 1;
         let setopts = 0x03f1_a300 + 7;
+
+        let options = [24, 0, 0, 0, 1, 20, 0, 0, 0, 0, 255];
+        let dropped_options = table
+            .prepare_inet_driver_control(&port, setopts, &options)
+            .expect("prepare local options")
+            .expect("inet control");
+        assert_eq!(dropped_options.reply_bytes(), &[1]);
+        drop(dropped_options);
+        assert_eq!(table.inet_drivers[&port_id].0.local_options().mode, 0);
+        let prepared_options = table
+            .prepare_inet_driver_control(&port, setopts, &options)
+            .expect("retry local options")
+            .expect("inet control");
+        assert_eq!(prepared_options.reply_bytes(), &[1]);
+        prepared_options.commit();
+        let installed_options = table.inet_drivers[&port_id].0.local_options();
+        assert_eq!(installed_options.mode, 1);
+        assert_eq!(installed_options.buffer, 1);
+
+        let bad_later_option = [24, 0, 0, 0, 0, 255, 0, 0, 0, 0];
+        let prepared_bad = table
+            .prepare_inet_driver_control(&port, setopts, &bad_later_option)
+            .expect("prepare prefix and invalid option")
+            .expect("inet control");
+        assert_eq!(prepared_bad.reply_bytes(), b"\0einval");
+        prepared_bad.commit();
+        assert_eq!(table.inet_drivers[&port_id].0.local_options().mode, 0);
 
         let malformed = table
             .prepare_inet_driver_control(&port, open, &[1])

@@ -48,9 +48,13 @@ The table includes these descriptors in `ports/0`, info, connect, monitor,
 close, owner-exit, and shutdown bookkeeping under the same VM-owned Port
 identity. The selected control boundary prepares an unpublished socket and
 exact reply bytes for `INET_REQ_OPEN`, then installs the socket only after the
-caller result is committed. Empty `INET_REQ_SETOPTS` returns OTP's success byte
-without an effect. Nonempty options, later control commands, and port commands
-remain required before pure BEAM `prim_inet` can use these slots end to end.
+caller result is committed. `INET_REQ_SETOPTS` now stages the descriptor-local
+header, mode, delivery, buffer, packet, packet-size, exit-on-close, and line
+delimiter fields in one copied state before committing its success reply. OTP
+ignores a trailing 1-4 option bytes, and the selected parser does too. An
+unknown complete option returns `einval` while committing its valid prefix.
+Socket and event options, later control commands, and port commands remain
+required before pure BEAM `prim_inet` can use these slots end to end.
 
 The selected lexical boundary represents each live operation with a
 purpose-specific `ResidentPortCall`: listing, open, command, control, close,
