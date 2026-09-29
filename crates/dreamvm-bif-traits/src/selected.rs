@@ -671,8 +671,9 @@ impl<'view> TermRef<'view> {
     /// Lend one whole-byte resident binary for this callback invocation.
     ///
     /// Leased storage is borrowed directly. Inline storage uses bounded
-    /// call-local fallback bytes. Partial bitstrings, match contexts, and
-    /// non-binary values return `Ok(None)` without invoking `read`.
+    /// call-local fallback bytes. Whole-byte match-context views are copied
+    /// into aligned call-local storage. Partial bitstrings and non-binary
+    /// values return `Ok(None)` without invoking `read`.
     ///
     /// # Errors
     ///

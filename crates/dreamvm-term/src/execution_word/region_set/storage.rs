@@ -2366,24 +2366,40 @@ impl PreparedResidentBinaryMatchSource {
     /// Copy the remaining whole-byte view, aligning an unaligned backing
     /// offset as OTP does for binary BIF inputs.
     pub fn copy_aligned_bytes(&self) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
+        self.copy_aligned_window(0, None)
+    }
+
+    fn copy_aligned_window(
+        &self,
+        start: usize,
+        requested_len: Option<usize>,
+    ) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
         let bits = self.bits_remaining();
         if !bits.is_multiple_of(8) {
             return Ok(None);
         }
-        let len =
+        let byte_len =
             usize::try_from(bits / 8).map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        let len = requested_len.unwrap_or(byte_len);
+        if start.checked_add(len).is_none_or(|end| end > byte_len) {
+            return Ok(None);
+        }
+        let bit_start = u64::try_from(start)
+            .ok()
+            .and_then(|start| start.checked_mul(8))
+            .and_then(|start| self.bit_position.checked_add(start))
+            .and_then(|start| self.backing_bit_start().checked_add(start))
+            .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+        let bit_len = u64::try_from(len)
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(RegionSetTermProjectionRejection::Allocation)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(len)
             .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-        for offset in 0..len {
-            let bit_offset = u64::try_from(offset)
-                .ok()
-                .and_then(|offset| offset.checked_mul(8))
-                .and_then(|offset| self.bit_position.checked_add(offset))
-                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            bytes.push(self.stream_byte(bit_offset, 8));
-        }
+        bytes.resize(len, 0);
+        copy_bits(&mut bytes, 0, self.bytes(), bit_start, bit_len);
         Ok(Some(bytes))
     }
 
@@ -11478,8 +11494,9 @@ impl RegionSetTermRef<'_> {
     /// A byte-aligned lease is borrowed directly from its exact retained
     /// owner. An unaligned lease is copied into call-local aligned storage.
     /// Inline binary bytes use bounded call-local storage because they are
-    /// packed into semantic words. Bitstrings, match contexts, and every
-    /// non-binary family return `Ok(None)` without invoking `read`.
+    /// packed into semantic words. A whole-byte match-context view uses
+    /// call-local aligned storage. Partial bitstrings and non-binary values
+    /// return `Ok(None)` without invoking `read`.
     ///
     /// # Errors
     ///
@@ -11498,8 +11515,9 @@ impl RegionSetTermRef<'_> {
     /// An overflowing or out-of-range request returns `Ok(None)` without
     /// invoking `read`. A valid zero-length request invokes `read` with an
     /// empty slice. Unaligned backing bits are copied into call-local aligned
-    /// storage. Bitstrings, match contexts, and non-binary families also
-    /// return `Ok(None)` without invocation.
+    /// storage. A whole-byte match-context view also uses call-local aligned
+    /// storage. Partial bitstrings and non-binary values return `Ok(None)`
+    /// without invocation.
     ///
     /// # Errors
     ///
@@ -11533,7 +11551,11 @@ impl RegionSetTermRef<'_> {
                 source
                     .validate_external(reference, RelocationWordLocation::Root(0))
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                return Ok(None);
+                return self
+                    .prepare_binary_match_source()?
+                    .map(|source| source.copy_aligned_window(requested_start, requested_len))
+                    .transpose()
+                    .map(|window| window.flatten().map(|bytes| read(&bytes)));
             }
             DecodedExecutionWord::NonValue => {
                 return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
@@ -11667,8 +11689,7 @@ impl RegionSetTermRef<'_> {
 
     /// Copy one whole-byte resident binary into host-owned bytes.
     ///
-    /// Bitstrings, match contexts, and every non-binary family return
-    /// `Ok(None)`.
+    /// Partial bitstrings and non-binary values return `Ok(None)`.
     ///
     /// # Errors
     ///
@@ -66303,10 +66324,13 @@ mod tests {
                     Some(ResidentDescriptorInput::MatchContext(
                         ResidentMatchContextDescriptor::new(nil_word(), 3, 519).unwrap(),
                     )),
+                    Some(ResidentDescriptorInput::MatchContext(
+                        ResidentMatchContextDescriptor::new(nil_word(), 8, 520).unwrap(),
+                    )),
                 ]
                 .into_boxed_slice(),
                 hamt_descriptors: Box::new([]),
-                descriptor_capacity: 2,
+                descriptor_capacity: 3,
             },
         )
         .unwrap();
@@ -66322,8 +66346,12 @@ mod tests {
         let many = root(many_index);
         let partial = root(partial_index);
         let match_context = external_word(2);
+        let aligned_match_context = external_word(3);
         owner
             .overwrite_descriptor_child_for_test(NonZeroU32::new(2).unwrap(), 0, leased)
+            .unwrap();
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(3).unwrap(), 0, leased)
             .unwrap();
         let callbacks = Cell::new(0_usize);
 
@@ -66400,6 +66428,17 @@ mod tests {
                         .with_binary_window(1, 2, |bytes| bytes.to_vec())
                         .unwrap(),
                     Some(vec![2, 4])
+                );
+            })
+            .unwrap();
+
+        owner
+            .with_owner_term_ref(aligned_match_context, |binary| {
+                assert_eq!(binary.bitstring_bit_len().unwrap(), Some(512));
+                assert_eq!(binary.as_binary_bytes().unwrap(), Some(payload[2..66].to_vec()));
+                assert_eq!(
+                    binary.with_binary_window(1, 2, |bytes| bytes.to_vec()).unwrap(),
+                    Some(payload[3..5].to_vec())
                 );
             })
             .unwrap();
