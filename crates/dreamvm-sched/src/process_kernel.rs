@@ -26719,6 +26719,54 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Ok(());
             }
 
+            if request.target() == dreamvm_interp::ResidentBifTarget::SystemLoggerSwap {
+                use dreamvm_bif_erlang::vm_registries::SystemLoggerDestination;
+
+                let next = task.interp.prepared_system_logger_next(target)?;
+                let vm = self
+                    .vm_registries
+                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                vm.system_flags
+                    .commit_system_logger_after(next, |previous| {
+                        let previous = previous.clone();
+                        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                            if !roots.is_empty() {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                            }
+                            let value = match &previous {
+                                SystemLoggerDestination::Registered => {
+                                    builder.atom(erly_symbols::Atom::known("logger"))?
+                                }
+                                SystemLoggerDestination::Disabled => {
+                                    builder.atom(erly_symbols::Atom::known("undefined"))?
+                                }
+                                SystemLoggerDestination::Pid(pid) => builder.pid(pid.clone())?,
+                            };
+                            builder.select_result(value)
+                        })
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let RunningResidentStatelessBuild {
+                            built,
+                            retirement_incident,
+                        } = self.build_running_resident_stateless_term(
+                            task,
+                            heap_scope,
+                            plan,
+                            Vec::new(),
+                        )?;
+                        region_published = true;
+                        let installed = task
+                            .interp
+                            .finish_resident_stateless_bif_return_build(target, built);
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "system-logger-prior-value",
+                        );
+                        installed
+                    })?;
+                return Ok(());
+            }
+
             if process_dictionary {
                 self.settle_running_resident_process_dictionary(task, heap_scope, table, target)?;
                 return Ok(());
@@ -27124,6 +27172,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             | dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
                             | dreamvm_interp::ResidentBifTarget::InitGetArgument
                             | dreamvm_interp::ResidentBifTarget::SystemInfoSequentialTracer
+                            | dreamvm_interp::ResidentBifTarget::SystemLoggerSwap
                             | dreamvm_interp::ResidentBifTarget::NetKernelStartStopResult
                             | dreamvm_interp::ResidentBifTarget::CompatibilityBuild
                             | dreamvm_interp::ResidentBifTarget::RuntimeDebuggerNotify

@@ -7066,6 +7066,8 @@ pub enum ResidentBifTarget {
     InitGetArgument,
     /// DREAM's resident `erlang:system_info(sequential_tracer)` result.
     SystemInfoSequentialTracer,
+    /// The VM-owned `erlang:system_flag(system_logger, Value)` transaction.
+    SystemLoggerSwap,
     /// DREAM's resident synchronous `net_kernel:start/stop` result.
     NetKernelStartStopResult,
     /// One root-free interpreter compatibility result build.
@@ -7222,6 +7224,7 @@ struct ResidentStatelessBifCohort {
     literals_ready: bool,
     init_get_argument: Option<InitGetArgumentAnswer>,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
+    system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
     net_kernel_result: Option<NetKernelResultAnswer>,
     compatibility_build: Option<ResidentCompatibilityBuildAnswer>,
     runtime_debugger_notify: Option<RuntimeDebuggerNotifyAnswer>,
@@ -16913,6 +16916,7 @@ enum NetKernelResultAnswer {
 #[derive(Clone)]
 enum ResidentCompatibilityBuildAnswer {
     Atom(erly_symbols::Atom),
+    SystemLogger(dreamvm_bif_erlang::vm_registries::SystemLoggerDestination),
     Charlist(String),
     StringList(Arc<[String]>),
     InitGetArguments(Vec<(erly_symbols::Atom, Vec<String>)>),
@@ -17204,6 +17208,17 @@ impl ResidentCompatibilityBuildAnswer {
             }
             let answer = match self {
                 Self::Atom(atom) => builder.atom(atom.clone())?,
+                Self::SystemLogger(destination) => match destination {
+                    dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Registered => {
+                        builder.atom(erly_symbols::Atom::known("logger"))?
+                    }
+                    dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Disabled => {
+                        builder.atom(erly_symbols::Atom::known("undefined"))?
+                    }
+                    dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Pid(pid) => {
+                        builder.pid(pid.clone())?
+                    }
+                },
                 Self::Charlist(value) => build_compatibility_charlist(builder, value)?,
                 Self::StringList(values) => {
                     let mut list = builder.nil()?;
@@ -20523,6 +20538,9 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
         "erlang" => {
             if (func_name, arity) == ("list_to_atom", 1) {
                 return cfg!(not(feature = "term-heap-kernel-migration"));
+            }
+            if (func_name, arity) == ("system_flag", 2) {
+                return cfg!(feature = "term-heap-kernel-migration");
             }
             matches!(
                 (func_name, arity),
@@ -29391,6 +29409,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             literals_ready: literal_slots.is_empty(),
             init_get_argument,
             system_info_sequential_tracer: None,
+            system_logger_next: None,
             net_kernel_result: None,
             compatibility_build: None,
             runtime_debugger_notify: None,
@@ -29937,6 +29956,86 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             Vec::new(),
             None,
         )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_system_logger_swap_replay_ready(
+        &self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: &ExecutionModuleDispatchBorrow,
+    ) -> bool {
+        self.resident_stateless_bif.as_ref().is_some_and(|holder| {
+            holder.resume_ip == self.ip
+                && holder.target == ResidentBifTarget::SystemLoggerSwap
+                && holder.site == site
+                && holder.destination == Register::X(0)
+                && holder.fail == Label::NO_FAIL
+                && holder.tail == tail
+                && holder.owner.same_dispatch_owner(owner)
+                && holder.arguments.is_empty()
+                && holder.system_logger_next.is_some()
+                && holder.terminal.is_some()
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_system_logger_swap(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        next: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
+    ) -> Result<(), InterpError> {
+        let result = self.reserve_resident_stateless_bif(
+            ResidentBifTarget::SystemLoggerSwap,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        if matches!(
+            &result,
+            Err(InterpError::StatelessBifDispatchRequested { .. })
+        ) {
+            self.resident_stateless_bif
+                .as_mut()
+                .expect("system logger request installs its holder")
+                .system_logger_next = Some(next);
+        }
+        result
+    }
+
+    /// Read the rootless target of one validated system-logger swap request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepared_system_logger_next(
+        &self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<
+        dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
+        ResidentStatelessBifFailure,
+    > {
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.target != ResidentBifTarget::SystemLoggerSwap
+            || holder.terminal.is_some()
+            || !holder.arguments.is_empty()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        holder
+            .system_logger_next
+            .clone()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -38969,6 +39068,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
                 ResidentBifTarget::Stateless(_)
                 | ResidentBifTarget::ProcessDictionary { .. }
+                | ResidentBifTarget::SystemLoggerSwap
                 | ResidentBifTarget::InlineProcessBif(_) => {
                     unreachable!("only resident compatibility targets enter this branch")
                 }
@@ -62682,6 +62782,132 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         )
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_intercept_selected_system_info_system_logger(
+        &mut self,
+        site: DispatchSite,
+        destination_arity: u32,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        let tail = site.is_tail();
+        let resident_site = if tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self
+            .process
+            .selected_compatibility_build_replay_ready(resident_site, tail, &owner)
+        {
+            return Some(
+                self.process
+                    .replay_selected_compatibility_build(resident_site, tail, owner)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+        let ctx = self.proc_ctx.as_deref()?;
+        let terms = ctx.term_context?;
+        let key_matches =
+            with_selected_resident_term(terms, *self.process.x_regs.first()?, |value| {
+                value.atom_name_is("system_logger").map_err(|_| ())
+            })
+            .ok()?;
+        if !key_matches {
+            return None;
+        }
+        let destination = ctx.vm_registries?.system_flags.system_logger_destination();
+        trace_call_ext_intercept(tail, "erlang", "system_info", destination_arity);
+        Some(
+            self.process
+                .prepare_selected_compatibility_build(
+                    resident_site,
+                    tail,
+                    owner,
+                    ResidentCompatibilityBuildAnswer::SystemLogger(destination),
+                )
+                .and_then(|()| self.finish_resident_stateless_bif_replay()),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_intercept_selected_system_logger_swap(
+        &mut self,
+        site: DispatchSite,
+        destination_arity: u32,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        use dreamvm_bif_erlang::vm_registries::SystemLoggerDestination;
+
+        let tail = site.is_tail();
+        let resident_site = if tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        if self
+            .process
+            .selected_system_logger_swap_replay_ready(resident_site, tail, &owner)
+        {
+            return Some(
+                self.process
+                    .reserve_resident_stateless_bif(
+                        ResidentBifTarget::SystemLoggerSwap,
+                        resident_site,
+                        Register::X(0),
+                        Label::NO_FAIL,
+                        tail,
+                        owner,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+        let ctx = self.proc_ctx.as_deref()?;
+        let terms = ctx.term_context?;
+        let key_matches =
+            with_selected_resident_term(terms, *self.process.x_regs.first()?, |value| {
+                value.atom_name_is("system_logger").map_err(|_| ())
+            })
+            .ok()?;
+        if !key_matches {
+            return None;
+        }
+        let vm = ctx.vm_registries?;
+        let next = with_selected_resident_term(terms, *self.process.x_regs.get(1)?, |value| {
+            if value.atom_name_is("logger").map_err(|_| ())? {
+                return Ok(Some(SystemLoggerDestination::Registered));
+            }
+            if value.atom_name_is("undefined").map_err(|_| ())? {
+                return Ok(Some(SystemLoggerDestination::Disabled));
+            }
+            let pid = value.with_pid(Clone::clone).map_err(|_| ())?;
+            Ok(pid
+                .filter(|pid| vm.system_flags.accepts_system_logger_pid(pid))
+                .map(SystemLoggerDestination::Pid))
+        });
+        trace_call_ext_intercept(tail, "erlang", "system_flag", destination_arity);
+        let next = match next {
+            Ok(Some(next)) => next,
+            Ok(None) => {
+                return Some(Err(self
+                    .process
+                    .request_bif_badarg_materialization("erlang", "system_flag", 2)
+                    .unwrap_or_else(
+                        InterpError::ResidentExceptionMaterializationFailed,
+                    )));
+            }
+            Err(()) => return Some(Err(ResidentStatelessBifFailure::Dispatch.into())),
+        };
+        Some(
+            self.process
+                .prepare_selected_system_logger_swap(resident_site, tail, owner, next)
+                .and_then(|()| self.finish_resident_stateless_bif_replay()),
+        )
+    }
+
     /// Try the runtime `erlang:*` / `erts_internal:*` intercept (v0.5 Phase 2
     /// batch 2+5). Covers boot-path BIFs that need scheduler state the pure
     /// `#[bif]` surface cannot reach. `None` falls through to the pure
@@ -62979,8 +63205,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "term-heap-kernel-migration")]
         if module_name == "erlang" && func_name == "system_info" && arity == 1 {
             if let Some(result) =
+                self.try_intercept_selected_system_info_system_logger(site, dest_arity)
+            {
+                return Some(result);
+            }
+            if let Some(result) =
                 self.try_intercept_selected_system_info_sequential_tracer(site, dest_arity)
             {
+                return Some(result);
+            }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "erlang" && func_name == "system_flag" && arity == 2 {
+            if let Some(result) = self.try_intercept_selected_system_logger_swap(site, dest_arity) {
                 return Some(result);
             }
         }

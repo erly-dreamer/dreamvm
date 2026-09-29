@@ -228,6 +228,12 @@ node identity, local-PID canonicalization, and name lookup use this narrow
 capability; they cannot inspect or mutate resident state.
 
 Scheduler information combines fixed slot metadata with live registry reads.
+Selected `system_info(system_logger)` reads the VM's rootless logger
+destination and builds the atom or PID under the caller's resident result
+holder. Selected `system_flag(system_logger, Value)` accepts only `logger`,
+`undefined`, or a local PID. Its exact request retains only that scalar
+destination across a retry; other flag keys continue through their own
+dispatch routes.
 In particular, `system_info(dirty_cpu_schedulers_online)` reads the mutable
 per-VM compatibility cell changed by `system_flag/2`, rather than recomputing
 the initial count from `SchedulerInfo`. Detached test contexts fall back to the

@@ -1075,6 +1075,12 @@ selector. Existing selected providers outside OTP's formatter switch retain
 their prior compatibility metadata rather than turning a declared exception
 into a scheduler invariant; purpose-specific runtime exceptions retain their
 exact local plans.
+The selected system-logger flag takes a dedicated settlement path: the VM flag
+lock stays held while the old atom or PID is built and installed in the caller's
+resident result holder. Only a successful terminal publishes the new rootless
+destination. A failed build or install leaves the prior destination in place,
+and same-instruction retry retains the requested destination without a process
+word or detached owning term.
 A guard failure branches before that allocation. Trap and yielding starts use
 their existing scheduler paths. Any failed settlement aborts the exact request
 before the shared resident transaction-failure terminal is installed.
