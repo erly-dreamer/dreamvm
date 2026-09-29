@@ -469,6 +469,7 @@ pub struct PreparedPortCommand<'table> {
 #[must_use = "a prepared RAM-file port command must commit or release its file borrow"]
 pub struct PreparedPortRamCommand<'table, 'command> {
     command: Option<crate::ram_file::PreparedRamFileCommand<'table, 'command>>,
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
     io_accounting: Arc<IoAccounting>,
     pending_messages: Arc<AtomicUsize>,
     payload_len: usize,
@@ -681,18 +682,22 @@ pub fn selected_inet_bind_reply(
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortRamCommand<'_, '_> {
     /// Commit the already-reserved file mutation, reply, and accounting edge.
-    pub fn commit(self) {
+    /// Returns whether the callback captured a runnable-port profile edge.
+    pub fn commit(self) -> bool {
         let Self {
             command,
+            profile_activity,
             io_accounting,
             pending_messages,
             payload_len,
         } = self;
+        let captured = profile_activity.activate();
         io_accounting.record_output(payload_len);
         if let Some(command) = command {
             command.commit();
             pending_messages.fetch_add(1, Ordering::Relaxed);
         }
+        captured
     }
 }
 
@@ -3463,13 +3468,19 @@ impl PortTable {
         let Some((file, _, _)) = self.ram_files.get_mut(&port_id) else {
             return Ok(None);
         };
+        let active_workers = Arc::clone(&file.profile_active_workers);
         let command = file.prepare_command(data).map_err(
             |crate::ram_file::RamFilePrepareError::Storage| {
                 crate::ResidentPortCommandError::SystemLimit
             },
         )?;
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), active_workers)
+            .map_err(|()| crate::ResidentPortCommandError::SystemLimit)?;
         Ok(Some(PreparedPortRamCommand {
             command,
+            profile_activity,
             io_accounting,
             pending_messages,
             payload_len: data.len(),
@@ -5369,6 +5380,53 @@ fn subtract_pending_messages(pending_messages: &AtomicUsize, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_ram_command_profiles_only_committed_callback() {
+        use std::sync::atomic::AtomicU64;
+
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let sequence = Arc::new(AtomicU64::new(0));
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(move || {
+                Some((
+                    sequence.fetch_add(1, Ordering::Relaxed),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ))
+            }),
+            Arc::new(|_| {}),
+        );
+        let journal = Arc::clone(&table.profile_activity);
+        let owner = make_pid(&table, 1);
+        let port = table
+            .register_ram_file(true, owner)
+            .expect("local RAM port");
+        let command = [1, 0, 0, 0, 3];
+        let abandoned = table
+            .prepare_ram_file_command(&port, &command)
+            .expect("prepare open command")
+            .expect("RAM driver");
+        assert!(journal.front().is_none());
+        drop(abandoned);
+        assert!(table.selected_port_profile_front().is_none());
+
+        let prepared = table
+            .prepare_ram_file_command(&port, &command)
+            .expect("prepare command again")
+            .expect("RAM driver");
+        assert!(prepared.commit());
+        let active = table.selected_port_profile_front().expect("active edge");
+        assert_eq!(active.port, port);
+        assert!(active.active);
+        table.selected_port_profile_pop();
+        let inactive = table.selected_port_profile_front().expect("inactive edge");
+        assert_eq!(inactive.port, port);
+        assert!(!inactive.active);
+        assert!(active.sequence < inactive.sequence);
+        table.selected_port_profile_pop();
+        assert!(table.selected_port_profile_front().is_none());
+    }
 
     fn local_handle() -> tokio::runtime::Handle {
         use std::sync::OnceLock;

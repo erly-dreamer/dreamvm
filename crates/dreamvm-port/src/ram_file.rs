@@ -153,6 +153,9 @@ impl RamReply {
 /// separate allocation `size`; the `Vec` grows on demand, and `end` is the
 /// authoritative valid length.
 pub struct RamFilePort {
+    /// Shared count for selected immediate driver callbacks on this port.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) profile_active_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Original open command, including any arguments after the driver name.
     pub(crate) name: String,
     /// Open-mode flags (`RAM_FILE_MODE_READ` / `RAM_FILE_MODE_WRITE`), set by
@@ -297,6 +300,8 @@ impl RamFilePort {
 
     fn with_name(binary_mode: bool, name: String) -> Self {
         RamFilePort {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_active_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             name,
             flags: 0,
             buf: Vec::new(),

@@ -128,9 +128,9 @@ impl PortProfileJournal {
         }
     }
 
-    fn record(&self, state: &mut JournalState, port: &Port, active: bool) {
+    fn record(&self, state: &mut JournalState, port: &Port, active: bool) -> bool {
         if state.closed {
-            return;
+            return false;
         }
         if let Some((sequence, timestamp)) = self.timestamp.get().and_then(|source| source()) {
             debug_assert!(state.events.len() < state.events.capacity());
@@ -141,7 +141,9 @@ impl PortProfileJournal {
                 timestamp,
             });
             self.notify.notify_one();
+            return true;
         }
+        false
     }
 
     pub(crate) fn front(&self) -> Option<PortProfileEdge> {
@@ -193,7 +195,7 @@ pub(crate) struct PortActivityToken {
 }
 
 impl PortActivityToken {
-    pub(crate) fn activate(&self) {
+    pub(crate) fn activate(&self) -> bool {
         assert!(
             !self.activated.swap(true, Ordering::AcqRel),
             "one selected port worker has one enqueue edge"
@@ -206,7 +208,9 @@ impl PortActivityToken {
         let previous = self.active_workers.fetch_add(1, Ordering::AcqRel);
         state.reserved -= 1;
         if previous == 0 {
-            self.journal.record(&mut state, &self.port, true);
+            self.journal.record(&mut state, &self.port, true)
+        } else {
+            false
         }
     }
 }
@@ -223,7 +227,7 @@ impl Drop for PortActivityToken {
             assert!(previous > 0, "a selected port worker must be active");
             state.reserved -= 1;
             if previous == 1 {
-                self.journal.record(&mut state, &self.port, false);
+                let _ = self.journal.record(&mut state, &self.port, false);
             }
         } else {
             state.reserved -= 2;
