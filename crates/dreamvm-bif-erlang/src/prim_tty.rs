@@ -32,14 +32,9 @@
 //!   Rust's `char::is_alphanumeric` family)
 //! - `wcwidth/1` - single-codepoint terminal width
 //! - `wcswidth/1` - native-wchar byte iolist terminal width
-//!
-//! The old `Term`-based terminfo NIF family remains outside the selected
-//! production table. It needs one process-wide ncurses state owner for
-//! `setupterm`, capability lookups, expansion, and capability metadata.
-//!
-//! OTP `prim_tty:init_term/1` uses `setupterm`, `tigetnum("co")`, and
-//! `tigetflag("xn")` to initialize interactive terminal state. The selected
-//! terminfo family is required before that path can use the native NIFs.
+//! - `setupterm_nif/0`, `tigetnum_nif/1`, `tigetflag_nif/1`,
+//!   `tigetstr_nif/1`, `tinfo_nif/0`, and `tputs_nif/2` - host ncurses
+//!   terminal database, capability metadata, and parameter expansion
 //!
 //! ## Termios save/restore invariant
 //!
@@ -70,7 +65,6 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
-use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
@@ -80,47 +74,8 @@ use dreamvm_error::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken};
-use dreamvm_term::{ErasedResource, ReprView, ResourceRef, SortedMap, Term};
+use dreamvm_term::{ErasedResource, ResourceRef};
 use rustix::termios::{self, OptionalActions, Termios};
-
-// ---------------------------------------------------------------------------
-// Atom helpers (cached one-shots)
-// ---------------------------------------------------------------------------
-
-macro_rules! cached_atom {
-    ($cell:ident, $bytes:literal) => {{
-        static $cell: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-        Term::atom(
-            $cell
-                .get_or_init(|| erly_symbols::Atom::from_utf8($bytes).expect("valid atom"))
-                .clone(),
-        )
-    }};
-}
-
-fn atom_ok() -> Term {
-    cached_atom!(OK, b"ok")
-}
-fn atom_error() -> Term {
-    cached_atom!(ERROR, b"error")
-}
-fn atom_true() -> Term {
-    cached_atom!(TRUE, b"true")
-}
-fn atom_false() -> Term {
-    cached_atom!(FALSE, b"false")
-}
-fn badarg() -> Exception {
-    Exception::badarg_no_interner()
-}
-
-fn err_tuple(reason: Term) -> Term {
-    Term::tuple(vec![atom_error(), reason])
-}
-
-fn ok_tuple(value: Term) -> Term {
-    Term::tuple(vec![atom_ok(), value])
-}
 
 // ---------------------------------------------------------------------------
 // Raw-output ONLCR cooking for the direct-to-stdout fast path
@@ -1701,36 +1656,6 @@ impl dreamvm_error::ResumeRecipe for TtyWriteResumeRecipe {
     }
 }
 
-/// Flatten iodata (an arbitrarily-nested iolist or a binary) into a
-/// single `Vec<u8>`. Real iolists nest -- `prim_tty.erl`'s terminfo
-/// wrappers pass `[Char, 0]` where `Char` is itself a charlist
-/// (`tigetnum("co")` -> `tigetnum_nif([[99,111], 0])`), and queued
-/// raw terminfo paths may carry nested iodata. Iterative worklist instead of
-/// recursion so a deeply-nested list cannot overflow the Rust stack
-/// (user-supplied data; resilience.md).
-fn flatten_iovec(term: &Term) -> Result<Vec<u8>, Exception> {
-    let mut out = Vec::new();
-    // Depth-first worklist: pop processes the next term; cons pushes
-    // tail-then-head so the head is processed first. The bool tracks
-    // tail position: iodata() allows a byte only as a list element,
-    // never as a list tail or the top-level term.
-    let mut work: Vec<(&Term, bool)> = vec![(term, true)];
-    while let Some((cur, is_tail)) = work.pop() {
-        match cur.view() {
-            ReprView::Nil => {}
-            ReprView::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                work.push((tail, true));
-                work.push((head, false));
-            }
-            ReprView::Binary(v) => out.extend_from_slice(v),
-            ReprView::Int(n) if !is_tail && (0..=255).contains(&n) => out.push(n as u8),
-            _ => return Err(badarg()),
-        }
-    }
-    Ok(out)
-}
-
 // ---------------------------------------------------------------------------
 // read_nif/3 -- one non-blocking read + select re-arm
 // ---------------------------------------------------------------------------
@@ -2488,6 +2413,7 @@ enum TermcapLookupKind {
     Number,
     Flag,
     String,
+    Output,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2524,6 +2450,17 @@ pub fn bif_prim_tty_tigetstr_nif_selected<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tputs_nif", arity = 2, cost = 1)]
+pub fn bif_prim_tty_tputs_nif_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(TermcapLookupSeed(
+        TermcapLookupKind::Output,
+    )))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 const TERMCAP_INPUT_SLICE: usize = 32 * 1024;
 #[cfg(feature = "term-heap-kernel-migration")]
 const TERMCAP_INPUT_LIMIT: usize = 32 * 1024 * 1024;
@@ -2534,11 +2471,15 @@ struct TermcapLookupSeed(TermcapLookupKind);
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for TermcapLookupSeed {
     fn root_seed_count(&self) -> usize {
-        1
+        if matches!(self.0, TermcapLookupKind::Output) {
+            2
+        } else {
+            1
+        }
     }
 
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
-        (index == 0).then_some(YieldingRootSeed::Argument(0))
+        (index < self.root_seed_count()).then_some(YieldingRootSeed::Argument(index))
     }
 
     fn bind(
@@ -2546,18 +2487,27 @@ impl YieldingBifSeed for TermcapLookupSeed {
         roots: &[YieldingRootId],
         map_snapshots: &[YieldingMapSnapshotId],
     ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
-        let [source] = roots else {
-            return Err(YieldingResumeFailure::InvalidRoot);
+        let (source, params_root) = match roots {
+            [source] if !matches!(self.0, TermcapLookupKind::Output) => (*source, None),
+            [source, params] if matches!(self.0, TermcapLookupKind::Output) => {
+                (*source, Some(*params))
+            }
+            _ => return Err(YieldingResumeFailure::InvalidRoot),
         };
         if !map_snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
         Ok(Box::new(TermcapLookupContinuation {
             kind: self.0,
-            source: *source,
+            source,
             stack: Vec::new(),
             started: false,
             bytes: Vec::new(),
+            params_root,
+            params: [0; 9],
+            param_count: 0,
+            pending_param: None,
+            params_done: params_root.is_none(),
         }))
     }
 }
@@ -2569,6 +2519,11 @@ struct TermcapLookupContinuation {
     stack: Vec<WcsFrame>,
     started: bool,
     bytes: Vec<u8>,
+    params_root: Option<YieldingRootId>,
+    params: [i64; 9],
+    param_count: usize,
+    pending_param: Option<YieldingRootId>,
+    params_done: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2678,21 +2633,71 @@ impl TermcapLookupContinuation {
                 reductions: (work.div_ceil(32) as u32).max(1),
             });
         }
+        while !self.params_done && work < TERMCAP_INPUT_SLICE {
+            if let Some(head) = self.pending_param {
+                if self.param_count == self.params.len() {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+                }
+                use dreamvm_term::RegionSetIntegerSignMagnitude as Magnitude;
+                let value = match context.integer_sign_magnitude(head)? {
+                    Magnitude::Nonnegative(value) => i64::try_from(value).ok(),
+                    Magnitude::Negative(value) if value == (i64::MAX as u64) + 1 => Some(i64::MIN),
+                    Magnitude::Negative(value) => i64::try_from(value).ok().map(|value| -value),
+                    _ => None,
+                };
+                let Some(value) = value else {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+                };
+                self.params[self.param_count] = value;
+                context.release_root(head)?;
+                self.pending_param = None;
+                self.param_count += 1;
+                work += 1;
+                continue;
+            }
+            let params_root = self.params_root.ok_or(YieldingResumeFailure::InvalidRoot)?;
+            match context.pop_list_root(params_root)? {
+                YieldingListCell::Nil => self.params_done = true,
+                YieldingListCell::Improper => {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+                }
+                YieldingListCell::Cons { head } => self.pending_param = Some(head),
+            }
+            work += 1;
+        }
+        if !self.params_done {
+            return Ok(YieldingBifStep::Yielded {
+                reductions: (work.div_ceil(32) as u32).max(1),
+            });
+        }
         let kind = self.kind;
         let bytes = std::mem::take(&mut self.bytes);
+        let params = self.params;
+        let param_count = self.param_count;
         let future = Box::pin(async move {
             let reply = tokio::task::spawn_blocking(move || match kind {
-                TermcapLookupKind::Number => crate::termcap_ffi::number(&bytes)
-                    .map(TermcapLookupReply::Number),
-                TermcapLookupKind::Flag => crate::termcap_ffi::flag(&bytes)
-                    .map(TermcapLookupReply::Flag),
-                TermcapLookupKind::String => crate::termcap_ffi::string(&bytes)
-                    .map(TermcapLookupReply::String),
+                TermcapLookupKind::Number => {
+                    crate::termcap_ffi::number(&bytes).map(TermcapLookupReply::Number)
+                }
+                TermcapLookupKind::Flag => {
+                    crate::termcap_ffi::flag(&bytes).map(TermcapLookupReply::Flag)
+                }
+                TermcapLookupKind::String => {
+                    crate::termcap_ffi::string(&bytes).map(TermcapLookupReply::String)
+                }
+                TermcapLookupKind::Output => {
+                    crate::termcap_ffi::expand(&bytes, &params[..param_count])
+                        .map(TermcapLookupReply::Output)
+                }
             })
             .await
             .unwrap_or(Err(crate::termcap_ffi::TermcapFailure::Limit));
             dreamvm_error::TrapCompletion::Resume(Box::new(TermcapLookupResumeRecipe {
                 reply: Arc::new(reply),
+                kind,
             }))
         });
         Ok(YieldingBifStep::Trap {
@@ -2724,11 +2729,13 @@ enum TermcapLookupReply {
     Number(i32),
     Flag(bool),
     String(crate::termcap_ffi::StringCapability),
+    Output(Vec<u8>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct TermcapLookupResumeRecipe {
     reply: Arc<Result<TermcapLookupReply, crate::termcap_ffi::TermcapFailure>>,
+    kind: TermcapLookupKind,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2746,6 +2753,22 @@ impl dreamvm_error::ResumeRecipe for TermcapLookupResumeRecipe {
                     let badarg = builder.atom(erly_symbols::Atom::known("badarg"))?;
                     builder.select_result(badarg)
                 }),
+            Err(TermcapFailure::Host(errno)) if matches!(self.kind, TermcapLookupKind::Output) => {
+                let posix = erly_file_host_core::posix::io_error_to_posix(
+                    &std::io::Error::from_raw_os_error(*errno),
+                );
+                let errno = erly_symbols::Atom::from_utf8(posix.to_atom_str().as_bytes())
+                    .expect("POSIX errno is an atom");
+                context.return_term_or_retry(self, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                    let function = builder.atom(erly_symbols::Atom::known("tparm"))?;
+                    let errno = builder.atom(errno)?;
+                    let reason = builder.tuple(&[function, errno])?;
+                    let result = builder.tuple(&[error, reason])?;
+                    builder.select_result(result)
+                })
+            }
             Err(TermcapFailure::Limit | TermcapFailure::HostTable | TermcapFailure::Host(_)) => {
                 context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
                     debug_assert!(roots.is_empty());
@@ -2759,13 +2782,28 @@ impl dreamvm_error::ResumeRecipe for TermcapLookupResumeRecipe {
                     Ok(TermcapLookupReply::Number(value)) => {
                         builder.signed_integer(i64::from(*value))?
                     }
-                    Ok(TermcapLookupReply::Flag(value)) => builder.atom(erly_symbols::Atom::known(
-                        if *value { "true" } else { "false" },
-                    ))?,
+                    Ok(TermcapLookupReply::Flag(value)) => {
+                        builder.atom(erly_symbols::Atom::known(if *value {
+                            "true"
+                        } else {
+                            "false"
+                        }))?
+                    }
                     Ok(TermcapLookupReply::String(StringCapability::Missing)) => {
                         builder.atom(erly_symbols::Atom::known("false"))?
                     }
                     Ok(TermcapLookupReply::String(StringCapability::Value(value))) => {
+                        let mut bytes = Vec::new();
+                        bytes
+                            .try_reserve_exact(value.len())
+                            .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+                        bytes.extend_from_slice(value);
+                        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                        let binary =
+                            builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                        builder.tuple(&[ok, binary])?
+                    }
+                    Ok(TermcapLookupReply::Output(value)) => {
                         let mut bytes = Vec::new();
                         bytes
                             .try_reserve_exact(value.len())
@@ -2849,11 +2887,13 @@ impl dreamvm_error::ResumeRecipe for TinfoResumeRecipe {
     ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
         let reply = Arc::clone(&self.reply);
         match reply.as_ref() {
-            Err(_) => context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
-                debug_assert!(roots.is_empty());
-                let limit = builder.atom(erly_symbols::Atom::known("system_limit"))?;
-                builder.select_result(limit)
-            }),
+            Err(_) => {
+                context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let limit = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                    builder.select_result(limit)
+                })
+            }
             Ok(_) => context.return_term_or_retry(self, move |builder, roots| {
                 debug_assert!(roots.is_empty());
                 let Ok(names) = reply.as_ref() else {
@@ -2873,256 +2913,6 @@ impl dreamvm_error::ResumeRecipe for TinfoResumeRecipe {
     }
 }
 
-// The remaining raw terminfo callbacks below are retired as their selected
-// output and introspection continuations are installed.
-//
-// The `terminfo` crate (pure Rust) reads the same compiled binary
-// terminfo entries that `ncurses` reads (e.g. `/usr/share/terminfo/x/
-// xterm-256color`).  The loaded `Database` is cached in a process-wide
-// `OnceLock<Option<Database>>`; `setupterm_nif` populates the lock with
-// `Some(db)` on success or `None` on failure (matching the OTP NIF, where
-// a second `setupterm` call is permissible and the previous term is
-// `del_curterm`'d -- DREAM keeps the first successful load instead, which
-// is fine because the boot path only calls `setupterm` once).
-
-/// Process-wide terminfo database. `OnceLock` of `Option<Database>` so
-/// that:
-///
-/// - First successful `setupterm_nif` populates `Some(db)`.
-/// - A failing `setupterm_nif` populates `None`; subsequent capability
-///   lookups all return the not-loaded error.
-/// - Repeat `setupterm_nif` calls observe the cached outcome.
-static TERMINFO_DB: std::sync::OnceLock<Option<terminfo::Database>> = std::sync::OnceLock::new();
-
-/// Flatten an iolist-of-bytes (the OTP NIF surface) into a `Vec<u8>` and
-/// strip the trailing NUL byte the Erlang wrappers append (see
-/// `prim_tty.erl:1406-1410`: `tigetnum(Char) -> tigetnum_nif([Char,0])`).
-/// Returns `badarg` on a non-iolist input.
-fn cap_name_from_iolist(arg: &Term) -> Result<String, Exception> {
-    let mut bytes = flatten_iovec(arg)?;
-    while bytes.last() == Some(&0) {
-        bytes.pop();
-    }
-    String::from_utf8(bytes).map_err(|_| badarg())
-}
-
-fn atom_no_term() -> Term {
-    cached_atom!(NO_TERM, b"no_term")
-}
-
-/// `prim_tty:setupterm_nif/0` -- load the terminfo entry for `TERM` into
-/// the process-wide cache. Returns `ok` if the entry is now available,
-/// `{error, {no_term, _}}` otherwise. The `prim_tty.erl::init/1` body
-/// only checks `setupterm() =:= ok` to set `have_termcap`, so the error
-/// tuple shape need only convey "not ok" -- the C NIF returns
-/// `{error, {Errno, "setupterm"}}` for the same case.
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "setupterm_nif", arity = 0, cost = 1)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_prim_tty_setupterm_nif() -> Result<Term, Exception> {
-    let db = TERMINFO_DB.get_or_init(|| terminfo::Database::from_env().ok());
-    if db.is_some() {
-        Ok(atom_ok())
-    } else {
-        Ok(err_tuple(Term::tuple(vec![
-            atom_no_term(),
-            Term::binary(b"setupterm".to_vec()),
-        ])))
-    }
-}
-
-fn tigetnum_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
-    // OTP C NIF (`prim_tty_nif.c:841` `tty_tigetnum_nif`):
-    //   `return enif_make_int(env, tgetnum((char*)CAP.data));`
-    // Returns the raw tgetnum result -- a BARE integer.
-    // - Present cap:  the numeric value (e.g. 80 for "co" on 80-col terminal).
-    // - Absent cap:   -1 (tgetnum's "not present" sentinel).
-    // NO tuple wrapping.
-    match db.and_then(|d| d.raw(cap)) {
-        Some(terminfo::capability::Value::Number(n)) => Term::int(*n as i64),
-        _ => Term::int(-1),
-    }
-}
-
-/// `prim_tty:tigetnum_nif(NameWithNul) -> integer()`.
-///
-/// Returns the raw `tgetnum()` result as a BARE integer -- NOT wrapped in
-/// `{ok, N}` or `{error, _}`.
-///
-/// OTP C source: `prim_tty_nif.c:841` `tty_tigetnum_nif`:
-///   `return enif_make_int(env, tgetnum((char*)CAP.data));`
-///
-/// Return shapes (mirroring OTP C NIF):
-/// - Present capability: the numeric value (e.g. `80` for "co" on an 80-column
-///   terminal).
-/// - Absent / unknown capability: `-1` (tgetnum's "not present" sentinel).
-///
-/// OTP Erlang wrapper: `prim_tty.erl:1405`:
-///   `tigetnum(Char) -> tigetnum_nif([Char, 0]).`
-///
-/// The argument is an iolist `[Char, 0]` where `Char` is the termcap short
-/// capability name (e.g. `"co"` for columns). The trailing NUL is stripped
-/// by `cap_name_from_iolist` before the terminfo lookup.
-///
-/// ## Previous bug (NIF-surface fabrication sweep 2026-06-12)
-///
-/// The original implementation wrapped the result in `{ok, N}` on a hit and
-/// `{error, undefined}` on a miss. This diverged from the C NIF which always
-/// returns a bare integer. The wrapping accidentally made
-/// `prim_tty:init/2`'s `case tigetnum("co") of {ok, Cs} -> Cs; _ -> default`
-/// match the `{ok, Cs}` arm (getting the real terminal width), whereas OTP's
-/// bare-int return always hits `_` (using the default width). Now corrected
-/// to match the C NIF.
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetnum_nif", arity = 1, cost = 1)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_prim_tty_tigetnum_nif(name: Term) -> Result<Term, Exception> {
-    let cap = cap_name_from_iolist(&name)?;
-    Ok(tigetnum_with(
-        TERMINFO_DB.get().and_then(Option::as_ref),
-        &cap,
-    ))
-}
-
-fn tigetflag_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
-    if matches!(
-        db.and_then(|d| d.raw(cap)),
-        Some(terminfo::capability::Value::True)
-    ) {
-        atom_true()
-    } else {
-        atom_false()
-    }
-}
-
-/// `prim_tty:tigetflag_nif(NameWithNul) -> true | false`.
-///
-/// The C NIF returns `atom_true` if `tgetflag(name)` is non-zero, else
-/// `atom_false`. We return `false` for both "flag absent" and "flag
-/// false" -- ncurses treats absent flags as false, and `prim_tty.erl`'s
-/// `xn = tigetflag("xn")` consumer expects a plain boolean.
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetflag_nif", arity = 1, cost = 1)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_prim_tty_tigetflag_nif(name: Term) -> Result<Term, Exception> {
-    let cap = cap_name_from_iolist(&name)?;
-    Ok(tigetflag_with(
-        TERMINFO_DB.get().and_then(Option::as_ref),
-        &cap,
-    ))
-}
-
-fn tigetstr_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
-    match db.and_then(|d| d.raw(cap)) {
-        Some(terminfo::capability::Value::String(bytes)) => ok_tuple(Term::binary(bytes.clone())),
-        _ => atom_false(),
-    }
-}
-
-/// `prim_tty:tigetstr_nif(NameWithNul) -> {ok, Binary} | false`.
-///
-/// The C NIF returns `atom_false` for "capability not supported by this
-/// terminal" (`tigetstr(name) == NULL`) and `badarg` for "invalid
-/// capability name" (`tigetstr(name) == (char*)-1`). DREAM cannot
-/// distinguish the two cases through the `terminfo` crate (a missing
-/// key just isn't in the parsed map), so we collapse both to `false`,
-/// matching how OTP callers gate the result (`io_ansi.erl:2170`:
-/// `prim_tty:tigetstr("sgr0") =/= false`).
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetstr_nif", arity = 1, cost = 1)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_prim_tty_tigetstr_nif(name: Term) -> Result<Term, Exception> {
-    let cap = cap_name_from_iolist(&name)?;
-    Ok(tigetstr_with(
-        TERMINFO_DB.get().and_then(Option::as_ref),
-        &cap,
-    ))
-}
-
-/// `prim_tty:tinfo_nif/0` -- introspection map of all known capability
-/// metadata. The C NIF builds three lists (bool / num / str) by walking
-/// the ncurses-supplied `boolnames` / `boolcodes` / `boolfnames` arrays
-/// (and the same for the numeric and string capabilities). DREAM does
-/// not have ncurses' static name tables available; the only consumer on
-/// the OTP critical path is the documented example in `io_ansi:tinfo/0`,
-/// which is not invoked during boot. We return the structurally valid
-/// shape with empty lists so callers that pattern-match on the keys do
-/// not crash.
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tinfo_nif", arity = 0, cost = 1)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_prim_tty_tinfo_nif() -> Result<Term, Exception> {
-    let bool_atom = cached_atom!(BOOL, b"bool");
-    let num_atom = cached_atom!(NUM, b"num");
-    let str_atom = cached_atom!(STR, b"str");
-    let entries = vec![
-        (bool_atom, Term::nil()),
-        (num_atom, Term::nil()),
-        (str_atom, Term::nil()),
-    ];
-    Ok(Term::map_from_sorted_map(SortedMap::new(entries)))
-}
-
-/// `prim_tty:tputs_nif(CapStrWithNul, ArgList) -> {ok, Binary}`.
-///
-/// Expand a (potentially parameterised) terminfo string and return the
-/// bytes to write to the terminal. The C NIF runs `tparm` over the
-/// argument list (max 9 numeric params) and then `tputs` to apply any
-/// `$<delay>` padding directives, capturing the output into a buffer.
-///
-/// The `terminfo` crate's `Expand` impl handles `tparm`-equivalent
-/// expansion (including `%p1%d`, `%i`, `%?...%t...%;`, etc.) but does
-/// not handle the `$<...>` padding sequences. Modern terminals don't
-/// honour padding anyway (it's a relic of 1200-baud serial); ncurses
-/// itself skips the delay write when `output_speed` is unset, and the
-/// resulting bytes are identical to the un-padded form. We match that
-/// behaviour by feeding the expanded bytes back as-is.
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tputs_nif", arity = 2, cost = 1)]
-pub fn bif_prim_tty_tputs_nif(cap_str: Term, args: Term) -> Result<Term, Exception> {
-    use terminfo::expand::{Context, Expand, Parameter};
-
-    // The cap-string argument is iolist-shaped (the Erlang wrapper does
-    // `tputs_nif([Char,0], Args)` where `Char` is itself a binary or
-    // charlist returned by `tigetstr`). Strip the trailing NUL the
-    // wrapper appends.
-    let mut cap_bytes = flatten_iovec(&cap_str)?;
-    while cap_bytes.last() == Some(&0) {
-        cap_bytes.pop();
-    }
-
-    // Collect up to 9 numeric parameters from the arg list. tparm's ABI
-    // requires exactly 9 slots; extras `badarg` (matches the C NIF's
-    // out-of-bounds bailout).
-    let mut params: [Parameter; 9] = Default::default();
-    let mut slot = 0usize;
-    let mut cursor = &args;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                let ReprView::Int(n) = head.view() else {
-                    return Err(badarg());
-                };
-                if slot >= params.len() {
-                    return Err(badarg());
-                }
-                if n < i32::MIN as i64 || n > i32::MAX as i64 {
-                    return Err(badarg());
-                }
-                params[slot] = Parameter::Number(n as i32);
-                slot += 1;
-                cursor = tail;
-            }
-            _ => return Err(badarg()),
-        }
-    }
-
-    let mut out: Vec<u8> = Vec::with_capacity(cap_bytes.len());
-    let mut ctx = Context::default();
-    cap_bytes
-        .as_slice()
-        .expand(&mut out, &params, &mut ctx)
-        .map_err(|_| badarg())?;
-
-    Ok(ok_tuple(Term::binary(out)))
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -3130,8 +2920,9 @@ pub fn bif_prim_tty_tputs_nif(cap_str: Term, args: Term) -> Result<Term, Excepti
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    use dreamvm_term::{ReprView, Term};
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_write_keeps_otp_iovec_error_boundary() {
         use std::io::Read;
@@ -3167,10 +2958,17 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn atom_true() -> Term {
+        Term::atom(erly_symbols::Atom::known("true"))
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn atom(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn unwrap_ok_tuple(t: &Term) -> &Term {
         let ReprView::Tuple(elems) = t.view() else {
             panic!("not a tuple: {t:?}");
@@ -3219,6 +3017,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn tty_create_with_unknown_atom_returns_enotsup() {
         let r = bif_prim_tty_tty_create_inner(atom("not_a_real_fd")).expect("BIF return");
@@ -3231,6 +3030,7 @@ mod tests {
         assert_eq!(a.atom().as_str(), "error");
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn tty_create_stdout_returns_resource() {
         let r = bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return");
@@ -3241,6 +3041,7 @@ mod tests {
         assert!(res.type_name().contains("ShellState"));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn tty_encoding_returns_utf8() {
         let tty =
@@ -3291,176 +3092,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wcswidth_mixed_sums() {
-        // "Hi中": 1+1+2 = 4 under a UTF-8 locale. In the "C" locale glibc
-        // reports the CJK char as non-printable, so wcswidth short-circuits to
-        // {error, not_printable} -- exactly as the host's C BEAM does.
-        let chars = ['H', 'i', '中'];
-        let mut acc = Term::nil();
-        for c in chars.iter().rev() {
-            acc = Term::cons(Term::int(*c as i64), acc);
-        }
-        let r = bif_prim_tty_wcswidth_inner(acc).expect("BIF return");
-        if crate::wcwidth_ffi::locale_is_utf8() {
-            assert_eq!(unwrap_ok_tuple(&r), &Term::int(4));
-        } else {
-            assert_not_printable(&r, "wcswidth(\"Hi中\") under C locale");
-        }
-    }
-
-    /// End-to-end test for the Phase 2 helper functions against a
-    /// directly-loaded `xterm-256color` database. Bypasses the
-    /// `TERMINFO_DB` `OnceLock` because the lock pins the first-seen
-    /// outcome for the whole test binary; using the helpers with an
-    /// explicit `Database` keeps tests independent of env state and
-    /// avoids the `unsafe` `std::env::set_var`, which this crate denies
-    /// outside its two audited FFI modules.
-    ///
-    /// Skips cleanly when the host does not have terminfo installed
-    /// (CI minimal containers); the same path exercises in the
-    /// integration boot smoke test via `dreamvm erl`.
-    /// The terminfo wrappers pass `[Char, 0]` where `Char` is a charlist:
-    /// `tigetnum("co")` -> `tigetnum_nif([[99,111], 0])`. The flattener
-    /// must accept the nested head (a flat-only iovec walk badargs here,
-    /// which crashed user_drv's raw-mode init under a real pty).
-    #[test]
-    fn cap_name_accepts_nested_charlist_with_nul() {
-        // [[99,111], 0] -- exactly prim_tty.erl:1406's [Char,0] shape.
-        let inner = Term::cons(Term::int(99), Term::cons(Term::int(111), Term::nil()));
-        let arg = Term::cons(inner, Term::cons(Term::int(0), Term::nil()));
-        assert_eq!(cap_name_from_iolist(&arg).expect("valid iolist"), "co");
-    }
-
-    /// iodata() forbids a byte in tail position (`[<<"a">> | 5]`); the
-    /// flattener must badarg, matching `enif_inspect_iovec`.
-    #[test]
-    fn flatten_iovec_rejects_int_tail() {
-        let arg = Term::cons(Term::binary(b"a".to_vec()), Term::int(5));
-        assert!(flatten_iovec(&arg).is_err(), "int tail must badarg");
-    }
-
-    #[test]
-    fn terminfo_xterm_256color_helpers() {
-        let Ok(db) = terminfo::Database::from_name("xterm-256color") else {
-            eprintln!("skip: xterm-256color terminfo not installed on host");
-            return;
-        };
-        let db = Some(&db);
-
-        // `tigetnum("co")` -- columns. xterm-256color: 80.
-        // OTP C NIF shape: bare integer (not {ok, N}).
-        // prim_tty_nif.c:841: `return enif_make_int(env, tgetnum(cap))`.
-        let cols = tigetnum_with(db, "co");
-        assert_eq!(
-            cols,
-            Term::int(80),
-            "tigetnum_with(\"co\") must return bare int 80"
-        );
-
-        // `tigetflag("xn")` -- newline glitch (xenl). True on xterm.
-        assert_eq!(tigetflag_with(db, "xn"), atom_true());
-
-        // Missing flag -- returns false (not an error tuple).
-        assert_eq!(tigetflag_with(db, "no_such_cap"), atom_false());
-
-        // `tigetstr("clear")` -- ESC [ H ESC [ 2 J on xterm.
-        let clear = tigetstr_with(db, "clear");
-        let inner = unwrap_ok_tuple(&clear);
-        let ReprView::Binary(bytes) = inner.view() else {
-            panic!("clear: expected binary, got {inner:?}");
-        };
-        assert_eq!(bytes, b"\x1b[H\x1b[2J");
-
-        // Unknown numeric capability -- returns bare -1 (tgetnum sentinel).
-        // OTP C NIF shape: bare integer, -1 for unknown cap.
-        let r = tigetnum_with(db, "no_such_cap");
-        assert_eq!(
-            r,
-            Term::int(-1),
-            "tigetnum_with for absent cap must return bare -1"
-        );
-    }
-
-    /// `tputs_nif` exercises the `terminfo` crate's `Expand` impl.
-    /// Direct test of the BIF body using an OTP-shaped iolist:
-    /// `[CapBinary, 0]` with explicit row/col parameters.
-    #[test]
-    fn tputs_expands_cup_parameters() {
-        // xterm-256color cup string: "\E[%i%p1%d;%p2%dH". The %i
-        // increments p1 and p2, so [10, 20] becomes 11;21.
-        let cup = b"\x1b[%i%p1%d;%p2%dH";
-        let cap_with_nul = Term::cons(
-            Term::binary(cup.to_vec()),
-            Term::cons(Term::int(0), Term::nil()),
-        );
-        let params = Term::cons(Term::int(10), Term::cons(Term::int(20), Term::nil()));
-        let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, params).expect("BIF return");
-        let inner = unwrap_ok_tuple(&r);
-        let ReprView::Binary(bytes) = inner.view() else {
-            panic!("tputs: expected binary, got {inner:?}");
-        };
-        assert_eq!(bytes, b"\x1b[11;21H");
-    }
-
-    /// `tputs_nif` with no parameters: the cap string is the literal
-    /// byte sequence (no `tparm` substitution needed). Verifies the
-    /// zero-param fast path matches the C NIF's `slot == 0` branch.
-    #[test]
-    fn tputs_zero_params_returns_cap_bytes() {
-        let clear = b"\x1b[H\x1b[2J";
-        let cap_with_nul = Term::cons(
-            Term::binary(clear.to_vec()),
-            Term::cons(Term::int(0), Term::nil()),
-        );
-        let r = bif_prim_tty_tputs_nif_inner(cap_with_nul, Term::nil()).expect("BIF return");
-        let inner = unwrap_ok_tuple(&r);
-        let ReprView::Binary(bytes) = inner.view() else {
-            panic!()
-        };
-        assert_eq!(bytes, clear);
-    }
-
-    /// F3 fix: `tputs_nif` rejects i64 parameters outside i32 range with
-    /// `badarg` rather than silently truncating. Verified against both
-    /// boundary extremes (i32::MAX + 1 and i32::MIN - 1).
-    #[test]
-    fn tputs_nif_oversized_param_returns_badarg() {
-        let cap = b"\x1b[%p1%dH";
-        let cap_with_nul = Term::cons(
-            Term::binary(cap.to_vec()),
-            Term::cons(Term::int(0), Term::nil()),
-        );
-
-        // i32::MAX + 1 should be rejected
-        let params_too_large = Term::cons(Term::int(i32::MAX as i64 + 1), Term::nil());
-        assert!(
-            bif_prim_tty_tputs_nif_inner(cap_with_nul.clone(), params_too_large).is_err(),
-            "i64 > i32::MAX must return badarg"
-        );
-
-        // i32::MIN - 1 should be rejected
-        let params_too_small = Term::cons(Term::int(i32::MIN as i64 - 1), Term::nil());
-        assert!(
-            bif_prim_tty_tputs_nif_inner(cap_with_nul, params_too_small).is_err(),
-            "i64 < i32::MIN must return badarg"
-        );
-    }
-
-    /// `tinfo_nif/0` returns a map with the three OTP-spec keys
-    /// (`bool` / `num` / `str`).  Body content is empty; the structure
-    /// is what `io_ansi:tinfo/0`'s documented shape needs.
-    #[test]
-    fn tinfo_returns_three_key_map() {
-        let info = bif_prim_tty_tinfo_nif_inner().expect("BIF return");
-        let ReprView::Map(_) = info.view() else {
-            panic!("tinfo: expected map, got {info:?}");
-        };
-    }
-
     /// F1 fix: `tty_is_open/2` second argument is an atom (`stdin` | `stdout` |
     /// `stderr`), not an integer.  OTP's `tty_get_fd` (prim_tty_nif.c:228-239)
     /// resolves the atom to a raw fd; passing an integer is always `badarg`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn tty_is_open_stdout_atom_returns_true_for_live_resource() {
         let tty =
@@ -3482,6 +3117,7 @@ mod tests {
     /// Storing the stream the handle was built on, rather than reading the
     /// live process stdin on each call, is what makes this test deterministic:
     /// the BIF polls the stored stdout, not the ambient process stdin (fd 0).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn tty_is_open_stdin_atom_returns_true_for_live_resource() {
         // Build a ShellState on stdout for both directions so the test
@@ -3521,6 +3157,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn tty_is_open_stderr_atom_returns_true_for_live_resource() {
         let tty =
@@ -3530,6 +3167,7 @@ mod tests {
         assert_eq!(r, atom_true());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn tty_is_open_integer_fd_returns_badarg() {
         // Before the F1 fix, `Repr::Int(0)` was accepted; now it is `badarg`
@@ -3543,6 +3181,7 @@ mod tests {
         assert!(r2.is_err(), "integer fd must be badarg, got {r2:?}");
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn tty_is_open_unknown_atom_returns_badarg() {
         let tty =

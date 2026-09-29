@@ -99,7 +99,6 @@ adler = { workspace = true }
 regex = { workspace = true }
 fancy-regex = { workspace = true }
 rustix = { workspace = true }
-terminfo = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 

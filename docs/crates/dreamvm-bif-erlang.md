@@ -1293,15 +1293,17 @@ resource and reader token. It publishes a preserve-token
 `{select, TTY, Token, ready_input}` inside the destination mailbox transaction
 and applies the ordinary FIFO and wake rules.
 
-The terminfo NIF family still requires one selected host-state cut. Pinned OTP
-`setupterm_nif/0` replaces the process-wide ncurses `cur_term`; subsequent
-`tigetnum_nif/1`, `tigetflag_nif/1`, `tigetstr_nif/1`, and `tputs_nif/2` read
-that state. `tinfo_nif/0` exposes the ncurses capability-name tables. The old
-Rust `OnceLock` database retains the first result instead of replacing the
-terminal, collapses invalid string-capability names with absent capabilities,
-and returns empty introspection lists. Its `tputs` expansion also does not
-apply ncurses padding. These callbacks remain outside the selected production
-table until the shared state and result semantics are replaced together.
+Selected `setupterm_nif/0` replaces the process-wide ncurses `cur_term` on a
+blocking worker. The selected numeric, flag, and string capability NIFs flatten
+their nested byte iolist input in bounded slices before entering ncurses;
+`tigetstr_nif/1` distinguishes an absent capability from an invalid name.
+Selected `tinfo_nif/0` copies the host ncurses capability-name tables and builds
+the metadata lists in the same reverse array order as the pinned C NIF.
+Selected `tputs_nif/2` validates the nine-long argument list, then uses host
+`tparm` and `tputs` under the same ncurses lock, including padding output.
+Each host operation runs once; destination refusal retries its saved result.
+The direct iolist input and expansion output have explicit 32 MiB and 64 MiB
+limits, respectively, and raise `system_limit` at those bounds.
 
 The selected process-pole exit path remains pending at its argument boundary
 and is not admitted by the selected process table. Its future lexical row must
