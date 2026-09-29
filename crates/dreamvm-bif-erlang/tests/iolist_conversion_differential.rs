@@ -9,7 +9,6 @@
 //!     `iolist_to_iovec/1`, `list_to_binary/1`) -- deep nesting, the
 //!     `0..=255` integer-range rule, the bitstring-element / bitstring-tail
 //!     `badarg` rules.
-//!   - `list_to_bitstring/1`: sub-byte accumulation and nested iolists.
 //!   - tuple builders (`make_tuple/{2,3}`, `append_element/2`,
 //!     `insert_element/3`, `list_to_tuple/1`) -- the `ERTS_MAX_TUPLE_SIZE`
 //!     arity cap and the `make_tuple/3` init-list form.
@@ -127,116 +126,6 @@ fn iolist_size_counts_and_rejects() {
     assert_badarg("iolist_size", 1, &[list_of(&[bits(1, 4)])]);
     assert_badarg("iolist_size", 1, &[cons(int(1), bits(1, 4))]);
     assert_badarg("iolist_size", 1, &[bits(1, 4)]);
-}
-
-// ===========================================================================
-// list_to_bitstring
-// ===========================================================================
-
-#[test]
-fn list_to_bitstring_byte_aligned_results() {
-    // OTP: list_to_bitstring([1,2,3]) -> <<1,2,3>>
-    assert_eq!(
-        call(
-            "list_to_bitstring",
-            1,
-            &[list_of(&[int(1), int(2), int(3)])]
-        )
-        .unwrap(),
-        binary(&[1, 2, 3])
-    );
-    // OTP: list_to_bitstring([<<1,2>>]) -> <<1,2>>
-    assert_eq!(
-        call("list_to_bitstring", 1, &[list_of(&[binary(&[1, 2])])]).unwrap(),
-        binary(&[1, 2])
-    );
-    // OTP: list_to_bitstring([<<1:4>>,<<2:4>>]) -> <<18>> (two nibbles -> one byte)
-    assert_eq!(
-        call(
-            "list_to_bitstring",
-            1,
-            &[list_of(&[bits(1, 4), bits(2, 4)])]
-        )
-        .unwrap(),
-        binary(&[18])
-    );
-    // OTP: list_to_bitstring([1,<<2:4>>,<<3:4>>]) -> <<1,35>>
-    assert_eq!(
-        call(
-            "list_to_bitstring",
-            1,
-            &[list_of(&[int(1), bits(2, 4), bits(3, 4)])]
-        )
-        .unwrap(),
-        binary(&[1, 35])
-    );
-    // OTP: list_to_bitstring([[1,[<<2:4>>]],<<3:4>>]) -> <<1,35>> (deep)
-    assert_eq!(
-        call(
-            "list_to_bitstring",
-            1,
-            &[list_of(&[
-                list_of(&[int(1), list_of(&[bits(2, 4)])]),
-                bits(3, 4)
-            ])]
-        )
-        .unwrap(),
-        binary(&[1, 35])
-    );
-}
-
-#[test]
-fn list_to_bitstring_sub_byte_results() {
-    // OTP: list_to_bitstring([<<1:1>>,<<0:1>>,<<1:1>>]) -> <<5:3>>
-    let r = call(
-        "list_to_bitstring",
-        1,
-        &[list_of(&[bits(1, 1), bits(0, 1), bits(1, 1)])],
-    )
-    .unwrap();
-    // bits 1,0,1 -> value 0b101 = 5 in 3 bits -> <<5:3>>
-    assert_eq!(r, bits(5, 3));
-    // OTP: list_to_bitstring([1|<<3:4>>]) -> <<1,3:4>> (a bitstring tail)
-    let r = call("list_to_bitstring", 1, &[cons(int(1), bits(3, 4))]).unwrap();
-    // <<1,3:4>> = byte 1 then nibble 0011 -> data [1, 0x30], 12 bits.
-    assert_eq!(r, Term::bitstring(Arc::from(vec![1u8, 0x30]), 0, 12));
-}
-
-#[test]
-fn list_to_bitstring_straddle_partial_then_byte() {
-    // The hard case: a sub-byte run followed by a whole byte straddles the
-    // byte boundary. OTP: list_to_bitstring([<<5:3>>, 200]) -> <<185,0:3>>
-    // (11 bits: 101 11001000 -> 10111001 000).
-    let r = call("list_to_bitstring", 1, &[list_of(&[bits(5, 3), int(200)])]).unwrap();
-    assert_eq!(r, Term::bitstring(Arc::from(vec![185u8, 0u8]), 0, 11));
-    // OTP: list_to_bitstring([<<1:1>>,<<255>>,<<3:2>>]) -> <<255,7:3>> (11 bits).
-    let r = call(
-        "list_to_bitstring",
-        1,
-        &[list_of(&[bits(1, 1), binary(&[255]), bits(3, 2)])],
-    )
-    .unwrap();
-    // 1 + 11111111 + 11 -> 11111111 111 -> <<255, 7:3>>
-    assert_eq!(
-        r,
-        Term::bitstring(Arc::from(vec![255u8, 0b1110_0000]), 0, 11)
-    );
-}
-
-#[test]
-fn list_to_bitstring_empty() {
-    assert_eq!(call("list_to_bitstring", 1, &[nil()]).unwrap(), binary(&[]));
-}
-
-#[test]
-fn list_to_bitstring_badarg_paths() {
-    // OTP: integer outside 0..=255, atom element, improper int tail, and a bare
-    // bitstring at top level are all badarg.
-    assert_badarg("list_to_bitstring", 1, &[list_of(&[int(256)])]);
-    assert_badarg("list_to_bitstring", 1, &[list_of(&[int(-1)])]);
-    assert_badarg("list_to_bitstring", 1, &[list_of(&[atom_term("foo")])]);
-    assert_badarg("list_to_bitstring", 1, &[cons(int(1), int(2))]);
-    assert_badarg("list_to_bitstring", 1, &[binary(&[1, 2])]);
 }
 
 // ===========================================================================

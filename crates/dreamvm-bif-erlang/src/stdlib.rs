@@ -7315,6 +7315,7 @@ enum IolistTopForm {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IolistResultForm {
     Binary,
+    Bitstring,
     Iovec,
     Size,
 }
@@ -7353,7 +7354,9 @@ impl YieldingBifSeed for ListToBinarySeed {
             first_head: None,
             singleton_binary: None,
             size: 0,
+            bit_size: 0,
             output: Vec::new(),
+            output_bits: 0,
         }))
     }
 }
@@ -7381,7 +7384,8 @@ enum IolistPosition {
 struct IolistFrame {
     root: YieldingRootId,
     position: IolistPosition,
-    binary: Option<(usize, usize)>,
+    // Length and cursor are bits for Bitstring, bytes for every other form.
+    binary: Option<(u64, u64)>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7397,14 +7401,53 @@ struct ListToBinaryContinuation {
     top_binary_tail: bool,
     first_head: Option<YieldingRootId>,
     singleton_binary: Option<YieldingRootId>,
+    // Whole bytes for Binary, Iovec, and Size.
     size: usize,
+    // Exact bits for Bitstring.
+    bit_size: u64,
     output: Vec<u8>,
+    // Significant bits already appended to output for Bitstring.
+    output_bits: u64,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ListToBinaryContinuation {
     fn reductions(work: usize) -> u32 {
         u32::try_from(work.div_ceil(32)).expect("one iolist slice has bounded work")
+    }
+
+    fn append_bit_chunk(&mut self, value: u8, width: u8) -> Result<(), YieldingResumeFailure> {
+        if !(1..=8).contains(&width) {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        let next = self
+            .output_bits
+            .checked_add(u64::from(width))
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        if next > self.bit_size {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        let occupied = (self.output_bits % 8) as u8;
+        if occupied == 0 || occupied + width > 8 {
+            self.output
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+        }
+        let aligned = value << (8 - width);
+        if occupied == 0 {
+            self.output.push(aligned);
+        } else {
+            let last = self
+                .output
+                .last_mut()
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            *last |= aligned >> occupied;
+            if occupied + width > 8 {
+                self.output.push(aligned << (8 - occupied));
+            }
+        }
+        self.output_bits = next;
+        Ok(())
     }
 
     fn badarg(
@@ -7470,6 +7513,20 @@ impl ListToBinaryContinuation {
             .try_reserve_exact(self.output.len())
             .map_err(|_| YieldingResumeFailure::Allocation)?;
         bytes.extend_from_slice(&self.output);
+        if self.result_form == IolistResultForm::Bitstring {
+            let payload = dreamvm_term::OwnedBitstringBytes::try_from_vec(bytes, self.bit_size)
+                .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let bitstring = builder.bitstring(payload)?;
+                builder.select_result(bitstring)
+            })
+            .map_err(|_| YieldingResumeFailure::Build)?;
+            context.return_prepared_term_plan(plan)?;
+            return Ok(YieldingBifStep::Complete {
+                reductions: Self::reductions(work),
+            });
+        }
         let result_form = self.result_form;
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
             debug_assert!(roots.is_empty());
@@ -7477,6 +7534,9 @@ impl ListToBinaryContinuation {
                 IolistResultForm::Binary => {
                     let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
                     builder.select_result(binary)
+                }
+                IolistResultForm::Bitstring => {
+                    unreachable!("bitstring publishes before byte output")
                 }
                 IolistResultForm::Iovec if bytes.is_empty() => {
                     let empty = builder.nil()?;
@@ -7531,8 +7591,10 @@ impl ListToBinaryContinuation {
                     }
                     return self.publish(context, work);
                 }
-                if self.result_form == IolistResultForm::Binary
-                    && self.phase == ListToBinaryPhase::Size
+                if matches!(
+                    self.result_form,
+                    IolistResultForm::Binary | IolistResultForm::Bitstring
+                ) && self.phase == ListToBinaryPhase::Size
                     && self.top_cells == 1
                     && !self.top_binary_tail
                 {
@@ -7551,8 +7613,17 @@ impl ListToBinaryContinuation {
                         self.singleton_binary = None;
                     }
                 }
-                if self.phase == ListToBinaryPhase::Copy || self.size == 0 {
-                    if self.output.len() != self.size {
+                if self.phase == ListToBinaryPhase::Copy
+                    || (self.result_form == IolistResultForm::Bitstring && self.bit_size == 0)
+                    || (self.result_form != IolistResultForm::Bitstring && self.size == 0)
+                {
+                    let complete = if self.result_form == IolistResultForm::Bitstring {
+                        self.output_bits == self.bit_size
+                            && self.output.len() as u64 == self.bit_size.div_ceil(8)
+                    } else {
+                        self.output.len() == self.size
+                    };
+                    if !complete {
                         return Err(YieldingResumeFailure::BackendInvariant);
                     }
                     return self.publish(context, work);
@@ -7575,6 +7646,23 @@ impl ListToBinaryContinuation {
                     work += 4;
                     continue;
                 }
+                if self.result_form == IolistResultForm::Bitstring {
+                    let width = (len - offset).min(8) as u8;
+                    let Some(value) = context.etf_bitstring_chunk(frame.root, offset, width)?
+                    else {
+                        return Err(YieldingResumeFailure::Projection);
+                    };
+                    let value =
+                        u8::try_from(value).map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+                    self.append_bit_chunk(value, width)?;
+                    self.stack[index].binary = Some((len, offset + u64::from(width)));
+                    work += 1;
+                    continue;
+                }
+                let len =
+                    usize::try_from(len).map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+                let offset =
+                    usize::try_from(offset).map_err(|_| YieldingResumeFailure::BackendInvariant)?;
                 let take = (len - offset).min(LIST_TO_BINARY_WORK_PER_SLICE - work);
                 self.output
                     .try_reserve(take)
@@ -7584,7 +7672,9 @@ impl ListToBinaryContinuation {
                     self.output.extend_from_slice(bytes);
                 });
                 match projected {
-                    Ok(Some(())) => self.stack[index].binary = Some((len, offset + take)),
+                    Ok(Some(())) => {
+                        self.stack[index].binary = Some((len as u64, (offset + take) as u64))
+                    }
                     Ok(None) => {
                         self.output.truncate(before);
                         return Err(YieldingResumeFailure::Projection);
@@ -7599,7 +7689,35 @@ impl ListToBinaryContinuation {
             }
 
             if frame.position != IolistPosition::Top {
-                if let Some(len) = context.binary_len(frame.root)? {
+                if self.result_form == IolistResultForm::Bitstring {
+                    if let Some(len) = context.etf_bitstring_len(frame.root)? {
+                        if self.phase == ListToBinaryPhase::Size {
+                            let Some(size) = self.bit_size.checked_add(len) else {
+                                return Self::system_limit(context, work);
+                            };
+                            if !dreamvm_term::resident_binary_bit_extent_supported(size) {
+                                return Self::system_limit(context, work);
+                            }
+                            self.bit_size = size;
+                            if frame.position == IolistPosition::Tail
+                                && Some(frame.root) == self.top_cursor
+                            {
+                                self.top_binary_tail = true;
+                            }
+                            if self.first_head == Some(frame.root) {
+                                self.singleton_binary = Some(frame.root);
+                                self.first_head = None;
+                            } else {
+                                context.release_root(frame.root)?;
+                            }
+                            self.stack.pop();
+                        } else {
+                            self.stack[index].binary = Some((len, 0));
+                        }
+                        work += 4;
+                        continue;
+                    }
+                } else if let Some(len) = context.binary_len(frame.root)? {
                     if self.phase == ListToBinaryPhase::Size {
                         let Some(size) = self.size.checked_add(len) else {
                             return Self::system_limit(context, work);
@@ -7629,7 +7747,7 @@ impl ListToBinaryContinuation {
                         }
                         self.stack.pop();
                     } else {
-                        self.stack[index].binary = Some((len, 0));
+                        self.stack[index].binary = Some((len as u64, 0));
                     }
                     work += 4;
                     continue;
@@ -7640,21 +7758,33 @@ impl ListToBinaryContinuation {
                             return Self::badarg(context, work);
                         }
                         if self.phase == ListToBinaryPhase::Size {
-                            let Some(size) = self.size.checked_add(1) else {
-                                return Self::system_limit(context, work);
-                            };
-                            if self.result_form != IolistResultForm::Size {
-                                let Some(bits) = size.checked_mul(8) else {
+                            if self.result_form == IolistResultForm::Bitstring {
+                                let Some(size) = self.bit_size.checked_add(8) else {
                                     return Self::system_limit(context, work);
                                 };
-                                let Ok(bits) = u64::try_from(bits) else {
-                                    return Self::system_limit(context, work);
-                                };
-                                if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                                if !dreamvm_term::resident_binary_bit_extent_supported(size) {
                                     return Self::system_limit(context, work);
                                 }
+                                self.bit_size = size;
+                            } else {
+                                let Some(size) = self.size.checked_add(1) else {
+                                    return Self::system_limit(context, work);
+                                };
+                                if self.result_form != IolistResultForm::Size {
+                                    let Some(bits) = size.checked_mul(8) else {
+                                        return Self::system_limit(context, work);
+                                    };
+                                    let Ok(bits) = u64::try_from(bits) else {
+                                        return Self::system_limit(context, work);
+                                    };
+                                    if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                                        return Self::system_limit(context, work);
+                                    }
+                                }
+                                self.size = size;
                             }
-                            self.size = size;
+                        } else if self.result_form == IolistResultForm::Bitstring {
+                            self.append_bit_chunk(byte as u8, 8)?;
                         } else {
                             self.output
                                 .try_reserve(1)
@@ -7728,181 +7858,30 @@ impl YieldingBifContinuation for ListToBinaryContinuation {
 // erlang:list_to_bitstring/1
 // ---------------------------------------------------------------------------
 
-/// A growable MSB-first bit buffer.
+/// Flatten a nested bit-level iolist into one bitstring.
 ///
-/// Bits are packed most-significant-first into `bytes`, matching BEAM's
-/// bitstring storage layout (`erl_bits.h`). `tail_bits` counts how many bits
-/// of the final `bytes` element are significant (0 means byte-aligned). This
-/// is the accumulator behind `list_to_bitstring/1`: it appends whole bytes,
-/// byte-aligned binaries, and sub-byte bitstrings, preserving bit order so a
-/// `[<<1:4>>, <<2:4>>]` flattens to the single byte `<<18>>` exactly as OTP's
-/// `erts_iolist_to_buf` does.
-struct BitAccumulator {
-    /// MSB-first packed bits; the last byte holds `tail_bits` significant bits.
-    bytes: Vec<u8>,
-    /// Significant bits in the final byte (`0` when byte-aligned, else `1..=7`).
-    tail_bits: u8,
-}
-
-impl BitAccumulator {
-    fn new() -> Self {
-        BitAccumulator {
-            bytes: Vec::new(),
-            tail_bits: 0,
-        }
-    }
-
-    /// Append a single bit (`0` or `1`) MSB-first.
-    #[inline]
-    fn push_bit(&mut self, bit: u8) {
-        if self.tail_bits == 0 {
-            // Byte-aligned: start a fresh byte with the bit in the MSB.
-            self.bytes.push(bit << 7);
-            self.tail_bits = 1;
-        } else {
-            let last = self.bytes.last_mut().expect("tail_bits>0 implies a byte");
-            *last |= bit << (7 - self.tail_bits);
-            self.tail_bits += 1;
-            if self.tail_bits == 8 {
-                self.tail_bits = 0;
-            }
-        }
-    }
-
-    /// Append a whole byte (8 bits). Fast path when byte-aligned.
-    #[inline]
-    fn push_byte(&mut self, b: u8) {
-        if self.tail_bits == 0 {
-            self.bytes.push(b);
-        } else {
-            // Straddle the current partial byte: high bits complete it, the
-            // remaining low bits spill into a new byte at the same tail offset.
-            let used = self.tail_bits;
-            let last = self.bytes.last_mut().expect("tail_bits>0 implies a byte");
-            *last |= b >> used;
-            self.bytes.push(b << (8 - used));
-            // tail_bits is unchanged: we added exactly 8 bits.
-        }
-    }
-
-    /// Append the first `nbits` MSB-first bits of `b` (`nbits` in `1..=8`).
-    #[inline]
-    fn push_partial(&mut self, b: u8, nbits: u8) {
-        for i in 0..nbits {
-            self.push_bit((b >> (7 - i)) & 1);
-        }
-    }
-
-    /// Append every bit of a byte-aligned binary.
-    #[inline]
-    fn push_bytes(&mut self, src: &[u8]) {
-        if self.tail_bits == 0 {
-            self.bytes.extend_from_slice(src);
-        } else {
-            for &b in src {
-                self.push_byte(b);
-            }
-        }
-    }
-
-    /// Finalise into a bitstring `Term` (byte-aligned binaries demote to
-    /// `Repr::Binary` via [`Term::bitstring`]).
-    fn into_term(self) -> Term {
-        let bit_len = if self.tail_bits == 0 {
-            (self.bytes.len() as u64) * 8
-        } else {
-            ((self.bytes.len() as u64) - 1) * 8 + self.tail_bits as u64
-        };
-        Term::bitstring(std::sync::Arc::from(self.bytes), 0, bit_len)
-    }
-}
-
-/// Recursive bitstring accumulator for `list_to_bitstring/1`.
-///
-/// Mirrors [`collect_iolist`] but accumulates *bits* (so sub-byte bitstring
-/// elements and a sub-byte bitstring tail are preserved) and rejects a bare
-/// binary at the top level the way OTP's `list_to_bitstring_1` does (it
-/// requires a list). Elements may be a byte integer (`0..=255`), a bitstring
-/// (byte-aligned binary or sub-byte), a nested list, or -- only as the final
-/// improper tail -- a bitstring.
-///
-/// OTP source: `erts/emulator/beam/erl_iolist.c` `erts_iolist_to_buf`
-/// (bit-granular variant) driving `list_to_bitstring_1` (`bif.c`).
-fn collect_bitstring(term: &Term, acc: &mut BitAccumulator) -> Result<(), Exception> {
-    let mut cur = term.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(()),
-            // A bitstring tail (improper list ending in a bitstring) is allowed.
-            ReprView::Binary(bytes) => {
-                acc.push_bytes(bytes);
-                return Ok(());
-            }
-            ReprView::BitBinary(bb) => {
-                let (canon, tail) = bb.to_canonical_bytes();
-                push_bitbinary(acc, &canon, tail);
-                return Ok(());
-            }
-            ReprView::Cons(head, tail) => {
-                match head.view() {
-                    ReprView::Int(n) if (0..=255).contains(&n) => acc.push_byte(n as u8),
-                    ReprView::Binary(bytes) => acc.push_bytes(bytes),
-                    ReprView::BitBinary(bb) => {
-                        let (canon, t) = bb.to_canonical_bytes();
-                        push_bitbinary(acc, &canon, t);
-                    }
-                    ReprView::Cons(_, _) | ReprView::Nil => collect_bitstring(head, acc)?,
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = tail.clone();
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
-/// Append a canonical (offset-0) bitstring buffer of `tail_bits` trailing bits.
-fn push_bitbinary(acc: &mut BitAccumulator, canon: &[u8], tail_bits: u8) {
-    if tail_bits == 0 {
-        acc.push_bytes(canon);
-    } else {
-        // All but the last byte are whole bytes; the final byte holds
-        // `tail_bits` significant bits in its most-significant positions.
-        acc.push_bytes(&canon[..canon.len() - 1]);
-        acc.push_partial(canon[canon.len() - 1], tail_bits);
-    }
-}
-
-/// `erlang:list_to_bitstring/1` -- flatten a bitstring list into one bitstring.
-///
-/// Like `list_to_binary/1` but the elements (and the improper tail) may be
-/// sub-byte bitstrings, and the result may itself be a sub-byte bitstring. A
-/// byte integer contributes 8 bits; a bitstring contributes its exact bits;
-/// the result is concatenated MSB-first. The argument must be a (possibly
-/// improper, bitstring-tailed) list -- a bare bitstring at the top level is
-/// `badarg` (OTP requires `is_list`).
-///
-/// Raises `error:badarg` on an integer outside `0..=255`, a non-bitstring /
-/// non-integer / non-list element, or an improper tail that is not a bitstring.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `list_to_bitstring_1`
-/// (`erl_iolist.c` `erts_iolist_to_buf` with the bit-granular sink). Probed on
-/// OTP 29.0.5: `list_to_bitstring([1,<<2:4>>,<<3:4>>])` -> `<<1,35>>`;
-/// `list_to_bitstring([<<1:4>>,<<2:4>>])` -> `<<18>>`;
-/// `list_to_bitstring([1|<<3:4>>])` -> `<<1,3:4>>`;
-/// `list_to_bitstring(<<1,2>>)` -> `badarg`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_bitstring", arity = 1, cost = 1)]
-pub fn bif_list_to_bitstring(list: Term) -> Result<Term, Exception> {
-    match list.view() {
-        ReprView::Nil | ReprView::Cons(_, _) => {
-            let mut acc = BitAccumulator::new();
-            collect_bitstring(&list, &mut acc)?;
-            Ok(acc.into_term())
-        }
-        // A bare bitstring (or any non-list) is badarg: OTP's list_to_bitstring_1
-        // guards on `is_list(BIF_ARG_1)`.
-        _ => Err(Exception::badarg_no_interner()),
-    }
+/// OTP `erl_iolist.c::list_to_bitstring_1` calls the shared two-pass iolist
+/// walker with unit one. The source must be a list; its heads can be byte
+/// integers, bitstrings, or nested lists, and its improper tail can be a
+/// bitstring. Partial bytes concatenate MSB-first. The selected continuation
+/// retains exact list roots during the walk and keeps the completed output
+/// across a refused return terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "list_to_bitstring",
+    arity = 1,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_list_to_bitstring_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ListToBinarySeed {
+        top_form: IolistTopForm::ListOnly,
+        result_form: IolistResultForm::Bitstring,
+    }))
 }
 
 // ---------------------------------------------------------------------------

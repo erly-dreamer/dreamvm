@@ -1110,15 +1110,18 @@ terminal floor. A `len(argN)` descriptor sees only the top-level spine of a
 nested iolist and cannot supply that count.
 
 Selected `erlang:iolist_to_binary/1`, `iolist_to_iovec/1`,
-`list_to_binary/1`, and `binary:list_to_bin/1` share a bounded two-pass walk
-over retained roots. The
-first pass validates and sizes nested
-iolists, including a binary improper tail; the second copies bytes into a
-destination build. A singleton binary list returns its exact head, retaining
+`list_to_binary/1`, `list_to_bitstring/1`, and `binary:list_to_bin/1` share a
+bounded two-pass walk over retained roots. The first pass validates and sizes
+nested iolists, including improper binary tails for byte results and bitstring
+tails for the bit result. The second copies bytes or bits into a destination
+build. A singleton binary or bitstring list returns its exact head, retaining
 its backing. Publication refusal leaves the traversal and roots available for
 retry, and a result beyond the resident binary extent raises `system_limit`.
 The iovec variant installs an empty list for empty input or one binary segment
 for nonempty input, including a bare binary, as OTP accepts.
+The bitstring variant counts exact bits, accepts partial-bit heads and tails,
+and concatenates them MSB-first into a binary or partial bitstring. Its input
+must be a list, and a singleton bitstring head returns that head unchanged.
 
 Selected `erlang:bump_reductions/1` accepts only a nonnegative small integer,
 caps OTP's extra charge at `CONTEXT_REDS`, and applies that charge once after
@@ -1928,8 +1931,8 @@ the destination. Their raw owning-Term callbacks are deleted.
 
 Selected `erlang:bitstring_to_list/1` reads a retained source through a
 bounded partial-list continuation, including the final sub-byte tail. Its raw
-owning-Term callback is deleted. `list_to_bitstring/1` still needs a selected
-bit-granular iolist builder before its raw callback can be removed.
+owning-Term callback is deleted. Selected `list_to_bitstring/1` reuses the
+rooted iolist walk with a bit-granular output and no owning-Term callback.
 
 Selected `erts_internal:term_type/1` classifies the caller's lexical term
 without copying its graph. It returns the pinned OTP type atoms for scalar,
