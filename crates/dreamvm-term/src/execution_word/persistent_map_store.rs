@@ -6304,6 +6304,109 @@ enum OwnedSemanticValueLocus<Object> {
     Child { object: Object, index: usize },
 }
 
+pub(super) enum OwnedSemanticRoleProgress {
+    Pending { work_charged: usize },
+    Ready { work_charged: usize },
+}
+
+/// Retains only semantic child ordinals and an owner-qualified object locus.
+/// Each resume reborrows the prepared source, validates one child, and leaves
+/// the previous locus intact if that projection rejects.
+struct OwnedSemanticRoleCursor {
+    steps: Box<[usize]>,
+    next_step: usize,
+    locus: OwnedSemanticValueLocus<PreparedSemanticObject>,
+}
+
+impl OwnedSemanticRoleCursor {
+    fn new(steps: Box<[usize]>) -> Self {
+        Self {
+            steps,
+            next_step: 0,
+            locus: OwnedSemanticValueLocus::Root,
+        }
+    }
+
+    fn resume(
+        &mut self,
+        source: &PreparedSemanticSource<'_>,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticRoleProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic role selection needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            let Some(index) = self.steps.get(self.next_step).copied() else {
+                return Ok(OwnedSemanticRoleProgress::Ready {
+                    work_charged: charged,
+                });
+            };
+            let SemanticValue::Object(object) =
+                OwnedSemanticPairCursor::<PreparedSemanticObject>::value_at(source, self.locus)?
+            else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            source.object_field_value_borrowed(object, index)?;
+            self.locus = OwnedSemanticValueLocus::Child { object, index };
+            self.next_step += 1;
+            charged += 1;
+        }
+        Ok(OwnedSemanticRoleProgress::Pending {
+            work_charged: charged,
+        })
+    }
+
+    fn selected(
+        &self,
+    ) -> Result<OwnedSemanticValueLocus<PreparedSemanticObject>, PersistentMapRejection> {
+        if self.next_step != self.steps.len() {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic role selection is incomplete",
+            });
+        }
+        Ok(self.locus)
+    }
+}
+
+struct PreparedSemanticLocusSource<'borrow, 'source> {
+    source: &'borrow PreparedSemanticSource<'source>,
+    locus: OwnedSemanticValueLocus<PreparedSemanticObject>,
+}
+
+impl ExactMapKeySemanticSource for PreparedSemanticLocusSource<'_, '_> {
+    type Object = PreparedSemanticObject;
+
+    fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        OwnedSemanticPairCursor::<PreparedSemanticObject>::value_at(self.source, self.locus)
+    }
+
+    fn object_header(
+        &self,
+        object: Self::Object,
+    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+        self.source.object_header_borrowed(object)
+    }
+
+    fn native_record_field_name(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<&str, PersistentMapRejection> {
+        self.source.native_record_field_name_borrowed(object, index)
+    }
+
+    fn object_field_value(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.source.object_field_value_borrowed(object, index)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum OwnedSemanticPairTask<Object> {
     Values(OwnedSemanticValueLocus<Object>, OwnedSemanticValueLocus<Object>),
@@ -20679,6 +20782,48 @@ mod tests {
                         assert_eq!(ordering, Ordering::Equal);
                         break;
                     }
+                }
+            }
+            pair.reset_after_ready().unwrap();
+            let mut left_key = OwnedSemanticRoleCursor::new(vec![0].into_boxed_slice());
+            let mut right_key = OwnedSemanticRoleCursor::new(vec![0].into_boxed_slice());
+            loop {
+                match left_key.resume(&left, 1).unwrap() {
+                    OwnedSemanticRoleProgress::Pending { work_charged: 1 } => {}
+                    OwnedSemanticRoleProgress::Ready { .. } => break,
+                    _ => panic!("left key role exceeded its one-step budget"),
+                }
+            }
+            loop {
+                match right_key.resume(&right, 1).unwrap() {
+                    OwnedSemanticRoleProgress::Pending { work_charged: 1 } => {}
+                    OwnedSemanticRoleProgress::Ready { .. } => break,
+                    _ => panic!("right key role exceeded its one-step budget"),
+                }
+            }
+            let left_key = PreparedSemanticLocusSource {
+                source: &left,
+                locus: left_key.selected().unwrap(),
+            };
+            let right_key = PreparedSemanticLocusSource {
+                source: &right,
+                locus: right_key.selected().unwrap(),
+            };
+            loop {
+                match pair.resume(&left_key, &right_key, 1).unwrap() {
+                    OwnedSemanticPairProgress::Pending { work_charged: 1 } => {}
+                    OwnedSemanticPairProgress::NeedCapacity {
+                        required_tasks,
+                        required_seen,
+                        ..
+                    } => pair
+                        .reserve_capacity(required_tasks, required_seen)
+                        .unwrap(),
+                    OwnedSemanticPairProgress::Ready { ordering, .. } => {
+                        assert_eq!(ordering, Ordering::Equal);
+                        break;
+                    }
+                    _ => panic!("selected map key comparison exceeded its one-step budget"),
                 }
             }
         }
