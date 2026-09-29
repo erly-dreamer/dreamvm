@@ -99,6 +99,10 @@ compiler, and publication, rejection, cancellation, and fatal containment each
 consume the trace holder once. The initial scheduler handoff restores the
 pre-instruction reduction budget; bounded detachment and compilation retain
 their own work charges, while same-instruction replay pays the call cost once.
+The default-session `trace_pattern('receive', Source, [])` selects the receive
+match-spec target and publishes its immutable program to the receive event
+slot at one trace generation. The receive route snapshots that program at
+enqueue. Evaluation and destination-owned event publication remain separate.
 
 `Process` is the ordinary `LatencyPolicy` specialization. The scheduler keeps
 process ownership outside this crate and lends the interpreter the tables and

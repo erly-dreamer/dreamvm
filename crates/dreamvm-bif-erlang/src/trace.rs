@@ -1271,25 +1271,49 @@ pub fn publish_selected_call_pattern_if_generation(
     Ok(next_generation)
 }
 
-/// Publish one selected send or receive pattern against an explicit VM.
+/// Replace one selected message-event pattern at an exact VM generation.
+///
+/// The unpublished program returns intact on a conflict so a same-IP caller
+/// can retry without detaching or compiling its source again.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub fn publish_selected_message_pattern(
+pub fn publish_selected_message_pattern_if_generation(
     vm: &crate::vm_registries::VmRegistries,
+    expected_generation: u64,
     session_id: u64,
     class: SelectedMessageTraceClass,
-    on: bool,
-    program: Option<SelectedTraceMatchProgramRef>,
-) -> bool {
+    publication: SelectedTracePatternPublication,
+) -> Result<u64, SelectedTracePatternPublicationConflict> {
     let mut sessions = vm
         .trace
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if session_id != SESSION_DEFAULT && sessions.get(session_id).is_none() {
-        return false;
+    let current_generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
+    if current_generation != expected_generation {
+        return Err(SelectedTracePatternPublicationConflict {
+            publication,
+            current_generation,
+        });
     }
+    if session_id != SESSION_DEFAULT && sessions.get(session_id).is_none() {
+        return Err(SelectedTracePatternPublicationConflict {
+            publication,
+            current_generation,
+        });
+    }
+    let (on, program) = match publication {
+        SelectedTracePatternPublication::Enable => (true, None),
+        SelectedTracePatternPublication::Program(program) => (true, Some(program)),
+        SelectedTracePatternPublication::Disable => (false, None),
+    };
     sessions.publish_selected_message_pattern(session_id, class, on, program);
-    true
+    let next_generation = current_generation
+        .checked_add(1)
+        .expect("selected trace-pattern generation exhausted");
+    vm.selected_trace_pattern_generation
+        .store(next_generation, Ordering::Release);
+    drop(sessions);
+    Ok(next_generation)
 }
 
 /// Snapshot selected call routes without retaining the VM registry lock.
