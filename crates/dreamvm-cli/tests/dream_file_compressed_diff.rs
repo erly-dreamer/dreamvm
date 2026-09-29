@@ -272,3 +272,34 @@ fn inflate_auto_detect_streaming_and_reset_matches_otp() {
          \x20\x20drain(Z, zlib:safeInflate(Z, <<>>), [Chunk | Acc], Remaining - 1).\n",
     );
 }
+
+/// Reset discards the first deflate stream while keeping its compression
+/// parameters. The second output is an independent stream with OTP bytes.
+#[test]
+fn deflate_reset_fresh_stream_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: deflate_reset_fresh_stream_matches_otp requires mise OTP 29.0.5");
+        return;
+    };
+    let dir = tempdir();
+    assert_escript_matches(
+        &otp_root,
+        &dir,
+        "deflate_reset.escript",
+        r#"main(_) ->
+    Z = zlib:open(),
+    NoInit = try zlib:deflateReset(Z) of
+        _ -> unexpected_return
+    catch error:not_initialized -> not_initialized end,
+    ok = zlib:deflateInit(Z, best_compression),
+    _ = zlib:deflate(Z, <<"discarded first stream">>, none),
+    ok = zlib:deflateReset(Z),
+    Data = binary:copy(<<"independent reset payload. ">>, 256),
+    Compressed = iolist_to_binary(zlib:deflate(Z, Data, finish)),
+    ok = zlib:deflateEnd(Z),
+    ok = zlib:close(Z),
+    io:format("~p~n", [{NoInit, zlib:uncompress(Compressed) =:= Data,
+                         byte_size(Compressed), crypto:hash(sha256, Compressed)}]).
+"#,
+    );
+}

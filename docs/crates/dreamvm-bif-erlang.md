@@ -1518,9 +1518,9 @@ terminal across refusal. Together these private leaves run the preloaded
 `gunzip` wrappers; their displaced raw callbacks are deleted. Other private
 leaves remain before all public streaming BEAM wrappers can execute through
 this path, so their raw callbacks still serve the inverse composition.
-Selected `inflateReset_nif/1` resets the live decoder and clears its queued
-input and progress stash before retaining the libz result for retry. The
-preloaded `inflateReset/1` wrapper replaces its raw public callback.
+Selected `deflateReset_nif/1` and `inflateReset_nif/1` reset the live codecs,
+clear queued input and progress stash, and retain each libz result for retry.
+The preloaded reset wrappers replace their raw public callbacks.
 
 Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters

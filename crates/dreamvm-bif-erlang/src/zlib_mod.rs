@@ -3509,50 +3509,6 @@ pub fn bif_zlib_inflate_end(z: Term) -> Result<Term, Exception> {
 // Reset + adjacent streaming BIFs
 // ---------------------------------------------------------------------------
 
-/// `zlib:deflateReset(Z) -> ok`
-///
-/// Reset the deflate stream to its initial state, preserving the compression
-/// level and mode set at `deflateInit` time. The next `deflate` call starts
-/// a fresh independent stream. Pending buffered input is discarded.
-///
-/// Semantics: equivalent to `deflateEnd` followed by `deflateInit` with the
-/// same parameters, but cheaper (reuses the allocated `Compress` object).
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `deflateReset/1` ->
-/// `deflateReset_nif/1`; NIF calls `deflateReset` on the underlying
-/// `z_stream`, which resets the stream state while keeping the window size
-/// and compression level. Raises `error:not_initialized` when Z was not
-/// initialised for deflate.
-///
-/// OTP probe (OTP 29.0.5):
-/// ```text
-/// Z = zlib:open(), zlib:deflateInit(Z, default),
-/// _ = zlib:deflate(Z, <<"hello">>, sync),
-/// ok = zlib:deflateReset(Z),     %% returns ok
-/// Out = zlib:deflate(Z, <<"world">>, finish),
-/// <<120,218,...>> = iolist_to_binary(Out).  %% valid fresh zlib stream
-/// ```
-#[dreamvm_bif_macro::bif(module = "zlib", name = "deflateReset", arity = 1, cost = 5)]
-pub fn bif_zlib_deflate_reset(z: Term) -> Result<Term, Exception> {
-    with_stream(&z, |stream| {
-        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
-        match &mut *guard {
-            StreamState::Deflate(ds) => {
-                // `deflateReset` on the live `z_stream` resets stream state while
-                // keeping the level, strategy and window mode set at init -- exactly
-                // zlib's `deflateReset` contract (cheaper than end+init).
-                ds.enc.reset().map_err(|_| not_initialized())?;
-                ds.pending.clear();
-                ds.saved.clear();
-                ds.fed = false;
-                Ok(atom_ok())
-            }
-            StreamState::Uninit => Err(not_initialized()),
-            _ => Err(not_initialized()),
-        }
-    })
-}
-
 /// `zlib:deflateParams(Z, Level, Strategy) -> ok`
 ///
 /// Dynamically change the compression level and strategy on the LIVE stream, so
@@ -3914,7 +3870,7 @@ fn not_initialized() -> Exception {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     /// Independent byte fixture for the remaining direct streaming tests.
     /// Public one-shot behavior runs through pinned `zlib.erl` in the CLI
@@ -3923,14 +3879,6 @@ mod tests {
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(input).expect("fixture write");
         Term::binary(encoder.finish().expect("fixture finish"))
-    }
-
-    fn zlib_decode_fixture(compressed: &Term) -> Term {
-        let bytes = iolist_bytes(compressed);
-        let mut decoder = flate2::read::ZlibDecoder::new(bytes.as_slice());
-        let mut output = Vec::new();
-        decoder.read_to_end(&mut output).expect("fixture decode");
-        Term::binary(output)
     }
 
     /// The streaming gzip path (`deflateInit/6` with WindowBits = 16+15, then
@@ -4214,80 +4162,6 @@ mod tests {
         }
 
         // close/1 still works after the stream transitions back to Uninit.
-        bif_zlib_close_inner(z).unwrap();
-    }
-
-    // -----------------------------------------------------------------------
-    // deflateReset tests
-    // -----------------------------------------------------------------------
-
-    /// `deflateReset/1` produces an independent fresh stream after reset.
-    ///
-    /// OTP probe (OTP 29.0.5): deflateInit -> deflate(sync) -> deflateReset ->
-    /// deflate(finish) -> uncompress -> matches "second message".
-    ///
-    /// The key property: the compressed output after reset is a complete,
-    /// self-contained zlib stream -- NOT a continuation of the first stream.
-    #[test]
-    fn deflate_reset_produces_independent_stream() {
-        let z = bif_zlib_open_inner().unwrap();
-        bif_zlib_deflate_init_2_inner(
-            z.clone(),
-            Term::atom(
-                erly_symbols::Atom::from_utf8(b"best_compression").expect("best_compression atom"),
-            ),
-        )
-        .unwrap();
-
-        // Compress and discard a first message.
-        let sync_atom = Term::atom(erly_symbols::Atom::from_utf8(b"sync").expect("sync atom"));
-        bif_zlib_deflate_3_inner(
-            z.clone(),
-            Term::binary(b"first message".to_vec()),
-            sync_atom,
-        )
-        .unwrap();
-
-        // Reset -- returns ok, preserves compression params.
-        let r = bif_zlib_deflate_reset_inner(z.clone()).unwrap();
-        match r.view() {
-            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
-            _ => panic!("deflateReset did not return ok"),
-        }
-
-        // Compress a second message after reset.
-        let finish_atom =
-            Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
-        let compressed = bif_zlib_deflate_3_inner(
-            z.clone(),
-            Term::binary(b"second message".to_vec()),
-            finish_atom,
-        )
-        .unwrap();
-
-        bif_zlib_deflate_end_inner(z.clone()).unwrap();
-        bif_zlib_close_inner(z).unwrap();
-
-        // The compressed output must be a valid independent zlib stream.
-        let decompressed = zlib_decode_fixture(&compressed);
-        match decompressed.view() {
-            ReprView::Binary(b) => assert_eq!(b, b"second message"),
-            _ => panic!("expected binary after deflateReset round-trip"),
-        }
-    }
-
-    /// `deflateReset/1` on an uninitialised stream raises `not_initialized`.
-    ///
-    /// OTP probe (OTP 29.0.5): `deflateReset` on a fresh open() raises
-    /// `error:not_initialized`.
-    #[test]
-    fn deflate_reset_on_uninit_raises_not_initialized() {
-        let z = bif_zlib_open_inner().unwrap();
-        let err = bif_zlib_deflate_reset_inner(z.clone()).unwrap_err();
-        match err.value.view() {
-            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "not_initialized"),
-            _ => panic!("expected not_initialized atom, got {:?}", err.value),
-        }
         bif_zlib_close_inner(z).unwrap();
     }
 
