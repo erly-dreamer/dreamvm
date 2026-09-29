@@ -2889,44 +2889,7 @@ fn bif_spawn_monitor_3(
 /// (`is_process_alive_1`).
 pub const IS_PROCESS_ALIVE_COST: u32 = 1;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "is_process_alive",
-    arity = 1,
-    cost = IS_PROCESS_ALIVE_COST,
-    wants_process = true
-)]
-fn bif_is_process_alive(
-    _caller: &Pid,
-    target: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let pid = match target.view() {
-        ReprView::Pid(p) => match p.local_parts(table.identity_domain()) {
-            Some(_) => p.clone(),
-            // An old incarnation of THIS node: a real process that is now
-            // certainly dead, so `false`.
-            None if table.is_local_node(&p.node_atom()) => {
-                return Ok(cached_atom!("false"));
-            }
-            // Any other node: OTP refuses the question rather than answering it
-            // with a plausible `false`.
-            None => return Err(Exception::badarg_no_interner()),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let atom_name = if table.is_alive_observed(&pid) {
-        "true"
-    } else {
-        "false"
-    };
-    Ok(Term::atom(
-        erly_symbols::Atom::from_utf8(atom_name.as_bytes()).expect("static atom"),
-    ))
-}
-
-/// Selected lexical `erlang:is_process_alive/1` implementation.
+/// The selected lexical row is the native provider for this MFA.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
@@ -6118,8 +6081,7 @@ fn bif_process_info(
     // through `erts_internal:is_process_alive/1` when the target carries
     // `ERTS_PSFLG_EXITING` and reports `undefined` once the exit completes;
     // DREAM has no trap primitive at this layer so we short-circuit by
-    // treating `Exiting(_)` as not-alive. Same approximation as
-    // `bif_is_process_alive_inner`; see `ProcessTable::is_alive` for the
+    // treating `Exiting(_)` as not-alive. See `ProcessTable::is_alive` for the
     // OTP citation.
     //
     // This is correct for SELF-introspection during a process's own
@@ -17381,87 +17343,8 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // erlang:is_process_alive/1
+    // erts_internal:is_process_alive/2
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn is_process_alive_returns_true_for_live_pid() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let live_erl = pt.spawn(SpawnOpts::default());
-        let live_term = Term::pid(live_erl);
-        let result = bif_is_process_alive_inner(
-            &caller,
-            live_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(is_atom_named(&result, "true"));
-    }
-
-    #[test]
-    fn is_process_alive_returns_false_for_unknown_pid() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        // Generate a pid that was never registered in the table.
-        let term = Term::pid(make_pid());
-        let result = bif_is_process_alive_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(is_atom_named(&result, "false"));
-    }
-
-    /// OTP answers `is_process_alive/1` only for a pid it can answer for.
-    ///
-    /// `is_process_alive_1` falls out of its internal-pid branch into
-    /// `if (is_external_pid(ARG1)) { if (dist_entry == erts_this_dist_entry)
-    /// BIF_RET(am_false); } BIF_ERROR(BADARG);`, so a pid naming another node is
-    /// `badarg` while a pid naming this node under an older creation answers
-    /// `false`. DREAM previously answered a plausible `false` for both, which
-    /// hid the exception class from any distributed program that passed a
-    /// remote pid. Confirmed against the pinned OTP 29: a constructed external
-    /// pid raises `badarg`, and one carrying this node's name with a foreign
-    /// creation returns `false`.
-    #[test]
-    fn is_process_alive_rejects_a_pid_from_another_node() {
-        let mut pt = make_table();
-        let caller = make_pid();
-
-        let foreign = Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
-            erly_symbols::Atom::known("other@nowhere"),
-            1,
-            0,
-            1,
-        )));
-        assert!(
-            bif_is_process_alive_inner(
-                &caller,
-                foreign,
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_err(),
-            "a pid from another node must raise badarg, not answer false"
-        );
-
-        // Same node name, different creation: an old incarnation of this node,
-        // so a real (and certainly dead) process. That one answers `false`.
-        let old_incarnation = Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
-            pt.local_node(),
-            1,
-            0,
-            u32::MAX,
-        )));
-        let result = bif_is_process_alive_inner(
-            &caller,
-            old_incarnation,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("an old incarnation of this node is answerable");
-        assert!(is_atom_named(&result, "false"));
-    }
 
     /// `erts_internal:is_process_alive/2` has no old-incarnation arm: OTP's
     /// guard is `!is_internal_pid(ARG1) || !is_internal_ordinary_ref(ARG2)`, so
@@ -17492,69 +17375,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn is_process_alive_returns_false_for_exiting_pid() {
-        // OTP traps until the exit completes; the observable answer
-        // to a caller racing with the exit is effectively `false`.
-        // DREAM short-circuits this by treating `Exiting` as not-alive.
-        // `ProcessTable::exit_process` transitions Exiting -> Exited
-        // atomically in our simple-driver path, so directly set
-        // Exiting here to pin the in-between state the BIF guards on.
-        let mut pt = make_table();
-        let caller = make_pid();
-        let target_erl = pt.spawn(SpawnOpts::default());
-        if let Some(proc) = pt.get_mut(&target_erl) {
-            proc.transition_to_exiting(
-                dreamvm_process::ExitReason::Abnormal(Term::int(1)).as_exit_status(),
-            );
-        }
-        let term = Term::pid(target_erl);
-        let result = bif_is_process_alive_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            is_atom_named(&result, "false"),
-            "Exiting process should report not-alive, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn is_process_alive_badarg_on_non_pid() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let result = bif_is_process_alive_inner(
-            &caller,
-            Term::int(42),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn is_process_alive_raises_badarg_for_a_remote_pid() {
-        // `is_process_alive/1` asks a strictly local question and refuses a pid
-        // it cannot answer it for, rather than returning a plausible `false`.
-        // See `is_process_alive_rejects_a_pid_from_another_node` for the OTP
-        // source and the old-incarnation exception.
-        let mut pt = make_table();
-        let caller = make_pid();
-        let remote_node: erly_symbols::Atom = "other_node@host".parse().unwrap();
-        let remote_erl = erly_symbols::Pid::new(remote_node, 42, 0, 1);
-        let remote_term = Term::pid(external_pid(remote_erl));
-        assert!(
-            bif_is_process_alive_inner(
-                &caller,
-                remote_term,
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_err(),
-            "remote pid must raise badarg"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // Exiting-state gates on process-introspection BIFs
     //
@@ -17564,8 +17384,7 @@ mod tests {
     // `erl_proc_sig_queue.c`). DREAM approximates by treating
     // `ProcessStatus::Exiting(_)` as not-alive via
     // `ProcessTable::is_alive`. These tests pin the observable behaviour
-    // for each BIF, using the same direct-set-to-Exiting pattern as
-    // `is_process_alive_returns_false_for_exiting_pid`.
+    // for each BIF using a direct transition to `Exiting`.
     // -----------------------------------------------------------------------
 
     /// Helper: spawn a process and force it into the Exiting state.

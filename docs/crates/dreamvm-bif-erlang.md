@@ -496,7 +496,8 @@ parks the caller. The scheduler publishes an ordered request to the target,
 then the target publishes a rootless reply through the caller's stable ingress.
 Only the caller-side reply fold completes the trap. A stale or exiting target
 uses that same route with the default `false` result, while a genuinely remote
-PID raises `badarg`.
+PID raises `badarg`. This lexical row is the only native provider; the former
+owning-Term callback and its direct raw unit tests are removed.
 
 Selected `erlang:process_info/{1,2}` also enters through the lexical process
 table and records one post-call effect only after validating the PID and the
