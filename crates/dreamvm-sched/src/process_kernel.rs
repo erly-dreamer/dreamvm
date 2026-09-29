@@ -7382,6 +7382,8 @@ struct PreparedResidentTerminal {
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     exit_traces: Vec<dreamvm_process::SelectedExitTraceRequest>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    exit_trace_snapshot_pending: bool,
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     selected_prefix_drained: bool,
 }
 
@@ -7424,29 +7426,29 @@ impl ActiveSelectedExitReason {
 fn snapshot_selected_exit_trace(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     process: &dreamvm_process::Process,
-) -> (
+) -> Result<(
     Vec<dreamvm_process::SelectedExitTraceRequest>,
     Option<crate::host_attachment::HostPanic>,
-) {
+), ()> {
     let effective_flags = process.flags.effective_trace_flags();
     if effective_flags & dreamvm_trace::flags::TRACE_PROCS == 0 {
-        return (Vec::new(), None);
+        return Ok((Vec::new(), None));
     }
     let Some(vm) = vm else {
-        return (
+        return Ok((
             Vec::new(),
             Some(Box::new(
                 "selected exit trace lacks its explicit VM registry authority",
             )),
-        );
+        ));
     };
     let routes = match dreamvm_bif_erlang::trace::snapshot_selected_proc_routes(vm, &process.pid) {
         Ok(routes) => routes,
-        Err(_) => return (Vec::new(), Some(Box::new("selected exit route snapshot allocation failed"))),
+        Err(_) => return Err(()),
     };
     let mut requests = Vec::new();
     if requests.try_reserve_exact(routes.len()).is_err() {
-        return (Vec::new(), Some(Box::new("selected exit route admission failed")));
+        return Err(());
     }
     let mut incident = None;
     for route in routes {
@@ -7490,7 +7492,7 @@ fn snapshot_selected_exit_trace(
             }
         }
     }
-    (requests, incident)
+    Ok((requests, incident))
 }
 
 impl ResidentExitMode<'_> {
@@ -11109,6 +11111,8 @@ fn prepare_resident_terminal(
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         exit_traces: Vec::new(),
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        exit_trace_snapshot_pending: false,
+        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         selected_prefix_drained: true,
     })
 }
@@ -11177,6 +11181,8 @@ fn prepare_active_resident_terminal(
         active_status_replacement: None,
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         exit_traces: Vec::new(),
+        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        exit_trace_snapshot_pending: false,
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         selected_prefix_drained: true,
     })
@@ -32881,10 +32887,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             prepare_active_resident_terminal(resident, self.hosts, self.fibers)?
         };
-        let (exit_traces, trace_incident) =
-            snapshot_selected_exit_trace(self.vm_registries, self.process());
-        prepared.exit_traces = exit_traces;
-        prepared.holder_drop_panic = trace_incident;
+        match snapshot_selected_exit_trace(self.vm_registries, self.process()) {
+            Ok((exit_traces, trace_incident)) => {
+                prepared.exit_traces = exit_traces;
+                prepared.holder_drop_panic = trace_incident;
+            }
+            Err(()) => prepared.exit_trace_snapshot_pending = true,
+        }
         let (reason, replacement, status_replacement) = match reason {
             ActiveSelectedExitReason::Normal => (ExitReason::Normal, None, None),
             ActiveSelectedExitReason::Abnormal(reason) => (
@@ -32981,10 +32990,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             retry,
             mut terminal,
         } = containment;
-        let (exit_traces, trace_incident) =
-            snapshot_selected_exit_trace(self.vm_registries, self.process());
-        terminal.exit_traces = exit_traces;
-        terminal.holder_drop_panic = trace_incident;
+        match snapshot_selected_exit_trace(self.vm_registries, self.process()) {
+            Ok((exit_traces, trace_incident)) => {
+                terminal.exit_traces = exit_traces;
+                if let Some(incident) = trace_incident {
+                    retain_first_panic(Err(incident), &mut terminal.holder_drop_panic);
+                }
+            }
+            Err(()) => terminal.exit_trace_snapshot_pending = true,
+        }
         if let Some(retirement) = pending_trap_retirement {
             retain_first_panic(retirement, &mut terminal.holder_drop_panic);
         }
@@ -43183,11 +43197,14 @@ impl ProcessKernel {
         }
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         {
-            let (exit_traces, trace_incident) =
-                snapshot_selected_exit_trace(vm_registries.as_deref(), lease.process());
-            prepared.exit_traces = exit_traces;
-            if prepared.holder_drop_panic.is_none() {
-                prepared.holder_drop_panic = trace_incident;
+            match snapshot_selected_exit_trace(vm_registries.as_deref(), lease.process()) {
+                Ok((exit_traces, trace_incident)) => {
+                    prepared.exit_traces = exit_traces;
+                    if let Some(incident) = trace_incident {
+                        retain_first_panic(Err(incident), &mut prepared.holder_drop_panic);
+                    }
+                }
+                Err(()) => prepared.exit_trace_snapshot_pending = true,
             }
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -44078,6 +44095,34 @@ impl ProcessKernel {
         let pid = selected.pid().clone();
         #[cfg(feature = "beam")]
         {
+            if selected.prepared.exit_trace_snapshot_pending {
+                let vm_registries = self.vm_registries.as_ref().map(Arc::clone);
+                let snapshot = self
+                    .with_resident_mut(&pid, |process| {
+                        snapshot_selected_exit_trace(vm_registries.as_deref(), process)
+                    })
+                    .expect("a selected exit retains its resident until close preparation");
+                match snapshot {
+                    Ok((routes, incident)) => {
+                        selected.prepared.exit_traces = routes;
+                        selected.prepared.exit_trace_snapshot_pending = false;
+                        if let Some(incident) = incident {
+                            retain_first_panic(
+                                Err(incident),
+                                &mut selected.prepared.holder_drop_panic,
+                            );
+                        }
+                    }
+                    Err(()) => {
+                        return Err(SelectedResidentTerminalPrepareFailure {
+                            terminal: selected,
+                            lower: None,
+                            forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Retry),
+                            preselection_replacement,
+                        });
+                    }
+                }
+            }
             let mut execution_kind = self.resident_execution_kind(&pid);
             if matches!(
                 execution_kind,
