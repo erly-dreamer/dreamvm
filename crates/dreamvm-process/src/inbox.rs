@@ -1045,19 +1045,48 @@ pub struct ResidentSystemTaskReplyRecipe {
 #[must_use = "a call-trace recipe must prepare, stage, or retire"]
 pub struct ResidentCallTraceRecipe {
     tracee: dreamvm_term::Pid,
-    module: erly_symbols::Atom,
-    function: erly_symbols::Atom,
-    arity: u32,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     kind: ResidentCallTraceRecipeKind,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
 enum ResidentCallTraceRecipeKind {
-    Call,
+    Call {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+    },
     ExceptionFrom {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
         class: dreamvm_error::Class,
         value: OwnedTerm,
+    },
+    Name {
+        name: erly_symbols::Atom,
+        registered: bool,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+enum ResidentCallTraceShape {
+    Call {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+    },
+    ExceptionFrom {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        class: dreamvm_error::Class,
+    },
+    Name {
+        name: erly_symbols::Atom,
+        registered: bool,
     },
 }
 
@@ -1152,6 +1181,13 @@ impl ResidentSendTraceRecipe {
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
+    /// `{trace, Tracee, register | unregister, Name}` and its timestamped form.
+    Name {
+        tracee: dreamvm_term::Pid,
+        name: erly_symbols::Atom,
+        registered: bool,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
     /// `{trace, Tracee, exit, Reason}` and its timestamped form.
     Exit {
         tracee: dreamvm_term::Pid,
@@ -1940,9 +1976,7 @@ impl std::fmt::Debug for ResidentCallTraceRecipe {
         formatter
             .debug_struct("ResidentCallTraceRecipe")
             .field("tracee", &self.tracee)
-            .field("module", &self.module)
-            .field("function", &self.function)
-            .field("arity", &self.arity)
+            .field("kind", &self.kind)
             .field("timestamp", &self.timestamp)
             .finish()
     }
@@ -1978,25 +2012,41 @@ impl ResidentCallTraceRecipeFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentCallTraceRecipe {
-    /// Consume the exact call or exception source for a source-free IP port encoder.
+    /// Consume the exact event for the existing source-free IP port encoder.
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
         match self.kind {
-            ResidentCallTraceRecipeKind::Call => ResidentTracePortParts::Call {
+            ResidentCallTraceRecipeKind::Call {
+                module,
+                function,
+                arity,
+            } => ResidentTracePortParts::Call {
                 tracee: self.tracee,
-                module: self.module,
-                function: self.function,
-                arity: self.arity,
+                module,
+                function,
+                arity,
                 timestamp: self.timestamp,
             },
-            ResidentCallTraceRecipeKind::ExceptionFrom { class, value } => {
-                ResidentTracePortParts::ExceptionFrom {
+            ResidentCallTraceRecipeKind::ExceptionFrom {
+                module,
+                function,
+                arity,
+                class,
+                value,
+            } => ResidentTracePortParts::ExceptionFrom {
+                tracee: self.tracee,
+                module,
+                function,
+                arity,
+                class,
+                value,
+                timestamp: self.timestamp,
+            },
+            ResidentCallTraceRecipeKind::Name { name, registered } => {
+                ResidentTracePortParts::Name {
                     tracee: self.tracee,
-                    module: self.module,
-                    function: self.function,
-                    arity: self.arity,
-                    class,
-                    value,
+                    name,
+                    registered,
                     timestamp: self.timestamp,
                 }
             }
@@ -2014,11 +2064,27 @@ impl ResidentCallTraceRecipe {
     ) -> Self {
         Self {
             tracee,
-            module,
-            function,
-            arity,
             timestamp,
-            kind: ResidentCallTraceRecipeKind::Call,
+            kind: ResidentCallTraceRecipeKind::Call {
+                module,
+                function,
+                arity,
+            },
+        }
+    }
+
+    /// Freeze one rootless registration event on the process gaining or losing its name.
+    #[doc(hidden)]
+    pub fn name_event(
+        tracee: dreamvm_term::Pid,
+        name: erly_symbols::Atom,
+        registered: bool,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee,
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::Name { name, registered },
         }
     }
 
@@ -2029,29 +2095,49 @@ impl ResidentCallTraceRecipe {
             Vec<OwnedTerm>,
             PreparedTermBuildPlan,
             dreamvm_term::Pid,
-            erly_symbols::Atom,
-            erly_symbols::Atom,
-            u32,
             dreamvm_trace::message::TraceTimestampSnapshot,
-            Option<dreamvm_error::Class>,
+            ResidentCallTraceShape,
         ),
         ResidentCallTracePlanPreparationFailure,
     > {
         use dreamvm_trace::message::TraceTimestampSnapshot;
-
         let tracee = self.tracee.clone();
-        let module = self.module.clone();
-        let function = self.function.clone();
-        let arity = self.arity;
         let timestamp = self.timestamp;
-        let class = match &self.kind {
-            ResidentCallTraceRecipeKind::Call => None,
-            ResidentCallTraceRecipeKind::ExceptionFrom { class, .. } => Some(*class),
+        let shape = match &self.kind {
+            ResidentCallTraceRecipeKind::Call {
+                module,
+                function,
+                arity,
+            } => ResidentCallTraceShape::Call {
+                module: module.clone(),
+                function: function.clone(),
+                arity: *arity,
+            },
+            ResidentCallTraceRecipeKind::ExceptionFrom {
+                module,
+                function,
+                arity,
+                class,
+                ..
+            } => ResidentCallTraceShape::ExceptionFrom {
+                module: module.clone(),
+                function: function.clone(),
+                arity: *arity,
+                class: *class,
+            },
+            ResidentCallTraceRecipeKind::Name { name, registered } => {
+                ResidentCallTraceShape::Name {
+                    name: name.clone(),
+                    registered: *registered,
+                }
+            }
         };
         let plan_tracee = tracee.clone();
-        let plan_module = module.clone();
-        let plan_function = function.clone();
-        let root_count = usize::from(class.is_some());
+        let plan_shape = shape.clone();
+        let root_count = usize::from(matches!(
+            shape,
+            ResidentCallTraceShape::ExceptionFrom { .. }
+        ));
         let plan = match PreparedTermBuildPlan::build(root_count, move |builder, roots| {
             let tag = builder.atom(erly_symbols::Atom::known(
                 if matches!(timestamp, TraceTimestampSnapshot::None) {
@@ -2061,16 +2147,36 @@ impl ResidentCallTraceRecipe {
                 },
             ))?;
             let tracee = builder.pid(plan_tracee)?;
-            let operation = builder.atom(erly_symbols::Atom::known(if class.is_some() {
-                "exception_from"
-            } else {
-                "call"
+            let operation = builder.atom(erly_symbols::Atom::known(match &plan_shape {
+                ResidentCallTraceShape::Call { .. } => "call",
+                ResidentCallTraceShape::ExceptionFrom { .. } => "exception_from",
+                ResidentCallTraceShape::Name {
+                    registered: true, ..
+                } => "register",
+                ResidentCallTraceShape::Name {
+                    registered: false, ..
+                } => "unregister",
             }))?;
-            let module = builder.atom(plan_module)?;
-            let function = builder.atom(plan_function)?;
-            let arity = builder.unsigned_integer(u64::from(arity))?;
-            let mfa = builder.tuple(&[module, function, arity])?;
-            let payload = if let Some(class) = class {
+            let data = match &plan_shape {
+                ResidentCallTraceShape::Call {
+                    module,
+                    function,
+                    arity,
+                }
+                | ResidentCallTraceShape::ExceptionFrom {
+                    module,
+                    function,
+                    arity,
+                    ..
+                } => {
+                    let module = builder.atom(module.clone())?;
+                    let function = builder.atom(function.clone())?;
+                    let arity = builder.unsigned_integer(u64::from(*arity))?;
+                    builder.tuple(&[module, function, arity])?
+                }
+                ResidentCallTraceShape::Name { name, .. } => builder.atom(name.clone())?,
+            };
+            let payload = if let ResidentCallTraceShape::ExceptionFrom { class, .. } = plan_shape {
                 let class = builder.atom(erly_symbols::Atom::known(class.as_str()))?;
                 let value = builder.existing(
                     roots
@@ -2084,48 +2190,46 @@ impl ResidentCallTraceRecipe {
                 }
                 None
             };
-            let event = match timestamp {
-                TraceTimestampSnapshot::None => match payload {
-                    Some(payload) => builder.tuple(&[tag, tracee, operation, mfa, payload])?,
-                    None => builder.tuple(&[tag, tracee, operation, mfa])?,
-                },
-                TraceTimestampSnapshot::Now {
-                    mega_seconds,
-                    seconds,
-                    microseconds,
-                } => {
-                    let mega_seconds = builder.signed_integer(mega_seconds)?;
-                    let seconds = builder.signed_integer(seconds)?;
-                    let microseconds = builder.signed_integer(microseconds)?;
-                    let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
-                    match payload {
-                        Some(payload) => {
-                            builder.tuple(&[tag, tracee, operation, mfa, payload, timestamp])?
+            let event =
+                match timestamp {
+                    TraceTimestampSnapshot::None => match payload {
+                        Some(payload) => builder.tuple(&[tag, tracee, operation, data, payload])?,
+                        None => builder.tuple(&[tag, tracee, operation, data])?,
+                    },
+                    TraceTimestampSnapshot::Now {
+                        mega_seconds,
+                        seconds,
+                        microseconds,
+                    } => {
+                        let mega_seconds = builder.signed_integer(mega_seconds)?;
+                        let seconds = builder.signed_integer(seconds)?;
+                        let microseconds = builder.signed_integer(microseconds)?;
+                        let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
+                        match payload {
+                            Some(payload) => builder
+                                .tuple(&[tag, tracee, operation, data, payload, timestamp])?,
+                            None => builder.tuple(&[tag, tracee, operation, data, timestamp])?,
                         }
-                        None => builder.tuple(&[tag, tracee, operation, mfa, timestamp])?,
                     }
-                }
-                TraceTimestampSnapshot::Monotonic(time) => {
-                    let timestamp = builder.signed_integer(time)?;
-                    match payload {
-                        Some(payload) => {
-                            builder.tuple(&[tag, tracee, operation, mfa, payload, timestamp])?
+                    TraceTimestampSnapshot::Monotonic(time) => {
+                        let timestamp = builder.signed_integer(time)?;
+                        match payload {
+                            Some(payload) => builder
+                                .tuple(&[tag, tracee, operation, data, payload, timestamp])?,
+                            None => builder.tuple(&[tag, tracee, operation, data, timestamp])?,
                         }
-                        None => builder.tuple(&[tag, tracee, operation, mfa, timestamp])?,
                     }
-                }
-                TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
-                    let time = builder.signed_integer(time)?;
-                    let unique = builder.signed_integer(unique)?;
-                    let timestamp = builder.tuple(&[time, unique])?;
-                    match payload {
-                        Some(payload) => {
-                            builder.tuple(&[tag, tracee, operation, mfa, payload, timestamp])?
+                    TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
+                        let time = builder.signed_integer(time)?;
+                        let unique = builder.signed_integer(unique)?;
+                        let timestamp = builder.tuple(&[time, unique])?;
+                        match payload {
+                            Some(payload) => builder
+                                .tuple(&[tag, tracee, operation, data, payload, timestamp])?,
+                            None => builder.tuple(&[tag, tracee, operation, data, timestamp])?,
                         }
-                        None => builder.tuple(&[tag, tracee, operation, mfa, timestamp])?,
                     }
-                }
-            };
+                };
             builder.select_result(event)
         }) {
             Ok(plan) => plan,
@@ -2135,47 +2239,60 @@ impl ResidentCallTraceRecipe {
             Err(_) => return Err(ResidentCallTracePlanPreparationFailure::Fatal(self)),
         };
         let mut roots = Vec::new();
-        if matches!(self.kind, ResidentCallTraceRecipeKind::ExceptionFrom { .. })
-            && roots.try_reserve_exact(1).is_err()
-        {
+        if root_count != 0 && roots.try_reserve_exact(root_count).is_err() {
             return Err(ResidentCallTracePlanPreparationFailure::Retry(self));
         }
         if let ResidentCallTraceRecipeKind::ExceptionFrom { value, .. } = self.kind {
             roots.push(value);
         }
-        Ok((
-            roots, plan, tracee, module, function, arity, timestamp, class,
-        ))
+        Ok((roots, plan, tracee, timestamp, shape))
     }
 
     fn from_prepared_parts(
         roots: Vec<OwnedTerm>,
         tracee: dreamvm_term::Pid,
-        module: erly_symbols::Atom,
-        function: erly_symbols::Atom,
-        arity: u32,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
-        class: Option<dreamvm_error::Class>,
+        shape: ResidentCallTraceShape,
     ) -> Self {
-        let kind = match class {
-            Some(class) => {
+        let kind = match shape {
+            ResidentCallTraceShape::Call {
+                module,
+                function,
+                arity,
+            } => {
+                debug_assert!(roots.is_empty());
+                ResidentCallTraceRecipeKind::Call {
+                    module,
+                    function,
+                    arity,
+                }
+            }
+            ResidentCallTraceShape::ExceptionFrom {
+                module,
+                function,
+                arity,
+                class,
+            } => {
                 let mut roots = roots.into_iter();
                 let value = roots
                     .next()
                     .expect("one exception-from event retains its value root");
                 debug_assert!(roots.next().is_none());
-                ResidentCallTraceRecipeKind::ExceptionFrom { class, value }
+                ResidentCallTraceRecipeKind::ExceptionFrom {
+                    module,
+                    function,
+                    arity,
+                    class,
+                    value,
+                }
             }
-            None => {
+            ResidentCallTraceShape::Name { name, registered } => {
                 debug_assert!(roots.is_empty());
-                ResidentCallTraceRecipeKind::Call
+                ResidentCallTraceRecipeKind::Name { name, registered }
             }
         };
         Self {
             tracee,
-            module,
-            function,
-            arity,
             timestamp,
             kind,
         }
@@ -2205,11 +2322,14 @@ impl ResidentExceptionFromTraceRecipe {
         Self {
             inner: ResidentCallTraceRecipe {
                 tracee,
-                module,
-                function,
-                arity,
                 timestamp,
-                kind: ResidentCallTraceRecipeKind::ExceptionFrom { class, value },
+                kind: ResidentCallTraceRecipeKind::ExceptionFrom {
+                    module,
+                    function,
+                    arity,
+                    class,
+                    value,
+                },
             },
         }
     }
@@ -4214,11 +4334,8 @@ pub struct PrevalidatedResidentCallTracePublication {
     roots: Option<Vec<OwnedTerm>>,
     plan: Option<PreparedTermBuildPlan>,
     tracee: dreamvm_term::Pid,
-    module: erly_symbols::Atom,
-    function: erly_symbols::Atom,
-    arity: u32,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
-    class: Option<dreamvm_error::Class>,
+    shape: ResidentCallTraceShape,
     output: ExecutionWord,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -4334,9 +4451,7 @@ impl std::fmt::Debug for PrevalidatedResidentCallTracePublication {
         formatter
             .debug_struct("PrevalidatedResidentCallTracePublication")
             .field("tracee", &self.tracee)
-            .field("module", &self.module)
-            .field("function", &self.function)
-            .field("arity", &self.arity)
+            .field("shape", &self.shape)
             .field("timestamp", &self.timestamp)
             .finish()
     }
@@ -4860,11 +4975,8 @@ fn restore_prevalidated_call_trace(
         roots,
         plan,
         tracee,
-        module,
-        function,
-        arity,
         timestamp,
-        class,
+        shape,
         output: _,
         _thread_bound: _,
     } = publication;
@@ -4873,11 +4985,8 @@ fn restore_prevalidated_call_trace(
     ResidentCallTraceRecipe::from_prepared_parts(
         roots.expect("an uninstalled call-trace event retains its roots"),
         tracee,
-        module,
-        function,
-        arity,
         timestamp,
-        class,
+        shape,
     )
 }
 
@@ -5354,11 +5463,8 @@ impl PrevalidatedResidentCallTracePublication {
             mut roots,
             mut plan,
             tracee,
-            module,
-            function,
-            arity,
             timestamp,
-            class,
+            shape,
             mut output,
             _thread_bound: _,
         } = self;
@@ -5379,11 +5485,8 @@ impl PrevalidatedResidentCallTracePublication {
                             .take()
                             .expect("an uninstalled call-trace event retains its roots"),
                         tracee,
-                        module,
-                        function,
-                        arity,
                         timestamp,
-                        class,
+                        shape,
                     ),
                 });
             }
@@ -5398,11 +5501,8 @@ impl PrevalidatedResidentCallTracePublication {
                             .take()
                             .expect("an uninstalled call-trace event retains its roots"),
                         tracee,
-                        module,
-                        function,
-                        arity,
                         timestamp,
-                        class,
+                        shape,
                     ),
                 });
             }
@@ -10342,32 +10442,28 @@ impl Inbox {
                     ));
                 }
             };
-        let (roots, plan, tracee, module, function, arity, timestamp, class) =
-            match recipe.into_prepared_parts() {
-                Ok(parts) => parts,
-                Err(ResidentCallTracePlanPreparationFailure::Retry(recipe)) => {
-                    drop(reservation);
-                    return Err(ResidentCallTracePublicationPreparationFailure::Retry(
-                        recipe,
-                    ));
-                }
-                Err(ResidentCallTracePlanPreparationFailure::Fatal(recipe)) => {
-                    drop(reservation);
-                    return Err(ResidentCallTracePublicationPreparationFailure::Fatal(
-                        recipe,
-                    ));
-                }
-            };
+        let (roots, plan, tracee, timestamp, shape) = match recipe.into_prepared_parts() {
+            Ok(parts) => parts,
+            Err(ResidentCallTracePlanPreparationFailure::Retry(recipe)) => {
+                drop(reservation);
+                return Err(ResidentCallTracePublicationPreparationFailure::Retry(
+                    recipe,
+                ));
+            }
+            Err(ResidentCallTracePlanPreparationFailure::Fatal(recipe)) => {
+                drop(reservation);
+                return Err(ResidentCallTracePublicationPreparationFailure::Fatal(
+                    recipe,
+                ));
+            }
+        };
         Ok(PrevalidatedResidentCallTracePublication {
             reservation,
             roots: Some(roots),
             plan: Some(plan),
             tracee,
-            module,
-            function,
-            arity,
             timestamp,
-            class,
+            shape,
             output,
             _thread_bound: std::marker::PhantomData,
         })

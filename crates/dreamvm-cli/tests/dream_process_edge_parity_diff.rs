@@ -177,10 +177,14 @@ main(_) ->
     DefaultKeys = [Key || {Key, _} <- DefaultInfo],
     false = lists:keymember(registered_name, 1, DefaultInfo),
     register(process_info_probe, self()),
+    RegisteredNamesBefore = lists:member(process_info_probe, registered()),
     RegisteredInfo = process_info(self()),
     RegisteredName = proplists:get_value(registered_name, RegisteredInfo),
     RegisteredFirst = element(1, hd(RegisteredInfo)),
     unregister(process_info_probe),
+    RegisteredNamesAfter = lists:member(process_info_probe, registered()),
+    io:format("registered_names_snapshot|~p~n",
+              [{RegisteredNamesBefore, RegisteredNamesAfter}]),
     {DeadInfoPid, DeadInfoRef} = spawn_monitor(fun() -> ok end),
     receive {'DOWN', DeadInfoRef, process, DeadInfoPid, _} -> ok end,
     BadInfo = try process_info(not_a_pid) of
@@ -465,6 +469,7 @@ fn process_edge_semantics_match_otp() {
             "register_observed_dead|badarg",
             "pid_locality|{true,false,true,badarg}",
             "spawn_request_abandon_unknown|{false,badarg}",
+            "registered_names_snapshot|{true,false}",
             "process_info_default|{[current_function,initial_call,status,\
 message_queue_len,links,dictionary,trap_exit,error_handler,priority,\
 group_leader,total_heap_size,heap_size,stack_size,reductions,\

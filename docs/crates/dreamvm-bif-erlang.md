@@ -261,6 +261,12 @@ delegates to this row with `[monitor]`; it has no separate native callback.
 Its `spawn_opt/2` and `spawn_monitor/1` bodies also delegate through
 `erlang:apply/2`, keeping closure invocation and badarity in the child.
 
+Selected `erlang:registered/0` snapshots canonical atoms from the sole
+name registry and builds the proper list in the caller's destination heap.
+The inverse raw callback and its owning-term list builder are deleted.
+Snapshot allocation failure selects `system_limit` before a return becomes
+visible; list order remains unspecified.
+
 The selected `monitor/2` row currently settles live local-PID relationships
 through the process-owned monitor maps. Named, remote, dead-target, and
 time-offset monitor setup still fail closed until their selected signal or

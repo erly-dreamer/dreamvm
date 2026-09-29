@@ -2259,6 +2259,21 @@ impl PendingSelectedPortTrace {
 
         let mut segments = Vec::new();
         let (tracee, timestamp, arity, operation) = match &self.parts {
+            Parts::Name {
+                tracee,
+                timestamp,
+                registered,
+                ..
+            } => (
+                tracee,
+                *timestamp,
+                4,
+                if *registered {
+                    "register"
+                } else {
+                    "unregister"
+                },
+            ),
             Parts::Exit {
                 tracee, timestamp, ..
             } => (tracee, *timestamp, 4, "exit"),
@@ -2325,9 +2340,15 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
             }
-            Parts::Exit { .. } | Parts::Receive { .. } | Parts::Send { .. } => {}
+            Parts::Name { .. }
+            | Parts::Exit { .. }
+            | Parts::Receive { .. }
+            | Parts::Send { .. } => {}
         }
         match &self.parts {
+            Parts::Name { name, .. } => {
+                push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?;
+            }
             Parts::Call { .. } => {}
             Parts::Exit { .. } => {
                 push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;

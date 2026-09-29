@@ -5435,13 +5435,27 @@ fn bif_whereis_selected<'call>(
     cost = 2,
     wants_process = true
 )]
-fn bif_registered(
+fn bif_registered_selected<'call>(
     _caller: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let names = table.registered_names();
-    let terms: Vec<Term> = names.into_iter().map(Term::atom_indexed).collect();
-    Ok(terms_to_list(terms))
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let names = match process.selected_registered_atoms() {
+        Ok(names) => names,
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::SystemLimit),
+    };
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for name in names.into_iter().rev() {
+            let name = builder.atom(name)?;
+            list = builder.cons(name, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_process_observation_install_failure(call, failure),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -13754,56 +13768,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    /// registered/0 returns all registered names as a list.
-    #[test]
-    fn registered_0_lists_names() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let p1 = pt.spawn(SpawnOpts::default());
-        let p2 = pt.spawn(SpawnOpts::default());
-        let name1 = Term::atom_indexed(at.intern("alpha").unwrap());
-        let name2 = Term::atom_indexed(at.intern("beta").unwrap());
-
-        bif_register_inner(
-            &caller,
-            name1,
-            Term::pid(p1),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        bif_register_inner(
-            &caller,
-            name2,
-            Term::pid(p2),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let result = bif_registered_inner(
-            &caller,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        // Collect the list elements.
-        let mut names: Vec<String> = Vec::new();
-        let mut cur = &result;
-        loop {
-            match cur.view() {
-                ReprView::Nil => break,
-                ReprView::Cons(cell_h, cell_t) => {
-                    if let ReprView::Atom(a) = cell_h.view() {
-                        names.push(a.atom().as_str().to_owned());
-                    }
-                    cur = cell_t;
-                }
-                _ => break,
-            }
-        }
-        names.sort();
-        assert_eq!(names, vec!["alpha", "beta"]);
     }
 
     /// processes/0 returns a list containing every alive pid.
