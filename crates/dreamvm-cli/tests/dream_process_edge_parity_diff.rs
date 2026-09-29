@@ -1,5 +1,5 @@
 //! Focused OTP differential for monitor flushing, PID locality, registration
-//! liveness, default process information, local spawn monitoring, and
+//! liveness, ordered process information, local spawn monitoring, and
 //! timer arming and access option validation.
 
 mod support;
@@ -58,6 +58,17 @@ timer_delivery(Function, Time, Options, Message) ->
         {timeout, Ref, Message} when Function =:= start_timer -> wrapped;
         Message when Function =:= send_after -> bare
     after 2000 -> timeout
+    end.
+
+info_error(Key) ->
+    try process_info(self(), Key) of _ -> unexpected_success
+    catch error:badarg -> badarg end.
+
+wait_hibernated(_, 0) -> timeout;
+wait_hibernated(Pid, Left) ->
+    case process_info(Pid, current_function) of
+        {current_function, {erlang, hibernate, 3}} -> hibernated;
+        _ -> timer:sleep(1), wait_hibernated(Pid, Left - 1)
     end.
 
 main(_) ->
@@ -180,6 +191,117 @@ main(_) ->
     io:format("process_info_default|~0p~n",
               [{DefaultKeys, proplists:get_value(trap_exit, DefaultInfo),
                 RegisteredFirst, RegisteredName, process_info(DeadInfoPid), BadInfo}]),
+
+    %% These are the live consumer keys used by observer and recon. The
+    %% values include VM-dependent counters, so compare their contracts.
+    InfoKeys = [binary, monitors, monitored_by, links, group_leader, dictionary,
+        last_calls, memory, total_heap_size, heap_size, stack_size, min_heap_size,
+        min_bin_vheap_size, garbage_collection, garbage_collection_info,
+        message_queue_len, messages, current_function, current_location,
+        current_stacktrace, initial_call, status, priority, reductions, trap_exit,
+        error_handler, catchlevel, backtrace, magic_ref, async_dist, parent, label,
+        max_heap_size, message_queue_data, fullsweep_after, sequential_trace_token,
+        suspending, trace, priority_messages],
+    InfoItems = process_info(self(), InfoKeys),
+    HeapWords = proplists:get_value(heap_size, InfoItems),
+    TotalWords = proplists:get_value(total_heap_size, InfoItems),
+    MemoryBytes = proplists:get_value(memory, InfoItems),
+    StackWords = proplists:get_value(stack_size, InfoItems),
+    {reductions, BeforeBump} = process_info(self(), reductions),
+    true = erlang:bump_reductions(2001),
+    {reductions, AfterBump} = process_info(self(), reductions),
+    {garbage_collection, Gc} = process_info(self(), garbage_collection),
+    {garbage_collection_info, GcInfo} = process_info(self(), garbage_collection_info),
+    {max_heap_size, MaxHeap} = process_info(self(), max_heap_size),
+    {min_bin_vheap_size, BinFloor} = process_info(self(), min_bin_vheap_size),
+    io:format("process_info_values|~w~n", [{
+        [K || {K, _} <- InfoItems] =:= InfoKeys,
+        lists:all(fun(K) -> {K, _} = process_info(self(), K), true end, InfoKeys),
+        is_integer(HeapWords) andalso HeapWords >= 0,
+        is_integer(TotalWords) andalso TotalWords >= HeapWords,
+        is_integer(MemoryBytes) andalso MemoryBytes >= 0,
+        is_integer(StackWords) andalso StackWords >= 0,
+        AfterBump >= BeforeBump + 2001,
+        proplists:get_value(status, InfoItems),
+        proplists:get_value(priority, InfoItems),
+        proplists:get_value(trap_exit, InfoItems),
+        is_integer(proplists:get_value(catchlevel, InfoItems)),
+        proplists:get_value(label, InfoItems),
+        [K || {K, _} <- Gc], [K || {K, _} <- GcInfo],
+        lists:sort(maps:keys(MaxHeap)),
+        proplists:get_value(max_heap_size, Gc) =:= MaxHeap,
+        BinFloor, proplists:get_value(min_bin_vheap_size, Gc),
+        proplists:get_value(bin_vheap_block_size, GcInfo)}]),
+
+    InfoOwner = self(),
+    {InfoPid, InfoRef} = spawn_monitor(fun() ->
+        put(info_lookup_key, {value, #{nested => [1, <<2,3>>]}}),
+        InfoOwner ! {info_ready, self()},
+        receive stop -> ok end
+    end),
+    receive {info_ready, InfoPid} -> ok end,
+    InfoRequest = [registered_name, {dictionary, info_lookup_key},
+        trap_exit, {dictionary, missing_info_key}, registered_name],
+    true = link(InfoPid),
+    InfoResult = process_info(InfoPid, InfoRequest),
+    {links, InfoLinks} = process_info(InfoPid, links),
+    {monitored_by, MonitoredBy} = process_info(InfoPid, monitored_by),
+    io:format("process_info_requests|~w~n", [{
+        process_info(self(), registered_name), process_info(InfoPid, []),
+        process_info(InfoPid, {dictionary, info_lookup_key}),
+        InfoResult, InfoLinks =:= [self()], MonitoredBy =:= [self()],
+        [info_error([trap_exit, 42]), info_error([{unknown_key, value}]),
+         info_error([trap_exit | bad_tail]), info_error(unknown_key)]}]),
+    InfoPid ! stop,
+    receive {'DOWN', InfoRef, process, InfoPid, normal} -> ok end,
+    io:format("process_info_dead_keys|~w~n", [{
+        process_info(InfoPid, trap_exit), process_info(InfoPid, InfoRequest)}]),
+
+    {ExitingInfoPid, ExitingInfoRef} = spawn_monitor(fun() ->
+        receive stop -> ok end
+    end),
+    exit(ExitingInfoPid, kill),
+    io:format("process_info_exit_order|~w~n", [{
+        process_info(ExitingInfoPid, [links, registered_name, trap_exit,
+                                    message_queue_len, status, priority]),
+        process_info(ExitingInfoPid, trap_exit)}]),
+    receive {'DOWN', ExitingInfoRef, process, ExitingInfoPid, killed} -> ok end,
+
+    InfoOne = fun(Pid) ->
+        try process_info(Pid) of Info -> Info catch error:badarg -> badarg end
+    end,
+    InfoRead = fun(Pid, Key) ->
+        try process_info(Pid, Key) of Info -> Info catch error:badarg -> badarg end
+    end,
+    io:format("process_info_locality|~w~n", [{
+        InfoOne(Remote), InfoRead(Remote, priority),
+        InfoOne(Stale), InfoRead(Stale, priority),
+        InfoRead(Stale, unknown_key), InfoRead(InfoPid, unknown_key)}]),
+
+    {sequential_trace_token, []} = process_info(self(), sequential_trace_token),
+    0 = seq_trace:set_token(label, 17),
+    false = seq_trace:set_token('receive', true),
+    false = seq_trace:set_token(print, true),
+    {sequential_trace_token, TraceToken} = process_info(self(), sequential_trace_token),
+    TracePrior = seq_trace:set_token([]),
+    {sequential_trace_token, ClearedToken} = process_info(self(), sequential_trace_token),
+    TraceAgain = seq_trace:set_token([]),
+    TraceBad = try erlang:seq_trace(sequential_trace_token, 7) of
+        _ -> unexpected_success
+    catch error:badarg -> badarg end,
+    io:format("process_info_trace_token|~w~n", [{
+        TraceToken =:= {6,17,0,self(),0}, TracePrior =:= TraceToken,
+        ClearedToken, TraceAgain, TraceBad,
+        process_info(self(), sequential_trace_token)}]),
+
+    {HibernatePid, HibernateRef} = spawn_monitor(fun() ->
+        erlang:hibernate(erlang, self, [])
+    end),
+    HibernateState = wait_hibernated(HibernatePid, 100),
+    io:format("process_info_hibernated|~w~n", [{HibernateState,
+        process_info(HibernatePid, current_function)}]),
+    exit(HibernatePid, kill),
+    receive {'DOWN', HibernateRef, process, HibernatePid, killed} -> ok end,
 
     {MfaPid, MfaRef} = spawn_monitor(erlang, self, []),
     MfaDown = receive
@@ -347,6 +469,13 @@ fn process_edge_semantics_match_otp() {
 message_queue_len,links,dictionary,trap_exit,error_handler,priority,\
 group_leader,total_heap_size,heap_size,stack_size,reductions,\
 garbage_collection,suspending],false,registered_name,process_info_probe,undefined,badarg}",
+            "process_info_values|{true,true,true,true,true,true,true,running,normal,false,true,undefined,[max_heap_size,min_bin_vheap_size,min_heap_size,fullsweep_after,minor_gcs],[old_heap_block_size,heap_block_size,mbuf_size,recent_size,stack_size,old_heap_size,heap_size,bin_vheap_size,bin_vheap_block_size,bin_old_vheap_size,bin_old_vheap_block_size],[error_logger,include_shared_binaries,kill,size],true,46422,46422,46422}",
+            "process_info_requests|{[],[],{{dictionary,info_lookup_key},{value,#{nested => [1,<<2,3>>]}}},[{registered_name,[]},{{dictionary,info_lookup_key},{value,#{nested => [1,<<2,3>>]}}},{trap_exit,false},{{dictionary,missing_info_key},undefined},{registered_name,[]}],true,true,[badarg,badarg,badarg,badarg]}",
+            "process_info_dead_keys|{undefined,undefined}",
+            "process_info_exit_order|{undefined,undefined}",
+            "process_info_locality|{badarg,badarg,undefined,undefined,badarg,badarg}",
+            "process_info_trace_token|{true,true,[],[],badarg,{sequential_trace_token,[]}}",
+            "process_info_hibernated|{hibernated,{current_function,{erlang,hibernate,3}}}",
             "spawn_monitor_mfa|{true,true,normal,badarg}",
             "spawn_opt_initial_call|{true,{initial_call,{erlang,apply,2}}}",
             "spawn_opt_fun|{true,true,badarity,badarg}",

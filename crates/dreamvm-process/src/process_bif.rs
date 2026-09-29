@@ -881,6 +881,15 @@ impl<'resident> ProcessBifContext<'resident> {
         self.residents.local_node()
     }
 
+    /// Whether a node atom denotes this VM's current local identity.
+    ///
+    /// This node check also recognizes stale creations from the local node;
+    /// PID-domain membership separately requires the current creation.
+    #[must_use]
+    pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
+        self.residents.is_local_node(node)
+    }
+
     /// Intern one fully validated atom name in this VM's canonical table.
     ///
     /// The capability returns only canonical atom identity. It exposes no

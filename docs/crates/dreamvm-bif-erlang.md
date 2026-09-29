@@ -601,22 +601,29 @@ uses that same route with the default `false` result, while a genuinely remote
 PID raises `badarg`. This lexical row is the only native provider; the former
 owning-Term callback and its direct raw unit tests are removed.
 
-Selected `erlang:process_info/{1,2}` also enters through the lexical process
-table and records one post-call effect only after validating the PID and the
-complete proper key list. The effect retains argument ordinals until the
-scheduler installs the caller's trap, then detaches any arbitrary dictionary
-key or key-list role under the same running inventory and publishes the
-ordered target request. Dead local targets resolve to `undefined`; non-PID
-arguments and malformed or unsupported keys raise `badarg`. Target service
-constructs one detached result directly from the saved process and execution
-state. It does not build a legacy `Term` snapshot first. Self-inspection uses
-the same ordered transport but carries a rootless lexical override so
-`process_info(self(), status)` reports `running` rather than the trap state
-used while awaiting its reply. The selected `/1` row is the sole native
-authority for OTP's ordered default key list, including omission of an absent
-`registered_name`. Its owning-Term callback and direct callback tests are
-removed. The process-edge real BEAM differential checks the key order,
-registered-name behavior, dead PID result, and `badarg` for a non-PID.
+Selected `erlang:process_info/{1,2}` enters through the lexical process table
+and records one post-call effect after validating the complete proper key
+list. Keys are validated before target lookup. A genuinely remote PID raises
+`badarg`; a stale PID from this VM's node and a dead local PID return
+`undefined`. The scalar locality query forwards to the sole resident identity
+helper, keeping node identity separate from current PID creation.
+
+The effect retains argument ordinals until the scheduler installs the caller's
+trap, then detaches any arbitrary dictionary key or key-list role under the
+same running inventory and publishes the ordered target request. Target
+service constructs one detached result directly from saved process and
+execution state. Self-inspection uses the same ordered transport with a
+rootless lexical override, so `process_info(self(), status)` reports `running`
+while the caller awaits its reply. List requests preserve order and duplicates
+and always wrap absent registered names. The default `/1` key list omits an
+absent registered name. The owning-Term callback, interpreter self/cross
+intercepts, per-key reexport, scheduler owner-side fallback, and their covered
+callback tests are removed. The process-edge real BEAM differential checks
+ordered dictionary requests, invalid keys and improper tails, local and
+remote PID distinctions, GC metadata, accumulated reductions, monitor owner
+metadata, live sequential tokens, and hibernated current-function metadata.
+Named-monitor origin evidence remains until its selected producer supports
+name targets; it is not replaced by the PID-monitor shape test.
 
 Selected process exit resolves its trace destination from the explicit
 `VmRegistries` owned by the scheduler. Route priority remains custom module,

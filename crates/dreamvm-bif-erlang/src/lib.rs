@@ -616,8 +616,6 @@ pub use time_calendar::os_system_time_us;
 pub use dreamvm_process::{ProcessBifFn, ProcessBifRegistration};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process::SELECTED_PROCESS_BIF_REGISTRY;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use process::process_info_single_key;
 pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,

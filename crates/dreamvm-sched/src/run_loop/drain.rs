@@ -2644,83 +2644,6 @@ impl Scheduler {
         }
     }
 
-    /// Resolve owner-side entries in a routed `process_info` key list.
-    ///
-    /// The cross-scheduler requester carries a sibling-owned target's layer-6 keys
-    /// as `OwnerResolve` because its own Store lacks that target's `Process`
-    /// record. This runs in the `IntrospectRequest` drain arm under the owning
-    /// resident operation, before the target is woken, so the read sees the
-    /// parked scheduling state (OTP's request-for-other correction,
-    /// `erl_bif_info.c:1665-1685`). After this pass the parked `PendingIntrospect`
-    /// holds only `Snapshot`/`Resolved` items, exactly what the local list path
-    /// produces, so the existing serve points handle it unchanged.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn resolve_owner_layer6_keylist(
-        &mut self,
-        requester: &dreamvm_term::Pid,
-        target_pid_term: &Term,
-        list_items: Vec<dreamvm_resources::cross_sched::KeyListItem>,
-    ) -> Vec<dreamvm_resources::cross_sched::KeyListItem> {
-        use dreamvm_bif_erlang::process_info_single_key;
-        use dreamvm_resources::cross_sched::KeyListItem;
-
-        list_items
-            .into_iter()
-            .map(|item| match item {
-                KeyListItem::OwnerResolve(key) => {
-                    // ALWAYS_WRAP: `{Key, Value}` (a bare `[]` absence sentinel,
-                    // e.g. unregistered `registered_name`, becomes `{Key, []}`); a
-                    // dead/absent-target miss becomes `{Key, []}` via the Err arm.
-                    let resolved = match self.kernel.with_resident_ops(|residents| {
-                        process_info_single_key(
-                            requester,
-                            target_pid_term.clone(),
-                            key.as_term().clone(),
-                            residents,
-                        )
-                    }) {
-                        Ok(v) => v,
-                        Err(_) => Term::tuple(vec![key.as_term().clone(), Term::nil()]),
-                    };
-                    let wrapped = match resolved.view() {
-                        ReprView::Tuple(_) => resolved,
-                        _ => Term::tuple(vec![key.as_term().clone(), resolved]),
-                    };
-                    // The reply leaves this process's arena via the cross-sched
-                    // inbox; detach off-heap ahead of any GC (flip-OFF: no-op).
-                    KeyListItem::Resolved(dreamvm_term::OffHeapTerm::detach(&wrapped))
-                }
-                other => other,
-            })
-            .collect()
-    }
-
-    /// Resolve a single owner-side `process_info` key while the target is parked.
-    ///
-    /// The result is the bare single-key value expected by `process_info/2`.
-    /// A missing or dead target maps to `undefined`. Because the value lives in
-    /// the process record, this path does not need to wake the target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn resolve_owner_layer6_single(
-        &mut self,
-        requester: &dreamvm_term::Pid,
-        target_pid_term: Term,
-        key: Term,
-    ) -> Term {
-        use dreamvm_bif_erlang::process_info_single_key;
-        let value = self
-            .kernel
-            .with_resident_ops(|residents| {
-                process_info_single_key(requester, target_pid_term, key, residents)
-            })
-            .unwrap_or_else(|_| {
-                Term::atom(erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"))
-            });
-        #[cfg(feature = "unsafe-arena")]
-        let value = value.copy_into(&mut dreamvm_term::Arena::off_heap());
-        value
-    }
-
     /// Route a fully-built introspection reply back to a (cross-scheduler)
     /// requester from the owner side, used by the `IntrospectRequest`
     /// drain arm for answers computed immediately (a dead target's
@@ -4036,49 +3959,6 @@ impl Scheduler {
                 }
 
                 match items {
-                    // LAYER-6-only single key: resolve + reply IMMEDIATELY against
-                    // the parked Process record (no target wake; the value is fully
-                    // available now, and reading it while parked gives OTP's
-                    // request-for-other scheduling state). The reply is the BARE
-                    // single-key value.
-                    IntrospectItems::OwnerLayer6(layer6_key) => {
-                        let value = self.resolve_owner_layer6_single(
-                            &requester,
-                            target_pid_term,
-                            layer6_key.into_term(),
-                        );
-                        self.route_introspect_reply_back(&requester, &req_ref, value);
-                    }
-                    // LIST form: pre-resolve the `OwnerResolve` layer-6 entries
-                    // against this Store now (target still parked, so correct
-                    // scheduling state), leaving the layer-7 `Snapshot` entries for
-                    // the target's own serve slot. Then park as the local list path
-                    // does.
-                    IntrospectItems::KeyList(list_items) => {
-                        let resolved = self.resolve_owner_layer6_keylist(
-                            &requester,
-                            &target_pid_term,
-                            list_items,
-                        );
-                        if self.kernel.with_resident_ops(|residents| {
-                            residents.push_pending_introspect(
-                                &key,
-                                dreamvm_process::PendingIntrospect {
-                                    requester: requester.clone(),
-                                    req_ref: req_ref.clone(),
-                                    items: IntrospectItems::KeyList(resolved),
-                                    reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-                                },
-                            )
-                        }) {
-                            self.kernel.queue_wakeup(target.clone());
-                        } else {
-                            let undefined = Term::atom(
-                                erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"),
-                            );
-                            self.route_introspect_reply_back(&requester, &req_ref, undefined);
-                        }
-                    }
                     // Pure layer-7 snapshot key (single form): park for the target's
                     // serve slot, exactly as the local fast path does.
                     items => {
