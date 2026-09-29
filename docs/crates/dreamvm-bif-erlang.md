@@ -799,6 +799,8 @@ OTP's file layout exactly:
   deallocation barrier to wait on.
 - `re`, `zlib_mod`, `prim_buffer`, `prim_tty`, and `io_format` implement
   stateful or host-facing runtime modules using explicit resources.
+  Selected `prim_buffer:new/0` installs a typed buffer resource directly in
+  the caller destination, and `size/1` reads its byte count from that resource.
   `io_format` converts DREAM terms through the generic erly formatter with an
   explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
   environments, and native-record fields do not consume native stack before

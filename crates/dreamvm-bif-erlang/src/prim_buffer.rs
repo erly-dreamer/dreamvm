@@ -28,8 +28,44 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome,
+};
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise<'call>(
+    call: &mut NativeCall<'call>,
+    reason: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(reason)
+        .expect("one prim_buffer BIF installs at most one terminal")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_install_error(rejection: NativeCallInstallRejection) -> ExceptionSpec {
+    match rejection {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            dreamvm_term::RegionSetTermBuildRejection::Allocation
+            | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_access_error(rejection: BifArgAccessRejection) -> ExceptionSpec {
+    match rejection {
+        BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Error helpers
@@ -236,10 +272,28 @@ fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 /// OTP's "automatically garbage collected" comment in `prim_buffer.erl`).
 ///
 /// OTP source: `prim_buffer_nif.c` `new_nif`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "new", arity = 0, cost = 1)]
 pub fn bif_prim_buffer_new() -> Result<Term, Exception> {
     let resource = PrimBufferResource::new().into_resource_ref();
     Ok(Term::resource(resource))
+}
+
+/// Construct the OTP buffer resource at the selected destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "new", arity = 0, cost = 1)]
+pub fn bif_prim_buffer_new_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = PrimBufferResource::new().into_resource_ref();
+    match call.return_built(args, &[], move |builder| {
+        let resource = builder.resource(resource)?;
+        builder.select(resource)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_raise(call, selected_install_error(rejection)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -252,9 +306,49 @@ pub fn bif_prim_buffer_new() -> Result<Term, Exception> {
 ///
 /// OTP source: `prim_buffer_nif.c` `size_nif` --
 /// `total_size = enif_ioq_size(queue) + accumulated_bytes`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "size", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_size(buf: Term) -> Result<Term, Exception> {
     with_buf(&buf, |v| Ok(Term::int(v.len() as i64)))
+}
+
+/// Read the exact resource's byte count without copying its contents.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "size", arity = 1, cost = 1)]
+pub fn bif_prim_buffer_size_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let size = args.with_term_ref(0, |value| {
+        value.with_resource(|resource| {
+            resource
+                .with_downcast::<PrimBufferResource, _>(|resource| {
+                    let bytes = resource
+                        .buf
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    u64::try_from(bytes.len()).map_err(|_| ExceptionSpec::SystemLimit)
+                })
+                .unwrap_or(Err(ExceptionSpec::Badarg))
+        })
+    });
+    let size = match size {
+        Ok(Ok(Some(Ok(size)))) => size,
+        Ok(Ok(Some(Err(reason)))) => return selected_raise(call, reason),
+        Ok(Ok(None)) => return selected_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) => return selected_raise(call, ExceptionSpec::RustPanic),
+        Err(rejection) => return selected_raise(call, selected_access_error(rejection)),
+    };
+    match call.return_built(args, &[], move |builder| {
+        let size = builder.unsigned_integer(size)?;
+        builder.select(size)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_raise(call, selected_install_error(rejection)),
+    }
 }
 
 // ---------------------------------------------------------------------------
