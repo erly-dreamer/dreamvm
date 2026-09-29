@@ -42,6 +42,9 @@
 //!   non-local atom regardless of distribution state.
 //! - `erlang:system_info(dist_ctrl)` on a non-distributed node: returns `[]`
 //!   (no distribution controllers), not a `badarg` for an unhandled key.
+//! - Direct dist-controller calls without a distribution handle retain OTP's
+//!   two exception reasons: controller operations raise `notsup`, while
+//!   `dist_ctrl_put_data/2` and `dist_get_stat/1` raise `badarg`.
 //!
 //! Each probe runs inside an isolated monitored child so a `noconnection`
 //! link-exit (`spawn_link/4`) cannot abort the run; the classifier collapses
@@ -146,6 +149,15 @@ const PROBE_BODY: &str = r#"
        end)),
     %% --- system_info(dist_ctrl) on a non-distributed node -> [] ---
     Pr("si_dist_ctrl", Iso(fun() -> erlang:system_info(dist_ctrl) end)),
+    %% --- absent distribution handle: OTP distinguishes notsup and badarg ---
+    Pr("dist_input_handler", Iso(fun() -> erlang:dist_ctrl_input_handler(0, 0) end)),
+    Pr("dist_put_data", Iso(fun() -> erlang:dist_ctrl_put_data(0, <<>>) end)),
+    Pr("dist_get_data", Iso(fun() -> erlang:dist_ctrl_get_data(0) end)),
+    Pr("dist_get_data_notification",
+       Iso(fun() -> erlang:dist_ctrl_get_data_notification(0) end)),
+    Pr("dist_get_opt", Iso(fun() -> erlang:dist_ctrl_get_opt(0, 0) end)),
+    Pr("dist_set_opt", Iso(fun() -> erlang:dist_ctrl_set_opt(0, 0, 0) end)),
+    Pr("dist_get_stat", Iso(fun() -> erlang:dist_get_stat(0) end)),
     halt(0).
 "#;
 
@@ -238,6 +250,13 @@ fn dream_dist_bif_matches_otp_non_distributed() {
         otp.contains("si_dist_ctrl={ok,[]}\n"),
         "OTP sanity: system_info(dist_ctrl) must be [] on a non-distributed \
          node; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("dist_input_handler={ex,error,notsup}\n")
+            && otp.contains("dist_put_data={ex,error,badarg}\n")
+            && otp.contains("dist_get_stat={ex,error,badarg}\n"),
+        "OTP sanity: absent distribution handles must retain the distinct \
+         notsup and badarg reasons; got:\n{otp}"
     );
 
     let dream = run_dream(&otp_root, &script);

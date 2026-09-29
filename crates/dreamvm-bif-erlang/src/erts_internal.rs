@@ -1055,7 +1055,7 @@ pub fn bif_erts_internal_get_creation_selected<'call>(
 
 // `erts_internal:trace/4` and `erts_internal:trace_pattern/4`, the
 // session-scoped OTP 27+ forms, are implemented in `crate::trace`.
-// See `crate::trace::bif_erts_internal_trace_4` and
+// See `crate::trace::bif_erts_internal_trace_4_selected` and
 // `crate::trace::bif_erts_internal_trace_pattern_4_impl`.
 
 /// `erts_internal:trace_info(Session, PidPortFuncEvent, Item) -> {Item, Value}`.
@@ -1979,14 +1979,16 @@ pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, E
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:208` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12150` (calling wrapper).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_control", arity = 3, cost = 1)]
-pub fn bif_erts_internal_port_control(
-    _port: Term,
-    _operation: Term,
-    _data: Term,
-) -> Result<Term, Exception> {
-    Ok(atom_named("badarg"))
+pub fn bif_erts_internal_port_control_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_atom(args, Atom::known("badarg")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 /// The supported port drivers have no call callback; return OTP's raw
@@ -2818,23 +2820,6 @@ mod tests {
             result.is_err(),
             "erts_internal:port_info/2 off-slot must return badarg"
         );
-    }
-
-    /// The raw control BIF returns OTP's `badarg` sentinel. The public wrapper
-    /// turns it into an exception.
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl:208`.
-    #[test]
-    fn port_control_returns_badarg_sentinel() {
-        let fake_erl_port = erly_symbols::Port::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            1,
-            0,
-        );
-        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
-        let result =
-            bif_erts_internal_port_control_inner(port_term, int(0), Term::binary(Vec::new()));
-        assert_eq!(result.unwrap(), atom_named("badarg"));
     }
 
     /// erts_internal:port_info/1 off-slot stub returns badarg.

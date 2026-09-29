@@ -816,13 +816,17 @@ OTP's file layout exactly:
   VM-wide immediate halt; nonflushing, abort, and slogan forms use a validated
   source-free immediate exit. Invalid options retain the `badopt` error_info
   cause, while an invalid status raises plain `badarg`.
-  The selected custom distribution-controller entries raise `badarg` for
-  every input because this runtime creates no valid controller handle.
+  The selected custom distribution-controller entries preserve OTP's absent
+  handle errors: controller operations raise `notsup`, while `put_data/2` and
+  `dist_get_stat/1` raise `badarg`. This runtime creates no valid controller
+  handle.
 - The selected interpreter owns `erts_internal` port lifecycle, info, command,
-  and control calls through its scheduler port service. Their off-slot raw BIF
-  stubs are inverse-only. `erts_internal:port_call/3` has no supported driver
-  callback in DREAM; its selected lexical row returns the raw `badarg` atom
-  that OTP's preloaded `erlang:port_call` wrapper interprets.
+  and control calls through its scheduler port service. The remaining off-slot
+  raw port stubs are inverse-only. The selected lexical
+  `erts_internal:port_control/3` fallback returns the raw `badarg` atom for
+  ports without a control callback; `erts_internal:port_call/3` has no
+  supported driver callback in DREAM and returns the same sentinel. The pinned
+  `erlang` wrappers interpret it as an exception.
   `erts_internal:crasher/6` is owned by the pinned preloaded BEAM body: both
   option clauses report the remote spawn failure before exiting with the
   supplied reason. It has no native callback or built-in registration.
