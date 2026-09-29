@@ -1015,6 +1015,12 @@ OTP's file layout exactly:
   the destination.
 - `prepared_code` and `export_registry` hold the typed seams used by code
   loading and native import validation.
+  Selected preparation returns a typed magic reference to the VM-owned image.
+  Its final payload releases an abandoned image. The on-load query rejects
+  ordinary and foreign references. Finishing clears the on-load marker; a
+  second finish rejects the consumed image. A claim retains the exact payload
+  through retry and consumes its image once. Pinned
+  `erlang.beam` owns the public preparation and decompression wrapper.
 
 The inverse-only Rust facade in `dreamvm-native` re-exports owning-term
 services such as `phash2` and external-term encoding. Selected portable hash

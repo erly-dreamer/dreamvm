@@ -1366,46 +1366,8 @@ pub fn bif_erts_internal_trace_info_3(
 // erts_internal:prepare_loading/2
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:prepare_loading(Module, Code) -> PreparedCode | {error, Reason}`.
-///
-/// The BIF that `erlang:prepare_loading/2` calls after optional
-/// decompression (see `erts/preloaded/src/erlang.erl:prepare_loading_1/2`).
-/// Validates that the .beam bytes are structurally loadable for `Module`,
-/// and returns an opaque `PreparedCode` handle on success.
-///
-/// DREAM representation: a REFERENCE naming a validated image in the
-/// [`prepared_code`](crate::prepared_code) registry -- OTP's own contract
-/// (`-opaque prepared_code() :: reference()`, `erlang.erl:394`), which OTP's
-/// `erlang.erl` guards on (`load_module/2`'s `Prep when
-/// erlang:is_reference(Prep)`).
-///
-/// Shares one implementation with `erlang:prepare_loading/2` so the two entry
-/// points cannot drift.
-///
-/// Returns `{error, badfile}` (no raise) on parse failure.  OTP returns
-/// `{error, {Module, Reason}}` with a more detailed reason atom; `badfile`
-/// is sufficient for all boot-path consumers, which only branch on
-/// success/failure.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:1086` (NIF stub);
-/// `erts/preloaded/src/erlang.erl:5449` (`prepare_loading_1/2` calls
-/// `erts_internal:prepare_loading/2`); `erts/emulator/beam/erl_bif_code.c`
-/// (`prepare_loading_2`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "prepare_loading",
-    arity = 2,
-    cost = 10,
-    wants_env = true
-)]
-pub fn bif_erts_internal_prepare_loading(
-    env: &mut dyn EnvOps,
-    module: Term,
-    code: Term,
-) -> Result<Term, Exception> {
-    crate::stdlib::prepare_loading_impl(env, &module, &code)
-}
+// Pinned erlang.beam owns prepare_loading/2's public wrapper. The lexical
+// loader capability producer is registered in stdlib.rs.
 
 // ---------------------------------------------------------------------------
 // erts_internal:check_process_code/3
@@ -2513,74 +2475,6 @@ mod tests {
 
     // mc_iterator / mc_refill live in dreamvm-bif-maps -- see the note
     // above the test module.
-
-    // ---- erts_internal:prepare_loading/2 ----
-
-    /// prepare_loading with valid .beam bytes returns a REFERENCE handle.
-    ///
-    /// OTP's `prepared_code()` is a reference
-    /// (`erlang.erl:394`), and OTP's own `erlang.erl` guards on it --
-    /// `load_module/2` matches `Prep when erlang:is_reference(Prep)`
-    /// (`erlang.erl:7513`). A tagged tuple fails this guard and makes
-    /// `erlang:load_module/2` raise `case_clause`.
-    #[test]
-    fn prepare_loading_valid_beam_returns_a_reference_handle() {
-        let mod_name = atom_named("factorial");
-        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let beam_term = Term::binary(bytes.to_vec());
-        let r = crate::stdlib::with_test_reference_env(|env| {
-            bif_erts_internal_prepare_loading_inner(env, mod_name, beam_term).unwrap()
-        });
-        assert!(
-            r.is_reference(),
-            "prepare_loading must return a reference (OTP's prepared_code()), got {r:?}"
-        );
-
-        // And the handle names the stashed image: `has_prepared_code_on_load/1`
-        // reads it back (factorial has no on_load hook).
-        let has_on_load = crate::stdlib::bif_has_prepared_code_on_load_inner(r).unwrap();
-        assert_eq!(has_on_load, atom_named("false"));
-    }
-
-    /// prepare_loading with garbage bytes returns {error, badfile}.
-    #[test]
-    fn prepare_loading_garbage_returns_error_badfile() {
-        let mod_name = atom_named("whatever");
-        let junk = Term::binary(b"not a beam file at all".to_vec());
-        let r = crate::stdlib::with_test_reference_env(|env| {
-            bif_erts_internal_prepare_loading_inner(env, mod_name, junk).unwrap()
-        });
-        if let ReprView::Tuple(elems) = r.view() {
-            assert_eq!(elems.len(), 2);
-            assert_eq!(elems[0], atom_named("error"));
-            assert_eq!(elems[1], atom_named("badfile"));
-        } else {
-            panic!(
-                "prepare_loading with garbage must return {{error, badfile}}, got {:?}",
-                r
-            );
-        }
-    }
-
-    /// prepare_loading with a non-atom module raises badarg.
-    #[test]
-    fn prepare_loading_non_atom_module_is_badarg() {
-        let not_atom = int(42);
-        let junk = Term::binary(b"irrelevant".to_vec());
-        assert!(crate::stdlib::with_test_reference_env(|env| {
-            bif_erts_internal_prepare_loading_inner(env, not_atom, junk).is_err()
-        }));
-    }
-
-    /// prepare_loading with a non-binary code raises badarg.
-    #[test]
-    fn prepare_loading_non_binary_code_is_badarg() {
-        let m = atom_named("foo");
-        let not_binary = int(0);
-        assert!(crate::stdlib::with_test_reference_env(|env| {
-            bif_erts_internal_prepare_loading_inner(env, m, not_binary).is_err()
-        }));
-    }
 
     // NOTE: the former `erts_internal:breakpoint/4` and
     // `notify_breakpoint_hit/3` BIF stubs were removed. `breakpoint/4` now runs

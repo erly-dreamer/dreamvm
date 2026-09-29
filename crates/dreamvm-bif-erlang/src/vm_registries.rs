@@ -1266,7 +1266,7 @@ impl VmRegistries {
             blocking_pool: Arc::new(
                 dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
             ),
-            prepared_code: Arc::new(crate::prepared_code::PreparedCodeRegistry::new()),
+            prepared_code: crate::prepared_code::PreparedCodeRegistry::with_identity(&identity_domain),
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
             system_flags: Arc::new(SystemFlagState::new(identity_domain.clone())),

@@ -46,6 +46,34 @@ invalid(Value) ->
             end
     end.
 
+loader_check(Fun) ->
+    try Fun() catch error:Reason -> {error, Reason} end.
+
+prepared_images(Target, OnLoad) ->
+    {ok, Binary} = file:read_file(code:where_is_file(atom_to_list(Target) ++ ".beam")),
+    {ok, OnLoadBinary} = file:read_file(code:where_is_file(atom_to_list(OnLoad) ++ ".beam")),
+    Prepared = erlang:prepare_loading(Target, Binary),
+    WithOnLoad = erlang:prepare_loading(OnLoad, OnLoadBinary),
+    Recovered = binary_to_term(term_to_binary(Prepared)),
+    Container = <<0:1, Binary/binary, 0:7>>,
+    <<_:1, Unaligned:(byte_size(Binary))/binary, _:7>> = Container,
+    UnalignedPrepared = erts_internal:prepare_loading(Target, Unaligned),
+    Initial = {is_reference(Prepared),
+        erlang:has_prepared_code_on_load(Prepared),
+        erlang:has_prepared_code_on_load(WithOnLoad),
+        erlang:has_prepared_code_on_load(Recovered),
+        erlang:has_prepared_code_on_load(UnalignedPrepared)},
+    Rejected = [loader_check(fun() -> erlang:has_prepared_code_on_load(make_ref()) end),
+        loader_check(fun() -> erlang:has_prepared_code_on_load(counters:new(1, [])) end),
+        loader_check(fun() -> erts_internal:prepare_loading(7, Binary) end),
+        loader_check(fun() -> erts_internal:prepare_loading(Target, <<0:1>>) end),
+        erts_internal:prepare_loading(Target, <<>>),
+        erts_internal:prepare_loading(wrong_loader_module, Binary)],
+    Finished = erlang:finish_loading([Prepared]),
+    Consumed = [loader_check(fun() -> erlang:has_prepared_code_on_load(Recovered) end),
+        loader_check(fun() -> erlang:finish_loading([Recovered]) end)],
+    {Initial, Rejected, Finished, Consumed}.
+
 main() ->
     Target = dream_code_ensure_many_target,
     OnLoad = dream_code_ensure_many_on_load,
@@ -58,6 +86,7 @@ main() ->
     line("missing_mix", code:ensure_modules_loaded([Target, dream_code_ensure_many_absent])),
     line("on_load", code:ensure_modules_loaded([OnLoad])),
     line("on_load_call", OnLoad:ping()),
+    line("prepared_images", prepared_images(Target, OnLoad)),
     line("invalid_element", invalid([Target, 7])),
     line("improper", invalid([Target | improper_tail])),
     line("non_list", invalid(Target)),
@@ -150,6 +179,7 @@ fn selected_code_ensure_modules_loaded_matches_pinned_otp() {
         "missing_mix -> {error,[{dream_code_ensure_many_absent,nofile}]}",
         "on_load -> ok",
         "on_load_call -> on_load_ok",
+        "prepared_images -> {{true,false,true,false,false},[{error,badarg},{error,badarg},{error,badarg},{error,badarg},{error,badfile},{error,badfile}],ok,[false,{error,badarg}]}",
         "invalid_element -> {error,function_clause,{code,ensure_modules_loaded,1,[dream_code_ensure_many_target,7]}}",
         "improper -> {error,function_clause,{code,ensure_modules_loaded,1,[dream_code_ensure_many_target|improper_tail]}}",
         "non_list -> {error,function_clause,{code,ensure_modules_loaded,1,dream_code_ensure_many_target}}",

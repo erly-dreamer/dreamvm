@@ -22465,14 +22465,17 @@ fn prepared_code_handles(term: &Term) -> Option<Vec<dreamvm_term::Ref>> {
 fn decode_selected_prepared_code_handles(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
-) -> Result<Vec<dreamvm_term::Ref>, ()> {
+) -> Result<Vec<dreamvm_term::MagicPayload>, ()> {
     with_selected_resident_term(context, word, |list| {
         let mut rejected = false;
         let measured = list
             .visit_list(usize::MAX, |item| match item {
-                RegionSetListItem::Element(handle) => match handle.with_ordinary_ref(|_| ()) {
-                    Ok(Some(())) => true,
-                    Ok(None) | Err(_) => {
+                RegionSetListItem::Element(handle) => match handle.with_magic_ref(|identity, payload| {
+                    payload.downcast_ref::<dreamvm_bif_erlang::prepared_code::SelectedPreparedCodeHandle>()
+                        .is_some_and(|handle| handle.reference() == identity)
+                }) {
+                    Ok(Some(true)) => true,
+                    Ok(Some(false) | None) | Err(_) => {
                         rejected = true;
                         false
                     }
@@ -22495,7 +22498,11 @@ fn decode_selected_prepared_code_handles(
         let replayed = list
             .visit_list(usize::MAX, |item| match item {
                 RegionSetListItem::Element(handle) => {
-                    let Some(handle) = handle.with_ordinary_ref(Clone::clone).ok().flatten() else {
+                    let Some(handle) = handle.with_magic_ref(|identity, payload| {
+                        payload.downcast_ref::<dreamvm_bif_erlang::prepared_code::SelectedPreparedCodeHandle>()
+                            .filter(|handle| handle.reference() == identity)
+                            .map(|_| payload.clone())
+                    }).ok().flatten().flatten() else {
                         rejected = true;
                         return false;
                     };
@@ -64462,7 +64469,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         InterpError::ResidentExceptionMaterializationFailed,
                     )));
             };
-            let Some(claim) = prepared_code.claim_many(&handles) else {
+            let Some(claim) = prepared_code.claim_selected_many(handles) else {
                 return Some(Err(self
                     .process
                     .request_bif_badarg_materialization("erlang", "finish_loading", 1)

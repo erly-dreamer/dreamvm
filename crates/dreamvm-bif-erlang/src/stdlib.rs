@@ -9274,120 +9274,160 @@ fn term_to_display_string(t: &Term) -> String {
 // erlang:prepare_loading/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:prepare_loading/2` -- parse + validate a BEAM binary and return an
-/// opaque prepared-code handle.
+/// Prepare one validated BEAM image behind a typed loader reference.
 ///
-/// Signature: `erlang:prepare_loading(Module :: atom(), Beam :: binary()) ->
-///     PreparedCode | {error, Reason}`.
+/// Pinned `erlang.beam` owns the public decompression wrapper. Its private
+/// `erts_internal:prepare_loading/2` call reaches this lexical producer.
+/// Invalid argument types raise `badarg`; rejected files and module-name
+/// mismatches return `{error, badfile}`. The registry owns the validated bytes
+/// until `finish_loading/1` consumes them or the final handle is dropped.
 ///
-/// OTP returns an opaque handle that IS A REFERENCE
-/// (`-opaque prepared_code() :: reference()`, `erlang.erl:394`) naming a loader
-/// state the emulator holds off-heap. DREAM matches that: the handle is a freshly
-/// minted reference and the validated image lives in
-/// the current VM's [`crate::prepared_code::PreparedCodeRegistry`] until
-/// `finish_loading/1` consumes it.
-///
-/// **This must stay a reference.** OTP's own `erlang.erl` guards on it --
-/// `load_module/2` matches `Prep when erlang:is_reference(Prep)`
-/// (`erlang.erl:7513`) -- so a non-reference handle makes real OTP bytecode
-/// `case_clause` on a call C BEAM answers. (DREAM previously returned a
-/// `{'$dream_prepared_code', Module, Beam}` tuple and `erlang:load_module/2`
-/// was broken for exactly that reason.)
-///
-/// Returns `{error, badfile}` on parse failure (no raise). OTP returns
-/// `{error, {Module, Reason}}` where `Reason` is a detailed atom; badfile
-/// is sufficient for the boot-path consumers, which only branch on
-/// success/failure.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_code.c:prepare_loading_2` (also
-/// mirrored in `erts/emulator/beam/beam_load.c`): calls `erts_alloc_loader_state`,
-/// validates the BEAM binary, then returns the loader state as an opaque term.
-/// The shared body of `erlang:prepare_loading/2` and
-/// `erts_internal:prepare_loading/2` (OTP's `erlang.erl` delegates the former to
-/// the latter; DREAM registers both natively, so they share one implementation
-/// rather than two copies that could drift).
-pub(crate) fn prepare_loading_impl(
-    env: &mut dyn EnvOps,
-    module: &Term,
-    beam_binary: &Term,
-) -> Result<Term, Exception> {
-    // Validate: first arg must be atom, second must be binary.
-    let ReprView::Atom(module_idx) = module.view() else {
-        return Err(Exception::badarg_no_interner());
+/// OTP source: `beam_bif_load.c::erts_internal_prepare_loading_2` and
+/// `beam_load.c::erts_prepare_loading`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "prepare_loading",
+    arity = 2,
+    cost = 10
+)]
+pub fn bif_prepare_loading_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let module = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(module))) => module,
+        Ok(Ok(None)) => return selected_prepared_code_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => {
+            return selected_prepared_code_exception(
+                call,
+                crate::arith::selected_projection_exception(error),
+            );
+        }
+        Err(error) => {
+            return selected_prepared_code_exception(
+                call,
+                crate::arith::selected_access_exception(error),
+            );
+        }
     };
-    let module_atom = module_idx.atom().clone();
-    let bytes = match beam_binary.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => return Err(Exception::badarg_no_interner()),
+    let bytes = match args.with_term_ref(1, |value| value.copy_aligned_bitstring_bytes()) {
+        Ok(Ok(Some(bytes))) => bytes,
+        Ok(Ok(None)) => return selected_prepared_code_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => {
+            return selected_prepared_code_exception(
+                call,
+                crate::arith::selected_projection_exception(error),
+            );
+        }
+        Err(error) => {
+            return selected_prepared_code_exception(
+                call,
+                crate::arith::selected_access_exception(error),
+            );
+        }
     };
-
-    // Attempt to parse -- this validates the BEAM header, chunk structure,
-    // and bytecode. A failure here is `{error, badfile}`, not a raise.
-    if dreamvm_loader::parse_beam(&bytes).is_err() {
-        let error = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("atom"));
-        let badfile = Term::atom(erly_symbols::Atom::from_utf8(b"badfile").expect("atom"));
-        return Ok(Term::tuple(vec![error, badfile]));
+    let parsed = match dreamvm_loader::parse_beam(&bytes) {
+        Ok(parsed) if parsed.name == module => parsed,
+        _ => {
+            return match call.return_built(args, &[], |builder| {
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let badfile = builder.atom(erly_symbols::Atom::known("badfile"))?;
+                let result = builder.tuple(&[error, badfile])?;
+                builder.select(result)
+            }) {
+                Ok(outcome) => outcome,
+                Err(error) => selected_prepared_code_exception(
+                    call,
+                    crate::arith::selected_install_exception(error),
+                ),
+            };
+        }
+    };
+    let on_load = parsed.loaded_info().on_load.is_some();
+    drop(parsed);
+    let vm = crate::vm_registries::current_or_fallback();
+    let reference = vm.mint_magic_ref();
+    let registry = &vm.prepared_code;
+    let payload = match registry.prepare_selected(reference.clone(), module, bytes, on_load) {
+        Ok(payload) => payload,
+        Err(_) => return selected_prepared_code_exception(call, ExceptionSpec::SystemLimit),
+    };
+    match call.return_built(args, &[], move |builder| {
+        let handle = builder.magic_reference(reference, payload)?;
+        builder.select(handle)
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            selected_prepared_code_exception(call, crate::arith::selected_install_exception(error))
+        }
     }
-
-    // Mint the handle (the same 3-word local ref `erlang:make_ref/0` builds) and
-    // stash the validated image under it.
-    let handle = env.make_ref();
-    crate::vm_registries::current_or_fallback()
-        .prepared_code
-        .stash(handle.clone(), module_atom, bytes);
-    Ok(Term::reference(handle))
 }
 
-// ---------------------------------------------------------------------------
-// erlang:has_prepared_code_on_load/1
-// ---------------------------------------------------------------------------
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_prepared_code_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("prepared code leaves one exception terminal available")
+}
 
-/// `erlang:has_prepared_code_on_load/1` -- return `true` if the prepared-code
-/// handle's module declares an `on_load` function, else `false`.
+/// Inspect the `on_load` marker of a live prepared-code magic reference.
 ///
-/// Raises `error:badarg` on a handle that is not a live prepared-code reference.
+/// An ordinary reference, another magic resource or a foreign VM capability
+/// raises `badarg`. Consuming the image clears its on-load marker; the typed
+/// handle then returns `false`, while a second finish raises `badarg`.
 ///
-/// Detection: walk the decoded function bodies and return `true` if any
-/// function carries an `on_load` instruction. The `Attr` chunk is NOT used
-/// -- `erlc` does not emit the on_load attribute in a way the chunk parser
-/// surfaces; the instruction is the authoritative signal. This mirrors the
-/// loader projection used by the code server, without introducing an upward
-/// dependency from this layer-6 crate.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_code.c:has_prepared_code_on_load_1`
-/// (also `beam_load.c`): inspects the loader state's `on_load` slot. DREAM
-/// re-parses from the binary rather than holding loader state.
+/// OTP source: `beam_bif_load.c::has_prepared_code_on_load_1`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "has_prepared_code_on_load",
     arity = 1,
     cost = 5
 )]
-pub fn bif_has_prepared_code_on_load(handle: Term) -> Result<Term, Exception> {
-    let bytes = extract_prepared_beam(&handle)?;
-    // parse_beam already succeeded when prepare_loading built the handle, so
-    // failure here is a logic error; treat as badarg.
-    let repr = dreamvm_loader::parse_beam(&bytes).map_err(|_| Exception::badarg_no_interner())?;
-    let has_on_load = repr.loaded_info().on_load.is_some();
-    Ok(bool_term(has_on_load))
-}
-
-// ---------------------------------------------------------------------------
-// Shared helpers for the code-loading pipeline BIFs
-// ---------------------------------------------------------------------------
-
-/// Read the BEAM bytes behind a prepared-code REFERENCE handle without consuming
-/// it (`finish_loading/1` is what consumes). `Err(badarg)` if the term is not a
-/// reference, or names no live prepared-code entry.
-fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
-    let ReprView::Ref(r) = handle.view() else {
-        return Err(Exception::badarg_no_interner());
+pub fn bif_has_prepared_code_on_load_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let registry = &crate::vm_registries::current_or_fallback().prepared_code;
+    let on_load = match args.with_term_ref(0, |value| {
+        value.with_magic_ref(|magic| {
+            magic
+                .with_downcast::<crate::prepared_code::SelectedPreparedCodeHandle, _>(|handle| {
+                    magic
+                        .identity_matches(handle.reference())
+                        .then(|| handle.on_load_in(registry))
+                        .flatten()
+                })
+                .flatten()
+        })
+    }) {
+        Ok(Ok(Some(Some(on_load)))) => on_load,
+        Ok(Ok(_)) => return selected_prepared_code_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => {
+            return selected_prepared_code_exception(
+                call,
+                crate::arith::selected_projection_exception(error),
+            );
+        }
+        Err(error) => {
+            return selected_prepared_code_exception(
+                call,
+                crate::arith::selected_access_exception(error),
+            );
+        }
     };
-    crate::vm_registries::current_or_fallback()
-        .prepared_code
-        .peek(r)
-        .map(|(_module, beam)| beam)
-        .ok_or_else(Exception::badarg_no_interner)
+    match call.return_atom(
+        args,
+        erly_symbols::Atom::known(if on_load { "true" } else { "false" }),
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            selected_prepared_code_exception(call, crate::arith::selected_install_exception(error))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
