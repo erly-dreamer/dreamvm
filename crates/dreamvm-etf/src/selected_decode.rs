@@ -13,6 +13,25 @@ use num_bigint::{BigInt, Sign as BigIntSign};
 
 use crate::{DecodeLimits, EtfError};
 
+/// Size the first uncompressed ETF term without inspecting an arbitrary
+/// trailing suffix or admitting atoms into a VM table.
+///
+/// Rustler's `enif_binary_to_term` consumes one complete versioned term and
+/// reports its exact width. The format parser here is iterative; limiting its
+/// input to one byte past the allowed first-term width also bounds malformed
+/// or oversized input before any selected admission effect is published.
+#[must_use]
+pub fn selected_nif_first_term_prefix_len(bytes: &[u8], max_size_bytes: usize) -> Option<usize> {
+    if bytes.first() != Some(&131) || bytes.get(1) == Some(&80) {
+        return None;
+    }
+    let limit = bytes.len().min(max_size_bytes.saturating_add(1));
+    let (_, suffix) = erly_etf::decode_term(bytes.get(1..limit)?).ok()?;
+    let width = limit.checked_sub(suffix.len())?;
+    let width = width.checked_add(1)?;
+    (width <= max_size_bytes).then_some(width)
+}
+
 /// Normalized selected `binary_to_term/2` options.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
