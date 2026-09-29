@@ -1099,6 +1099,54 @@ pub struct ResidentSendTraceRecipe {
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
 
+/// Exact move-only parts of a selected trace event for an IP tracer port.
+///
+/// The port encoder receives canonical identities and scalar observations,
+/// while arbitrary message, target, and exception values remain named owned
+/// sources. No process word or destination heap authority crosses this seam.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "port trace parts must encode, publish, or retire"]
+pub enum ResidentTracePortParts {
+    /// `{trace, Tracee, call, MFA}` and its timestamped form.
+    Call {
+        tracee: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
+    /// `{trace, Tracee, exception_from, MFA, {Class, Value}}`.
+    ExceptionFrom {
+        tracee: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        class: dreamvm_error::Class,
+        value: OwnedTerm,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
+    /// `{trace, Tracee, send, Message, Target}` or its dead-target variant.
+    Send {
+        tracee: dreamvm_term::Pid,
+        message: OwnedTerm,
+        target: ResidentTracePortTarget,
+        operation: ResidentSendTraceOperation,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
+}
+
+/// The exact authored target named in a selected send trace.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "an authored trace target must encode or retire"]
+pub enum ResidentTracePortTarget {
+    /// Identity or registered name observed before routing.
+    Rootless(ResidentSendTraceTarget),
+    /// Invalid authored target detached from the sender's heap.
+    Owned(OwnedTerm),
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug)]
 enum ResidentSendTraceRecipeTarget {
@@ -1196,6 +1244,25 @@ enum ResidentSeqTraceSendPlanPreparationFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSendTraceRecipe {
+    /// Consume the exact source recipe for a source-free IP port encoder.
+    #[doc(hidden)]
+    pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
+        ResidentTracePortParts::Send {
+            tracee: self.tracee,
+            message: self.message,
+            target: match self.target {
+                ResidentSendTraceRecipeTarget::Rootless(target) => {
+                    ResidentTracePortTarget::Rootless(target)
+                }
+                ResidentSendTraceRecipeTarget::Owned(target) => {
+                    ResidentTracePortTarget::Owned(target)
+                }
+            },
+            operation: self.operation,
+            timestamp: self.timestamp,
+        }
+    }
+
     #[doc(hidden)]
     pub fn new(
         message: OwnedTerm,
@@ -1811,6 +1878,31 @@ impl ResidentCallTraceRecipeFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentCallTraceRecipe {
+    /// Consume the exact call or exception source for a source-free IP port encoder.
+    #[doc(hidden)]
+    pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
+        match self.kind {
+            ResidentCallTraceRecipeKind::Call => ResidentTracePortParts::Call {
+                tracee: self.tracee,
+                module: self.module,
+                function: self.function,
+                arity: self.arity,
+                timestamp: self.timestamp,
+            },
+            ResidentCallTraceRecipeKind::ExceptionFrom { class, value } => {
+                ResidentTracePortParts::ExceptionFrom {
+                    tracee: self.tracee,
+                    module: self.module,
+                    function: self.function,
+                    arity: self.arity,
+                    class,
+                    value,
+                    timestamp: self.timestamp,
+                }
+            }
+        }
+    }
+
     /// Freeze one selected arity-only call event.
     #[doc(hidden)]
     pub fn new(
@@ -1992,6 +2084,12 @@ impl ResidentCallTraceRecipe {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentExceptionFromTraceRecipe {
+    /// Consume the exact exception source for a source-free IP port encoder.
+    #[doc(hidden)]
+    pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
+        self.inner.into_selected_port_parts()
+    }
+
     /// Freeze one selected exception event and its exact reason owner.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]

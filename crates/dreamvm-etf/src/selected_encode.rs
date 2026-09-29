@@ -1255,6 +1255,70 @@ impl SelectedEtfEncodeStream {
         }
     }
 
+    /// Splice one complete version-free owned-term body as one semantic child.
+    ///
+    /// The caller retains the exact source and its deferred MagicRef saves
+    /// until the complete enclosing frame is admitted. Every capacity and
+    /// width check precedes stream mutation, so refusal returns the unchanged
+    /// chunks for a retry of the same child.
+    ///
+    /// # Errors
+    ///
+    /// Returns the untouched chunks on capacity, width, or shape rejection.
+    pub fn push_preencoded_owned_body(
+        &mut self,
+        chunks: Vec<Box<[u8]>>,
+    ) -> Result<(), (SelectedEtfEncodeFailure, Vec<Box<[u8]>>)> {
+        if chunks.is_empty() || self.visitor.scalar.is_some() {
+            return Err((
+                SelectedEtfEncodeFailure::Etf(projection(
+                    "preencoded ETF child has no complete body",
+                )),
+                chunks,
+            ));
+        }
+        let Some(body_len) = chunks
+            .iter()
+            .try_fold(0usize, |total, chunk| total.checked_add(chunk.len()))
+        else {
+            return Err((SelectedEtfEncodeFailure::Capacity, chunks));
+        };
+        let Some(total_len) = usize::try_from(self.visitor.total_len)
+            .ok()
+            .and_then(|total| total.checked_add(body_len))
+        else {
+            return Err((SelectedEtfEncodeFailure::Capacity, chunks));
+        };
+        if body_len == 0 || total_len > self.visitor.max_len as usize {
+            return Err((SelectedEtfEncodeFailure::WireLimit, chunks));
+        }
+        if let Some((expected, seen)) = self.shape_frames.last() {
+            if seen >= expected {
+                return Err((
+                    SelectedEtfEncodeFailure::Etf(projection(
+                        "preencoded ETF child exceeds its enclosing arity",
+                    )),
+                    chunks,
+                ));
+            }
+        } else if self.root_values != 0 {
+            return Err((
+                SelectedEtfEncodeFailure::Etf(projection(
+                    "preencoded ETF child would create a second root",
+                )),
+                chunks,
+            ));
+        }
+        if self.visitor.chunks.try_reserve(chunks.len()).is_err() {
+            return Err((SelectedEtfEncodeFailure::Capacity, chunks));
+        }
+        self.complete_shape_value()
+            .expect("a preflighted ETF child has one available shape slot");
+        self.visitor.chunks.extend(chunks);
+        self.visitor.total_len = total_len as u32;
+        Ok(())
+    }
+
     fn complete_shape_value(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
         if let Some((expected, seen)) = self.shape_frames.last_mut() {
             *seen = seen
@@ -2062,6 +2126,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn selected_port_envelope_splices_one_owned_body_without_reencoding_it() {
+        let mut owned =
+            SelectedOwnedEtfEncodeSession::new(OwnedTerm::portable_atom(Atom::known("payload")));
+        owned.reserve_work_capacity(1).unwrap();
+        let SelectedOwnedEtfEncodeProgress::Ready { encoded, .. } = owned.resume(1) else {
+            panic!("the portable atom fits one bounded source step");
+        };
+        let (source, chunks, saves) = encoded.into_parts();
+        assert!(saves.is_empty());
+        let mut stream = SelectedEtfEncodeStream::new(
+            SelectedEtfEncodeOptions::otp_default(),
+            u32::MAX as usize,
+        );
+        stream
+            .push(SelectedEtfEncodeEvent::BeginTuple { arity: 2 })
+            .unwrap();
+        stream
+            .push(SelectedEtfEncodeEvent::Atom(Atom::known("trace")))
+            .unwrap();
+        stream.push_preencoded_owned_body(chunks).unwrap();
+        stream.push(SelectedEtfEncodeEvent::End).unwrap();
+        let bytes = finish_selected(stream, Vec::new());
+        assert_eq!(
+            erly_etf::decode_with_prefix(&bytes).unwrap(),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("trace")),
+                Term::Atom(Atom::known("payload")),
+            ])
+        );
+        drop(source);
     }
 
     #[test]
