@@ -1336,29 +1336,43 @@ pub fn bif_erts_internal_gather_carrier_info_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/dist.c::erts_internal_new_connection_1`;
 /// `erts/preloaded/src/erts_internal.erl:728` (spec).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "new_connection", arity = 1, cost = 1)]
-pub fn bif_erts_internal_new_connection(node: Term) -> Result<Term, Exception> {
-    // Must be an atom (a node name).
-    let ReprView::Atom(a) = node.view() else {
-        return Err(Exception::badarg_no_interner());
+pub fn bif_erts_internal_new_connection_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let node = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(node))) => node,
+        Ok(Ok(None)) => return call.raise(ExceptionSpec::Badarg).expect("badarg terminal"),
+        Ok(Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("projection exception terminal");
+        }
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("argument exception terminal");
+        }
     };
-
-    // Raise badarg for the local node, matching the C implementation which
-    // calls BIF_ERROR(BADARG) when `dep == erts_this_dist_entry`.
-    // Compare against the current node name; default "nonode@nohost" counts as local.
-    let local_name: String = crate::lifecycle::live_node_atom()
-        .map(|la| la.as_str().to_owned())
-        .unwrap_or_else(|| "nonode@nohost".to_owned());
-    if a.atom().as_str() == local_name {
-        return Err(Exception::badarg_no_interner());
+    // A local node cannot have a pending remote connection. The default
+    // non-distributed node name is local as well.
+    let local = crate::lifecycle::live_node_atom()
+        .map(|atom| atom.as_str() == node.as_str())
+        .unwrap_or_else(|| node.as_str() == "nonode@nohost");
+    if local {
+        return call.raise(ExceptionSpec::Badarg).expect("badarg terminal");
     }
-
-    // Stub: connection id 1, placeholder DHandle atom.
-    // Full impl: allocate/reuse a DistEntry, bump its connection_id counter,
-    // and build an erts_build_dhandle() equivalent.
-    let conn_id = Term::int(1);
-    let dhandle = atom_named("dist_handle_placeholder");
-    Ok(Term::tuple(vec![conn_id, dhandle]))
+    match call.return_built(args, &[], |builder| {
+        let id = builder.small(1)?;
+        let handle = builder.atom(Atom::known("dist_handle_placeholder"))?;
+        let result = builder.tuple(&[id, handle])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1392,19 +1406,23 @@ pub fn bif_erts_internal_new_connection(node: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/dist.c::erts_internal_abort_pending_connection_2`;
 /// `erts/preloaded/src/erts_internal.erl:734` (spec);
 /// `lib/kernel/src/net_kernel.erl:1885` (the strict `case` caller).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "abort_pending_connection",
     arity = 2,
     cost = 1
 )]
-pub fn bif_erts_internal_abort_pending_connection(
-    _node: Term,
-    _conn_id: Term,
-) -> Result<Term, Exception> {
+pub fn bif_erts_internal_abort_pending_connection_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     // Return true: no dist state machine means no race to `up`; abort always
     // succeeds (the connection was unconditionally pending from DREAM's view).
-    Ok(atom_true())
+    match call.return_atom(args, Atom::known("true")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1455,35 +1473,49 @@ pub fn bif_erts_internal_abort_pending_connection(
 ///   (`erts_internal_create_dist_channel_3`);
 ///   `erts/preloaded/src/erts_internal.erl:867` (spec);
 ///   `erts/preloaded/src/erlang.erl:6078` (`setnode/3` caller).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "create_dist_channel",
     arity = 3,
     cost = 2
 )]
-pub fn bif_erts_internal_create_dist_channel(
-    node: Term,
-    dist_ctrlr: Term,
-    opts: Term,
-) -> Result<Term, Exception> {
-    // Node must be an atom.
-    if !matches!(node.view(), ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
+pub fn bif_erts_internal_create_dist_channel_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    for (index, accepts) in [
+        (0, &[LexicalTermClass::Atom][..]),
+        (1, &[LexicalTermClass::Pid, LexicalTermClass::Port][..]),
+        (2, &[LexicalTermClass::Tuple { arity: 2 }][..]),
+    ] {
+        let class = match args.with_term_ref(index, |value| value.class()) {
+            Ok(Ok(class)) => class,
+            Ok(Err(rejection)) => {
+                return call
+                    .raise(crate::arith::selected_projection_exception(rejection))
+                    .expect("projection exception terminal");
+            }
+            Err(rejection) => {
+                return call
+                    .raise(crate::arith::selected_access_exception(rejection))
+                    .expect("argument exception terminal");
+            }
+        };
+        if !accepts.contains(&class) {
+            return call.raise(ExceptionSpec::Badarg).expect("badarg terminal");
+        }
     }
-
-    // DistCtrlr must be a pid or port.
-    if !matches!(dist_ctrlr.view(), ReprView::Pid(_) | ReprView::Port(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // Third argument must be a 2-tuple {Flags, Creation}.
-    if !matches!(opts.view(), ReprView::Tuple(v) if v.len() == 2) {
-        return Err(Exception::badarg_no_interner());
-    }
-
     // Compatibility shape only: no DistEntry is allocated or transitioned.
-    let placeholder = atom_named("dist_channel_placeholder");
-    Ok(Term::tuple(vec![atom_named("ok"), placeholder]))
+    match call.return_built(args, &[], |builder| {
+        let ok = builder.atom(Atom::known("ok"))?;
+        let handle = builder.atom(Atom::known("dist_channel_placeholder"))?;
+        let result = builder.tuple(&[ok, handle])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // NOTE: `erts_internal:ets_raw_first/1` and `erts_internal:ets_raw_next/2`

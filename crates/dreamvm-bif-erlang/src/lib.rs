@@ -350,6 +350,9 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_get_internal_state_blocked_selected_shim as *const (),
         erts_internal::bif_erts_internal_set_code_and_literal_cleaner_prio_selected_shim
             as *const (),
+        erts_internal::bif_erts_internal_abort_pending_connection_selected_shim as *const (),
+        erts_internal::bif_erts_internal_new_connection_selected_shim as *const (),
+        erts_internal::bif_erts_internal_create_dist_channel_selected_shim as *const (),
         erts_internal::bif_erts_internal_get_dflags_selected_shim as *const (),
         erts_internal::bif_erts_internal_get_creation_selected_shim as *const (),
         erts_internal::bif_erts_internal_port_control_selected_shim as *const (),
