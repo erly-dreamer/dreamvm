@@ -440,12 +440,19 @@ struct SelectedEtfContinuation {
     option_value: Option<YieldingRootId>,
     encode: YieldingEtfEncodeOptions,
     decode: YieldingEtfDecodeOptions,
-    iovec_sources: Vec<dreamvm_term::PreparedResidentBinaryMatchSource>,
+    iovec_sources: Vec<SelectedEtfIovecSource>,
     iovec_segments: Vec<dreamvm_etf::SelectedEtfIovecSegment>,
     runtime: SelectedEtfRuntime,
     semantic_remainder: usize,
     byte_remainder: usize,
     base_reduction_pending: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedEtfIovecSource {
+    source: dreamvm_term::PreparedResidentBinaryMatchSource,
+    root: YieldingRootId,
+    whole_binary: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -531,6 +538,7 @@ enum SelectedEtfEncodeFrame {
         bit_offset: u64,
         release: bool,
         begun: bool,
+        retained_for_iovec: bool,
     },
     BigInt {
         sign: dreamvm_term::FragmentBigIntSign,
@@ -632,7 +640,7 @@ impl SelectedEtfContinuation {
         context: &mut YieldingResumeContext<'_>,
         stream: &mut dreamvm_etf::SelectedEtfEncodeStream,
         frames: &mut Vec<SelectedEtfEncodeFrame>,
-        iovec_sources: &mut Vec<dreamvm_term::PreparedResidentBinaryMatchSource>,
+        iovec_sources: &mut Vec<SelectedEtfIovecSource>,
     ) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
         use dreamvm_etf::SelectedEtfEncodeEvent as Event;
         use dreamvm_term::{LexicalTermClass as Class, RegionSetNumber};
@@ -728,6 +736,7 @@ impl SelectedEtfContinuation {
                             bit_offset: 0,
                             release,
                             begun: false,
+                            retained_for_iovec: false,
                         });
                         return Ok(SelectedEtfEncodeAdvance::Advanced(1));
                     }
@@ -886,6 +895,7 @@ impl SelectedEtfContinuation {
                 bit_offset,
                 release,
                 begun,
+                retained_for_iovec,
             } => {
                 if !begun {
                     let iovec_scatter = if stream.uses_iovec_layout() {
@@ -904,6 +914,7 @@ impl SelectedEtfContinuation {
                                 bit_offset,
                                 release,
                                 begun,
+                                retained_for_iovec,
                             });
                             return Ok(SelectedEtfEncodeAdvance::Retry);
                         }
@@ -930,10 +941,16 @@ impl SelectedEtfContinuation {
                         bit_offset,
                         release,
                         begun: !matches!(result, SelectedEtfEncodeAdvance::Retry),
+                        retained_for_iovec: matches!(result, SelectedEtfEncodeAdvance::Advanced(_))
+                            && iovec_scatter,
                     });
                     if matches!(result, SelectedEtfEncodeAdvance::Advanced(_)) {
                         if let Some(source) = source {
-                            iovec_sources.push(source);
+                            iovec_sources.push(SelectedEtfIovecSource {
+                                source,
+                                root,
+                                whole_binary: bit_len.is_multiple_of(8),
+                            });
                         }
                     }
                     return Ok(result);
@@ -956,6 +973,7 @@ impl SelectedEtfContinuation {
                         },
                         release,
                         begun,
+                        retained_for_iovec,
                     });
                     return Ok(result);
                 }
@@ -967,8 +985,9 @@ impl SelectedEtfContinuation {
                         bit_offset,
                         release,
                         begun,
+                        retained_for_iovec,
                     });
-                } else if release {
+                } else if release && !retained_for_iovec {
                     context.release_root(root)?;
                 }
                 Ok(result)
@@ -2325,23 +2344,64 @@ impl SelectedEtfContinuation {
                     dreamvm_etf::SelectedEtfIovecSegment::Scattered {
                         len, source_index, ..
                     } => {
-                        let source = self
+                        let scattered = self
                             .iovec_sources
                             .get(source_index)
                             .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        if scattered.whole_binary {
+                            let result = context.replace_root(
+                                parts,
+                                &[parts, scattered.root],
+                                |builder, roots| {
+                                    let tail = builder.existing(roots.get(0).ok_or(
+                                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                    )?)?;
+                                    let head = builder.existing(roots.get(1).ok_or(
+                                        dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                    )?)?;
+                                    let list = builder.cons(head, tail)?;
+                                    builder.select_result(list)
+                                },
+                            );
+                            return match result {
+                                Ok(()) => {
+                                    self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
+                                        parts,
+                                        next_segment: next_segment - 1,
+                                        copied_source,
+                                        remaining_copied,
+                                    };
+                                    Ok(YieldingBifStep::Yielded { reductions: 1 })
+                                }
+                                Err(
+                                    YieldingResumeFailure::Allocation
+                                    | YieldingResumeFailure::Build
+                                    | YieldingResumeFailure::RootInventory,
+                                ) => {
+                                    self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
+                                        parts,
+                                        next_segment,
+                                        copied_source,
+                                        remaining_copied,
+                                    };
+                                    Ok(YieldingBifStep::Yielded { reductions: 1 })
+                                }
+                                Err(error) => Err(error),
+                            };
+                        }
                         let bit_len = u64::try_from(len)
                             .ok()
                             .and_then(|len| len.checked_mul(8))
                             .ok_or(YieldingResumeFailure::BackendInvariant)?;
                         let value = dreamvm_term::PreparedResidentBinaryMatchValue::Binary {
-                            bit_start: source.bit_position(),
+                            bit_start: scattered.source.bit_position(),
                             bit_len,
                         };
                         let result = context.replace_root(parts, &[parts], |builder, roots| {
                             let tail = builder.existing(roots.first().ok_or(
                                 dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                             )?)?;
-                            let head = builder.binary_match_value(source, &value)?;
+                            let head = builder.binary_match_value(&scattered.source, &value)?;
                             let list = builder.cons(head, tail)?;
                             builder.select_result(list)
                         });
