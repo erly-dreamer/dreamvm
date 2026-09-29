@@ -7052,37 +7052,12 @@ pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
 /// (`erts/emulator/beam/erl_iolist.c`); the only difference is
 /// `list_to_binary` rejects a bare top-level binary (`is_list` guard at
 /// the top frame), where `iolist_to_binary` accepts one. We mirror that
-/// here.
+/// in the selected yielding traversal.
 ///
 /// OTP source: `erts/emulator/beam/erl_iolist.c:910` (`list_to_binary_1`).
 ///
-/// K3 Gap B: the shared iolist size/copy walk charges reductions proportional
-/// to the number of iolist elements traversed -- `reds = (yc - 1) /
-/// ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED + 1` with the per-red constant `8`
-/// (`erl_iolist.c:76,251`), yielding when the budget is exhausted. The cost
-/// DSL `len(arg1) / 8` reproduces that growth over the top-level list cells
-/// (a faithful proxy; nested iolists are deeper but the top-level cell count
-/// is the dominant, cheaply-computed term, and exact divisors are latitude per
-/// the reduction-cost-model fidelity decision). Proportional-without-trap per
-/// Gap C.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "list_to_binary",
-    arity = 1,
-    cost = "len(arg1) / 8"
-)]
-pub fn bif_list_to_binary(list: Term) -> Result<Term, Exception> {
-    match list.view() {
-        ReprView::Nil | ReprView::Cons(_, _) => {
-            let mut buf: Vec<u8> = Vec::new();
-            collect_iolist(&list, &mut buf)?;
-            Ok(Term::binary(buf))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
+/// The selected traversal charges bounded work and yields across nested
+/// iodata before installing the destination binary.
 // OTP's binary:list_to_bin/1 and erlang:list_to_binary/1 both enter
 // list_to_bitstring_bif with Unit=8 (erl_iolist.c:903-913). Keep one selected
 // traversal and one destination terminal for the two lexical registrations.

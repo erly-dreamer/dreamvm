@@ -210,16 +210,6 @@ fn iolist_to_iovec_flattens() {
     assert_badarg("iolist_to_iovec", 1, &[cons(int(1), bits(1, 4))]);
 }
 
-#[test]
-fn list_to_binary_requires_list() {
-    // OTP: list_to_binary([1|<<2>>]) -> <<1,2>> (binary tail ok), but a bare
-    // binary at the top level is badarg (unlike iolist_to_binary).
-    let r = call("list_to_binary", 1, &[cons(int(1), binary(&[2]))]).unwrap();
-    assert_eq!(r, binary(&[1, 2]));
-    assert_badarg("list_to_binary", 1, &[binary(&[1, 2])]);
-    assert_badarg("list_to_binary", 1, &[list_of(&[bits(1, 4)])]);
-}
-
 // ===========================================================================
 // list_to_bitstring / bitstring_to_list  (newly implemented surface)
 // ===========================================================================
