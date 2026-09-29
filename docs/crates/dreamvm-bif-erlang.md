@@ -1558,8 +1558,9 @@ calls `ets_super_user/1`, `ets_lookup_binary_info/2`, and
 `ets:safe_fixtable/2`. The selected `ets_super_user/1` leaf retains a
 caller-local access flag through the interpreter's ETS settlement. The keyed
 binary-info lookup now observes only the exact key's version-bound objects
-through the selected resident cursor. Table fixation still needs a selected
-leaf.
+through the selected resident cursor. The obsolete raw super-user no-op and
+empty-list binary-info callbacks are removed; their direct tests no longer
+claim those responses. Table fixation still needs a selected leaf.
 
 ## Current limitations
 

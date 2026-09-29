@@ -48,8 +48,8 @@
 //! argument validation, return shapes, and errors.
 
 use std::any::Any;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2002,57 +2002,10 @@ pub fn bif_erts_internal_abort_pending_connection(
 // super-user state and raw traversal are owned by the interpreter's resident
 // ETS settlement.
 
-/// `erts_internal:ets_lookup_binary_info(Tab, Key) -> BinInfo`.
-///
-/// Returns per-object binary-reference info for the object stored under
-/// `Key` in table `Tab`.  In OTP this calls `db_get_binary_info` on the
-/// table implementation, which returns a list of
-/// `{BinaryRef, RefCount, VirtualHeapSize}` tuples for every sub-binary
-/// held by the object.
-///
-/// Selected execution reads the exact keyed object publication through its
-/// resident ETS holder and counts retained binary leases in bounded steps.
-/// This raw empty-list fallback remains only for the inverse profile.
-///
-/// OTP source: `erts/emulator/beam/erl_db.c:4648`
-///   (`erts_internal_ets_lookup_binary_info_2`);
-///   `erts/preloaded/src/erts_internal.erl:920` (spec).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "ets_lookup_binary_info",
-    arity = 2,
-    cost = 1
-)]
-pub fn bif_erts_internal_ets_lookup_binary_info(_tab: Term, _key: Term) -> Result<Term, Exception> {
-    // No binary tracking in DREAM: return [] unconditionally.
-    Ok(Term::nil())
-}
-
-/// `erts_internal:ets_super_user(Bool) -> ok`.
-///
-/// In OTP this sets the `F_ETS_SUPER_USER` flag on the calling process,
-/// bypassing owner / access checks on subsequent ETS BIF calls.  Used by
-/// `erts_internal:ets_info_binary/1` (OTP-internal) to iterate tables
-/// regardless of ownership.
-///
-/// Selected execution stores this caller-local flag in its resident ETS
-/// holder after the `ok` destination is installed. This raw callback remains
-/// available only for the inverse profile.
-///
-/// OTP source: `erts/emulator/beam/erl_db.c:4713`
-///   (`erts_internal_ets_super_user_1`);
-///   `erts/preloaded/src/erts_internal.erl:928` (spec: `Bool -> 'ok'`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "ets_super_user", arity = 1, cost = 1)]
-pub fn bif_erts_internal_ets_super_user(flag: Term) -> Result<Term, Exception> {
-    // Validate: must be true | false atom.
-    match flag.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "true" || a.atom().as_str() == "false" => {}
-        _ => return Err(Exception::badarg_no_interner()),
-    }
-    Ok(ok())
-}
+// `ets_lookup_binary_info/2` reads only objects under the requested key;
+// `ets_super_user/1` changes a caller-local access flag. Their selected
+// producer and holder live in the interpreter's resident ETS settlement.
+// OTP source: erl_db.c:4648,4713; erts_internal.erl:920,928.
 
 // ---------------------------------------------------------------------------
 // erts_internal:create_dist_channel/3
@@ -3084,7 +3037,7 @@ mod tests {
     #[test]
     fn signed_put_out_of_range_is_badarg() {
         let r = bif_atomics_new_inner(int(1), Term::nil()).unwrap(); // signed
-        // 2^63 is above signed max.
+                                                                     // 2^63 is above signed max.
         let two_pow_63 = num_bigint::BigInt::from(1u8) << 63u32;
         assert!(bif_atomics_put_inner(r.clone(), int(1), Term::bigint_or_int(two_pow_63)).is_err());
         // -(2^63)-1 is below signed min.
@@ -3377,16 +3330,14 @@ mod tests {
         let local = table.resident_pid(&key).expect("spawned pid is resident");
         let opts = Term::cons(atom_named("busy_port"), Term::nil());
 
-        assert!(
-            bif_erts_internal_system_monitor_3_inner(
-                &local,
-                atom_named("legacy"),
-                Term::pid(local.clone()),
-                opts.clone(),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_ok()
-        );
+        assert!(bif_erts_internal_system_monitor_3_inner(
+            &local,
+            atom_named("legacy"),
+            Term::pid(local.clone()),
+            opts.clone(),
+            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
+        )
+        .is_ok());
 
         assert!(
             bif_erts_internal_system_monitor_3_inner(
@@ -3692,53 +3643,6 @@ mod tests {
             r,
             atom_named("true"),
             "abort_pending_connection must return true for any args"
-        );
-    }
-
-    // ---- erts_internal ETS observability stubs ----
-
-    /// ets_lookup_binary_info always returns [].
-    ///
-    /// DREAM does not track binary references inside ETS objects.  Callers
-    /// accumulate the result with `++ Acc`; a consistent `[]` is safe.
-    #[test]
-    fn ets_lookup_binary_info_returns_nil() {
-        // Any tab / key combination returns [] since we have no binary tracking.
-        let tab = int(1);
-        let key = atom_named("mykey");
-        let r = bif_erts_internal_ets_lookup_binary_info_inner(tab, key).unwrap();
-        assert_eq!(r, Term::nil(), "ets_lookup_binary_info must return []");
-    }
-
-    /// ets_super_user(true) returns ok.
-    ///
-    /// OTP C sets F_ETS_SUPER_USER on the calling process and returns ok.
-    /// DREAM has no per-process ETS access flags; the call is a no-op.
-    #[test]
-    fn ets_super_user_true_returns_ok() {
-        let r = bif_erts_internal_ets_super_user_inner(atom_named("true")).unwrap();
-        assert_eq!(r, atom_named("ok"));
-    }
-
-    /// ets_super_user(false) returns ok.
-    #[test]
-    fn ets_super_user_false_returns_ok() {
-        let r = bif_erts_internal_ets_super_user_inner(atom_named("false")).unwrap();
-        assert_eq!(r, atom_named("ok"));
-    }
-
-    /// ets_super_user with a non-boolean atom raises badarg.
-    ///
-    /// OTP raises BADARG when the argument is neither the atom `true` nor `false`.
-    #[test]
-    fn ets_super_user_non_boolean_is_badarg() {
-        assert!(
-            bif_erts_internal_ets_super_user_inner(atom_named("maybe")).is_err(),
-            "ets_super_user must reject non-boolean atoms"
-        );
-        assert!(
-            bif_erts_internal_ets_super_user_inner(int(1)).is_err(),
-            "ets_super_user must reject integers"
         );
     }
 
