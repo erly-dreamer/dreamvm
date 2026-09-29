@@ -53,6 +53,12 @@ main(_) ->
     ok = prim_buffer:write(Segmented, [binary:copy(<<3>>, 1100), binary:copy(<<4>>, 1100)]),
     SegmentRead = prim_buffer:read_iovec(Segmented, 1500),
     io:format("segment_read|~p~n", [{[{byte_size(B), binary:referenced_byte_size(B)} || B <- SegmentRead], prim_buffer:size(Segmented)}]),
+    BadSkip = prim_buffer:new(),
+    ok = prim_buffer:write(BadSkip, [binary:copy(<<1>>, 900)]),
+    io:format("skip_flush_badarg|~p~n", [guard(fun() -> prim_buffer:skip(BadSkip, 901) end)]),
+    ok = prim_buffer:write(BadSkip, [binary:copy(<<2>>, 900)]),
+    BadSkipRead = prim_buffer:read_iovec(BadSkip, 1000),
+    io:format("skip_flush_segments|~p~n", [[{byte_size(B), binary:referenced_byte_size(B)} || B <- BadSkipRead]]),
     halt(0).
 
 guard(Fun) ->
@@ -106,6 +112,8 @@ fn prim_buffer_new_size_skip_write_read_and_wrong_resource_match_otp() {
             "large_read|{2000,1096}",
             "accumulated_head|{1000,1800,800}",
             "segment_read|{[{1100,1100},{400,400}],700}",
+            "skip_flush_badarg|{exception,error,badarg}",
+            "skip_flush_segments|[{900,900},{100,100}]",
         ],
         "OTP prim_buffer oracle changed: {otp}"
     );

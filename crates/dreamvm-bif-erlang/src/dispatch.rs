@@ -1288,7 +1288,6 @@ impl BifTable {
         } else if (entry.module == "counters"
             && entry.arity == 3
             && matches!(entry.function, "add" | "sub" | "put"))
-            || (entry.module == "prim_buffer" && entry.function == "skip" && entry.arity == 2)
             || (entry.module == "atomics"
                 && matches!(
                     (entry.function, entry.arity),

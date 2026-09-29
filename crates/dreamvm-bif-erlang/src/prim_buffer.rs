@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermIntegerSignMagnitude,
+    NativeOutcome,
 };
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1098,64 +1098,125 @@ pub fn bif_prim_buffer_skip(buf: Term, size: Term) -> Result<Term, Exception> {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "skip", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_skip_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let size = args.with_term_ref(1, |value| value.integer_sign_magnitude());
-    let size = match size {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(size))) => size,
-        Ok(Ok(_)) => return selected_raise(call, ExceptionSpec::Badarg),
-        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
-            return selected_raise(call, ExceptionSpec::SystemLimit);
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferSkipSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferSkipSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for PrimBufferSkipSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < 2).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [buffer, count] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
         }
-        Ok(Err(_)) => return selected_raise(call, ExceptionSpec::RustPanic),
-        Err(rejection) => return selected_raise(call, selected_access_error(rejection)),
-    };
-    let result = args.with_term_ref(0, |value| {
-        value.with_resource(|resource| {
-            resource.with_downcast::<PrimBufferResource, _>(|resource| {
-                let mut bytes = resource
-                    .selected
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                let size = usize::try_from(size).map_err(|_| ExceptionSpec::Badarg)?;
-                if size > bytes.len {
-                    return Err(ExceptionSpec::Badarg);
-                }
-                let next_generation = if size == 0 {
-                    None
-                } else {
-                    Some(
-                        bytes
-                            .generation
-                            .checked_add(1)
-                            .ok_or(ExceptionSpec::SystemLimit)?,
-                    )
-                };
-                let flush_backing = bytes
-                    .prepare_flush()
-                    .map_err(|_| ExceptionSpec::SystemLimit)?;
-                let outcome = call
-                    .return_prepared_atom(args, erly_symbols::Atom::known("ok"))
-                    .map_err(selected_install_error)?;
-                bytes.commit_flush(flush_backing);
-                bytes.discard_prefix(size);
-                if let Some(generation) = next_generation {
-                    bytes.generation = generation;
-                }
-                Ok(outcome)
-            })
+        Ok(Box::new(PrimBufferSkipContinuation {
+            buffer: *buffer,
+            count: *count,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferSkipContinuation {
+    buffer: YieldingRootId,
+    count: YieldingRootId,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for PrimBufferSkipContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrimBufferSkipContinuation {
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let Some(resource_ref) = context.resource_ref(self.buffer)? else {
+            context.raise_badarg()?;
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        };
+        if resource_ref.type_name() != std::any::type_name::<PrimBufferResource>() {
+            context.raise_badarg()?;
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        }
+        let resource = resource_ref
+            .as_erased_any()
+            .downcast_ref::<PrimBufferResource>()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let size = match context.integer_sign_magnitude(self.count)? {
+            dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(size) => size,
+            _ => {
+                context.raise_badarg()?;
+                return Ok(YieldingBifStep::Complete { reductions: 0 });
+            }
+        };
+        let mut state = resource
+            .selected
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let flush_backing = state.prepare_flush()?;
+        if size > state.len as u64 {
+            context.raise_badarg()?;
+            state.commit_flush(flush_backing);
+            return Ok(YieldingBifStep::Complete { reductions: 1 });
+        }
+        let size = usize::try_from(size).map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+        let next_generation = if size == 0 {
+            None
+        } else {
+            let Some(next) = state.generation.checked_add(1) else {
+                drop(state);
+                context.raise_system_limit()?;
+                return Ok(YieldingBifStep::Complete { reductions: 1 });
+            };
+            Some(next)
+        };
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            builder.select_result(ok)
         })
-    });
-    match result {
-        Ok(Ok(Some(Some(Ok(outcome))))) => outcome,
-        Ok(Ok(Some(Some(Err(reason))))) => selected_raise(call, reason),
-        Ok(Ok(Some(None))) | Ok(Ok(None)) => selected_raise(call, ExceptionSpec::Badarg),
-        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
-            selected_raise(call, ExceptionSpec::SystemLimit)
+        .map_err(|_| YieldingResumeFailure::Build)?;
+        context.return_prepared_term_plan(plan)?;
+        state.commit_flush(flush_backing);
+        state.discard_prefix(size);
+        if let Some(generation) = next_generation {
+            state.generation = generation;
         }
-        Ok(Err(_)) => selected_raise(call, ExceptionSpec::RustPanic),
-        Err(rejection) => selected_raise(call, selected_access_error(rejection)),
+        Ok(YieldingBifStep::Complete { reductions: 1 })
     }
 }
 
