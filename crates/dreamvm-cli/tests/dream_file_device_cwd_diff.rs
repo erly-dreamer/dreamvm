@@ -71,6 +71,11 @@ emit(Tag, Value) ->
 const VISIBILITY_DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main([FlipRoot]) ->
+    emit(builtin_safe,
+         call(fun() ->
+                  is_function(binary_to_term(term_to_binary(fun math:sin/1),
+                                             [safe]))
+              end)),
     emit(private_nif_function_exported,
          erlang:function_exported(prim_file, get_device_cwd_nif, 1)),
     emit(private_nif_is_builtin,
@@ -215,7 +220,7 @@ fn file_device_cwd_matches_canonical_otp_without_restarting_file_server() {
     let expected = support::result_lines(&oracle_output);
     assert_eq!(
         expected.len(),
-        28,
+        29,
         "C BEAM device-cwd oracle was incomplete:\n{}",
         oracle_output
     );
@@ -241,6 +246,7 @@ fn file_device_cwd_matches_canonical_otp_without_restarting_file_server() {
         oracle_output
     );
     for line in [
+        "builtin_safe|{return,true}",
         "private_nif_function_exported|false",
         "private_nif_is_builtin|false",
         "private_nif_fresh_safe|{exception,error,badarg}",

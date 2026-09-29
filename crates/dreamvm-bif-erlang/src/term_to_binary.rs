@@ -2324,8 +2324,15 @@ impl SelectedEtfContinuation {
                                     }
                                     Admission::Admit => dreamvm_error::YieldingEtfAdmission::Admit,
                                 };
-                                if context
-                                    .resolve_etf_export(module, function, *arity, admission)?
+                                // OTP's safe EXPORT_EXT accepts a builtin
+                                // without a loaded code-index entry. Match
+                                // the NIF adapter and the inverse decoder's
+                                // active-export walk before querying that
+                                // separate registry.
+                                if crate::process::is_builtin_atoms(module, function, *arity)
+                                    || context.resolve_etf_export(
+                                        module, function, *arity, admission,
+                                    )?
                                 {
                                     Resolution::Accepted
                                 } else {
