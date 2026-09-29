@@ -911,7 +911,9 @@ pub fn bif_delete_element_selected<'call>(
             Ok(index) => index,
             Err(_) => return selected_delete_element_exception(call, ExceptionSpec::Badarg),
         },
-        Ok(Some(_) | None) => return selected_delete_element_exception(call, ExceptionSpec::Badarg),
+        Ok(Some(_) | None) => {
+            return selected_delete_element_exception(call, ExceptionSpec::Badarg);
+        }
         Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
             return selected_delete_element_exception(call, ExceptionSpec::SystemLimit);
         }
@@ -1015,6 +1017,7 @@ fn selected_delete_element_exception<'call>(
 ///   - the second argument is not a tuple.
 ///
 /// OTP source: `bif.c` `insert_element_3` (line 3100).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "insert_element", arity = 3, cost = 1)]
 pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, Exception> {
     let n = match index.view() {
@@ -1039,6 +1042,106 @@ pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, 
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Insert one resident value between tuple fields under the caller's selected
+/// destination owner. OTP accepts a small one-based position through arity + 1.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "insert_element", arity = 3, cost = 1)]
+pub fn bif_insert_element_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let arity = match args.with_term_ref(1, |tuple| tuple.tuple_arity()) {
+        Ok(Ok(Some(arity))) if arity < ERTS_MAX_TUPLE_SIZE as usize => arity,
+        Ok(Ok(Some(_) | None)) => {
+            return selected_insert_element_exception(call, ExceptionSpec::Badarg);
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_insert_element_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => {
+            return selected_insert_element_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+    let index = match args.with_term_ref(0, |index| index.as_small()) {
+        Ok(Some(index)) if index >= 1 => match usize::try_from(index - 1) {
+            Ok(index) if index <= arity => index,
+            _ => return selected_insert_element_exception(call, ExceptionSpec::Badarg),
+        },
+        Ok(Some(_) | None) => {
+            return selected_insert_element_exception(call, ExceptionSpec::Badarg);
+        }
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_insert_element_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_insert_element_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    let pins = args.with_term_ref(1, |tuple| {
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(arity)
+            .map_err(|_| SelectedAppendElementRejection::SystemLimit)?;
+        for ordinal in 0..arity {
+            match tuple.with_tuple_element(ordinal, |child| call.pin(child)) {
+                Ok(Some(Ok(pin))) => pins.push(pin),
+                Ok(Some(Err(failure))) => {
+                    return Err(SelectedAppendElementRejection::Install(failure));
+                }
+                Err(RegionSetTermProjectionRejection::Allocation) => {
+                    return Err(SelectedAppendElementRejection::SystemLimit);
+                }
+                Ok(None) | Err(_) => return Err(SelectedAppendElementRejection::Invariant),
+            }
+        }
+        Ok(pins)
+    });
+    let pins = match pins {
+        Ok(Ok(pins)) => pins,
+        Ok(Err(SelectedAppendElementRejection::SystemLimit))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_insert_element_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(SelectedAppendElementRejection::Install(failure))) => {
+            return selected_append_element_install_failure(call, failure);
+        }
+        Ok(Err(
+            SelectedAppendElementRejection::Badarg | SelectedAppendElementRejection::Invariant,
+        ))
+        | Err(_) => return selected_insert_element_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    let outcome = call.return_built_with_pins(args, &[2], &pins, |builder| {
+        let inserted = builder.argument(0)?;
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(arity + 1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for ordinal in 0..=arity {
+            if ordinal == index {
+                fields.push(inserted);
+            }
+            if ordinal < arity {
+                fields.push(builder.pinned(ordinal)?);
+            }
+        }
+        let tuple = builder.tuple(&fields)?;
+        builder.select(tuple)
+    });
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_append_element_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_insert_element_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected insert_element terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
