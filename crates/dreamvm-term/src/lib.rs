@@ -206,7 +206,9 @@ pub use resource::{ErasedResource, ResourceRef};
 #[doc(hidden)]
 pub use vm_identity::{
     ExternalNodeLease, IdentityClassificationError, LocalTextRef, LocalTextRefError,
-    LocalTextRefKind, NodeIdentityCollision, NodeIdentityReservation,
+    LocalTextRefKind, NodeIdentityCollision, NodeIdentityReservation, PreparedVmNodeEntry,
     TermDomainOwnerClaimRejection, VmActiveIdentityError, VmIdentityDomain, VmIdentityError,
-    VmIdentityIncarnationToken, VmIdentityLifecycleError, VmIdentityRuntimeOwner, VmWireIdentity,
+    VmIdentityIncarnationToken, VmIdentityLifecycleError, VmIdentityRuntimeOwner,
+    VmNodeConnectedEntrySnapshot, VmNodeConnectionLease, VmNodeEntrySnapshot, VmNodePendingConnect,
+    VmNodeVisibility, VmWireIdentity,
 };

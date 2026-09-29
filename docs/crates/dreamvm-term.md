@@ -145,7 +145,15 @@ external wire creator, following OTP; it does not retain that identity as the
 resident fun's creator. Fragment manifest preparation applies the same
 admission to detached and module literal carriers. Refusal leaves the resident source unchanged; successful
 same-VM copies preserve the shared membership until the last resident or
-Fragment owner retires.
+Fragment owner retires. Pending-node preparation reserves capacity and an
+opaque generation seat without publishing a name. Commit publishes one pending
+lease, and cancellation releases only that lease. Connected leases retain the
+same entry with a distinct controller serial, so replacing a connection fences
+its displaced token. The entry's connection ID advances through OTP's 24-bit
+counter on each pending transition. A coherent scalar snapshot charges the
+physical slot walk before output reservation and lazy expiry under one lock;
+its copies retain neither controllers nor node-entry membership. Result
+construction belongs to the selected yielding destination builder.
 
 ## Dependencies and non-goals
 

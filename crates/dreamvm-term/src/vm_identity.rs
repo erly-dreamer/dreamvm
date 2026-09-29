@@ -241,6 +241,38 @@ impl Drop for ExternalNodeLeaseState {
     }
 }
 
+/// Visibility negotiated by one live distribution connection.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmNodeVisibility {
+    /// The peer negotiated DFLAG_PUBLISHED.
+    Visible,
+    /// The peer did not negotiate DFLAG_PUBLISHED.
+    Hidden,
+}
+
+/// Copied metadata for one connected node entry.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmNodeConnectedEntrySnapshot {
+    /// The connection's OTP 24-bit identifier.
+    pub connection_id: u32,
+    /// The peer creation advertised by the handshake.
+    pub creation: u32,
+    /// The negotiated visibility.
+    pub visibility: VmNodeVisibility,
+}
+
+/// A rootless snapshot of one VM-owned node-name entry.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct VmNodeEntrySnapshot {
+    /// The canonical node atom, including names permitted by raw ETF.
+    pub node: Atom,
+    /// Connected metadata, or None for idle and pending known entries.
+    pub connected: Option<VmNodeConnectedEntrySnapshot>,
+}
+
 // This directory owns per-VM node-name retention. The global registry above
 // owns only canonical node/creation collision leases. OTP keeps these roles
 // separate: each ErlNode owns a reference to its name-keyed DistEntry
@@ -254,8 +286,9 @@ struct VmNodeEntryDirectoryState {
     slots: Vec<VmNodeEntrySlot>,
     free: Option<usize>,
     next_generation: u64,
+    prepared_names: usize,
     retirement_cursor: usize,
-    delete_delay: Duration,
+    delete_delay: Option<Duration>,
     #[cfg(test)]
     fail_admission: bool,
 }
@@ -269,16 +302,68 @@ struct VmNodeEntrySlot {
 struct VmNodeEntry {
     node: Atom,
     identities: usize,
-    retire_at: Option<Instant>,
+    pending: usize,
+    controllers: usize,
+    connection_id: u32,
+    connection_serial: u64,
+    connected: Option<VmNodeConnectedEntrySnapshot>,
+    retired_at: Option<Instant>,
 }
 
-// One qualification owns one entry reference. Cloning the enclosing Arc lease
-// does not create another reference. Requalifying a foreign carrier replaces
-// only membership; its canonical collision identity remains shared.
 struct VmNodeEntryLease {
     directory: Arc<VmNodeEntryDirectory>,
     slot: usize,
     generation: u64,
+}
+
+/// Reserved node-entry storage which has published no pending connection.
+///
+/// Dropping this move-only admission releases its capacity reservation. Commit
+/// joins the current name entry, even if another admission published it first.
+#[doc(hidden)]
+#[must_use = "commit the prepared pending connection or drop its reservation"]
+pub struct PreparedVmNodeEntry {
+    directory: Arc<VmNodeEntryDirectory>,
+    node: Option<Atom>,
+}
+
+/// One published pending connection owner, retained across queueing and dialing.
+///
+/// Cancellation releases only this generation's pending reference. Other dials,
+/// resident identities, and a current connection keep the entry alive.
+#[doc(hidden)]
+#[must_use = "the pending lease must remain owned until completion or cancellation"]
+pub struct VmNodePendingConnect {
+    directory: Arc<VmNodeEntryDirectory>,
+    slot: usize,
+    generation: u64,
+}
+
+/// One exact connected incarnation of a VM-owned node entry.
+///
+/// A replacement connection gets a fresh serial. Dropping a displaced token
+/// cannot clear that replacement, and the token keeps its original connection
+/// identifier available for the old connection's node-down notification.
+#[doc(hidden)]
+#[must_use = "retain the connection lease with its live peer owner"]
+pub struct VmNodeConnectionLease {
+    directory: Arc<VmNodeEntryDirectory>,
+    slot: usize,
+    generation: u64,
+    serial: u64,
+    metadata: VmNodeConnectedEntrySnapshot,
+}
+
+static NODE_ENTRY_CLOCK_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+const OTP_NODE_CONNECTION_ID_MASK: u32 = 0x00ff_ffff;
+
+fn initial_node_connection_id() -> u32 {
+    // erl_node_tables.c:162 seeds each DistEntry from monotonic time, and
+    // external.h:137 masks the value to 24 bits. This is a clock projection,
+    // not a process-wide connection counter or a timer service.
+    let masked =
+        NODE_ENTRY_CLOCK_ORIGIN.elapsed().as_nanos() & u128::from(OTP_NODE_CONNECTION_ID_MASK);
+    u32::try_from(masked).expect("the connection-id mask fits u32")
 }
 
 impl VmNodeEntryDirectory {
@@ -289,9 +374,10 @@ impl VmNodeEntryDirectory {
                 slots: Vec::new(),
                 free: None,
                 next_generation: 1,
+                prepared_names: 0,
                 retirement_cursor: 0,
                 // erl_node_tables.h:67, ERTS_NODE_TAB_DELAY_GC_DEFAULT.
-                delete_delay: Duration::from_secs(60),
+                delete_delay: Some(Duration::from_secs(60)),
                 #[cfg(test)]
                 fail_admission: false,
             }),
@@ -304,12 +390,7 @@ impl VmNodeEntryDirectory {
         now: Instant,
     ) -> Result<VmNodeEntryLease, IdentityClassificationError> {
         let mut state = self.state.lock().unwrap();
-        #[cfg(test)]
-        if std::mem::take(&mut state.fail_admission) {
-            return Err(IdentityClassificationError::NodeEntryCapacity);
-        }
-        // A query or admission may do lazy deletion, but never scans unrelated
-        // names. The node driver's separate cursor bounds periodic retirement.
+        state.check_admission_fault()?;
         if let Some(&slot) = state.names.get(&node) {
             state.expire_slot(slot, now);
         }
@@ -322,54 +403,16 @@ impl VmNodeEntryDirectory {
                 .identities
                 .checked_add(1)
                 .ok_or(IdentityClassificationError::NodeEntryCapacity)?;
-            entry.retire_at = None;
+            entry.retired_at = None;
             (slot, state.slots[slot].generation)
         } else {
-            // Reserve and check every fallible scalar before publishing a name.
-            state
-                .names
-                .try_reserve(1)
-                .map_err(|_| IdentityClassificationError::NodeEntryCapacity)?;
-            if state.free.is_none() {
-                state
-                    .slots
-                    .try_reserve(1)
-                    .map_err(|_| IdentityClassificationError::NodeEntryCapacity)?;
-            }
-            let generation = state.next_generation;
-            let next_generation = generation
-                .checked_add(1)
-                .ok_or(IdentityClassificationError::NodeEntryCapacity)?;
-            let slot = match state.free {
-                Some(slot) => {
-                    state.free = state.slots[slot].next_free;
-                    state.slots[slot] = VmNodeEntrySlot {
-                        generation,
-                        entry: Some(VmNodeEntry {
-                            node: node.clone(),
-                            identities: 1,
-                            retire_at: None,
-                        }),
-                        next_free: None,
-                    };
-                    slot
-                }
-                None => {
-                    let slot = state.slots.len();
-                    state.slots.push(VmNodeEntrySlot {
-                        generation,
-                        entry: Some(VmNodeEntry {
-                            node: node.clone(),
-                            identities: 1,
-                            retire_at: None,
-                        }),
-                        next_free: None,
-                    });
-                    slot
-                }
-            };
-            state.next_generation = next_generation;
-            state.names.insert(node, slot);
+            state.reserve_name_capacity()?;
+            let (slot, generation) = state.publish_name(node);
+            state.slots[slot]
+                .entry
+                .as_mut()
+                .expect("published node entry")
+                .identities = 1;
             (slot, generation)
         };
         Ok(VmNodeEntryLease {
@@ -377,6 +420,50 @@ impl VmNodeEntryDirectory {
             slot,
             generation,
         })
+    }
+
+    fn prepare_name(
+        self: &Arc<Self>,
+        node: Atom,
+    ) -> Result<PreparedVmNodeEntry, IdentityClassificationError> {
+        let mut state = self.state.lock().unwrap();
+        state.check_admission_fault()?;
+        state.reserve_name_capacity()?;
+        state.prepared_names = state
+            .prepared_names
+            .checked_add(1)
+            .expect("reserved name capacity bounds its reservation count");
+        Ok(PreparedVmNodeEntry {
+            directory: Arc::clone(self),
+            node: Some(node),
+        })
+    }
+
+    fn snapshot(
+        &self,
+        charge: impl FnOnce(usize),
+        now: Instant,
+    ) -> Result<Vec<VmNodeEntrySnapshot>, IdentityClassificationError> {
+        let mut state = self.state.lock().unwrap();
+        // Charge the complete physical walk before reservation or deletion, so
+        // a refused attempt cannot leave source traversal uncharged. This one
+        // lock supplies OTP's coherent typed snapshot, not a second node owner.
+        charge(state.slots.len());
+        state.check_admission_fault()?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(state.names.len())
+            .map_err(|_| IdentityClassificationError::NodeEntryCapacity)?;
+        for slot in 0..state.slots.len() {
+            state.expire_slot(slot, now);
+            if let Some(entry) = state.slots[slot].entry.as_ref() {
+                entries.push(VmNodeEntrySnapshot {
+                    node: entry.node.clone(),
+                    connected: entry.connected,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     fn retire_step(&self, budget: usize, now: Instant) -> usize {
@@ -395,9 +482,82 @@ impl VmNodeEntryDirectory {
 }
 
 impl VmNodeEntryDirectoryState {
+    fn check_admission_fault(&mut self) -> Result<(), IdentityClassificationError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_admission) {
+            return Err(IdentityClassificationError::NodeEntryCapacity);
+        }
+        Ok(())
+    }
+
+    fn reserve_name_capacity(&mut self) -> Result<(), IdentityClassificationError> {
+        let seats = self
+            .prepared_names
+            .checked_add(1)
+            .ok_or(IdentityClassificationError::NodeEntryCapacity)?;
+        let generation_seats =
+            u64::try_from(seats).map_err(|_| IdentityClassificationError::NodeEntryCapacity)?;
+        self.next_generation
+            .checked_add(generation_seats)
+            .ok_or(IdentityClassificationError::NodeEntryCapacity)?;
+        // Every mutation preserves outstanding preparation seats. A commit
+        // publishes a new name without allocation even after interleaved
+        // identity admissions or other preparations for the same name.
+        self.names
+            .try_reserve(seats)
+            .map_err(|_| IdentityClassificationError::NodeEntryCapacity)?;
+        self.slots
+            .try_reserve(seats)
+            .map_err(|_| IdentityClassificationError::NodeEntryCapacity)?;
+        Ok(())
+    }
+
+    fn publish_name(&mut self, node: Atom) -> (usize, u64) {
+        let generation = self.next_generation;
+        self.next_generation = generation
+            .checked_add(1)
+            .expect("name preparation reserves its generation before publication");
+        let entry = VmNodeEntry {
+            node: node.clone(),
+            identities: 0,
+            pending: 0,
+            controllers: 0,
+            connection_id: initial_node_connection_id(),
+            connection_serial: 0,
+            connected: None,
+            retired_at: None,
+        };
+        let held = VmNodeEntrySlot {
+            generation,
+            entry: Some(entry),
+            next_free: None,
+        };
+        let slot = match self.free {
+            Some(slot) => {
+                self.free = self.slots[slot].next_free;
+                self.slots[slot] = held;
+                slot
+            }
+            None => {
+                let slot = self.slots.len();
+                self.slots.push(held);
+                slot
+            }
+        };
+        self.names.insert(node, slot);
+        (slot, generation)
+    }
+
     fn expire_slot(&mut self, slot: usize, now: Instant) {
         let expired = self.slots[slot].entry.as_ref().is_some_and(|entry| {
-            entry.identities == 0 && entry.retire_at.is_some_and(|deadline| deadline <= now)
+            entry.identities == 0
+                && entry.pending == 0
+                && entry.controllers == 0
+                && entry.connected.is_none()
+                && entry
+                    .retired_at
+                    .zip(self.delete_delay)
+                    .is_some_and(|(retired, delay)| now.saturating_duration_since(retired) >= delay)
         });
         if expired {
             let entry = self.slots[slot].entry.take().expect("expired node entry");
@@ -407,24 +567,171 @@ impl VmNodeEntryDirectoryState {
         }
     }
 
-    fn release_identity(&mut self, slot: usize, generation: u64, now: Instant) {
-        let Some(held) = self
-            .slots
+    fn entry_mut(&mut self, slot: usize, generation: u64) -> Option<&mut VmNodeEntry> {
+        self.slots
             .get_mut(slot)
             .filter(|held| held.generation == generation)
-        else {
-            return;
-        };
-        let Some(entry) = held.entry.as_mut() else {
+            .and_then(|held| held.entry.as_mut())
+    }
+
+    fn mark_retired_if_idle(entry: &mut VmNodeEntry, now: Instant) {
+        if entry.identities == 0
+            && entry.pending == 0
+            && entry.controllers == 0
+            && entry.connected.is_none()
+        {
+            entry.retired_at = Some(now);
+        }
+    }
+
+    fn release_identity(&mut self, slot: usize, generation: u64, now: Instant) {
+        let Some(entry) = self.entry_mut(slot, generation) else {
             return;
         };
         entry.identities = entry
             .identities
             .checked_sub(1)
             .expect("node membership releases only its own live reference");
-        if entry.identities == 0 {
-            entry.retire_at = now.checked_add(self.delete_delay);
+        Self::mark_retired_if_idle(entry, now);
+    }
+}
+
+impl PreparedVmNodeEntry {
+    /// Publish one pending reference after the caller has installed its owner.
+    ///
+    /// All name, slot, and generation storage was reserved during preparation.
+    /// The publication lock joins concurrent admissions for the same name.
+    pub fn commit_pending(mut self) -> VmNodePendingConnect {
+        let node = self
+            .node
+            .take()
+            .expect("a prepared node entry commits once");
+        let mut state = self.directory.state.lock().unwrap();
+        state.prepared_names = state
+            .prepared_names
+            .checked_sub(1)
+            .expect("one committed preparation consumes one reservation");
+        if let Some(&slot) = state.names.get(&node) {
+            state.expire_slot(slot, Instant::now());
         }
+        let (slot, generation) = match state.names.get(&node).copied() {
+            Some(slot) => (slot, state.slots[slot].generation),
+            None => state.publish_name(node),
+        };
+        let entry = state.slots[slot]
+            .entry
+            .as_mut()
+            .expect("published node entry");
+        if entry.pending == 0 && entry.connected.is_none() {
+            // erl_node_tables.c:716 advances this DistEntry on entering PENDING.
+            entry.connection_id = entry.connection_id.wrapping_add(1) & OTP_NODE_CONNECTION_ID_MASK;
+        }
+        entry.pending = entry
+            .pending
+            .checked_add(1)
+            .expect("each pending reference has an admitted live carrier");
+        entry.retired_at = None;
+        VmNodePendingConnect {
+            directory: Arc::clone(&self.directory),
+            slot,
+            generation,
+        }
+    }
+}
+
+impl Drop for PreparedVmNodeEntry {
+    fn drop(&mut self) {
+        if self.node.is_some() {
+            let mut state = self.directory.state.lock().unwrap();
+            state.prepared_names = state
+                .prepared_names
+                .checked_sub(1)
+                .expect("one dropped preparation releases one reservation");
+        }
+    }
+}
+
+impl VmNodePendingConnect {
+    /// Publish the peer controller against this exact pending entry.
+    ///
+    /// Failure reserves no controller and leaves the pending token to retire
+    /// normally. Replacing a connected controller advances through PENDING
+    /// under the same lock; a displaced lease cannot clear the replacement.
+    pub fn publish_connection(
+        self,
+        creation: u32,
+        visibility: VmNodeVisibility,
+    ) -> Result<VmNodeConnectionLease, IdentityClassificationError> {
+        let mut state = self.directory.state.lock().unwrap();
+        let entry = state
+            .entry_mut(self.slot, self.generation)
+            .expect("a live pending reference retains its exact entry generation");
+        let serial = entry
+            .connection_serial
+            .checked_add(1)
+            .ok_or(IdentityClassificationError::NodeEntryCapacity)?;
+        let controllers = entry
+            .controllers
+            .checked_add(1)
+            .ok_or(IdentityClassificationError::NodeEntryCapacity)?;
+        if entry.connected.is_some() {
+            entry.connection_id = entry.connection_id.wrapping_add(1) & OTP_NODE_CONNECTION_ID_MASK;
+        }
+        let metadata = VmNodeConnectedEntrySnapshot {
+            connection_id: entry.connection_id,
+            creation,
+            visibility,
+        };
+        entry.connection_serial = serial;
+        entry.controllers = controllers;
+        entry.connected = Some(metadata);
+        entry.retired_at = None;
+        Ok(VmNodeConnectionLease {
+            directory: Arc::clone(&self.directory),
+            slot: self.slot,
+            generation: self.generation,
+            serial,
+            metadata,
+        })
+    }
+}
+
+impl Drop for VmNodePendingConnect {
+    fn drop(&mut self) {
+        let mut state = self.directory.state.lock().unwrap();
+        let Some(entry) = state.entry_mut(self.slot, self.generation) else {
+            return;
+        };
+        entry.pending = entry
+            .pending
+            .checked_sub(1)
+            .expect("a pending token releases only its own reference");
+        VmNodeEntryDirectoryState::mark_retired_if_idle(entry, Instant::now());
+    }
+}
+
+impl VmNodeConnectionLease {
+    /// This exact connection's copied metadata, including its stable identifier.
+    #[must_use]
+    pub fn metadata(&self) -> VmNodeConnectedEntrySnapshot {
+        self.metadata
+    }
+}
+
+impl Drop for VmNodeConnectionLease {
+    fn drop(&mut self) {
+        let mut state = self.directory.state.lock().unwrap();
+        let Some(entry) = state.entry_mut(self.slot, self.generation) else {
+            return;
+        };
+        entry.controllers = entry
+            .controllers
+            .checked_sub(1)
+            .expect("a connection lease releases its own controller reference");
+        if entry.connection_serial == self.serial {
+            entry.connected = None;
+        }
+        VmNodeEntryDirectoryState::mark_retired_if_idle(entry, Instant::now());
     }
 }
 
@@ -1611,6 +1918,71 @@ impl VmIdentityDomain {
                 Ok(Ref::from_internal(self.clone(), &words))
             }
         }
+    }
+
+    /// Reserve a node-entry admission without making the name pending.
+    #[doc(hidden)]
+    pub fn prepare_node_entry(
+        &self,
+        node: Atom,
+    ) -> Result<PreparedVmNodeEntry, IdentityClassificationError> {
+        self.0.node_entries.prepare_name(node)
+    }
+
+    /// Copy one coherent node-entry snapshot after charging its physical walk.
+    ///
+    /// The charge callback must only account work; it runs under the directory
+    /// lock and must not reenter a node-entry operation. Output reservation and
+    /// lazy expiry happen after that charge, including on a refused attempt.
+    #[doc(hidden)]
+    pub fn snapshot_node_entries(
+        &self,
+        charge: impl FnOnce(usize),
+    ) -> Result<Vec<VmNodeEntrySnapshot>, IdentityClassificationError> {
+        self.0.node_entries.snapshot(charge, Instant::now())
+    }
+
+    /// Read one connected entry without retaining its controller.
+    #[doc(hidden)]
+    pub fn connected_node_entry(&self, node: &Atom) -> Option<VmNodeConnectedEntrySnapshot> {
+        let state = self.0.node_entries.state.lock().unwrap();
+        state
+            .names
+            .get(node)
+            .and_then(|slot| state.slots[*slot].entry.as_ref())
+            .and_then(|entry| entry.connected)
+    }
+
+    /// Whether one name has a published pending connection reference.
+    #[doc(hidden)]
+    pub fn node_connection_pending(&self, node: &Atom) -> bool {
+        let state = self.0.node_entries.state.lock().unwrap();
+        state
+            .names
+            .get(node)
+            .and_then(|slot| state.slots[*slot].entry.as_ref())
+            .is_some_and(|entry| entry.pending != 0)
+    }
+
+    /// Apply the validated startup deletion delay; None means infinity.
+    #[doc(hidden)]
+    pub fn set_node_table_gc_delay(&self, seconds: Option<u32>) {
+        self.0.node_entries.state.lock().unwrap().delete_delay =
+            seconds.map(|value| Duration::from_secs(u64::from(value)));
+    }
+
+    /// The configured startup deletion delay; None means infinity.
+    #[doc(hidden)]
+    pub fn node_table_gc_delay(&self) -> Option<u32> {
+        self.0
+            .node_entries
+            .state
+            .lock()
+            .unwrap()
+            .delete_delay
+            .map(|delay| {
+                u32::try_from(delay.as_secs()).expect("node deletion delay came from u32 seconds")
+            })
     }
 
     /// Retire at most `budget` unreferenced node-entry slots whose delay elapsed.
@@ -3098,12 +3470,16 @@ mod tests {
         let first_slot = first.slot;
         let old_generation = first.generation;
         drop(first);
-        let deadline = directory.state.lock().unwrap().slots[first_slot]
-            .entry
-            .as_ref()
-            .unwrap()
-            .retire_at
-            .unwrap();
+        let deadline = {
+            let state = directory.state.lock().unwrap();
+            state.slots[first_slot]
+                .entry
+                .as_ref()
+                .unwrap()
+                .retired_at
+                .unwrap()
+                + state.delete_delay.unwrap()
+        };
         assert_eq!(
             directory.retire_step(1, deadline - Duration::from_secs(1)),
             1
@@ -3204,5 +3580,166 @@ mod tests {
                 .identities,
             2
         );
+    }
+
+    #[test]
+    fn node_entry_preparation_is_private_and_pending_cancellation_preserves_other_owners() {
+        let vm = VmIdentityDomain::new();
+        vm.set_node_table_gc_delay(Some(0));
+        let node = Atom::known("pending-directory@identity.test");
+        let abandoned = vm.prepare_node_entry(node.clone()).unwrap();
+        assert!(
+            vm.snapshot_node_entries(|work| assert_eq!(work, 0))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!vm.node_connection_pending(&node));
+        drop(abandoned);
+        assert_eq!(vm.0.node_entries.state.lock().unwrap().prepared_names, 0);
+        let first = vm.prepare_node_entry(node.clone()).unwrap();
+        let second = vm.prepare_node_entry(node.clone()).unwrap();
+        let carrier = vm
+            .classify_pid(ErlPid::new(node.clone(), 7, 3, 47), None)
+            .unwrap();
+        let first = first.commit_pending();
+        let second = second.commit_pending();
+        assert!(vm.node_connection_pending(&node));
+        assert_eq!(vm.snapshot_node_entries(|_| {}).unwrap().len(), 1);
+        drop(first);
+        assert!(
+            vm.node_connection_pending(&node),
+            "one cancelled dial cannot retire another published lease"
+        );
+        drop(second);
+        assert!(!vm.node_connection_pending(&node));
+        assert_eq!(vm.snapshot_node_entries(|_| {}).unwrap().len(), 1);
+        drop(carrier);
+        assert!(vm.snapshot_node_entries(|_| {}).unwrap().is_empty());
+    }
+
+    #[test]
+    fn node_entry_connection_ids_wrap_per_entry_and_displaced_tokens_cannot_clear_replacements() {
+        let vm = VmIdentityDomain::new();
+        vm.set_node_table_gc_delay(Some(0));
+        let node = Atom::known("connection-directory@identity.test");
+        let carrier = vm
+            .classify_pid(ErlPid::new(node.clone(), 11, 13, 53), None)
+            .unwrap();
+        {
+            let mut state = vm.0.node_entries.state.lock().unwrap();
+            let slot = state.names[&node];
+            state.slots[slot].entry.as_mut().unwrap().connection_id = OTP_NODE_CONNECTION_ID_MASK;
+        }
+        let first = vm
+            .prepare_node_entry(node.clone())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(53, VmNodeVisibility::Visible)
+            .unwrap();
+        assert_eq!(first.metadata().connection_id, 0);
+        let replacement = vm
+            .prepare_node_entry(node.clone())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(59, VmNodeVisibility::Hidden)
+            .unwrap();
+        assert_eq!(replacement.metadata().connection_id, 1);
+        assert_eq!(replacement.metadata().creation, 59);
+        assert_eq!(vm.connected_node_entry(&node), Some(replacement.metadata()));
+        drop(first);
+        assert_eq!(vm.connected_node_entry(&node), Some(replacement.metadata()));
+        drop(replacement);
+        let idle = vm.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].node, node);
+        assert_eq!(idle[0].connected, None);
+        let reconnected = vm
+            .prepare_node_entry(node.clone())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(59, VmNodeVisibility::Visible)
+            .unwrap();
+        assert_eq!(reconnected.metadata().connection_id, 2);
+        let last = vm
+            .prepare_node_entry(node.clone())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(61, VmNodeVisibility::Hidden)
+            .unwrap();
+        drop(carrier);
+        assert_eq!(vm.connected_node_entry(&node), Some(last.metadata()));
+        drop(last);
+        assert_eq!(vm.connected_node_entry(&node), None);
+        assert_eq!(
+            vm.snapshot_node_entries(|_| {}).unwrap().len(),
+            1,
+            "a displaced but retained controller still owns its name entry"
+        );
+        drop(reconnected);
+        assert!(vm.snapshot_node_entries(|_| {}).unwrap().is_empty());
+    }
+
+    #[test]
+    fn node_entry_snapshot_charges_refusal_and_infinity_retains_only_published_names() {
+        use std::cell::Cell;
+        let vm = VmIdentityDomain::new();
+        assert_eq!(vm.node_table_gc_delay(), Some(60));
+        vm.set_node_table_gc_delay(None);
+        let node = Atom::known("snapshot-directory@identity.test");
+        let carrier = vm
+            .classify_port(ErlPort::new(node.clone(), 17, 67), None)
+            .unwrap();
+        vm.fail_next_node_identity_admission();
+        let charged = Cell::new(0);
+        assert!(matches!(
+            vm.snapshot_node_entries(|work| charged.set(work)),
+            Err(IdentityClassificationError::NodeEntryCapacity)
+        ));
+        assert_eq!(charged.get(), 1);
+        assert_eq!(vm.retained_node_identity_count(&node), 1);
+        drop(carrier);
+        let directory = &vm.0.node_entries;
+        let future = Instant::now() + Duration::from_secs(100_000_001);
+        assert_eq!(
+            directory
+                .snapshot(|work| assert_eq!(work, 1), future)
+                .unwrap()
+                .len(),
+            1
+        );
+        let unpublished = vm
+            .prepare_node_entry(Atom::known("private-directory@identity.test"))
+            .unwrap();
+        assert_eq!(directory.snapshot(|_| {}, future).unwrap().len(), 1);
+        drop(unpublished);
+        vm.set_node_table_gc_delay(Some(0));
+        assert!(vm.snapshot_node_entries(|_| {}).unwrap().is_empty());
+    }
+
+    #[test]
+    fn node_entry_controller_serial_exhaustion_refuses_publication_without_losing_identity_retention()
+     {
+        let vm = VmIdentityDomain::new();
+        let node = Atom::known("serial-directory@identity.test");
+        let carrier = vm
+            .classify_ref(ErlRef::new(node.clone(), 71, &[19, 23, 29]).unwrap(), None)
+            .unwrap();
+        {
+            let mut state = vm.0.node_entries.state.lock().unwrap();
+            let slot = state.names[&node];
+            state.slots[slot].entry.as_mut().unwrap().connection_serial = u64::MAX;
+        }
+        let pending = vm
+            .prepare_node_entry(node.clone())
+            .unwrap()
+            .commit_pending();
+        assert!(matches!(
+            pending.publish_connection(71, VmNodeVisibility::Visible),
+            Err(IdentityClassificationError::NodeEntryCapacity)
+        ));
+        assert!(!vm.node_connection_pending(&node));
+        assert_eq!(vm.connected_node_entry(&node), None);
+        assert_eq!(vm.retained_node_identity_count(&node), 1);
+        drop(carrier);
     }
 }
