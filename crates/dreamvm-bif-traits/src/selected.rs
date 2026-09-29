@@ -1448,6 +1448,36 @@ impl<'build> NativeBuild<'_, 'build> {
         self.inner.pid(value).map(|inner| NativeBuilt { inner })
     }
 
+    /// Stage one nonnegative integer in the return transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when recipe storage cannot be allocated.
+    pub fn unsigned_integer(
+        &mut self,
+        value: u64,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .unsigned_integer(value)
+            .map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one external `fun M:F/A` identity in the return transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when recipe storage cannot be allocated.
+    pub fn external_fun(
+        &mut self,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .external_fun(module, function, arity)
+            .map(|inner| NativeBuilt { inner })
+    }
+
     /// Stage one canonical reference identity.
     ///
     /// # Errors

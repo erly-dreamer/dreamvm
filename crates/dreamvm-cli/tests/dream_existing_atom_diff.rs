@@ -87,6 +87,10 @@ main(_) ->
     Pr("btea_absent", Bg(fun() -> binary_to_existing_atom(<<"dream_never_referenced_qqx8">>) end)),
     Pr("bta_overlong", Bg(fun() -> binary_to_atom(binary:copy(<<"a">>, 256)) end)),
     Pr("btea_overlong", Bg(fun() -> binary_to_existing_atom(binary:copy(<<"a">>, 256)) end)),
+    Pr("bta_nonbinary", Bg(fun() -> binary_to_atom(42) end)),
+    Pr("bta_partial", Bg(fun() -> binary_to_atom(<<1:1>>) end)),
+    <<_:1,Unaligned:24/bitstring>> = <<0:1,"abc">>,
+    Pr("bta_unaligned", binary_to_atom(Unaligned)),
     %% (c) existing ASCII atom resolves under both utf8 and latin1
     Pr("btea_utf8_existing",   Bg(fun() -> binary_to_existing_atom(<<"dream_btea_present_zzq2">>, utf8) end)),
     Pr("btea_latin1_existing", Bg(fun() -> binary_to_existing_atom(<<"dream_btea_present_zzq2">>, latin1) end)),

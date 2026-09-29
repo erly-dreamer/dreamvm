@@ -163,7 +163,6 @@ impl std::fmt::Debug for DeflateStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeflateStream")
             .field("mode", &self.mode)
-            .field("pending_len", &self.pending.len())
             .finish()
     }
 }
@@ -172,7 +171,6 @@ impl std::fmt::Debug for InflateStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InflateStream")
             .field("mode", &self.mode)
-            .field("pending_len", &self.pending.len())
             .field("eos", &self.eos)
             .finish()
     }

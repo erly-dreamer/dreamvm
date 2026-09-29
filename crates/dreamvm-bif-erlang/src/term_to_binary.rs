@@ -1596,9 +1596,9 @@ impl SelectedEtfContinuation {
                     }
                     return Ok(result);
                 }
-                Self::push_encode_event(stream, Event::EndString).pipe(Ok)
+                Ok(Self::push_encode_event(stream, Event::EndString))
             }
-            SelectedEtfEncodeFrame::End => Self::push_encode_event(stream, Event::End).pipe(Ok),
+            SelectedEtfEncodeFrame::End => Ok(Self::push_encode_event(stream, Event::End)),
             SelectedEtfEncodeFrame::EndRoot { root, release } => {
                 let result = Self::push_encode_event(stream, Event::End);
                 if matches!(result, SelectedEtfEncodeAdvance::Retry) {
@@ -2854,6 +2854,9 @@ impl YieldingBifContinuation for SelectedEtfContinuation {
                 future,
                 reductions: reductions.saturating_add(base_reductions),
             },
+            YieldingBifStep::DisplayStringTrap { .. } | YieldingBifStep::RegexTrap { .. } => {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
         })
     }
 }

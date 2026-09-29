@@ -5584,6 +5584,33 @@ fn selected_build_system_profile<'build>(
     builder.tuple(&[target, options])
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_build_native_system_profile<'build>(
+    builder: &mut dreamvm_bif_traits::NativeBuild<'_, 'build>,
+    config: Option<&SelectedSystemProfileConfig>,
+) -> Result<dreamvm_bif_traits::NativeBuilt<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let Some(config) = config else {
+        return builder.atom(Atom::known("undefined"));
+    };
+    let mut options = builder.nil()?;
+    for (enabled, name) in [
+        (config.runnable_ports, "runnable_ports"),
+        (config.runnable_procs, "runnable_procs"),
+        (config.scheduler, "scheduler"),
+        (config.exclusive, "exclusive"),
+    ] {
+        if enabled {
+            let option = builder.atom(Atom::known(name))?;
+            options = builder.cons(option, options)?;
+        }
+    }
+    let target = match &config.target {
+        SelectedSystemProfileTarget::Process(pid) => builder.pid(pid.clone())?,
+        SelectedSystemProfileTarget::Port(port) => builder.port(port.clone())?,
+    };
+    builder.tuple(&[target, options])
+}
+
 /// Clear a profiler whose receiver has exited. PortTable and LiveSet invoke
 /// this after releasing their liveness locks, so a concurrent setter can hold
 /// the profile lock across its exact live-target check and terminal commit.
@@ -5616,7 +5643,7 @@ pub fn bif_system_profile_0_selected<'call>(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     match call.return_built(args, &[], move |builder| {
-        let result = selected_build_system_profile(builder, config.as_ref())?;
+        let result = selected_build_native_system_profile(builder, config.as_ref())?;
         builder.select(result)
     }) {
         Ok(outcome) => outcome,
@@ -6468,6 +6495,47 @@ fn selected_build_monitor_snapshot<'build>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn selected_build_native_monitor_snapshot<'build>(
+    builder: &mut dreamvm_bif_traits::NativeBuild<'_, 'build>,
+    snapshot: &SystemMonitorSnapshot,
+) -> Result<dreamvm_bif_traits::NativeBuilt<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let Some(pid) = snapshot.pid.as_ref() else {
+        return builder.atom(Atom::known("undefined"));
+    };
+    let mut options = builder.nil()?;
+    if snapshot.long_msgq_on != 0 {
+        let tag = builder.atom(Atom::known("long_message_queue"))?;
+        let off = builder.unsigned_integer(snapshot.long_msgq_off as u64)?;
+        let on = builder.unsigned_integer(snapshot.long_msgq_on as u64)?;
+        let limits = builder.tuple(&[off, on])?;
+        let option = builder.tuple(&[tag, limits])?;
+        options = builder.cons(option, options)?;
+    }
+    for (name, limit) in [
+        ("long_gc", snapshot.long_gc_ms),
+        ("long_schedule", snapshot.long_schedule_ms),
+        ("large_heap", snapshot.large_heap as u64),
+    ] {
+        if limit != 0 {
+            let tag = builder.atom(Atom::known(name))?;
+            let limit = builder.unsigned_integer(limit)?;
+            let option = builder.tuple(&[tag, limit])?;
+            options = builder.cons(option, options)?;
+        }
+    }
+    if snapshot.busy_port {
+        let option = builder.atom(Atom::known("busy_port"))?;
+        options = builder.cons(option, options)?;
+    }
+    if snapshot.busy_dist_port {
+        let option = builder.atom(Atom::known("busy_dist_port"))?;
+        options = builder.cons(option, options)?;
+    }
+    let receiver = builder.pid(pid.clone())?;
+    builder.tuple(&[receiver, options])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_monitor_raise<'call>(
     call: &mut NativeCall<'call>,
     error: ExceptionSpec,
@@ -6503,7 +6571,7 @@ pub fn bif_erts_internal_system_monitor_1_selected<'call>(
             .unwrap_or_default()
     };
     match call.return_built(args, &[], move |builder| {
-        let value = selected_build_monitor_snapshot(builder, &snapshot)?;
+        let value = selected_build_native_monitor_snapshot(builder, &snapshot)?;
         builder.select(value)
     }) {
         Ok(outcome) => outcome,

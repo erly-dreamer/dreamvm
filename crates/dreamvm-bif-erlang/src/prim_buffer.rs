@@ -1132,6 +1132,7 @@ impl PrimBufferFindContinuation {
         let resource_ref = self
             .resource
             .as_ref()
+            .cloned()
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
         let resource = resource_ref
             .as_erased_any()

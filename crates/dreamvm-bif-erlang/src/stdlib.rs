@@ -9891,9 +9891,9 @@ pub fn bif_os_env_0_selected<'call>(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn build_env_charlist_bytes<'build>(
-    builder: &mut dreamvm_term::TermBuilder<'build>,
+    builder: &mut dreamvm_bif_traits::NativeBuild<'_, 'build>,
     bytes: &[u8],
-) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+) -> Result<dreamvm_bif_traits::NativeBuilt<'build>, dreamvm_term::RegionSetTermBuildRejection> {
     let mut result = builder.nil()?;
     if let Ok(text) = std::str::from_utf8(bytes) {
         for character in text.chars().rev() {
@@ -9911,9 +9911,9 @@ fn build_env_charlist_bytes<'build>(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn build_native_env_charlist<'build>(
-    builder: &mut dreamvm_term::TermBuilder<'build>,
+    builder: &mut dreamvm_bif_traits::NativeBuild<'_, 'build>,
     value: &std::ffi::OsStr,
-) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+) -> Result<dreamvm_bif_traits::NativeBuilt<'build>, dreamvm_term::RegionSetTermBuildRejection> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -11128,8 +11128,16 @@ fn selected_binary_to_atom<'call>(
     } else {
         false
     };
-    let length = match args.with_term_ref(0, |value| value.binary_len()) {
-        Ok(Ok(Some(length))) if length <= SELECTED_ATOM_MAX_UTF8_BYTES => length,
+    let length = match args.with_term_ref(0, |value| value.bitstring_bit_len()) {
+        Ok(Ok(Some(bits))) if bits % 8 != 0 => {
+            return selected_atom_conversion_exception(call, ExceptionSpec::Badarg);
+        }
+        Ok(Ok(Some(bits))) if bits / 8 <= SELECTED_ATOM_MAX_UTF8_BYTES as u64 => {
+            (bits / 8) as usize
+        }
+        Ok(Ok(None)) => {
+            return selected_atom_conversion_exception(call, ExceptionSpec::Badarg);
+        }
         Ok(Ok(_)) => {
             return selected_atom_conversion_exception(
                 call,
@@ -11154,9 +11162,13 @@ fn selected_binary_to_atom<'call>(
         }
     };
     let mut bytes = [0u8; SELECTED_ATOM_MAX_UTF8_BYTES];
-    match args.with_term_ref(0, |value| value.copy_binary_window(0, &mut bytes[..length])) {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return selected_atom_conversion_exception(call, ExceptionSpec::RustPanic),
+    match args.with_term_ref(0, |value| {
+        value.with_binary_window(0, length, |window| {
+            bytes[..length].copy_from_slice(window)
+        })
+    }) {
+        Ok(Ok(Some(()))) => {}
+        Ok(Ok(None)) => return selected_atom_conversion_exception(call, ExceptionSpec::RustPanic),
         Ok(Err(rejection)) => {
             return selected_atom_conversion_exception(
                 call,
