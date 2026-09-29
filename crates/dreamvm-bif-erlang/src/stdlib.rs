@@ -5439,12 +5439,6 @@ pub(crate) fn append_lists_metered(
     Ok((acc, append_raw_cost(copied_len)))
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "++", arity = 2, cost = "len(arg1) / 32")]
-pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
-    append_lists(list1, list2)
-}
-
 /// Selected `erlang:'++'/2` entry. The continuation owns its source roots and
 /// copies only bounded chunks into the destination process heap.
 #[cfg(feature = "term-heap-kernel-migration")]
