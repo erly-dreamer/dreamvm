@@ -170,6 +170,7 @@ main(_) ->
     Bg = fun(L, R) -> try L -- R catch error:badarg -> badarg end end,
     Pr("subtract_exact", [1, 1.0, 2, 1] -- [1, 1.0]),
     Pr("subtract_duplicate", [a,b,a,c,a,b] -- [a,b,a,z]),
+    Pr("subtract_alias", erlang:subtract([1,1.0,a,a], [1.0,a]) =:= ([1,1.0,a,a] -- [1.0,a])),
     Pr("subtract_signed_zero", [-0.0,0.0] -- [0.0]),
     K = #{k => [1,{a,<<1:3>>}]},
     Pr("subtract_nested", [K,#{1 => a},K,#{1.0 => a}] -- [K,#{1.0 => a}]),
@@ -202,6 +203,7 @@ main(_) ->
         [
             "subtract_exact=[2,1]",
             "subtract_duplicate=[c,a,b]",
+            "subtract_alias=true",
             "subtract_signed_zero=[-0.0]",
             "subtract_nested=[#{1 => a},#{k => [1,{a,<<1:3>>}]}]",
             "subtract_resource=true",

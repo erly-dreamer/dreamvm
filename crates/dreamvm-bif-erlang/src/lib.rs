@@ -486,6 +486,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_and_selected_shim as *const (),
         stdlib::bif_append_op_selected_shim as *const (),
         stdlib::bif_subtract_op_selected_shim as *const (),
+        stdlib::bif_subtract_2_selected_shim as *const (),
         stdlib::bif_binary_part_2_selected_shim as *const (),
         stdlib::bif_binary_part_3_selected_shim as *const (),
         stdlib::bif_bit_size_selected_shim as *const (),

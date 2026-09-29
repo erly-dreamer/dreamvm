@@ -1904,7 +1904,8 @@ selected continuation currently charges the former copying rate; its yielding
 destination has no heap free-word query, so the allocation-path charge remains
 a correctness gap before this provider can be accepted as BEAM-compatible.
 
-Selected `erlang:'--'/2` validates both proper list spines, retains each
+Selected `erlang:'--'/2` and its `erlang:subtract/2` alias validate both
+proper list spines, retain each
 working value in the interpreter's root slab, and removes the first exact
 occurrence of each right-side value while preserving left-side order. Its
 bounded merge sort and binary search use the selected total term comparison,

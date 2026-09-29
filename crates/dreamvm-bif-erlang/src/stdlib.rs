@@ -5452,6 +5452,25 @@ pub fn bif_subtract_op_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(SubtractSeed))
 }
 
+/// `erlang:subtract/2` is OTP's named alias for list subtraction.
+///
+/// Both spellings use the same retained-root continuation and exact equality.
+/// OTP registers both entries in `erts/emulator/beam/bif.tab`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "subtract",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_subtract_2_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(SubtractSeed))
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 const SUBTRACT_WORK_PER_SLICE: usize = 128;
 #[cfg(feature = "term-heap-kernel-migration")]
