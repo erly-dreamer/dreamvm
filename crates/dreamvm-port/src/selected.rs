@@ -203,6 +203,7 @@ pub enum ResidentPortOpen {
     },
     RamFile {
         binary_mode: bool,
+        name: String,
     },
 }
 
@@ -1040,9 +1041,13 @@ pub fn decode_owned_port_open(
         // OTP searches its linked driver list and never falls back to a shell
         // for this spelling. The selected port table currently owns this
         // linked driver; other names are not OS commands.
-        if command == "ram_file_drv" && !config.exit_status && !busy_limits_port_set {
+        if command.split(' ').next() == Some("ram_file_drv")
+            && !config.exit_status
+            && !busy_limits_port_set
+        {
             return Ok(ResidentPortOpen::RamFile {
                 binary_mode: config.binary_mode,
+                name: command,
             });
         }
         return Err(ResidentPortOpenError::Badarg);
@@ -1095,12 +1100,13 @@ pub fn decode_owned_port_open(
             name: command,
         });
     }
-    if kind == NameKind::Spawn && command == "ram_file_drv" {
+    if kind == NameKind::Spawn && command.split(' ').next() == Some("ram_file_drv") {
         if config.exit_status || busy_limits_port_set {
             return Err(ResidentPortOpenError::Badarg);
         }
         return Ok(ResidentPortOpen::RamFile {
             binary_mode: config.binary_mode,
+            name: command,
         });
     }
     Ok(match kind {

@@ -366,6 +366,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_atomics_compare_exchange_selected_shim as *const (),
         erts_internal::bif_atomics_info_selected_shim as *const (),
         time_units_selected::bif_erts_internal_time_unit_selected_shim as *const (),
+        time_units_selected::bif_erts_internal_perf_counter_unit_selected_shim as *const (),
         math_constants_selected::bif_math_pi_selected_shim as *const (),
         math_constants_selected::bif_math_tau_selected_shim as *const (),
         math_selected::bif_math_sin_selected_shim as *const (),

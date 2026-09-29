@@ -5008,7 +5008,10 @@ mod selected_tests {
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = test_owner(&table);
         let port = open_port_selected(
-            crate::ResidentPortOpen::RamFile { binary_mode: true },
+            crate::ResidentPortOpen::RamFile {
+                binary_mode: true,
+                name: "ram_file_drv".to_owned(),
+            },
             owner.clone(),
             &mut table,
             &handle,
@@ -5019,7 +5022,10 @@ mod selected_tests {
         table.set_max_ports(1);
         assert_eq!(
             open_port_selected(
-                crate::ResidentPortOpen::RamFile { binary_mode: false },
+                crate::ResidentPortOpen::RamFile {
+                    binary_mode: false,
+                    name: "ram_file_drv".to_owned(),
+                },
                 owner,
                 &mut table,
                 &handle,

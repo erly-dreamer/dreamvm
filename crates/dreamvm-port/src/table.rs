@@ -708,7 +708,9 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                 .map_err(Self::map_open_io)?;
                 PreparedPortOpenSlot::Os(port_object)
             }
-            RamFile { binary_mode } => PreparedPortOpenSlot::Ram(RamFilePort::new(binary_mode)),
+            RamFile { binary_mode, name } => {
+                PreparedPortOpenSlot::Ram(RamFilePort::with_open_name(binary_mode, name))
+            }
             IpTracer {
                 listen_port,
                 queue_size,
@@ -1756,14 +1758,14 @@ impl PortTable {
             });
         }
 
-        for (slot, (_ram, id, owner)) in &self.ram_files {
+        for (slot, (ram, id, owner)) in &self.ram_files {
             out.push(PortSnapshot {
                 id: id.to_string(),
                 slot: *slot,
                 connected_pid: owner.to_string(),
                 // OTP: `ram_file_drv` is a linked-in driver; the port controls
                 // that driver, not an external process.
-                name: "ram_file_drv".to_string(),
+                name: ram.name.clone(),
                 // ram_file replies are byte lists or binaries per the caller's
                 // open mode; the port itself has no fixed binary flag, so it is
                 // reported as a non-binary linked-in driver port.
@@ -2460,12 +2462,12 @@ impl PortTable {
                 os_pid: port.os_pid,
             }));
         }
-        if let Some((_ram, port, owner)) = self.ram_files.get(&id) {
+        if let Some((ram, port, owner)) = self.ram_files.get(&id) {
             return Ok(Some(PortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
                 owner_linked: !self.owner_unlinked.contains(&id),
-                name: "ram_file_drv".to_string(),
+                name: ram.name.clone(),
                 input_bytes: 0,
                 output_bytes: 0,
                 queue_bytes: 0,
@@ -2572,12 +2574,12 @@ impl PortTable {
                 os_pid: port.os_pid,
             }));
         }
-        if let Some((_ram, port, owner)) = self.ram_files.get(&id) {
+        if let Some((ram, port, owner)) = self.ram_files.get(&id) {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
                 id: port.clone(),
                 owner: owner.clone(),
                 owner_linked: !self.owner_unlinked.contains(&id),
-                name: try_name("ram_file_drv")?,
+                name: try_name(&ram.name)?,
                 input_bytes: 0,
                 output_bytes: 0,
                 queue_bytes: 0,
@@ -5917,7 +5919,10 @@ mod tests {
 
         let identity = table
             .prepare_selected_port_open(
-                crate::ResidentPortOpen::RamFile { binary_mode: true },
+                crate::ResidentPortOpen::RamFile {
+                    binary_mode: true,
+                    name: "ram_file_drv".to_owned(),
+                },
                 owner.clone(),
             )
             .expect("reserve selected open identity");
@@ -5928,7 +5933,10 @@ mod tests {
 
         let identity = table
             .prepare_selected_port_open(
-                crate::ResidentPortOpen::RamFile { binary_mode: true },
+                crate::ResidentPortOpen::RamFile {
+                    binary_mode: true,
+                    name: "ram_file_drv extra".to_owned(),
+                },
                 owner,
             )
             .expect("reserve retry identity");
@@ -5939,6 +5947,14 @@ mod tests {
         assert_eq!(prepared.table.is_port_open(&port), Ok(false));
         assert_eq!(prepared.commit(), port);
         assert_eq!(table.is_port_open(&port), Ok(true));
+        let key = port
+            .local_parts(&table.identity_domain)
+            .expect("selected port belongs to its table");
+        let info = table
+            .selected_info_snapshot(key, Some(crate::ResidentPortInfoItem::Name))
+            .expect("port-info snapshot")
+            .expect("committed RAM-file slot");
+        assert_eq!(info.name.as_deref(), Some("ram_file_drv extra"));
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

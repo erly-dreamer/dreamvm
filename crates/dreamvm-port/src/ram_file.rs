@@ -153,6 +153,8 @@ impl RamReply {
 /// separate allocation `size`; the `Vec` grows on demand, and `end` is the
 /// authoritative valid length.
 pub struct RamFilePort {
+    /// Original open command, including any arguments after the driver name.
+    pub(crate) name: String,
     /// Open-mode flags (`RAM_FILE_MODE_READ` / `RAM_FILE_MODE_WRITE`), set by
     /// the `RAM_FILE_OPEN` command. Zero until opened.
     flags: u32,
@@ -290,7 +292,12 @@ impl RamFilePort {
     /// `binary_mode` reflects the `binary` open-port option. The buffer is
     /// empty until the first `RAM_FILE_OPEN` command arrives.
     pub fn new(binary_mode: bool) -> Self {
+        Self::with_name(binary_mode, "ram_file_drv".to_owned())
+    }
+
+    fn with_name(binary_mode: bool, name: String) -> Self {
         RamFilePort {
+            name,
             flags: 0,
             buf: Vec::new(),
             end: 0,
@@ -300,6 +307,12 @@ impl RamFilePort {
             #[cfg(all(test, feature = "term-heap-kernel-migration"))]
             fail_next_prepare: None,
         }
+    }
+
+    /// Create a selected linked port with its exact OTP-visible open name.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_open_name(binary_mode: bool, name: String) -> Self {
+        Self::with_name(binary_mode, name)
     }
 
     /// Process one binary command, queueing exactly one reply.
