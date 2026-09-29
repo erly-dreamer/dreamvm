@@ -27197,23 +27197,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(ResidentStatelessBifFailure::TerminalInstall);
                     }
                 };
-                let inet_control = port_table
-                    .prepare_inet_driver_control(&port, operation, &data)
-                    .map_err(|failure| match failure {
-                        ResidentPortControlError::Badarg => ResidentStatelessBifFailure::Dispatch,
-                        ResidentPortControlError::SystemLimit => {
-                            ResidentStatelessBifFailure::TerminalInstall
-                        }
-                    })?;
-                let output = if let Some(control) = inet_control.as_ref() {
-                    let mut reply = Vec::new();
-                    reply
-                        .try_reserve_exact(control.reply_bytes().len())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    reply.extend_from_slice(control.reply_bytes());
-                    reply
+                let (output, inet_control) = if operation == u32::from(b'p') {
+                    let reply = dreamvm_port::port_control_identity(&port, operation, data, port_table)
+                        .map_err(|failure| match failure {
+                            ResidentPortControlError::Badarg => ResidentStatelessBifFailure::Dispatch,
+                            ResidentPortControlError::SystemLimit => {
+                                ResidentStatelessBifFailure::TerminalInstall
+                            }
+                        })?;
+                    (reply, None)
                 } else {
-                    dreamvm_port::port_control_identity(&port, operation, data, port_table)
+                    let control = port_table
+                        .prepare_inet_driver_control(&port, operation, &data)
                         .map_err(|failure| match failure {
                             ResidentPortControlError::Badarg => {
                                 ResidentStatelessBifFailure::Dispatch
@@ -27222,6 +27217,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ResidentStatelessBifFailure::TerminalInstall
                             }
                         })?
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    let mut reply = Vec::new();
+                    reply
+                        .try_reserve_exact(control.reply_bytes().len())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    reply.extend_from_slice(control.reply_bytes());
+                    (reply, Some(control))
                 };
                 let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
                     if !roots.is_empty() {
