@@ -44,6 +44,65 @@ use std::sync::{Arc, RwLock};
 use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_trace::registry::SessionMap;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Default)]
+struct SelectedTraceSessionRetirements {
+    pending: Vec<u64>,
+    reserved: usize,
+}
+
+/// One allocation-free finalizer slot reserved before a selected trace
+/// session becomes visible. Dropping an unpublished handle releases the slot;
+/// dropping an armed handle enqueues its ID for scheduler-owned retirement.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub struct SelectedTraceSessionRetirementReservation {
+    vm: std::sync::Weak<VmRegistries>,
+    queued: AtomicBool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTraceSessionRetirementReservation {
+    /// Enqueue one final-handle retirement without acquiring the trace lock.
+    pub fn enqueue(&self, id: u64) {
+        let Some(vm) = self.vm.upgrade() else {
+            return;
+        };
+        let mut retirements = vm
+            .selected_trace_session_retirements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(retirements.reserved > 0);
+        assert!(retirements.pending.len() < retirements.pending.capacity());
+        retirements.pending.push(id);
+        retirements.reserved -= 1;
+        self.queued.store(true, Ordering::Release);
+        drop(retirements);
+        let wakers = vm
+            .selected_trace_session_retirement_wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for wake in wakers.iter() {
+            wake();
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedTraceSessionRetirementReservation {
+    fn drop(&mut self) {
+        if self.queued.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(vm) = self.vm.upgrade() {
+            let mut retirements = vm
+                .selected_trace_session_retirements
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            retirements.reserved -= 1;
+        }
+    }
+}
+
 /// The scalar destination accepted by OTP for emulator error reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SystemLoggerDestination {
@@ -330,6 +389,13 @@ pub struct VmRegistries {
     /// `erts_internal:trace_session_create/3` and freed by
     /// `erts_internal:trace_session_destroy/1`.
     pub trace: RwLock<SessionMap>,
+    /// Final strong trace-session handles enqueue IDs here without taking the
+    /// trace registry lock from a term destructor. Admission reserves one
+    /// queue cell per armed handle before publishing the session.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_trace_session_retirements: std::sync::Mutex<SelectedTraceSessionRetirements>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_trace_session_retirement_wakers: std::sync::Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     /// The EPMD-assigned node creation counter.
     ///
     /// `0` for non-distributed nodes (`nonode@nohost`). Set to the EPMD-assigned
@@ -808,6 +874,64 @@ pub struct VmRegistries {
 pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 impl VmRegistries {
+    /// Reserve the finalizer's queue cell before a session handle is built.
+    /// This reserve includes every other live handle whose last drop may race
+    /// this admission, so the finalizer itself never allocates.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn reserve_selected_trace_session_retirement(
+        self: &Arc<Self>,
+    ) -> Result<SelectedTraceSessionRetirementReservation, ()> {
+        let mut retirements = self
+            .selected_trace_session_retirements
+            .lock()
+            .map_err(|_| ())?;
+        let needed = retirements
+            .pending
+            .len()
+            .checked_add(retirements.reserved)
+            .and_then(|needed| needed.checked_add(1))
+            .ok_or(())?;
+        if retirements.pending.capacity() < needed {
+            let additional = needed - retirements.pending.len();
+            retirements
+                .pending
+                .try_reserve(additional)
+                .map_err(|_| ())?;
+        }
+        retirements.reserved += 1;
+        Ok(SelectedTraceSessionRetirementReservation {
+            vm: Arc::downgrade(self),
+            queued: AtomicBool::new(false),
+        })
+    }
+
+    /// Pop one final-handle retirement. The caller drops this queue lock
+    /// before acquiring the trace registry write lock.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn pop_selected_trace_session_retirement(&self) -> Option<u64> {
+        self.selected_trace_session_retirements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .pop()
+    }
+
+    /// Wake each scheduler sibling after a final-handle callback enqueues
+    /// cleanup. Registration happens at VM startup, outside a destructor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn register_selected_trace_session_retirement_waker(
+        &self,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), ()> {
+        let mut wakers = self
+            .selected_trace_session_retirement_wakers
+            .lock()
+            .map_err(|_| ())?;
+        wakers.try_reserve(1).map_err(|_| ())?;
+        wakers.push(wake);
+        Ok(())
+    }
+
     /// Mint one magic reference in this VM's canonical identity domain.
     /// The shared reference counter keeps it distinct from monitor and timer
     /// references minted elsewhere in the runtime.
@@ -947,6 +1071,12 @@ impl VmRegistries {
             live_node: RwLock::new(None),
             node_name_domain: std::sync::atomic::AtomicU8::new(0),
             trace: RwLock::new(SessionMap::default()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_trace_session_retirements: std::sync::Mutex::new(
+                SelectedTraceSessionRetirements::default(),
+            ),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_trace_session_retirement_wakers: std::sync::Mutex::new(Vec::new()),
             node_creation: std::sync::atomic::AtomicU32::new(0),
             node_pool: RwLock::new(crate::lifecycle::NodePoolView::default()),
             node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),

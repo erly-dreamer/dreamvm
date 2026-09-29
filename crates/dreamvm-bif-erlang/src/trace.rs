@@ -299,6 +299,61 @@ pub(crate) fn trace_session_destroy(session_term: &Term) -> Result<bool, Excepti
     Ok(was_active)
 }
 
+/// Retire one selected session after its final magic-reference owner drops or
+/// an explicit destroy succeeds. The registry entry is the only authority for
+/// trace patterns, monitor limits, and the derived fast-path counters.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn retire_selected_trace_session_on(vm: &crate::vm_registries::VmRegistries, id: u64) -> bool {
+    let mut sessions = vm.trace.write().unwrap();
+    let Some(registry) = sessions.destroy(id) else {
+        return false;
+    };
+    if registry
+        .patterns
+        .values()
+        .chain(registry.local_patterns.values())
+        .any(|value| !matches!(value, MatchSpecValue::Disable))
+    {
+        decrement_session_counter(&vm.sessions_with_patterns);
+    }
+    if profile_patterns_have_active(&registry.call_count_patterns) {
+        decrement_session_counter(&vm.sessions_with_call_count);
+    }
+    if profile_patterns_have_active(&registry.call_time_patterns) {
+        decrement_session_counter(&vm.sessions_with_call_time);
+    }
+    if profile_patterns_have_active(&registry.call_memory_patterns) {
+        decrement_session_counter(&vm.sessions_with_call_memory);
+    }
+    vm.system_monitor_features.store(
+        sessions.0.values().fold(0, |mask, session| {
+            mask | system_monitor_snapshot_mask(&session.system_monitor)
+        }),
+        Ordering::Relaxed,
+    );
+    drop(sessions);
+    drop(registry);
+    true
+}
+
+/// Drain final-handle cleanup after leaving any term destructor or trace lock.
+/// Each invocation is bounded so a process cannot monopolize a scheduler slot.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn drain_selected_trace_session_retirements_on(
+    vm: &crate::vm_registries::VmRegistries,
+    limit: usize,
+) -> usize {
+    let mut retired = 0;
+    while retired < limit {
+        let Some(id) = vm.pop_selected_trace_session_retirement() else {
+            break;
+        };
+        retire_selected_trace_session_on(vm, id);
+        retired += 1;
+    }
+    retired
+}
+
 #[cfg(test)]
 fn trace_session_free(session_term: &Term) -> bool {
     trace_session_destroy(session_term).unwrap_or(false)
@@ -5182,7 +5237,9 @@ pub fn system_monitor_sessions_on(
     for (id, session) in &sessions.0 {
         active.push((*id, session.system_monitor.clone()));
     }
-    active.sort_unstable_by_key(|(id, _)| *id);
+    // OTP walks the implicit default session first, then custom sessions
+    // from the head-inserted trace-session list (newest first).
+    active.sort_unstable_by_key(|(id, _)| (*id != SESSION_DEFAULT, std::cmp::Reverse(*id)));
     Ok(active)
 }
 
