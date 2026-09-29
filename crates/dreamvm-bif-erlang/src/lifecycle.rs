@@ -379,6 +379,7 @@ pub fn connected_peers_snapshot_on(vm: &crate::vm_registries::VmRegistries) -> C
 /// Returns the live node atom when one has been seeded (distributed node);
 /// falls back to `nonode@nohost` for non-distributed nodes. Used by
 /// `nodes(this)` and `nodes(known)` in the BIF layer.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn local_node_term() -> dreamvm_term::Term {
     use dreamvm_term::Term;
     if let Some(a) = live_node_atom() {
@@ -1156,6 +1157,7 @@ fn valid_creation_u32(creation: &Term) -> bool {
 /// OTP source: `erts/emulator/beam/dist.c:4977` (`setnode_2`),
 /// `dist.c:815` (`is_node_name`); `lib/kernel/src/net_kernel.erl`,
 /// `lib/kernel/src/dist_util.erl` (callers).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "setnode", arity = 2, cost = 2)]
 pub fn bif_setnode_2(node_name: Term, creation: Term) -> Result<Term, Exception> {
     // OTP guard order: Creation first, then NodeName.
@@ -1178,6 +1180,18 @@ pub fn bif_setnode_2(node_name: Term, creation: Term) -> Result<Term, Exception>
     // success path is unreachable -- raise `badarg`, matching OTP on a node
     // without a started `net_kernel` (and on an already-alive node).
     Err(Exception::badarg_no_interner())
+}
+
+/// DREAM's daemon owns node activation, so this BEAM handoff always raises
+/// `badarg` for an application caller on the selected runtime as well.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "setnode", arity = 2, cost = 2)]
+pub fn bif_setnode_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(ExceptionSpec::Badarg)
+        .expect("setnode has no application handoff terminal")
 }
 
 /// Read the per-VM `is_alive` override.

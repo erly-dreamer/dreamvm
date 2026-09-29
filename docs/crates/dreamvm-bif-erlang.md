@@ -1024,6 +1024,8 @@ queues the request when the accepted future first polls, and retains the
 owner's reply across caller heap allocation retries.
 The selected `connect_node` request also begins on the trap's first poll;
 its boolean reply remains in a source-free recipe until caller publication.
+The selected `setnode/2` callback raises `badarg` because DREAM's daemon,
+rather than application bytecode, owns the node activation handoff.
 Certificate trust-store state follows OTP's `pubkey_os_cacerts.beam` through
 `persistent_term`, outside `VmRegistries`.
 Under the selected heap, the mutation future carries only `NetTicktimeReply`
