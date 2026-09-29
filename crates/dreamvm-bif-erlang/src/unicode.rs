@@ -584,25 +584,6 @@ pub(crate) fn chardata_to_unicode_utf8(data: &Term) -> Option<Vec<u8>> {
 ///
 /// OTP source: `erts/emulator/beam/erl_unicode.c` `unicode_bin_is_7bit_1`;
 /// `erts/emulator/beam/bif.tab` line 510.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "unicode", name = "bin_is_7bit", arity = 1, cost = 1)]
-pub fn bif_bin_is_7bit_1(data: Term) -> Result<Term, Exception> {
-    let is_7bit = match data.view() {
-        ReprView::Binary(bytes) => bytes.iter().all(|&b| b < 128),
-        // Non-binary: match OTP NIF behaviour (returns false, not badarg).
-        _ => false,
-    };
-    if is_7bit {
-        Ok(Term::atom(
-            erly_symbols::Atom::from_utf8(b"true").expect("true atom"),
-        ))
-    } else {
-        Ok(Term::atom(
-            erly_symbols::Atom::from_utf8(b"false").expect("false atom"),
-        ))
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "unicode", name = "bin_is_7bit", arity = 1, cost = 1)]
 pub fn bif_bin_is_7bit_1_selected<'call>(
