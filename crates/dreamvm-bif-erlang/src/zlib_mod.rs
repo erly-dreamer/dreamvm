@@ -1075,6 +1075,127 @@ pub fn bif_zlib_clear_stash_nif_selected<'call>(
     outcome
 }
 
+/// Read the resource-owned progress stash as `{ok, Value}` or `empty`.
+/// The retained `OwnedTerm` remains in the resource until `clearStash_nif/1`;
+/// a destination refusal can therefore clone the same exact immutable owner
+/// and retry its one-root envelope without copying from a caller heap.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "getStash_nif",
+    arity = 1,
+    cost = 8,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_get_stash_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedZlibGetStashSeed { resource }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibGetStashSeed {
+    resource: ResourceRef,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedZlibGetStashSeed {
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+
+    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedZlibGetStash {
+            resource: self.resource,
+            snapshot: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibGetStash {
+    resource: ResourceRef,
+    /// Outer None means unsnapshotted; inner None is OTP's `empty` result.
+    /// The snapshot survives a destination refusal and a later resource close.
+    snapshot: Option<Option<OwnedTerm>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedZlibGetStash {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let result = (|| {
+            if self.snapshot.is_none() {
+                let stream = self
+                    .resource
+                    .as_erased_any()
+                    .downcast_ref::<ZlibStreamResource>()
+                    .expect("the checked zlib resource retains its type");
+                // Clone the immutable owner under close's state -> stash lock
+                // order, then release both before importing it. The term may
+                // itself contain this resource, so import cannot run under
+                // its state lock.
+                let _state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+                let stash = stream
+                    .selected_stash
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                self.snapshot = Some(stash.clone());
+            }
+            if let Some(value) = self.snapshot.as_ref().expect("stash was snapshotted") {
+                context.return_owned_term_build(value.clone(), |builder, roots| {
+                    let value =
+                        builder.existing(roots.get(0).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                    let result = builder.tuple(&[ok, value])?;
+                    builder.select_result(result)
+                })?;
+            } else {
+                context.return_term(&[], |builder, _| {
+                    let empty = builder.atom(erly_symbols::Atom::known("empty"))?;
+                    builder.select_result(empty)
+                })?;
+            }
+            Ok(YieldingBifStep::Complete { reductions: 8 })
+        })();
+        match result {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
 /// Private OTP initializer. Its numeric options have already passed the
 /// public wrapper's `arg_*/1` checks, but this NIF still validates C-int
 /// admission and zlib's own parameter combinations before mutating the stream.
