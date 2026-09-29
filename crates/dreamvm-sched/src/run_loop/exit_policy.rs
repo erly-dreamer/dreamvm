@@ -747,6 +747,14 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+        // OTP traces process exit before continuing into owned-port cleanup.
+        // Taking the complete prepared cohort before a retry prevents replay.
+        let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.kernel
+                .commit_prepared_selected_exit_trace(&mut prepared)
+        }))
+        .and_then(|result| result);
+        prepared.retain_preclose_panic(trace);
         let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.close_owned_ports_with_reason(&pid, prepared.reason())
         }));
@@ -765,12 +773,6 @@ impl Scheduler {
             }
             Err(incident) => prepared.retain_preclose_panic(Err(incident)),
         }
-        let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.kernel
-                .commit_prepared_selected_exit_trace(&mut prepared)
-        }))
-        .and_then(|result| result);
-        prepared.retain_preclose_panic(trace);
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if !preserve_transient_route {
                 if let Some(key) = self.apply_result_route_key(&pid) {
@@ -851,6 +853,12 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+        let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.kernel
+                .commit_prepared_selected_exit_trace(&mut prepared)
+        }))
+        .and_then(|result| result);
+        prepared.retain_preclose_panic(trace);
         let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.close_owned_ports_with_reason(&pid, prepared.reason())
         }));
@@ -869,12 +877,6 @@ impl Scheduler {
             }
             Err(incident) => prepared.retain_preclose_panic(Err(incident)),
         }
-        let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.kernel
-                .commit_prepared_selected_exit_trace(&mut prepared)
-        }))
-        .and_then(|result| result);
-        prepared.retain_preclose_panic(trace);
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if !preserve_transient_route {
                 if let Some(key) = self.apply_result_route_key(&pid) {

@@ -7380,7 +7380,7 @@ struct PreparedResidentTerminal {
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     active_status_replacement: Option<ExitStatusReason>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    exit_trace: Option<dreamvm_process::SelectedExitTraceRequest>,
+    exit_traces: Vec<dreamvm_process::SelectedExitTraceRequest>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     selected_prefix_drained: bool,
 }
@@ -7425,38 +7425,50 @@ fn snapshot_selected_exit_trace(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     process: &dreamvm_process::Process,
 ) -> (
-    Option<dreamvm_process::SelectedExitTraceRequest>,
+    Vec<dreamvm_process::SelectedExitTraceRequest>,
     Option<crate::host_attachment::HostPanic>,
 ) {
     let effective_flags = process.flags.effective_trace_flags();
     if effective_flags & dreamvm_trace::flags::TRACE_PROCS == 0 {
-        return (None, None);
+        return (Vec::new(), None);
     }
     let Some(vm) = vm else {
         return (
-            None,
+            Vec::new(),
             Some(Box::new(
                 "selected exit trace lacks its explicit VM registry authority",
             )),
         );
     };
-    match dreamvm_bif_erlang::trace::snapshot_selected_exit_trace(
-        vm,
-        &process.pid,
-        effective_flags,
-        process.flags.tracer.clone(),
-    ) {
-        dreamvm_bif_erlang::trace::SelectedExitTraceSnapshot::None => (None, None),
-        dreamvm_bif_erlang::trace::SelectedExitTraceSnapshot::Process(request) => {
-            (Some(request), None)
-        }
-        dreamvm_bif_erlang::trace::SelectedExitTraceSnapshot::UnsupportedModule => (
-            None,
-            Some(Box::new(
-                "selected process exit reached an unsupported module tracer",
-            )),
-        ),
+    let routes = match dreamvm_bif_erlang::trace::snapshot_selected_proc_routes(vm, &process.pid) {
+        Ok(routes) => routes,
+        Err(_) => return (Vec::new(), Some(Box::new("selected exit route snapshot allocation failed"))),
+    };
+    let mut requests = Vec::new();
+    if requests.try_reserve_exact(routes.len()).is_err() {
+        return (Vec::new(), Some(Box::new("selected exit route admission failed")));
     }
+    let mut incident = None;
+    for route in routes {
+        match route.destination {
+            dreamvm_trace::registry::SelectedTraceDestination::Process(tracer) => {
+                requests.push(dreamvm_process::SelectedExitTraceRequest::new(
+                    tracer,
+                    dreamvm_trace::message::snapshot_timestamp(
+                        dreamvm_trace::flags::ts_type(route.flags),
+                    ),
+                ));
+            }
+            dreamvm_trace::registry::SelectedTraceDestination::Port(_)
+            | dreamvm_trace::registry::SelectedTraceDestination::Module { .. } => {
+                if incident.is_none() {
+                    incident = Some(Box::new("selected exit route needs non-process terminal")
+                        as crate::host_attachment::HostPanic);
+                }
+            }
+        }
+    }
+    (requests, incident)
 }
 
 impl ResidentExitMode<'_> {
@@ -9376,7 +9388,7 @@ fn prepare_selected_owner_exit_close_on_lease(
     halted: bool,
     reason: &ExitReason,
     supplemental: dreamvm_process::SelectedOwnerExitSupplementalRoles,
-    exit_trace: &mut Option<dreamvm_process::SelectedExitTraceRequest>,
+    exit_traces: &mut Vec<dreamvm_process::SelectedExitTraceRequest>,
     preselection_replacement: &mut Option<OwnedTerm>,
     preselection_status: Option<ExitStatusReason>,
     post_close: &mut Option<SelectedOwnerExitPostClose>,
@@ -9407,7 +9419,7 @@ fn prepare_selected_owner_exit_close_on_lease(
             reason,
             directory,
             supplemental,
-            exit_trace,
+            exit_traces,
             preselection_replacement,
             preselection_status,
             |term_lease, request| {
@@ -10129,7 +10141,7 @@ fn advance_claimed_selected_owner_exit(
                 #[cfg(not(feature = "beam"))]
                 let status = None;
                 #[cfg(not(feature = "beam"))]
-                let mut native_exit_trace = None;
+                let mut native_exit_trace = Vec::new();
                 #[cfg(not(feature = "beam"))]
                 let mut native_replacement = None;
                 let callback_owned = matches!(
@@ -10159,7 +10171,7 @@ fn advance_claimed_selected_owner_exit(
                     {
                         #[cfg(feature = "beam")]
                         {
-                            &mut prepared.exit_trace
+                            &mut prepared.exit_traces
                         }
                         #[cfg(not(feature = "beam"))]
                         {
@@ -10187,7 +10199,7 @@ fn advance_claimed_selected_owner_exit(
                 selected.prepared.force_immediate = true;
                 let mut no_replacement = None;
                 #[cfg(not(feature = "beam"))]
-                let mut native_exit_trace = None;
+                let mut native_exit_trace = Vec::new();
                 let callback_owned = matches!(
                     &selected.prepared.attachment,
                     PreparedTerminalAttachment::RustHost(host)
@@ -10215,7 +10227,7 @@ fn advance_claimed_selected_owner_exit(
                     {
                         #[cfg(feature = "beam")]
                         {
-                            &mut selected.prepared.exit_trace
+                            &mut selected.prepared.exit_traces
                         }
                         #[cfg(not(feature = "beam"))]
                         {
@@ -10236,7 +10248,7 @@ fn advance_claimed_selected_owner_exit(
                     .as_mut()
                     .expect("live panic fanout retains its selected seed");
                 #[cfg(not(feature = "beam"))]
-                let mut native_exit_trace = None;
+                let mut native_exit_trace = Vec::new();
                 let callback_owned = matches!(
                     &selected.prepared.attachment,
                     PreparedTerminalAttachment::RustHost(host)
@@ -10264,7 +10276,7 @@ fn advance_claimed_selected_owner_exit(
                     {
                         #[cfg(feature = "beam")]
                         {
-                            &mut selected.prepared.exit_trace
+                            &mut selected.prepared.exit_traces
                         }
                         #[cfg(not(feature = "beam"))]
                         {
@@ -10641,8 +10653,8 @@ impl PreparedSelectedResidentTerminal {
         self.owner_exit.take_external_reason()
     }
 
-    fn take_exit_trace(&mut self) -> Option<dreamvm_process::PreparedResidentSignalDelivery> {
-        self.owner_exit.take_exit_trace()
+    fn take_exit_traces(&mut self) -> Vec<dreamvm_process::PreparedResidentSignalDelivery> {
+        self.owner_exit.take_exit_traces()
     }
 
     #[cfg(feature = "beam")]
@@ -11047,7 +11059,7 @@ fn prepare_resident_terminal(
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         active_status_replacement: None,
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-        exit_trace: None,
+        exit_traces: Vec::new(),
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         selected_prefix_drained: true,
     })
@@ -11116,7 +11128,7 @@ fn prepare_active_resident_terminal(
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         active_status_replacement: None,
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-        exit_trace: None,
+        exit_traces: Vec::new(),
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         selected_prefix_drained: true,
     })
@@ -32821,9 +32833,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             prepare_active_resident_terminal(resident, self.hosts, self.fibers)?
         };
-        let (exit_trace, trace_incident) =
+        let (exit_traces, trace_incident) =
             snapshot_selected_exit_trace(self.vm_registries, self.process());
-        prepared.exit_trace = exit_trace;
+        prepared.exit_traces = exit_traces;
         prepared.holder_drop_panic = trace_incident;
         let (reason, replacement, status_replacement) = match reason {
             ActiveSelectedExitReason::Normal => (ExitReason::Normal, None, None),
@@ -32921,9 +32933,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             retry,
             mut terminal,
         } = containment;
-        let (exit_trace, trace_incident) =
+        let (exit_traces, trace_incident) =
             snapshot_selected_exit_trace(self.vm_registries, self.process());
-        terminal.exit_trace = exit_trace;
+        terminal.exit_traces = exit_traces;
         terminal.holder_drop_panic = trace_incident;
         if let Some(retirement) = pending_trap_retirement {
             retain_first_panic(retirement, &mut terminal.holder_drop_panic);
@@ -33132,11 +33144,29 @@ struct RunningYieldingResumeDestination<'resume, 'scope> {
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_trace4_endpoint(
+    destination: dreamvm_trace::registry::SelectedTraceDestination,
+) -> Result<Option<(Option<DreamPid>, Option<dreamvm_term::Port>)>, ()> {
+    use dreamvm_trace::registry::SelectedTraceDestination;
+    match destination {
+        SelectedTraceDestination::Process(pid) => Ok(Some((Some(pid), None))),
+        SelectedTraceDestination::Port(port) => Ok(Some((None, Some(port)))),
+        SelectedTraceDestination::Module { module, state } => {
+            if module.as_str() != "erl_tracer" {
+                return Err(());
+            }
+            let endpoint = state.trace_state_endpoint().map_err(|_| ())?;
+            Ok((endpoint.0.is_some() || endpoint.1.is_some()).then_some(endpoint))
+        }
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_trace4_associations_match(
     left: &dreamvm_trace::registry::SelectedTraceeAssociation,
     right: &dreamvm_trace::registry::SelectedTraceeAssociation,
 ) -> Result<bool, ()> {
-    use dreamvm_trace::registry::{SelectedTraceDestination, SelectedTraceeAssociation};
+    use dreamvm_trace::registry::SelectedTraceeAssociation;
 
     if let (SelectedTraceeAssociation::Session(a), SelectedTraceeAssociation::Session(b)) =
         (left, right)
@@ -33151,8 +33181,8 @@ fn selected_trace4_associations_match(
         // structural equality with the new State, so it cannot cause an
         // already_traced rejection.
         (Some(left), Some(right)) => {
-            let old = endpoint(left)?;
-            let new = endpoint(right)?;
+            let old = selected_trace4_endpoint(left)?;
+            let new = selected_trace4_endpoint(right)?;
             Ok(old.is_some() && old == new)
         }
         (None, None) => Ok(true),
@@ -33220,22 +33250,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
                         Err(
                             PreparationFailure::TermDomain(_)
                             | PreparationFailure::Plan(_)
-    fn endpoint(
-        destination: SelectedTraceDestination,
-    ) -> Result<Option<(Option<DreamPid>, Option<dreamvm_term::Port>)>, ()> {
-        match destination {
-            SelectedTraceDestination::Process(pid) => Ok(Some((Some(pid), None))),
-            SelectedTraceDestination::Port(port) => Ok(Some((None, Some(port)))),
-            SelectedTraceDestination::Module { module, state } => {
-                if module.as_str() != "erl_tracer" {
-                    return Err(());
-                }
-                let endpoint = state.trace_state_endpoint().map_err(|_| ())?;
-                Ok((endpoint.0.is_some() || endpoint.1.is_some()).then_some(endpoint))
-            }
-        }
-    }
-
                             | PreparationFailure::Pins(_)
                             | PreparationFailure::RootScratchAllocationFailure,
                         ) => return Err(dreamvm_error::YieldingResumeFailure::Build),
@@ -43121,9 +43135,9 @@ impl ProcessKernel {
         }
         #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
         {
-            let (exit_trace, trace_incident) =
+            let (exit_traces, trace_incident) =
                 snapshot_selected_exit_trace(vm_registries.as_deref(), lease.process());
-            prepared.exit_trace = exit_trace;
+            prepared.exit_traces = exit_traces;
             if prepared.holder_drop_panic.is_none() {
                 prepared.holder_drop_panic = trace_incident;
             }
@@ -44225,7 +44239,7 @@ impl ProcessKernel {
                 PreparedTerminalAttachment::RustHost(host) if host.is_live()
             ),
         );
-        let mut exit_trace = None;
+        let mut exit_traces = Vec::new();
         let mut post_close = None;
         let prepared = prepare_selected_owner_exit_close_on_lease(
             state,
@@ -44235,7 +44249,7 @@ impl ProcessKernel {
             selected.halted,
             &selected.reason,
             supplemental,
-            &mut exit_trace,
+            &mut exit_traces,
             &mut preselection_replacement,
             None,
             &mut post_close,
@@ -44244,7 +44258,7 @@ impl ProcessKernel {
             lease.finish_parked();
             return Err(failure.attach(selected, preselection_replacement));
         }
-        debug_assert!(exit_trace.is_none(), "native-only has no exit tracer");
+        debug_assert!(exit_traces.is_empty(), "native-only has no exit tracer");
         debug_assert!(preselection_replacement.is_none());
         let SelectedOwnerExitPostClose {
             mut owner_exit,
@@ -45482,9 +45496,7 @@ impl ProcessKernel {
         &mut self,
         selected: &mut PreparedSelectedResidentTerminal,
     ) -> std::thread::Result<()> {
-        let Some(delivery) = selected.take_exit_trace() else {
-            return Ok(());
-        };
+        let deliveries = selected.take_exit_traces();
         let Self {
             state, residents, ..
         } = self;
@@ -45493,8 +45505,22 @@ impl ProcessKernel {
             residents: ResidentAccess::Unleased(residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
         };
-        dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
-            .map(|_| ())
+        let mut first = None;
+        for delivery in deliveries {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+            }))
+            .and_then(|result| result)
+            .map(|_| ());
+            if let Err(incident) = result {
+                if first.is_none() {
+                    first = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Physically close one structurally failed prepared selected terminal.
