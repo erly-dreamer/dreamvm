@@ -354,6 +354,14 @@ pub enum SelectedProcessBifEffect {
         flush: bool,
         info: bool,
     },
+    /// Arm or remove one named-node watch after its boolean return publishes.
+    MonitorNode {
+        node: erly_symbols::Atom,
+        enabled: bool,
+        connect: Option<dreamvm_resources::connect_queue::PreparedAutoConnect>,
+        /// Enter OTP's `erlang:dmonitor_node/3` connection fallback.
+        fallback: bool,
+    },
     /// Detach one arbitrary `pg` group argument and admit the host request only
     /// after the caller's trap is durably installed.
     PgHost {
@@ -1118,6 +1126,27 @@ impl<'resident> ProcessBifContext<'resident> {
             reference,
             flush,
             info,
+        });
+        Ok(())
+    }
+
+    /// Stage one node watch or OTP connection fallback after preparing `true`.
+    #[doc(hidden)]
+    pub fn select_monitor_node(
+        &mut self,
+        node: erly_symbols::Atom,
+        enabled: bool,
+        connect: Option<dreamvm_resources::connect_queue::PreparedAutoConnect>,
+        fallback: bool,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::MonitorNode {
+            node,
+            enabled,
+            connect,
+            fallback,
         });
         Ok(())
     }

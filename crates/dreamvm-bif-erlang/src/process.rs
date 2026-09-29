@@ -4327,29 +4327,147 @@ fn bif_demonitor_2_selected<'call>(
 // erlang:monitor_node/{2,3} -- per-process node-down monitoring.
 // ---------------------------------------------------------------------------
 
-/// `erlang:monitor_node/2` -- start or stop monitoring a node for disconnect.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_monitor_node_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
+    let mut passive = false;
+    let mut invalid = false;
+    let mut rejection = None;
+    let visited = args
+        .with_term_ref(2, |options| {
+            options.visit_list(usize::MAX, |item| match item {
+                TermRefListItem::Element(value) => match value.as_atom() {
+                    Ok(Some(atom)) if atom.as_str() == "allow_passive_connect" => {
+                        passive = true;
+                        true
+                    }
+                    Err(error) => {
+                        rejection = Some(crate::arith::selected_projection_exception(error));
+                        false
+                    }
+                    _ => {
+                        invalid = true;
+                        false
+                    }
+                },
+                TermRefListItem::ImproperTail(_) => {
+                    invalid = true;
+                    false
+                }
+            })
+        })
+        .map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(rejection) = rejection {
+        return Err(rejection);
+    }
+    if invalid || !matches!(visited, TermRefListVisit::Proper { .. }) {
+        return Err(ExceptionSpec::BadOption);
+    }
+    Ok(passive)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_monitor_node<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    options: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let passive = if options {
+        match selected_monitor_node_options(args) {
+            Ok(passive) => passive,
+            Err(error) => return selected_process_observation_raise(call, error),
+        }
+    } else {
+        false
+    };
+    let node = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(node))) => node,
+        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => {
+            return selected_process_observation_raise(
+                call,
+                crate::arith::selected_projection_exception(error),
+            )
+        }
+        Err(error) => {
+            return selected_process_observation_raise(
+                call,
+                crate::arith::selected_access_exception(error),
+            )
+        }
+    };
+    // OTP validates options and Node, then distribution liveness, then Bool.
+    if node.as_str() != "nonode@nohost" && !crate::lifecycle::is_alive_override() {
+        return selected_process_observation_raise(call, ExceptionSpec::ErrorName("notalive"));
+    }
+    let enabled = match args.with_term_ref(1, |value| value.as_atom()) {
+        Ok(Ok(Some(flag))) if flag.as_str() == "true" => true,
+        Ok(Ok(Some(flag))) if flag.as_str() == "false" => false,
+        Ok(Ok(_)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => {
+            return selected_process_observation_raise(
+                call,
+                crate::arith::selected_projection_exception(error),
+            )
+        }
+        Err(error) => {
+            return selected_process_observation_raise(
+                call,
+                crate::arith::selected_access_exception(error),
+            )
+        }
+    };
+    if node == process.local_node() {
+        return call
+            .return_bool(args, true)
+            .unwrap_or_else(|failure| selected_process_observation_install_failure(call, failure));
+    }
+    let mut connect = None;
+    let mut fallback = false;
+    if enabled && !crate::lifecycle::is_node_connected_bif(node.as_str()) {
+        if passive {
+            // OTP owns passive connection waiting and reinvokes monitor_node
+            // only after the connection succeeds.
+            fallback = true;
+        } else if let Ok(name) = erly_symbols::NodeName::parse(node.as_str()) {
+            match crate::vm_registries::current_or_fallback()
+                .connect_state
+                .prepare_auto_connect(name)
+            {
+                Ok(admission) => connect = Some(admission),
+                Err(_) => {
+                    return selected_process_observation_raise(call, ExceptionSpec::SystemLimit)
+                }
+            }
+        } else {
+            // An atom need not be a wire node name. OTP's failed auto-connect
+            // fallback delivers {nodedown, Node} and returns true.
+            fallback = true;
+        }
+    }
+    let outcome = match call.return_bool(args, true) {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_process_observation_install_failure(call, failure),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_monitor_node(node, enabled, connect, fallback)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
+
+/// Arm one node-disconnect watch, or remove one watch when `Flag` is `false`.
 ///
-/// When `Flag` is `true`, the calling process arms a watch that delivers
-/// `{nodedown, Node}` when the connection to `Node` drops. When `Flag` is
-/// `false`, one watch is dropped. Watches stack: N `true` calls need N `false`
-/// calls to fully unsubscribe, and a node going down with N outstanding
-/// watches delivers N messages
-/// (`erl_proc_sig_queue.c::convert_to_nodedown_messages`).
+/// Repeated `true` calls stack and a disconnect delivers one `{nodedown, Node}`
+/// per outstanding watch. Monitoring the current node returns `true` without
+/// arming a watch. A remote node on a non-distributed VM raises `notalive`.
+/// A cold node is connected through the VM's distribution owner; a failed
+/// attempt delivers `nodedown` through the ordinary selected mailbox path.
 ///
-/// A node that is not connected yet is dialled first, exactly as OTP's
-/// auto-connect does, and the watch is armed against that attempt; the
-/// `{nodedown, Node}` arrives only if the attempt fails. Monitoring the local
-/// node is a no-op that queues nothing. On a non-distributed VM a remote node
-/// raises `error:notalive`.
-///
-/// Always returns `true` (OTP spec; `monitor_node_3` in `dist.c` line 6638:
-/// `ERTS_BIF_PREP_RET(ret, am_true)`).
-///
-/// Raises `badarg` if `Node` is not an atom or `Flag` is not a boolean.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl::monitor_node/2` (NIF entry
-/// point); C body: `erts/emulator/beam/dist.c::monitor_node` (line 6481).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// OTP source: `erts/emulator/beam/dist.c::monitor_node`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "monitor_node",
@@ -4357,39 +4475,24 @@ fn bif_demonitor_2_selected<'call>(
     cost = 1,
     wants_process = true
 )]
-fn bif_monitor_node_2(
-    caller: &Pid,
-    node: Term,
-    flag: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    monitor_node_impl(caller, node, flag, false, table)
+fn bif_monitor_node_2_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_monitor_node(call, args, process, false)
 }
 
-/// `erlang:monitor_node/3` -- start or stop monitoring a node with options.
+/// Arm or remove a node watch after validating a proper option list.
 ///
-/// Behaves as `monitor_node/2` with an additional `Options` list. The only
-/// recognised option is `allow_passive_connect`.
+/// `allow_passive_connect` enters OTP's `erlang:dmonitor_node/3` fallback when
+/// the node is not connected yet. The original arguments stay rooted while
+/// OTP's `net_kernel:passive_cnct/1` waits for the connection decision. Unknown
+/// options and improper lists raise `badarg` with the `badopt` error-info cause.
 ///
-/// In OTP, `allow_passive_connect` changes the connection strategy: without
-/// it, a not-connected node triggers an async connect attempt that delivers
-/// `{nodedown, Node}` if it fails; with it, the VM falls back to the old
-/// synchronous auto-connect (used by `global` to monitor without racing the
-/// setup). DREAM always takes the asynchronous path, so the option is parsed
-/// (to reject unknowns) but selects no different strategy. Both paths arm the
-/// same watch and reach the same outcome; only the moment the dial is decided
-/// differs.
-///
-/// Raises `badarg` if:
-/// - `Node` is not an atom.
-/// - `Flag` is not a boolean.
-/// - `Options` is not a proper list.
-/// - Any element of `Options` is not a recognised option atom.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl::monitor_node/3` (NIF entry
-/// point); C body: `erts/emulator/beam/dist.c::monitor_node` (line 6481);
-/// `dmonitor_node/3` fallback: `erts/preloaded/src/erlang.erl` line 12546.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// OTP source: `dist.c::monitor_node` and preloaded `erlang:dmonitor_node/3`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "monitor_node",
@@ -4397,108 +4500,13 @@ fn bif_monitor_node_2(
     cost = 1,
     wants_process = true
 )]
-fn bif_monitor_node_3(
-    caller: &Pid,
-    node: Term,
-    flag: Term,
-    options: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Options must be a proper list of recognised option atoms.
-    // `allow_passive_connect` is the only defined option (OTP `dist.c:6491`).
-    let mut cur = &options;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(pair_h, pair_t) => {
-                if !is_atom_named(pair_h, "allow_passive_connect") {
-                    return Err(Exception::badarg_no_interner());
-                }
-                cur = pair_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    monitor_node_impl(caller, node, flag, false, table)
-}
-
-/// Shared implementation for `erlang:monitor_node/{2,3}`.
-///
-/// `_allow_passive_connect` is parsed but selects no different strategy: DREAM
-/// always dials asynchronously and arms the watch against the attempt, which is
-/// what the option's synchronous fallback exists to guarantee.
-fn monitor_node_impl(
-    caller: &Pid,
-    node: Term,
-    flag: Term,
-    _allow_passive_connect: bool,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Node must be an atom (OTP `dist.c:6507`).
-    let node_atom = match node.view() {
-        ReprView::Atom(a) => a.atom().clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    // Flag must be a boolean.
-    let monitor_on = match flag.view() {
-        ReprView::Atom(a) if is_atom_named_idx(a, "true") => true,
-        ReprView::Atom(a) if is_atom_named_idx(a, "false") => false,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // OTP: monitoring the current node itself is a no-op (the dist entry for
-    // erts_this_node is never external; `dep == erts_this_dist_entry` -> break,
-    // `dist.c:6561`) -- returns `true` and queues nothing, regardless of whether
-    // distribution is started. That test is `Node == node()` and nothing wider:
-    // `nonode@nohost` is the local node only while the VM is not alive, and on a
-    // live node it is an ordinary unreachable peer that gets the immediate
-    // `{nodedown, 'nonode@nohost'}`.
-    let is_self = table.is_local_node(&node_atom);
-    if is_self {
-        return Ok(cached_atom!("true"));
-    }
-
-    // A *remote* node requires distribution to be started: OTP's `monitor_node`
-    // runs `erts_dsig_prepare`, whose NOT_ALIVE arm raises `error:notalive`
-    // (`dist.c:6517` `goto done` with `ERTS_BIF_PREP_ERROR(..., am_notalive)`).
-    // So `monitor_node(RemoteNode, _)` on a non-distributed node is `notalive`
-    // for BOTH the `true` and `false` flag -- it does NOT return `true` + an
-    // immediate `{nodedown, Node}` (that is the *distributed*-but-unreachable
-    // behaviour, owned by the daemon's nodedown fan-out).
-    if !crate::lifecycle::is_alive_override() {
-        return Err(Exception::notalive());
-    }
-
-    let caller_erl = local_pid_key(caller, table)?;
-
-    // `monitor_node(Node, false)` is a plain no-op that drops one outstanding
-    // watch (`dist.c:6520`: "Before OTP-21 ... Now it's a simple no-op which
-    // feels more reasonable"). It never connects and never delivers a message.
-    if !monitor_on {
-        table.remove_node_monitor(&caller_erl, &node_atom);
-        return Ok(cached_atom!("true"));
-    }
-
-    // `monitor_node(Node, true)`. OTP arms an `ERTS_MON_TYPE_NODE` monitor on
-    // the peer's dist entry whenever `erts_dsig_prepare` reports CONNECTED or
-    // PENDING, and delivers nothing now: the `{nodedown, Node}` comes when the
-    // connection drops. Only the arm where the auto-connect could not even be
-    // started traps to `dmonitor_node(Node, _, [])`, whose whole body is
-    // `self() ! {nodedown, Node}` (`erlang.erl:12546`).
-    //
-    // DREAM's connection pool is the CONNECTED test, and a queued auto-connect
-    // is its PENDING: arming the watch before the dial resolves is what lets a
-    // cold but reachable node connect instead of answering an instant, false
-    // `nodedown` -- the defect that made every `erlang:monitor_node` caller
-    // (`peer`, `ct_master`, `global`) believe a healthy peer had just died.
-    // `drain_beam_connect_requests` fires the watch if the dial fails, which is
-    // where the genuinely unreachable node gets its `nodedown`.
-    if !crate::lifecycle::is_node_connected_bif(node_atom.as_str()) {
-        crate::lifecycle::enqueue_auto_connect(node_atom.as_str());
-    }
-    table.add_node_monitor(&caller_erl, node_atom);
-
-    Ok(cached_atom!("true"))
+fn bif_monitor_node_3_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_monitor_node(call, args, process, true)
 }
 
 // ---------------------------------------------------------------------------

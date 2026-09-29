@@ -10491,6 +10491,7 @@ impl Scheduler {
                 //
                 // OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
                 // `lib/kernel/src/net_kernel.erl` nodedown subscriber fan-out.
+                DistEvent::MonitorNodeConnectFailed { .. } => {}
                 DistEvent::NodeDown {
                     node,
                     cause,
@@ -10906,6 +10907,10 @@ impl Scheduler {
             }
             DistEvent::NodeDown { .. } => self.apply_selected_nodedown_event(event, true),
             DistEvent::NodeDownShard { .. } => self.apply_selected_nodedown_event(event, false),
+            DistEvent::MonitorNodeConnectFailed { primary, .. } => {
+                let primary = *primary;
+                self.apply_selected_nodedown_event(event, primary)
+            }
             DistEvent::Send { to, message } => {
                 if self.forward_dist_event_to_owner(&event, to) {
                     return Ok(());
@@ -11863,6 +11868,85 @@ impl Scheduler {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_node_monitor_failure_fanout(
+        &self,
+        node: NodeName,
+        primary: bool,
+    ) -> Result<crate::io::PendingSelectedNodeDownFanout, ()> {
+        let mut count = Some(0usize);
+        self.kernel.visit_residents(|process| {
+            if let Some(rare) = process.rare_opt() {
+                for _ in rare
+                    .node_monitors
+                    .iter()
+                    .filter(|watch| watch.as_str() == node.as_str())
+                {
+                    count = count.and_then(|count| count.checked_add(1));
+                }
+            }
+        });
+        let mut node_monitors = Vec::new();
+        node_monitors
+            .try_reserve_exact(count.ok_or(())?)
+            .map_err(|_| ())?;
+        self.kernel.visit_residents(|process| {
+            if let Some(rare) = process.rare_opt() {
+                for _ in rare
+                    .node_monitors
+                    .iter()
+                    .filter(|watch| watch.as_str() == node.as_str())
+                {
+                    node_monitors.push(crate::io::SelectedNodeMonitorDown {
+                        pid: process.pid.clone(),
+                    });
+                }
+            }
+        });
+        let route_end = if primary && self.kernel.state().scheduler_home() == Some(0) {
+            self.io
+                .dist_inbox_routes
+                .as_ref()
+                .map_or(0, |routes| routes.len())
+        } else {
+            0
+        };
+        Ok(crate::io::PendingSelectedNodeDownFanout {
+            node,
+            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            is_hidden: false,
+            notify_node_observers: false,
+            primary,
+            monitor_only: true,
+            connection_links: Arc::from([]),
+            next_connection_link: 0,
+            next_connection_monitor: 0,
+            backstop_links: Vec::new(),
+            next_backstop_link: 0,
+            pending_spawn_monitors: Vec::new(),
+            next_pending_spawn_monitor: 0,
+            pending_spawn_replies: Vec::new(),
+            next_pending_spawn_reply: 0,
+            noconnection_result: DistSpawnReplyResult::Refused(String::new()),
+            spawn_cleanups: Vec::new(),
+            next_spawn_cleanup: 0,
+            pending_monitors: Vec::new(),
+            next_pending_monitor: 0,
+            pending_channel_monitors: Vec::new(),
+            next_pending_channel_monitor: 0,
+            inbound_name_monitors: Vec::new(),
+            next_inbound_name_monitor: 0,
+            next_route: usize::from(route_end != 0),
+            route_end,
+            subscribers: Vec::new(),
+            next_subscriber: 0,
+            node_monitors,
+            next_node_monitor: 0,
+            net_kernel: None,
+            incident: None,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
     fn prepare_selected_nodedown_fanout(
         &self,
@@ -12088,6 +12172,7 @@ impl Scheduler {
             is_hidden,
             notify_node_observers,
             primary,
+            monitor_only: false,
             connection_links,
             next_connection_link: 0,
             next_connection_monitor: 0,
@@ -12259,6 +12344,10 @@ impl Scheduler {
         primary: bool,
     ) -> Result<(), DistEvent> {
         let (node, cause, is_hidden, notify_node_observers) = match &event {
+            DistEvent::MonitorNodeConnectFailed { node, .. } => (
+                node.clone(), dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+                false, false,
+            ),
             DistEvent::NodeDown {
                 node,
                 cause,
@@ -12276,12 +12365,14 @@ impl Scheduler {
             _ => unreachable!("selected node-down service requires its retained FIFO head"),
         };
         let connection_links: &[(DreamPid, DreamPid)] = match &event {
+            DistEvent::MonitorNodeConnectFailed { .. } => &[],
             DistEvent::NodeDown { link_pairs, .. } => link_pairs,
             DistEvent::NodeDownShard {
                 connection_links, ..
             } => connection_links,
             _ => unreachable!("selected node-down service requires its retained FIFO head"),
         };
+        let monitor_only = matches!(&event, DistEvent::MonitorNodeConnectFailed { .. });
         let mut pending = match self.io.pending_selected_nodedown.take() {
             Some(pending) => {
                 assert_eq!(pending.node, node, "node-down retry changed its exact node");
@@ -12301,8 +12392,13 @@ impl Scheduler {
                     pending.primary, primary,
                     "node-down retry changed its scheduler role"
                 );
+                assert_eq!(pending.monitor_only, monitor_only, "node-down retry changed its watch disposition");
                 pending
             }
+            None if monitor_only => match self.prepare_selected_node_monitor_failure_fanout(node, primary) {
+                Ok(pending) => pending,
+                Err(()) => return Err(event),
+            },
             None => match self.prepare_selected_nodedown_fanout(
                 node,
                 cause,
@@ -12577,13 +12673,19 @@ impl Scheduler {
             let (destination, notify) = routes
                 .get(route)
                 .expect("a retained node-down sibling cursor remains in range");
-            destination.push(DistEvent::NodeDownShard {
-                node: pending.node.clone(),
-                cause: pending.cause,
-                is_hidden: pending.is_hidden,
-                notify_node_observers: pending.notify_node_observers,
-                connection_links: Arc::clone(&pending.connection_links),
-            });
+            if pending.monitor_only {
+                destination.push(DistEvent::MonitorNodeConnectFailed {
+                    node: pending.node.clone(), primary: false,
+                });
+            } else {
+                destination.push(DistEvent::NodeDownShard {
+                    node: pending.node.clone(),
+                    cause: pending.cause,
+                    is_hidden: pending.is_hidden,
+                    notify_node_observers: pending.notify_node_observers,
+                    connection_links: Arc::clone(&pending.connection_links),
+                });
+            }
             notify.notify_one();
             pending.next_route += 1;
             self.io.pending_selected_nodedown = Some(pending);
@@ -12723,6 +12825,9 @@ impl Scheduler {
             return Err(event);
         }
 
+        if pending.monitor_only {
+            return Ok(());
+        }
         let mut spawn_cleanup_pending = self
             .kernel
             .state()

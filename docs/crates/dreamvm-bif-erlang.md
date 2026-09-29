@@ -262,6 +262,23 @@ receive consumes pending arrivals and removes the first matching five-tuple,
 including user messages and magic references. The owning-Term callbacks and
 raw demonitor helper are removed.
 
+Selected `erlang:monitor_node/{2,3}` validates options, node shape,
+distribution liveness, and boolean in OTP's order. The proper option list
+accepts repeated `allow_passive_connect`; malformed options carry the `badopt`
+cause. A local watch is a no-op. Remote watches remain solely in the caller's
+`rare.node_monitors`, with one entry per subscription. Queue and deduplication
+capacity are private until the boolean terminal and watch commit; cancellation
+releases that admission. A failed dial enters the selected node-watch fanout,
+which retains its exact destinations through retry and sends no global
+node-down notification for a peer that never connected.
+The passive option preserves the original arguments and enters the activated
+OTP `erlang:dmonitor_node/3` body. Its `net_kernel:passive_cnct/1` request waits
+through the existing native connection owner, then OTP reinvokes the BIF after
+success or sends the ordinary `nodedown` message after failure. The current
+distribution runtime has no `dist_auto_connect=once` or barred-connection
+policy; its inbound-only passive wait is outside that existing policy surface.
+The displaced owning-Term callbacks and raw monitor-node helper are removed.
+
 `erlang:node/0` reads no `Term` argument slice and returns the exact node atom
 through the owner-local immediate atom terminal. `erlang:self/0` validates the
 scheduler's exact current process identity against its caller and returns that

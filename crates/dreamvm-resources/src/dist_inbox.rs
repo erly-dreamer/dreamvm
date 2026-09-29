@@ -295,6 +295,17 @@ impl DistInboxNodeDownCause {
 /// any dependency on that higher crate.
 #[derive(Debug, Clone)]
 pub enum DistEvent {
+    /// An auto-connect failed before the peer ever joined the node pool.
+    ///
+    /// Only `monitor_node` watches receive a DOWN. Global node subscriptions,
+    /// established relationships, and the native net_kernel host see no node
+    /// departure for a connection that never existed.
+    MonitorNodeConnectFailed {
+        /// The node whose pending dial failed.
+        node: NodeName,
+        /// The primary routes this watch-only event to scheduler siblings.
+        primary: bool,
+    },
     /// A message sent to a local process from a remote peer.
     ///
     /// `trace_token` is `Some` when the sender used `DOP_SEND_TT` or
@@ -912,6 +923,7 @@ impl DistEvent {
             | Self::RegSend { .. }
             | Self::NodeUp { .. }
             | Self::NodeUpShard { .. }
+            | Self::MonitorNodeConnectFailed { .. }
             | Self::ResumeDistSendersShard { .. }
             | Self::MonitorPName { .. }
             | Self::RegExit { .. }

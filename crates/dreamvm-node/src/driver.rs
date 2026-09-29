@@ -2350,6 +2350,10 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
             if let Ok(node_atom) = erly_symbols::Atom::from_utf8(req.node.as_str().as_bytes()) {
                 scheduler.fire_node_monitors(&node_atom);
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            scheduler.dist_inbox_sender().push(DistEvent::MonitorNodeConnectFailed {
+                node: req.node.clone(), primary: true,
+            });
         }
         if let Some(reply) = req.reply {
             // Invoke the producer's reply callback with the `connect_node/1`

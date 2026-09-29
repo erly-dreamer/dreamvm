@@ -561,6 +561,7 @@ pub(crate) struct PendingSelectedNodeDownFanout {
     pub(crate) is_hidden: bool,
     pub(crate) notify_node_observers: bool,
     pub(crate) primary: bool,
+    pub(crate) monitor_only: bool,
     pub(crate) connection_links: std::sync::Arc<[(DreamPid, DreamPid)]>,
     pub(crate) next_connection_link: usize,
     pub(crate) next_connection_monitor: usize,

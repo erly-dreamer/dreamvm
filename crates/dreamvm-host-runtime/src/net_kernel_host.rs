@@ -25,6 +25,10 @@
 //! The host supports the read-only `nodename`, `get_state`, `ticktime`,
 //! `get_net_ticktime`, and `longnames` requests. A `connect` request completes
 //! asynchronously after the distribution driver attempts the connection.
+//! `passive_cnct` likewise waits for the existing connection owner and returns
+//! its boolean decision. The supported runtime has no barred-connection state
+//! or `dist_auto_connect=once` policy. OTP uses the same connect decision for
+//! an unbarred peer; a barred peer's inbound-only wait needs that policy owner.
 //! `new_ticktime` likewise queues an OTP-compatible fleet transition and
 //! replies only after the distribution owner admits it. Other
 //! connection-control requests receive `{error, not_supported}` instead of
@@ -556,6 +560,30 @@ async fn drive(
         if let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) {
             #[cfg(feature = "term-heap-kernel-migration")]
             let reply_to = Some(envelope.clone());
+            if let Some(node) = passive_connect_request_node(&envelope.request) {
+                let Some(reply_to) = reply_to else {
+                    continue;
+                };
+                match node {
+                    Some(node) => spawn_connect_reply(
+                        &connect_state,
+                        &host_op_tx,
+                        &pid_gen,
+                        &atom_table,
+                        &supervisor_pid,
+                        reply_to,
+                        node,
+                        &lifecycle,
+                    ),
+                    None => {
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        let _ = tx.reply_term(reply_to, DreamTerm::atom(Atom::known("false")));
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        let _ = tx.reply_gen_call(&reply_to, EtfTerm::Atom(Atom::known("false")));
+                    }
+                }
+                continue;
+            }
             // Connection control: `{connect, _Type, Node}` -- the
             // `net_kernel:connect_node/1` front door. DREAM owns the dist
             // transport outside this gen_server, so this cannot be answered from
@@ -630,14 +658,19 @@ type NetKernelReplyTo = dreamvm_messaging::ReplyTo;
 #[cfg(feature = "term-heap-kernel-migration")]
 type NetKernelReplyTo = GenCallEnvelope;
 
-/// Decode a `{connect, _Type, Node}` net_kernel `'$gen_call'` into the target
-/// node name.
-///
-/// OTP's `net_kernel:connect_node(Node)` is `gen_server:call(net_kernel,
-/// {connect, normal, Node})` (`lib/kernel/src/net_kernel.erl` `connect_node/1`
-/// -> `request/1`). Returns `None` for any other request shape -- the read-only
-/// state queries and the other connection-control calls, which are not outbound
-/// dials.
+/// Decode OTP's passive request, retaining malformed node atoms as a false
+/// connection decision rather than an unsupported protocol error.
+fn passive_connect_request_node(request: &EtfTerm) -> Option<Option<NodeName>> {
+    let EtfTerm::Tuple(elements) = request else {
+        return None;
+    };
+    let [EtfTerm::Atom(tag), EtfTerm::Atom(node)] = elements.as_slice() else {
+        return None;
+    };
+    (tag.as_str() == "passive_cnct").then(|| NodeName::parse(node.as_str()).ok())
+}
+
+/// Decode the ordinary `{connect, _Type, Node}` outbound request.
 fn connect_request_node(request: &EtfTerm) -> Option<NodeName> {
     let EtfTerm::Tuple(elems) = request else {
         return None;

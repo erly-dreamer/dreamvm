@@ -33,7 +33,8 @@
 
 use erly_symbols::NodeName;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Hard cap on the number of BEAM-triggered connect requests that may sit
@@ -85,6 +86,63 @@ pub struct ConnectState {
     queue: Mutex<Vec<ConnectReq>>,
     pending_nodes: Mutex<HashSet<NodeName>>,
     dropped: AtomicU64,
+    prepared_auto_connects: AtomicUsize,
+}
+
+/// Storage rejection before a selected auto-connect becomes visible.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum AutoConnectPreparationRejection {
+    /// The bounded request queue has no unreserved seat.
+    Capacity,
+    /// Queue or pending-set storage could not be reserved.
+    Allocation,
+}
+
+/// Private admission to the VM's existing auto-connect queue.
+///
+/// Queue and deduplication capacity are reserved without marking the node
+/// pending. Dropping this admission rolls back the reservation; commit marks
+/// and queues the node together without allocation. An already-pending node
+/// needs no new seat and retains the existing dial's completion authority.
+#[doc(hidden)]
+pub struct PreparedAutoConnect {
+    state: Arc<ConnectState>,
+    node: Option<NodeName>,
+    reserved: bool,
+}
+
+impl PreparedAutoConnect {
+    /// Publish the admitted dial after the caller's terminal and watch exist.
+    pub fn commit(mut self) {
+        let node = self
+            .node
+            .take()
+            .expect("one auto-connect admission commits once");
+        let mut queue = self.state.queue();
+        let mut pending = self.state.pending_nodes();
+        if self.reserved {
+            self.state
+                .prepared_auto_connects
+                .fetch_sub(1, Ordering::Relaxed);
+            self.reserved = false;
+            if pending.insert(node.clone()) {
+                queue.push(ConnectReq { node, reply: None });
+            }
+        }
+    }
+}
+
+impl Drop for PreparedAutoConnect {
+    fn drop(&mut self) {
+        if self.reserved {
+            let _queue = self.state.queue();
+            let _pending = self.state.pending_nodes();
+            self.state
+                .prepared_auto_connects
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Default for ConnectState {
@@ -111,7 +169,40 @@ impl ConnectState {
             queue: Mutex::new(Vec::new()),
             pending_nodes: Mutex::new(HashSet::new()),
             dropped: AtomicU64::new(0),
+            prepared_auto_connects: AtomicUsize::new(0),
         }
+    }
+
+    /// Reserve one selected auto-connect without publishing a request or mark.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a full queue or storage refusal before either owner changes.
+    pub fn prepare_auto_connect(
+        self: &Arc<Self>,
+        node: NodeName,
+    ) -> Result<PreparedAutoConnect, AutoConnectPreparationRejection> {
+        let mut queue = self.queue();
+        let mut pending = self.pending_nodes();
+        let reserved = !pending.contains(&node);
+        if reserved {
+            let prepared = self.prepared_auto_connects.load(Ordering::Relaxed);
+            if queue.len() + prepared >= CONNECT_QUEUE_CAP {
+                return Err(AutoConnectPreparationRejection::Capacity);
+            }
+            queue
+                .try_reserve(prepared + 1)
+                .map_err(|_| AutoConnectPreparationRejection::Allocation)?;
+            pending
+                .try_reserve(prepared + 1)
+                .map_err(|_| AutoConnectPreparationRejection::Allocation)?;
+            self.prepared_auto_connects.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(PreparedAutoConnect {
+            state: Arc::clone(self),
+            node: Some(node),
+            reserved,
+        })
     }
 
     /// Push a connect request onto the queue for the daemon serve loop to drain.
@@ -148,7 +239,8 @@ impl ConnectState {
     /// runs under the multi-thread daemon or the synchronous no-runtime path.
     pub fn push(&self, req: ConnectReq) {
         let mut q = self.queue();
-        if q.len() >= CONNECT_QUEUE_CAP {
+        let prepared = self.prepared_auto_connects.load(Ordering::Relaxed);
+        if q.len() + prepared >= CONNECT_QUEUE_CAP || q.try_reserve(prepared + 1).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             // Drop `req` (below). For an auto-connect, clear the pending mark so
             // the dedup set does not wedge; a reply-bearing request needs no
@@ -179,14 +271,25 @@ impl ConnectState {
     /// Returns the drained requests; the daemon dials each via `DreamNode::connect`
     /// and invokes any `reply` callback with the outcome.
     pub fn drain(&self) -> Vec<ConnectReq> {
-        std::mem::take(&mut *self.queue())
+        let mut queue = self.queue();
+        let mut replacement = Vec::new();
+        let prepared = self.prepared_auto_connects.load(Ordering::Relaxed);
+        if replacement.try_reserve(prepared).is_err() {
+            return Vec::new();
+        }
+        std::mem::replace(&mut *queue, replacement)
     }
 
     /// Mark an auto-connect to `node` pending. Returns `true` if it was newly
     /// inserted (the caller should enqueue the dial), `false` if one is already in
     /// flight (dedupe).
     pub fn mark_pending(&self, node: &NodeName) -> bool {
-        self.pending_nodes().insert(node.clone())
+        let mut pending = self.pending_nodes();
+        let prepared = self.prepared_auto_connects.load(Ordering::Relaxed);
+        if pending.try_reserve(prepared + 1).is_err() {
+            return false;
+        }
+        pending.insert(node.clone())
     }
 
     /// Whether an auto-connect to `node` is currently in flight (the node is in the
@@ -224,11 +327,62 @@ impl ConnectState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     fn node_name(name: &str) -> NodeName {
         NodeName::parse(name).unwrap()
+    }
+
+    #[test]
+    fn prepared_auto_connect_is_private_and_drop_restores_admission() {
+        let state = Arc::new(ConnectState::new());
+        let peer = node_name("prepared@host");
+        let admission = state
+            .prepare_auto_connect(peer.clone())
+            .expect("reserve dial");
+        assert_eq!(state.depth(), 0);
+        assert!(!state.is_pending(&peer));
+        drop(admission);
+        assert_eq!(state.prepared_auto_connects.load(Ordering::Relaxed), 0);
+        state
+            .prepare_auto_connect(peer.clone())
+            .expect("reserve again")
+            .commit();
+        assert_eq!(state.depth(), 1);
+        assert!(state.is_pending(&peer));
+    }
+
+    #[test]
+    fn prepared_auto_connect_survives_drain_and_competing_deduplication() {
+        let state = Arc::new(ConnectState::new());
+        let first = node_name("first@host");
+        let second = node_name("second@host");
+        state.push(ConnectReq {
+            node: first.clone(),
+            reply: None,
+        });
+        let admission = state
+            .prepare_auto_connect(second.clone())
+            .expect("reserve second dial");
+        assert_eq!(state.drain()[0].node, first);
+        assert!(
+            state.queue().capacity() >= 1,
+            "drain preserves the reserved seat"
+        );
+        admission.commit();
+        assert_eq!(state.drain()[0].node, second);
+        let admission = state
+            .prepare_auto_connect(first.clone())
+            .expect("reserve first dial");
+        assert!(state.mark_pending(&first));
+        admission.commit();
+        assert_eq!(
+            state.depth(),
+            0,
+            "a competing producer retains the one existing dial"
+        );
+        assert_eq!(state.prepared_auto_connects.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -366,14 +520,12 @@ mod tests {
         let state = Arc::new(ConnectState::new());
 
         let queue_owner = Arc::clone(&state);
-        assert!(
-            std::thread::spawn(move || {
-                let _queue = queue_owner.queue.lock().expect("queue lock");
-                panic!("poison queue lock");
-            })
-            .join()
-            .is_err()
-        );
+        assert!(std::thread::spawn(move || {
+            let _queue = queue_owner.queue.lock().expect("queue lock");
+            panic!("poison queue lock");
+        })
+        .join()
+        .is_err());
 
         state.push(ConnectReq {
             node: node_name("queue-recovery@host"),
@@ -386,17 +538,15 @@ mod tests {
         );
 
         let pending_owner = Arc::clone(&state);
-        assert!(
-            std::thread::spawn(move || {
-                let _pending = pending_owner
-                    .pending_nodes
-                    .lock()
-                    .expect("pending-node lock");
-                panic!("poison pending-node lock");
-            })
-            .join()
-            .is_err()
-        );
+        assert!(std::thread::spawn(move || {
+            let _pending = pending_owner
+                .pending_nodes
+                .lock()
+                .expect("pending-node lock");
+            panic!("poison pending-node lock");
+        })
+        .join()
+        .is_err());
 
         let peer = node_name("pending-recovery@host");
         assert!(state.mark_pending(&peer));

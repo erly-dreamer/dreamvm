@@ -2092,6 +2092,11 @@ enum PreparedSelectedProcessBifRelationship {
         delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
         distribution: Option<dreamvm_process::PreparedSelectedDistDemonitorAdmission>,
     },
+    MonitorNode {
+        node: erly_symbols::Atom,
+        enabled: bool,
+        connect: Option<dreamvm_resources::connect_queue::PreparedAutoConnect>,
+    },
     RemoteTimerAccess {
         requester: DreamPid,
         arming_home: usize,
@@ -29663,6 +29668,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             _ => None,
         };
 
+        let monitor_node_fallback = match effect.as_ref() {
+            Some(dreamvm_process::SelectedProcessBifEffect::MonitorNode {
+                fallback: true, ..
+            }) => Some(task.interp.prepare_direct_monitor_node_fallback(&call)?),
+            _ => None,
+        };
+
         let prepared_publication = match effect {
             Some(effect) => {
                 let effect = self
@@ -30102,13 +30114,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         false,
                     ),
                     PreparedDirectTerminal::ReturnAtom(atom) => (
-                        match demonitor_flush {
-                            Some(flush) => task
+                        match (demonitor_flush, monitor_node_fallback) {
+                            (Some(flush), None) => task
                                 .interp
                                 .finish_direct_demonitor_flush(heap_scope, call, flush, &atom),
-                            None => task
+                            (None, Some(fallback)) => task
+                                .interp
+                                .finish_direct_monitor_node_fallback(call, fallback),
+                            (None, None) => task
                                 .interp
                                 .finish_direct_process_bif_return_atom(heap_scope, call, &atom),
+                            (Some(_), Some(_)) => Err(ResidentStatelessBifFailure::Dispatch),
                         },
                         false,
                     ),
@@ -32609,6 +32625,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }),
                 })
             }
+            dreamvm_process::SelectedProcessBifEffect::MonitorNode {
+                node,
+                enabled,
+                connect,
+                fallback,
+            } => {
+                if enabled && !fallback {
+                    self.process_mut()
+                        .rare_mut()
+                        .node_monitors
+                        .try_reserve(1)
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                }
+                Ok(PreparedSelectedProcessBifEffect {
+                    request: None,
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: (!fallback).then_some(
+                        PreparedSelectedProcessBifRelationship::MonitorNode {
+                            node,
+                            enabled,
+                            connect,
+                        },
+                    ),
+                })
+            }
             dreamvm_process::SelectedProcessBifEffect::SystemTask {
                 target: task_target,
                 requester,
@@ -33018,6 +33061,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             completion: dreamvm_resources::SelectedTimerAccessCompletion::Sync(ack),
                         },
                     );
+                }
+                PreparedSelectedProcessBifRelationship::MonitorNode {
+                    node,
+                    enabled,
+                    connect,
+                } => {
+                    if enabled {
+                        self.process_mut().rare_mut().node_monitors.push(node);
+                        if let Some(connect) = connect {
+                            connect.commit();
+                        }
+                    } else if let Some(index) = self.process().rare_opt().and_then(|rare| {
+                        rare.node_monitors
+                            .iter()
+                            .position(|watched| watched == &node)
+                    }) {
+                        self.process_mut().rare_mut().node_monitors.remove(index);
+                    }
                 }
             }
         }
