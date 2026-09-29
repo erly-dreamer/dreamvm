@@ -1,7 +1,5 @@
-//! Direct tests for `unique_integer`, `make_ref`, and calendar conversion.
+//! Direct tests for `make_ref` and calendar conversion.
 //!
-//! - `unique_integer/0,1`: uniqueness, positivity under
-//!   `[positive]`, strict monotonicity under `[monotonic]`.
 //! - `make_ref/0`: uniqueness across many calls and no panic at the 32-bit
 //!   word boundary (refs are gen_server call tags / monitor refs, so a
 //!   duplicate would be a correctness bug).
@@ -13,26 +11,9 @@ mod env_bif;
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_term::{ReprView, Term};
-use erly_symbols::Atom;
 
 fn int(n: i64) -> Term {
     Term::from(n)
-}
-
-fn atom_term(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
-}
-
-fn nil() -> Term {
-    Term::nil()
-}
-
-fn list(elems: Vec<Term>) -> Term {
-    let mut acc = nil();
-    for e in elems.into_iter().rev() {
-        acc = Term::cons(e, acc);
-    }
-    acc
 }
 
 fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
@@ -78,83 +59,6 @@ fn make_ref_values_are_unique() {
             other => panic!("make_ref/0 returned a non-ref term: {other:?}"),
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// unique_integer/0,1 -- uniqueness, positivity, monotonicity
-// ---------------------------------------------------------------------------
-
-#[test]
-fn unique_integer_values_are_unique() {
-    let t = BifTable::new();
-    let mut seen = HashSet::new();
-    for _ in 0..1000 {
-        let v = as_int(&call(&t, "unique_integer", &[]).unwrap());
-        assert!(seen.insert(v), "unique_integer/0 returned a duplicate: {v}");
-    }
-}
-
-#[test]
-fn unique_integer_positive_returns_positive() {
-    let t = BifTable::new();
-    for _ in 0..1000 {
-        let v = as_int(&call(&t, "unique_integer", &[list(vec![atom_term("positive")])]).unwrap());
-        assert!(
-            v > 0,
-            "unique_integer([positive]) returned non-positive: {v}"
-        );
-    }
-}
-
-#[test]
-fn unique_integer_monotonic_is_strictly_increasing() {
-    let t = BifTable::new();
-    let mut prev = i64::MIN;
-    for _ in 0..1000 {
-        let v = as_int(&call(&t, "unique_integer", &[list(vec![atom_term("monotonic")])]).unwrap());
-        assert!(
-            v > prev,
-            "unique_integer([monotonic]) not strictly increasing: {v} <= {prev}"
-        );
-        prev = v;
-    }
-}
-
-#[test]
-fn unique_integer_accepts_combined_and_repeated_modifiers() {
-    let t = BifTable::new();
-    // [positive, monotonic] and repeats must be accepted (OTP ignores repeats).
-    assert!(
-        call(
-            &t,
-            "unique_integer",
-            &[list(vec![atom_term("positive"), atom_term("monotonic")])]
-        )
-        .is_ok()
-    );
-    assert!(
-        call(
-            &t,
-            "unique_integer",
-            &[list(vec![atom_term("monotonic"), atom_term("monotonic")])]
-        )
-        .is_ok()
-    );
-    assert!(call(&t, "unique_integer", &[nil()]).is_ok());
-}
-
-#[test]
-fn unique_integer_rejects_bad_modifiers() {
-    let t = BifTable::new();
-    // Unknown modifier atom.
-    assert!(call(&t, "unique_integer", &[list(vec![atom_term("bogus")])]).is_err());
-    // Non-atom element.
-    assert!(call(&t, "unique_integer", &[list(vec![int(1)])]).is_err());
-    // Improper list.
-    let improper = Term::cons(atom_term("positive"), atom_term("positive"));
-    assert!(call(&t, "unique_integer", &[improper]).is_err());
-    // Not a list at all.
-    assert!(call(&t, "unique_integer", &[atom_term("positive")]).is_err());
 }
 
 // ---------------------------------------------------------------------------

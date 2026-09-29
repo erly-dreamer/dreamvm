@@ -17,7 +17,7 @@
 //! section comment above `bif_get_0`.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use dreamvm_bif_traits::EnvOps;
@@ -4584,41 +4584,6 @@ pub fn bif_time_offset_1_selected<'call>(
     }))
 }
 
-/// Process-global, strictly-increasing source for `unique_integer`.
-///
-/// A single `AtomicI64` starting at 1, incremented by `fetch_add(1)` per call.
-/// One shared counter satisfies every modifier set simultaneously:
-///
-/// - **uniqueness** (`[]`, all sets): each value is emitted exactly once
-///   globally, so it is unique within any modifier set (OTP explicitly allows
-///   the sets to *overlap*, so sharing one counter is conformant).
-/// - **positivity** (`[positive]`): values start at 1 and increase, so they
-///   are strictly positive only until the `u64` counter crosses `i64::MAX`
-///   (~9.2e18 calls), at which point `as i64` wraps to negative and the
-///   `[positive]` guarantee is violated. The bound is `i64::MAX`, not `u64`
-///   overflow -- the `as i64` cast is the limiting factor. Reaching it is
-///   unreachable in any real run (~9.2e18 calls); OTP would have migrated to
-///   bignums long before, a non-observable difference at these magnitudes.
-/// - **monotonicity** (`[monotonic]`): `fetch_add` returns strictly increasing
-///   values, so later calls return larger integers (OTP: "always larger than
-///   previously returned integers") -- subject to the same `i64::MAX` bound.
-static UNIQUE_INTEGER_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Pull the next unique integer from the global counter.
-fn next_unique_integer() -> i64 {
-    UNIQUE_INTEGER_COUNTER.fetch_add(1, Ordering::SeqCst) as i64
-}
-
-/// `erlang:unique_integer/0` -- a unique integer (no guarantees beyond uniqueness).
-///
-/// OTP source: `erlang.erl` `unique_integer/0`. DREAM returns a strictly
-/// increasing positive value (a superset of the `[]` contract -- still unique).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 0, cost = 1)]
-pub fn bif_unique_integer_0() -> Result<Term, Exception> {
-    Ok(Term::int(next_unique_integer()))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 0, cost = 1)]
 pub fn bif_unique_integer_0_selected<'call>(
@@ -4627,54 +4592,23 @@ pub fn bif_unique_integer_0_selected<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let value = crate::vm_registries::with_current_or_fallback(|vm| vm.next_unique_integer());
     let Some(value) = value else {
-        return call.raise(ExceptionSpec::SystemLimit)
+        return call
+            .raise(ExceptionSpec::SystemLimit)
             .expect("an exhausted unique integer source leaves the exception terminal available");
     };
     call.return_built(args, &[], move |builder| {
         let integer = builder.signed_integer(value)?;
         builder.select(integer)
-    }).unwrap_or_else(|rejection| {
+    })
+    .unwrap_or_else(|rejection| {
         call.raise(crate::arith::selected_install_exception(rejection))
             .expect("a rejected unique integer leaves the exception terminal available")
     })
 }
 
-/// `erlang:unique_integer/1` -- a unique integer with the requested properties.
-///
-/// `ModifierList` is a proper list of `positive` / `monotonic` atoms; repeats
-/// are ignored. DREAM's single shared counter already satisfies all three
-/// property sets (see [`UNIQUE_INTEGER_COUNTER`]), so the modifiers are
-/// validated but do not change the value source.
-///
-/// `error:badarg` if `ModifierList` is not a proper list or contains a
-/// non-`positive`/`monotonic` element. Phoenix calls
-/// `System.unique_integer([:positive])` -> `erlang:unique_integer([positive])`
-/// on the LiveView mount path.
-///
-/// OTP source: `erlang.erl` `unique_integer/1` (badarg on improper list or
-/// bad modifier).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 1, cost = 1)]
-pub fn bif_unique_integer_1(modifiers: Term) -> Result<Term, Exception> {
-    // Validate the modifier list: proper list of `positive` | `monotonic`.
-    let mut cur = modifiers;
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                match head.view() {
-                    ReprView::Atom(a) if matches!(a.atom().as_str(), "positive" | "monotonic") => {}
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    Ok(Term::int(next_unique_integer()))
-}
-
+/// `erlang:unique_integer/1` accepts a proper list of `positive` and
+/// `monotonic` modifiers. Repeats do not change the shared per-VM source.
+/// OTP source: `erlang.erl` `unique_integer/1`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 1, cost = 1)]
 pub fn bif_unique_integer_1_selected<'call>(
@@ -4689,7 +4623,9 @@ struct UniqueIntegerSeed;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for UniqueIntegerSeed {
-    fn root_seed_count(&self) -> usize { 1 }
+    fn root_seed_count(&self) -> usize {
+        1
+    }
 
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
         (index == 0).then_some(YieldingRootSeed::Argument(0))
@@ -4738,8 +4674,13 @@ impl YieldingBifContinuation for UniqueIntegerContinuation {
                 match context.pop_list_root(self.modifiers)? {
                     YieldingListCell::Nil => {
                         context.release_root(self.modifiers)?;
-                        self.outcome = crate::vm_registries::with_current_or_fallback(|vm| vm.next_unique_integer())
-                            .map_or(UniqueIntegerOutcome::SystemLimit, UniqueIntegerOutcome::Value);
+                        self.outcome = crate::vm_registries::with_current_or_fallback(|vm| {
+                            vm.next_unique_integer()
+                        })
+                        .map_or(
+                            UniqueIntegerOutcome::SystemLimit,
+                            UniqueIntegerOutcome::Value,
+                        );
                         break;
                     }
                     YieldingListCell::Improper => {
@@ -4747,7 +4688,8 @@ impl YieldingBifContinuation for UniqueIntegerContinuation {
                         break;
                     }
                     YieldingListCell::Cons { head } => {
-                        let valid = context.atom_identity(head)?
+                        let valid = context
+                            .atom_identity(head)?
                             .is_some_and(|atom| matches!(atom.as_str(), "positive" | "monotonic"));
                         context.release_root(head)?;
                         if !valid {
@@ -4768,13 +4710,17 @@ impl YieldingBifContinuation for UniqueIntegerContinuation {
             }),
             UniqueIntegerOutcome::Badarg => context.raise_badarg(),
             UniqueIntegerOutcome::SystemLimit => context.raise_system_limit(),
-            UniqueIntegerOutcome::Validating => unreachable!("the scan returns before its terminal"),
+            UniqueIntegerOutcome::Validating => {
+                unreachable!("the scan returns before its terminal")
+            }
         };
         match terminal {
             Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
-            Err(YieldingResumeFailure::Allocation | YieldingResumeFailure::Build | YieldingResumeFailure::RootInventory) => {
-                Ok(YieldingBifStep::Yielded { reductions: 1 })
-            }
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
             Err(error) => Err(error),
         }
     }
