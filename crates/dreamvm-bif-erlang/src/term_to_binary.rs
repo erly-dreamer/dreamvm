@@ -6,6 +6,8 @@
 //! maps failures to Erlang exceptions.
 //!
 //! `term_to_binary/2` supports OTP's compression and minor-version options.
+//! `external_size/1,2` measures the uncompressed form through the same semantic
+//! writer, without retaining encoded bytes or publishing MagicRef recovery.
 //! `binary_to_term/2` supports `safe` and `used`, plus DREAM's
 //! `{max_term_depth, N}` and `{max_term_size, N}` limits. OTP's external-term
 //! implementation is the behavioral authority.
@@ -464,6 +466,9 @@ enum SelectedEtfRuntime {
         frames: Vec<SelectedEtfEncodeFrame>,
     },
     EncodeFinish(dreamvm_etf::SelectedEtfEncodeFinishSession),
+    ExternalSizeReady {
+        size: usize,
+    },
     EncodeReady {
         chunks: VecDeque<Box<[u8]>>,
         magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
@@ -1803,17 +1808,10 @@ impl SelectedEtfContinuation {
             YieldingEtfMinorVersion::V1 => dreamvm_etf::SelectedEtfMinorVersion::V1,
             YieldingEtfMinorVersion::V2 => dreamvm_etf::SelectedEtfMinorVersion::V2,
         };
-        // OTP validates external_size/2 compression options but sizes the
-        // uncompressed encoding. Keep its option parser shared with the
-        // actual encoder and disable compression only at stream creation.
-        let compression = if matches!(self.purpose, SelectedEtfPurpose::ExternalSize) {
-            dreamvm_etf::SelectedEtfCompression::Disabled
-        } else {
-            self.encode.compression.map_or(
-                dreamvm_etf::SelectedEtfCompression::Disabled,
-                dreamvm_etf::SelectedEtfCompression::Level,
-            )
-        };
+        let compression = self.encode.compression.map_or(
+            dreamvm_etf::SelectedEtfCompression::Disabled,
+            dreamvm_etf::SelectedEtfCompression::Level,
+        );
         let local = if self.encode.local {
             Some(
                 context
@@ -1847,7 +1845,9 @@ impl SelectedEtfContinuation {
             release: false,
         });
         Ok(SelectedEtfRuntime::Encoding {
-            stream: if self.iovec {
+            stream: if matches!(self.purpose, SelectedEtfPurpose::ExternalSize) {
+                dreamvm_etf::SelectedEtfEncodeStream::new_external_size(options)
+            } else if self.iovec {
                 dreamvm_etf::SelectedEtfEncodeStream::new_iovec(options, u32::MAX as usize)
             } else {
                 dreamvm_etf::SelectedEtfEncodeStream::new(options, u32::MAX as usize)
@@ -1932,34 +1932,32 @@ impl SelectedEtfContinuation {
                             let reductions = self.reductions_for(work, 32, true);
                             return Ok(YieldingBifStep::Yielded { reductions });
                         }
-                        SelectedEtfEncodeAdvance::Complete => match stream.finish() {
-                            Ok(session) => {
-                                self.runtime = SelectedEtfRuntime::EncodeFinish(session);
-                                let reductions = self.reductions_for(work, 32, true);
-                                return Ok(YieldingBifStep::Yielded { reductions });
+                        SelectedEtfEncodeAdvance::Complete => {
+                            let completed =
+                                if matches!(self.purpose, SelectedEtfPurpose::ExternalSize) {
+                                    stream
+                                        .finish_external_size()
+                                        .map(|size| SelectedEtfRuntime::ExternalSizeReady { size })
+                                } else {
+                                    stream.finish().map(SelectedEtfRuntime::EncodeFinish)
+                                };
+                            match completed {
+                                Ok(runtime) => {
+                                    self.runtime = runtime;
+                                    let reductions = self.reductions_for(work, 32, true);
+                                    return Ok(YieldingBifStep::Yielded { reductions });
+                                }
+                                Err(
+                                    dreamvm_etf::SelectedEtfEncodeFailure::Capacity
+                                    | dreamvm_etf::SelectedEtfEncodeFailure::WireLimit
+                                    | dreamvm_etf::SelectedEtfEncodeFailure::Compression,
+                                ) => Self::raise_system_limit(context)?,
+                                Err(_) => context.raise_badarg()?,
                             }
-                            Err(dreamvm_etf::SelectedEtfEncodeFailure::Capacity) => {
-                                Self::raise_system_limit(context)?;
-                                return Ok(YieldingBifStep::Complete {
-                                    reductions: self.reductions_for(work, 32, true).max(1),
-                                });
-                            }
-                            Err(
-                                dreamvm_etf::SelectedEtfEncodeFailure::WireLimit
-                                | dreamvm_etf::SelectedEtfEncodeFailure::Compression,
-                            ) => {
-                                Self::raise_system_limit(context)?;
-                                return Ok(YieldingBifStep::Complete {
-                                    reductions: self.reductions_for(work, 32, true).max(1),
-                                });
-                            }
-                            Err(_) => {
-                                context.raise_badarg()?;
-                                return Ok(YieldingBifStep::Complete {
-                                    reductions: self.reductions_for(work, 32, true).max(1),
-                                });
-                            }
-                        },
+                            return Ok(YieldingBifStep::Complete {
+                                reductions: self.reductions_for(work, 32, true).max(1),
+                            });
+                        }
                         SelectedEtfEncodeAdvance::Badarg => {
                             context.raise_badarg()?;
                             return Ok(YieldingBifStep::Complete {
@@ -2030,6 +2028,39 @@ impl SelectedEtfContinuation {
                     }
                 }
             }
+            SelectedEtfRuntime::ExternalSizeReady { size } => {
+                // Counted traversal is complete. Retain only its scalar across
+                // destination refusal, without encoding or recharging it.
+                self.runtime = SelectedEtfRuntime::ExternalSizeReady { size };
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let value = builder.integer_from_magnitude(false, &[size as u64])?;
+                    builder.select_result(value)
+                });
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
+                        Self::raise_system_limit(context)?;
+                        return Ok(YieldingBifStep::Complete { reductions: 1 });
+                    }
+                    Err(_) => return Err(YieldingResumeFailure::BackendInvariant),
+                };
+                if let Err(error) = context.return_prepared_term_plan(plan) {
+                    if matches!(
+                        error,
+                        YieldingResumeFailure::Allocation
+                            | YieldingResumeFailure::Build
+                            | YieldingResumeFailure::RootInventory
+                    ) {
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
+                    return Err(error);
+                }
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
             SelectedEtfRuntime::EncodeReady {
                 chunks,
                 magic,
@@ -2067,53 +2098,6 @@ impl SelectedEtfContinuation {
                         total,
                     };
                     return Ok(YieldingBifStep::Yielded {
-                        reductions: self.reductions_for(measured, 32, true).max(1),
-                    });
-                }
-                if matches!(self.purpose, SelectedEtfPurpose::ExternalSize) {
-                    let size = i64::try_from(total)
-                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
-                    let plan =
-                        dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
-                            debug_assert!(roots.is_empty());
-                            let value = builder.small(size)?;
-                            builder.select_result(value)
-                        });
-                    let plan = match plan {
-                        Ok(plan) => plan,
-                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
-                            self.runtime = SelectedEtfRuntime::EncodeReady {
-                                chunks,
-                                magic,
-                                next,
-                                total,
-                            };
-                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
-                        }
-                        Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
-                            Self::raise_system_limit(context)?;
-                            return Ok(YieldingBifStep::Complete { reductions: 1 });
-                        }
-                        Err(_) => return Err(YieldingResumeFailure::BackendInvariant),
-                    };
-                    if let Err(error) = context.return_prepared_term_plan(plan) {
-                        if matches!(
-                            error,
-                            YieldingResumeFailure::Allocation
-                                | YieldingResumeFailure::Build
-                                | YieldingResumeFailure::RootInventory
-                        ) {
-                            self.runtime = SelectedEtfRuntime::EncodeReady {
-                                chunks,
-                                magic,
-                                next,
-                                total,
-                            };
-                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
-                        }
-                        return Err(error);
-                    }
-                    return Ok(YieldingBifStep::Complete {
                         reductions: self.reductions_for(measured, 32, true).max(1),
                     });
                 }

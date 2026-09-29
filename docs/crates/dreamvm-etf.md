@@ -18,6 +18,11 @@ borrow a process heap after its destination scope ends.
 
 - `SelectedEtfEncodeStream` incrementally encodes a scoped resident value.
   Its bounded state can yield without retaining a heap coordinate.
+  `new_external_size` uses the same semantic writer and validation with a
+  counting sink. `finish_external_size` returns the uncompressed versioned
+  width without an encoded body, local hash, or MagicRef recovery publication.
+  The aggregate count uses the host's unsigned width, as OTP's `Uint` size
+  traversal does; individual ETF fields keep their wire limits.
 - `SelectedOwnedEtfEncodeSession` encodes detached immutable ownership.
 - `SelectedEtfEncodeStream::push_preencoded_owned_body` joins one completed
   version-free owned body to an enclosing semantic stream. Capacity and arity
