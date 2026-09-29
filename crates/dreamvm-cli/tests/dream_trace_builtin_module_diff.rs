@@ -93,3 +93,47 @@ fn builtin_module_port_state_matches_process_session_for_each_event_class() {
     let actual = result_lines(&dream);
     assert_result_lines_match(&actual, &expected, &dream, "built-in module port tracer");
 }
+
+const OS_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Port = open_port({spawn_executable, "/bin/cat"}, [binary, {packet, 4}]),
+    Session = trace:session_create(os_module, {erl_tracer, Port}, []),
+    Worker = spawn(fun() ->
+        receive {go, Parent} ->
+            Parent ! ping,
+            receive stop -> ok end
+        end
+    end),
+    1 = trace:process(Session, Worker, true, [send]),
+    Worker ! {go, self()},
+    receive ping -> ok after 5000 -> erlang:error(worker_timeout) end,
+    Ref = erlang:trace_delivered(Worker),
+    receive {trace_delivered, Worker, Ref} -> ok
+    after 5000 -> erlang:error(delivery_timeout)
+    end,
+    receive {Port, {data, Binary}} ->
+        {trace, Worker, send, ping, Parent} = binary_to_term(Binary),
+        Parent = self(),
+        io:format("os=send~n")
+    after 5000 -> erlang:error(port_timeout)
+    end,
+    Worker ! stop,
+    trace:session_destroy(Session),
+    port_close(Port),
+    halt(0).
+"#;
+
+#[test]
+fn builtin_module_os_port_state_receives_etf_command() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile("trace-builtin-module-os", ".escript", OS_DRIVER);
+    let otp = run_otp_escript(&otp_root, &script, &[]);
+    let expected = result_lines(&otp);
+    assert_eq!(expected, ["os=send"], "OTP OS port oracle changed: {otp}");
+    let dream = run_dream_escript(&otp_root, &script, &[]);
+    let actual = result_lines(&dream);
+    assert_result_lines_match(&actual, &expected, &dream, "built-in module OS port tracer");
+}
