@@ -6,9 +6,9 @@
 //! `OwnedTerm`; argument-return terminals retain an ordinal instead.
 
 use dreamvm_term::{
-    AtomIndex, BuiltTerm, OwnedBinaryBytes, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitFailure,
-    OwnedTermVisitor, Pid, Port, PreparedTermBuildPlan, Ref, RegionSetTermBuildRejection,
-    TermBuilder,
+    AtomIndex, BuiltTerm, FragmentBigIntSign, OwnedBinaryBytes, OwnedTerm, OwnedTermVisitEvent,
+    OwnedTermVisitFailure, OwnedTermVisitor, Pid, Port, PreparedTermBuildPlan, Ref,
+    RegionSetTermBuildRejection, TermBuilder,
 };
 use erly_symbols::Atom;
 
@@ -552,6 +552,10 @@ pub fn decode_owned_port_command_policy(
 enum OwnedPortOpenValue {
     Atom(Atom),
     Small(i64),
+    BigInt {
+        sign: FragmentBigIntSign,
+        limbs: Box<[u64]>,
+    },
     Binary(Vec<u8>),
     Nil,
     Cons(Box<[OwnedPortOpenValue; 2]>),
@@ -641,13 +645,15 @@ impl OwnedTermVisitor for OwnedPortOpenVisitor {
             OwnedTermVisitEvent::Small(value) => {
                 self.push_value(OwnedPortOpenValue::Small(value))?;
             }
+            OwnedTermVisitEvent::BigInt { sign, limbs } => {
+                self.push_value(OwnedPortOpenValue::BigInt { sign, limbs })?;
+            }
             OwnedTermVisitEvent::Nil => self.push_value(OwnedPortOpenValue::Nil)?,
             OwnedTermVisitEvent::Binary {
                 bytes,
                 tail_bits: 0,
             } => self.push_value(OwnedPortOpenValue::Binary(bytes))?,
             OwnedTermVisitEvent::Float(_)
-            | OwnedTermVisitEvent::BigInt { .. }
             | OwnedTermVisitEvent::Reference(_)
             | OwnedTermVisitEvent::Port(_)
             | OwnedTermVisitEvent::Pid(_)
@@ -748,6 +754,79 @@ fn owned_port_open_list<'value>(
             _ => return Err(ResidentPortCallError::Badarg),
         }
     }
+}
+
+fn owned_port_open_env(
+    value: &OwnedPortOpenValue,
+) -> Result<Vec<(String, Option<String>)>, ResidentPortCallError> {
+    let entries = owned_port_open_list(value)?;
+    let mut env = Vec::new();
+    env.try_reserve(entries.len())
+        .map_err(|_| ResidentPortCallError::SystemLimit)?;
+    for entry in entries {
+        let OwnedPortOpenValue::Tuple(fields) = entry else {
+            return Err(ResidentPortCallError::Badarg);
+        };
+        let [key, value] = fields.as_slice() else {
+            return Err(ResidentPortCallError::Badarg);
+        };
+        let key = owned_port_open_string(key)?;
+        if key.contains('=') || key.contains('\0') {
+            return Err(ResidentPortCallError::Badarg);
+        }
+        let value = match value {
+            OwnedPortOpenValue::Nil => None,
+            OwnedPortOpenValue::Atom(atom) if atom.as_str() == "false" => None,
+            _ => {
+                let value = owned_port_open_string(value)?;
+                if value.contains('\0') {
+                    return Err(ResidentPortCallError::Badarg);
+                }
+                Some(value)
+            }
+        };
+        env.push((key, value));
+    }
+    Ok(env)
+}
+
+fn owned_port_open_uint(value: &OwnedPortOpenValue) -> Option<u64> {
+    match value {
+        OwnedPortOpenValue::Small(value) => u64::try_from(*value).ok(),
+        OwnedPortOpenValue::BigInt {
+            sign: FragmentBigIntSign::Positive,
+            limbs,
+        } if limbs.len() == 1 => Some(limbs[0]),
+        _ => None,
+    }
+}
+
+fn owned_port_open_busy_limits(
+    value: &OwnedPortOpenValue,
+) -> Result<crate::BusyLimits, ResidentPortCallError> {
+    if let OwnedPortOpenValue::Atom(atom) = value {
+        return if atom.as_str() == "disabled" {
+            Ok(crate::BusyLimits::DISABLED)
+        } else {
+            Err(ResidentPortCallError::Badarg)
+        };
+    }
+    let OwnedPortOpenValue::Tuple(fields) = value else {
+        return Err(ResidentPortCallError::Badarg);
+    };
+    let [low, high] = fields.as_slice() else {
+        return Err(ResidentPortCallError::Badarg);
+    };
+    let low = owned_port_open_uint(low).ok_or(ResidentPortCallError::Badarg)?;
+    let high = owned_port_open_uint(high).ok_or(ResidentPortCallError::Badarg)?;
+    let max = u64::MAX - 1;
+    if !(1..=max).contains(&low) || !(1..=max).contains(&high) {
+        return Err(ResidentPortCallError::Badarg);
+    }
+    Ok(crate::BusyLimits {
+        low: low.min(high),
+        high,
+    })
 }
 
 fn parse_trace_ip_drv_command(command: &str) -> Option<(u16, usize, bool)> {
@@ -852,6 +931,20 @@ pub fn decode_owned_port_open(
                             })?);
                     }
                     "cd" => cd_value = Some(&fields[1]),
+                    "env" => {
+                        // A later env option replaces the earlier merge.
+                        config.env = owned_port_open_env(&fields[1])
+                            .map_err(|error| map_decode(error, ResidentPortOpenError::Badopt))?;
+                    }
+                    "busy_limits_port" => {
+                        config.busy_limits_port = owned_port_open_busy_limits(&fields[1])
+                            .map_err(|error| map_decode(error, ResidentPortOpenError::Badopt))?;
+                    }
+                    "busy_limits_msgq" => {
+                        // The selected port has no separate task message queue.
+                        owned_port_open_busy_limits(&fields[1])
+                            .map_err(|error| map_decode(error, ResidentPortOpenError::Badopt))?;
+                    }
                     "packet" => {
                         let OwnedPortOpenValue::Small(value) = fields[1] else {
                             return Err(ResidentPortOpenError::Badopt);
