@@ -3012,8 +3012,54 @@ impl PreparedResidentPortExitCommit {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedExitTraceRequest {
-    tracer: Pid,
+    destination: SelectedExitTraceDestination,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedExitTraceDestination {
+    Process(Pid),
+    Port(DreamPort),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedPreparedExitRoute {
+    Process(
+        PreparedResidentDeliveryRoute,
+        dreamvm_trace::message::TraceTimestampSnapshot,
+    ),
+    Port(DreamPort, dreamvm_trace::message::TraceTimestampSnapshot),
+}
+
+/// One ordered selected process-exit route with its own detached reason.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared exit trace must publish or retire"]
+pub enum SelectedPreparedExitTrace {
+    Process(PreparedResidentSignalDelivery),
+    Port {
+        port: DreamPort,
+        parts: crate::inbox::ResidentTracePortParts,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedPreparedExitTrace {
+    fn replace_reason(&mut self, reason: OwnedTerm) {
+        match self {
+            Self::Process(delivery) => {
+                debug_assert!(delivery.owns_selected_exit_trace_reason());
+                delivery.replace_selected_exit_trace_reason(reason);
+            }
+            Self::Port {
+                parts: crate::inbox::ResidentTracePortParts::Exit { reason: held, .. },
+                ..
+            } => {
+                drop(core::mem::replace(held, reason));
+            }
+            Self::Port { .. } => unreachable!("one port exit trace retains an exit event"),
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3021,11 +3067,39 @@ impl SelectedExitTraceRequest {
     /// Retain one exact process tracer and pre-close timestamp observation.
     #[doc(hidden)]
     pub fn new(tracer: Pid, timestamp: dreamvm_trace::message::TraceTimestampSnapshot) -> Self {
-        Self { tracer, timestamp }
+        Self {
+            destination: SelectedExitTraceDestination::Process(tracer),
+            timestamp,
+        }
     }
 
-    fn snapshot_parts(&self) -> (Pid, dreamvm_trace::message::TraceTimestampSnapshot) {
-        (self.tracer.clone(), self.timestamp)
+    /// Retain an exact selected IP tracer port as one ordered exit route.
+    #[doc(hidden)]
+    pub fn port(
+        tracer: DreamPort,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            destination: SelectedExitTraceDestination::Port(tracer),
+            timestamp,
+        }
+    }
+
+    fn snapshot_parts(
+        &self,
+    ) -> (
+        SelectedExitTraceDestination,
+        dreamvm_trace::message::TraceTimestampSnapshot,
+    ) {
+        let destination = match &self.destination {
+            SelectedExitTraceDestination::Process(pid) => {
+                SelectedExitTraceDestination::Process(pid.clone())
+            }
+            SelectedExitTraceDestination::Port(port) => {
+                SelectedExitTraceDestination::Port(port.clone())
+            }
+        };
+        (destination, self.timestamp)
     }
 }
 
@@ -3931,7 +4005,7 @@ struct SelectedOwnerExitDetached {
     process_liveness_failures: Vec<PreparedResidentSignalDelivery>,
     pending_internal_system_code_check_failures: Vec<PendingInternalSystemCodeCheck>,
     introspect_failures: Vec<PreparedResidentSignalDelivery>,
-    exit_traces: Vec<PreparedResidentSignalDelivery>,
+    exit_traces: Vec<SelectedPreparedExitTrace>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3997,7 +4071,7 @@ fn replace_selected_owner_exit_reason_owners(
     dist_link_exit: &mut Option<PendingDistLinkExit>,
     off_vm_reasons: &mut [OwnedTerm],
     dist_spawn_replies: &mut [SelectedOwnerExitDistSpawnReply],
-    exit_traces: &mut [PreparedResidentSignalDelivery],
+    exit_traces: &mut [SelectedPreparedExitTrace],
 ) -> Result<(), SelectedOwnerExitReasonReplacementFailure> {
     let recipe_count = publications
         .iter()
@@ -4128,8 +4202,7 @@ fn replace_selected_owner_exit_reason_owners(
         ));
     }
     for exit_trace in exit_traces {
-        debug_assert!(exit_trace.owns_selected_exit_trace_reason());
-        exit_trace.replace_selected_exit_trace_reason(one_owned_role(
+        exit_trace.replace_reason(one_owned_role(
             replacements
                 .next()
                 .expect("selected exit trace has one replacement reason"),
@@ -4174,7 +4247,7 @@ pub struct PreparedSelectedOwnerExit {
     pending_internal_system_code_check_failures: Vec<PendingInternalSystemCodeCheck>,
     introspect_failures: Vec<PreparedResidentSignalDelivery>,
     introspect_retirements: Vec<crate::inbox::RetiredSelectedIntrospectRequest>,
-    exit_traces: Vec<PreparedResidentSignalDelivery>,
+    exit_traces: Vec<SelectedPreparedExitTrace>,
     lifecycle: Option<PreparedSelectedOwnerExitLifecycle>,
 }
 
@@ -4327,7 +4400,13 @@ impl PreparedSelectedOwnerExit {
 
     /// Take the exact selected process-trace delivery before external cleanup.
     #[doc(hidden)]
-    pub fn take_exit_traces(&mut self) -> Vec<PreparedResidentSignalDelivery> {
+    pub fn exit_trace_count(&self) -> usize {
+        self.exit_traces.len()
+    }
+
+    /// Take every ordered selected process-trace route before external cleanup.
+    #[doc(hidden)]
+    pub fn take_exit_traces(&mut self) -> Vec<SelectedPreparedExitTrace> {
         core::mem::take(&mut self.exit_traces)
     }
 
@@ -4785,13 +4864,20 @@ pub fn prepare_selected_owner_exit<DetachError>(
         .try_reserve_exact(exit_traces.len())
         .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
     for request in exit_traces.iter() {
-        let (tracer, timestamp) = request.snapshot_parts();
-        if let Some(route) = owner
-            .state()
-            .prepare_resident_delivery_route(&tracer)
-            .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
-        {
-            prepared_exit_traces.push((route, timestamp));
+        let (destination, timestamp) = request.snapshot_parts();
+        match destination {
+            SelectedExitTraceDestination::Process(tracer) => {
+                if let Some(route) = owner
+                    .state()
+                    .prepare_resident_delivery_route(&tracer)
+                    .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
+                {
+                    prepared_exit_traces.push(SelectedPreparedExitRoute::Process(route, timestamp));
+                }
+            }
+            SelectedExitTraceDestination::Port(port) => {
+                prepared_exit_traces.push(SelectedPreparedExitRoute::Port(port, timestamp));
+            }
         }
     }
     let mut prepared_exit_traces = prepared_exit_traces.into_iter();
@@ -5228,17 +5314,29 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 .try_reserve_exact(prepared_exit_traces.len())
                 .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?;
             if kind != SelectedOwnerExitReasonKind::Abnormal {
-                for (route, timestamp) in prepared_exit_traces.by_ref() {
-                    exit_trace_deliveries.push(
-                        route
-                            .prepare_exit_trace(
-                                kind.portable()
-                                    .expect("a scalar exit has one portable trace reason"),
-                                exact_pid.clone(),
-                                timestamp,
+                for route in prepared_exit_traces.by_ref() {
+                    let reason = kind
+                        .portable()
+                        .expect("a scalar exit has one portable trace reason");
+                    exit_trace_deliveries.push(match route {
+                        SelectedPreparedExitRoute::Process(route, timestamp) => {
+                            SelectedPreparedExitTrace::Process(
+                                route
+                                    .prepare_exit_trace(reason, exact_pid.clone(), timestamp)
+                                    .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                             )
-                            .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
-                    );
+                        }
+                        SelectedPreparedExitRoute::Port(port, timestamp) => {
+                            SelectedPreparedExitTrace::Port {
+                                port,
+                                parts: crate::inbox::ResidentTracePortParts::Exit {
+                                    tracee: exact_pid.clone(),
+                                    reason,
+                                    timestamp,
+                                },
+                            }
+                        }
+                    });
                 }
             }
             let mut startup_close_reason = if supplemental.startup_close {
@@ -5279,18 +5377,29 @@ pub fn prepare_selected_owner_exit<DetachError>(
                         external_reason = Some(one_owned_role(cohort));
                     }
                     SelectedOwnerExitDestination::Trace => {
-                        let (route, timestamp) = prepared_exit_traces
+                        let route = prepared_exit_traces
                             .next()
                             .expect("each trace destination retains one prepared route");
-                        exit_trace_deliveries.push(
-                            route
-                                .prepare_exit_trace(
-                                    one_owned_role(cohort),
-                                    exact_pid.clone(),
-                                    timestamp,
+                        let reason = one_owned_role(cohort);
+                        exit_trace_deliveries.push(match route {
+                            SelectedPreparedExitRoute::Process(route, timestamp) => {
+                                SelectedPreparedExitTrace::Process(
+                                    route
+                                        .prepare_exit_trace(reason, exact_pid.clone(), timestamp)
+                                        .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
                                 )
-                                .map_err(|_| SelectedOwnerExitPrepareCause::Storage)?,
-                        );
+                            }
+                            SelectedPreparedExitRoute::Port(port, timestamp) => {
+                                SelectedPreparedExitTrace::Port {
+                                    port,
+                                    parts: crate::inbox::ResidentTracePortParts::Exit {
+                                        tracee: exact_pid.clone(),
+                                        reason,
+                                        timestamp,
+                                    },
+                                }
+                            }
+                        });
                     }
                     SelectedOwnerExitDestination::StartupClose => {
                         startup_close_reason =
@@ -5786,8 +5895,19 @@ pub fn commit_selected_owner_exit(
         retain_first_selected_incident(published, &mut incident);
     }
     for trace in exit_traces {
-        let published = commit_prepared_resident_signal_delivery(owner, trace);
-        retain_first_selected_incident(published, &mut incident);
+        match trace {
+            SelectedPreparedExitTrace::Process(trace) => {
+                let published = commit_prepared_resident_signal_delivery(owner, trace);
+                retain_first_selected_incident(published, &mut incident);
+            }
+            SelectedPreparedExitTrace::Port { .. } => retain_first_selected_incident(
+                Err::<(), _>(
+                    Box::new("selected port exit trace requires scheduler port authority")
+                        as Box<dyn std::any::Any + Send>,
+                ),
+                &mut incident,
+            ),
+        }
     }
     let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         cleanup_prepared_selected_owner_exit_metadata(

@@ -747,11 +747,30 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+        let (ready, incident) =
+            crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
+                &mut self.io.port_table,
+                &mut prepared,
+            );
+        if let Some(incident) = incident {
+            prepared.retain_preclose_panic(Err(incident));
+        }
+        if !ready {
+            let next_attempt = prepared.retry_attempt().saturating_add(1);
+            let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+            self.kernel.park_prepared_selected_owner_exit_retry(
+                prepared,
+                next_attempt,
+                dreamvm_timer::now_ms().saturating_add(delay),
+            );
+            self.schedule_timer_wake(delay);
+            return None;
+        }
         // OTP traces process exit before continuing into owned-port cleanup.
         // Taking the complete prepared cohort before a retry prevents replay.
         let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.kernel
-                .commit_prepared_selected_exit_trace(&mut prepared)
+                .commit_prepared_selected_exit_trace(&mut self.io.port_table, &mut prepared)
         }))
         .and_then(|result| result);
         prepared.retain_preclose_panic(trace);
@@ -853,9 +872,28 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+        let (ready, incident) =
+            crate::process_kernel::ProcessKernel::prepare_preclose_selected_exit_traces(
+                &mut self.io.port_table,
+                &mut prepared,
+            );
+        if let Some(incident) = incident {
+            prepared.retain_preclose_panic(Err(incident));
+        }
+        if !ready {
+            let next_attempt = prepared.retry_attempt().saturating_add(1);
+            let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+            self.kernel.park_prepared_selected_owner_exit_retry(
+                prepared,
+                next_attempt,
+                dreamvm_timer::now_ms().saturating_add(delay),
+            );
+            self.schedule_timer_wake(delay);
+            return None;
+        }
         let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.kernel
-                .commit_prepared_selected_exit_trace(&mut prepared)
+                .commit_prepared_selected_exit_trace(&mut self.io.port_table, &mut prepared)
         }))
         .and_then(|result| result);
         prepared.retain_preclose_panic(trace);

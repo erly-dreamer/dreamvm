@@ -7450,20 +7450,42 @@ fn snapshot_selected_exit_trace(
     }
     let mut incident = None;
     for route in routes {
+        let timestamp = dreamvm_trace::message::snapshot_timestamp(
+            dreamvm_trace::flags::ts_type(route.flags),
+        );
         match route.destination {
             dreamvm_trace::registry::SelectedTraceDestination::Process(tracer) => {
-                requests.push(dreamvm_process::SelectedExitTraceRequest::new(
-                    tracer,
-                    dreamvm_trace::message::snapshot_timestamp(
-                        dreamvm_trace::flags::ts_type(route.flags),
-                    ),
-                ));
+                requests.push(dreamvm_process::SelectedExitTraceRequest::new(tracer, timestamp));
             }
-            dreamvm_trace::registry::SelectedTraceDestination::Port(_)
-            | dreamvm_trace::registry::SelectedTraceDestination::Module { .. } => {
-                if incident.is_none() {
-                    incident = Some(Box::new("selected exit route needs non-process terminal")
-                        as crate::host_attachment::HostPanic);
+            dreamvm_trace::registry::SelectedTraceDestination::Port(port) => {
+                requests.push(dreamvm_process::SelectedExitTraceRequest::port(port, timestamp));
+            }
+            dreamvm_trace::registry::SelectedTraceDestination::Module { module, state } => {
+                if module.as_str() != "erl_tracer" {
+                    if incident.is_none() {
+                        incident = Some(Box::new("selected exit reached an unknown tracer module")
+                            as crate::host_attachment::HostPanic);
+                    }
+                    continue;
+                }
+                match state.trace_state_endpoint() {
+                    Ok((Some(tracer), None)) if tracer != process.pid => {
+                        requests.push(dreamvm_process::SelectedExitTraceRequest::new(
+                            tracer, timestamp,
+                        ));
+                    }
+                    Ok((None, Some(port))) => {
+                        requests.push(dreamvm_process::SelectedExitTraceRequest::port(
+                            port, timestamp,
+                        ));
+                    }
+                    Ok((None, None)) | Ok((Some(_), None)) => {}
+                    Ok((Some(_), Some(_))) | Err(_) => {
+                        if incident.is_none() {
+                            incident = Some(Box::new("selected exit tracer state is malformed")
+                                as crate::host_attachment::HostPanic);
+                        }
+                    }
                 }
             }
         }
@@ -9520,6 +9542,12 @@ fn assemble_selected_owner_exit_post_close(
         containment: false,
         retry: None,
         retry_attempt,
+        #[cfg(feature = "beam")]
+        exit_routes: None,
+        #[cfg(feature = "beam")]
+        exit_prepare_cursor: 0,
+        #[cfg(feature = "beam")]
+        exit_port_batch: None,
     });
     drop(reason);
     drop(retry);
@@ -9756,6 +9784,12 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
                 containment: true,
                 retry: None,
                 retry_attempt: 0,
+                #[cfg(feature = "beam")]
+                exit_routes: None,
+                #[cfg(feature = "beam")]
+                exit_prepare_cursor: 0,
+                #[cfg(feature = "beam")]
+                exit_port_batch: None,
             };
             prepared.mark_contained_after_claim();
             let closing =
@@ -10620,6 +10654,14 @@ fn advance_deferred_owner_exit_override(
 }
 
 /// Selected owner-exit carriers prepared before external cleanup.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum SelectedScheduledExitTrace {
+    Process(dreamvm_process::PreparedResidentSignalDelivery),
+    Port(crate::task::PendingSelectedPortTrace),
+    Dropped,
+}
+
+/// Selected owner-exit carriers prepared before external cleanup.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PreparedSelectedResidentTerminal {
     prepared: PreparedResidentTerminal,
@@ -10629,6 +10671,12 @@ pub(crate) struct PreparedSelectedResidentTerminal {
     containment: bool,
     retry: Option<PreparedPendingResident>,
     retry_attempt: u8,
+    #[cfg(feature = "beam")]
+    exit_routes: Option<Vec<SelectedScheduledExitTrace>>,
+    #[cfg(feature = "beam")]
+    exit_prepare_cursor: usize,
+    #[cfg(feature = "beam")]
+    exit_port_batch: Option<dreamvm_port::PreparedSelectedIpTraceBatch>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -10653,7 +10701,7 @@ impl PreparedSelectedResidentTerminal {
         self.owner_exit.take_external_reason()
     }
 
-    fn take_exit_traces(&mut self) -> Vec<dreamvm_process::PreparedResidentSignalDelivery> {
+    fn take_exit_traces(&mut self) -> Vec<dreamvm_process::SelectedPreparedExitTrace> {
         self.owner_exit.take_exit_traces()
     }
 
@@ -44286,6 +44334,12 @@ impl ProcessKernel {
             containment,
             retry: selected.retry.take(),
             retry_attempt: 0,
+            #[cfg(feature = "beam")]
+            exit_routes: None,
+            #[cfg(feature = "beam")]
+            exit_prepare_cursor: 0,
+            #[cfg(feature = "beam")]
+            exit_port_batch: None,
         };
         terminal.retain_preclose_panic(source_retirement);
         let selection = terminal.select_supplemental_roles(&mut lease, host_attachments);
@@ -45491,12 +45545,138 @@ impl ProcessKernel {
     }
 
     /// Publish the selected exit trace while the tracee is still resident.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    /// Admit every IP tracer frame before publishing any ordered route.
+    /// A refusal retains the exact prepared terminal for a later bounded step.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn prepare_preclose_selected_exit_traces(
+        port_table: &mut dreamvm_port::PortTable,
+        selected: &mut PreparedSelectedResidentTerminal,
+    ) -> (bool, Option<crate::host_attachment::HostPanic>) {
+        use crate::task::SelectedPortTraceAdvance;
+        use dreamvm_process::SelectedPreparedExitTrace;
+
+        if selected.exit_routes.is_none() {
+            let mut routes = Vec::new();
+            if routes
+                .try_reserve_exact(selected.owner_exit.exit_trace_count())
+                .is_err()
+            {
+                return (false, None);
+            }
+            for route in selected.take_exit_traces() {
+                routes.push(match route {
+                    SelectedPreparedExitTrace::Process(delivery) => {
+                        SelectedScheduledExitTrace::Process(delivery)
+                    }
+                    SelectedPreparedExitTrace::Port { port, parts } => {
+                        SelectedScheduledExitTrace::Port(
+                            crate::task::PendingSelectedPortTrace::new(port, parts),
+                        )
+                    }
+                });
+            }
+            selected.exit_routes = Some(routes);
+        }
+        let routes = selected
+            .exit_routes
+            .as_mut()
+            .expect("exit source conversion is admitted before preparation");
+        let mut work = 0;
+        while selected.exit_prepare_cursor < routes.len() && work < 64 {
+            let route = &mut routes[selected.exit_prepare_cursor];
+            match route {
+                SelectedScheduledExitTrace::Process(_) | SelectedScheduledExitTrace::Dropped => {}
+                SelectedScheduledExitTrace::Port(event) => match event.advance(4_096) {
+                    SelectedPortTraceAdvance::Ready { .. } => {}
+                    SelectedPortTraceAdvance::Pending { .. } => return (false, None),
+                    SelectedPortTraceAdvance::Fatal { error, .. } => {
+                        let discarded =
+                            core::mem::replace(route, SelectedScheduledExitTrace::Dropped);
+                        let retirement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || drop(discarded),
+                        ));
+                        if let Err(incident) = retirement {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        selected.exit_prepare_cursor += 1;
+                        return (false, Some(Box::new(error)));
+                    }
+                },
+            }
+            selected.exit_prepare_cursor += 1;
+            work += 1;
+        }
+        if selected.exit_prepare_cursor < routes.len() {
+            return (false, None);
+        }
+        if selected.exit_port_batch.is_some() {
+            return (true, None);
+        }
+        let port_count = routes
+            .iter()
+            .filter(|route| matches!(route, SelectedScheduledExitTrace::Port(_)))
+            .count();
+        if port_count == 0 {
+            return (true, None);
+        }
+        let mut payloads = Vec::new();
+        if payloads.try_reserve_exact(port_count).is_err() {
+            return (false, None);
+        }
+        for route in routes.iter_mut() {
+            if let SelectedScheduledExitTrace::Port(event) = route {
+                payloads.push((
+                    event.port.clone(),
+                    event.ready.take().expect("each port exit event encoded before admission"),
+                ));
+            }
+        }
+        match port_table.prepare_selected_encoded_ip_trace_batch(payloads) {
+            Ok(batch) => {
+                selected.exit_port_batch = Some(batch);
+                (true, None)
+            }
+            Err((error, payloads)) => {
+                let mut payloads = payloads.into_iter();
+                for route in routes.iter_mut() {
+                    if let SelectedScheduledExitTrace::Port(event) = route {
+                        let (_, bytes) = payloads
+                            .next()
+                            .expect("each rejected port route returns one encoded frame");
+                        event.ready = Some(bytes);
+                    }
+                }
+                assert!(payloads.next().is_none());
+                if error == dreamvm_port::PortIdentityError::Storage {
+                    (false, None)
+                } else {
+                    for route in routes.iter_mut() {
+                        if matches!(route, SelectedScheduledExitTrace::Port(_)) {
+                            let discarded =
+                                core::mem::replace(route, SelectedScheduledExitTrace::Dropped);
+                            let retirement = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| drop(discarded)),
+                            );
+                            if let Err(incident) = retirement {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
+                    }
+                    (true, Some(Box::new("selected port exit trace route is invalid")))
+                }
+            }
+        }
+    }
+
+    /// Publish the selected exit trace while the tracee is still resident.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn commit_prepared_selected_exit_trace(
         &mut self,
+        port_table: &mut dreamvm_port::PortTable,
         selected: &mut PreparedSelectedResidentTerminal,
     ) -> std::thread::Result<()> {
-        let deliveries = selected.take_exit_traces();
+        let deliveries = selected.exit_routes.take().unwrap_or_default();
+        let mut port_batch = selected.exit_port_batch.take();
         let Self {
             state, residents, ..
         } = self;
@@ -45507,11 +45687,41 @@ impl ProcessKernel {
         };
         let mut first = None;
         for delivery in deliveries {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
-            }))
-            .and_then(|result| result)
-            .map(|_| ());
+            let result = match delivery {
+                SelectedScheduledExitTrace::Process(delivery) => {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(
+                            &mut context,
+                            delivery,
+                        )
+                    }))
+                    .and_then(|result| result)
+                    .map(|_| ())
+                }
+                SelectedScheduledExitTrace::Port(event) => {
+                    let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        port_batch
+                            .as_mut()
+                            .and_then(|batch| batch.commit_next(port_table))
+                            .expect("each port exit has one admitted frame")
+                    }));
+                    match published {
+                        Ok(true) => event.finish_after_port_commit(),
+                        Ok(false) => {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))
+                        }
+                        Err(incident) => {
+                            let retirement =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)));
+                            if let Err(later) = retirement {
+                                crate::host_attachment::retire_panic_contained(later);
+                            }
+                            Err(incident)
+                        }
+                    }
+                }
+                SelectedScheduledExitTrace::Dropped => Ok(()),
+            };
             if let Err(incident) = result {
                 if first.is_none() {
                     first = Some(incident);
@@ -45542,6 +45752,7 @@ impl ProcessKernel {
             containment: _,
             retry,
             retry_attempt: _,
+            ..
         } = selected;
         drop(retry);
         let pid = prepared.pid.clone();
@@ -45627,6 +45838,7 @@ impl ProcessKernel {
             containment: _,
             retry,
             retry_attempt: _,
+            ..
         } = selected;
         drop(retry);
         let pid = prepared.pid.clone();
