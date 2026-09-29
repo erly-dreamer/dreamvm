@@ -856,6 +856,75 @@ fn send3_options_and_priority_alias_order_match_pinned_otp() {
     );
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn off_vm_alias_messages_retain_reply_mode_and_channel_completion() {
+    use dreamvm_node_substrate::{HostOp, SelectedHostSendSource, SendDest};
+    use dreamvm_process::CompletionSender;
+    use std::sync::Mutex;
+
+    let beam = dreamvm_test_fixtures::fixture_path(FIXTURE).with_extension("");
+    let eval = format!(
+        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), Parent=self(), Results=lists:map(fun(Options) -> Owner=spawn(fun() -> Result={FIXTURE}:off_vm_alias_owner(Parent,Options), Parent!{{result,Result}} end), receive Alias when is_reference(Alias) -> Alias!first_alias_message, Alias!second_alias_message, Owner!sentinel end, receive {{result,Result}} -> Result after 1000 -> erlang:error(timeout) end end, [[reply],[reply,explicit_unalias]]), io:format(\"~0p\",[Results]), halt().",
+        beam.display(),
+    );
+    let otp = Command::new("mise").args(["exec", "--", "erl", "+S", "1", "-noshell", "-eval", &eval]).output().expect("run pinned OTP alias admission fixture");
+    assert!(otp.status.success(), "pinned OTP alias fixture failed: {}", String::from_utf8_lossy(&otp.stderr));
+    assert_eq!(String::from_utf8(otp.stdout).expect("OTP result UTF-8"), "[{first_alias_message,sentinel},{first_alias_message,second_alias_message}]");
+
+    for options in [list([atom("reply")]), list([atom("reply"), atom("explicit_unalias")])] {
+        let reply_mode = options == list([atom("reply")]);
+        let mut scenario = Scenario::new();
+        let observer = scenario.scheduler.eval_handle().mint_alias().expect("mint observer channel alias");
+        let observed = Arc::new(Mutex::new(None));
+        let observed_reply = Arc::clone(&observed);
+        assert!(scenario.scheduler.test_insert_channel_alias(observer.clone(), CompletionSender::new_owned(move |value| {
+            *observed_reply.lock().expect("observer result lock") = Some(dreamvm_etf::owned_to_etf(value).expect("observer alias projects to ETF"));
+        })));
+        let owner = scenario.spawn("off_vm_alias_owner", &[EtfTerm::Reference(observer.to_erly()), options]);
+        scenario.drive_until_status(&owner, ProcessStatus::Waiting);
+        let EtfTerm::Reference(reference) = observed.lock().expect("observer result lock").take().expect("production alias reached observer") else {
+            panic!("alias/1 must publish a reference");
+        };
+        let alias = scenario.scheduler.vm_identity_domain().classify_ref(reference, None).expect("import the observed local alias");
+        let sender = scenario.resident();
+        let enqueue = |scheduler: &Scheduler, destination, value| {
+            scheduler.host_op_sender().send(HostOp::OffVmSendSource {
+                from: sender.clone(),
+                dest: destination,
+                source: SelectedHostSendSource::from_etf(&value, scheduler.vm_identity_domain()).expect("prepare exact host source"),
+            }).expect("queue selected off-VM send");
+        };
+        enqueue(&scenario.scheduler, SendDest::LocalAliasRef { alias_ref: alias.clone() }, atom("first_alias_message"));
+        enqueue(&scenario.scheduler, SendDest::AliasRef { alias_ref: alias }, atom("second_alias_message"));
+        enqueue(&scenario.scheduler, SendDest::LocalPid(owner.clone()), atom("sentinel"));
+        assert_eq!(returned(scenario.drive_until_completion(&owner)), tuple([
+            atom("first_alias_message"),
+            atom(if reply_mode { "sentinel" } else { "second_alias_message" }),
+        ]));
+        assert!(scenario.scheduler.test_take_channel_alias(&observer).is_none(), "the observer channel completes exactly once");
+    }
+
+    let mut scenario = Scenario::new();
+    let alias = scenario.scheduler.eval_handle().mint_alias().expect("mint direct channel alias");
+    let values = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&values);
+    assert!(scenario.scheduler.test_insert_channel_alias(alias.clone(), CompletionSender::new_owned(move |value| {
+        captured.lock().expect("channel values lock").push(dreamvm_etf::owned_to_etf(value).expect("channel message projects to ETF"));
+    })));
+    let sender = scenario.resident();
+    for value in ["first_channel_message", "second_channel_message"] {
+        scenario.scheduler.host_op_sender().send(HostOp::OffVmSendSource {
+            from: sender.clone(),
+            dest: SendDest::LocalAliasRef { alias_ref: alias.clone() },
+            source: SelectedHostSendSource::from_etf(&atom(value), scenario.scheduler.vm_identity_domain()).expect("prepare channel source"),
+        }).expect("queue exact channel source");
+    }
+    for _ in 0..64 { let _ = scenario.scheduler.run_one(); }
+    assert_eq!(*values.lock().expect("channel values lock"), vec![atom("first_channel_message")]);
+    assert!(scenario.scheduler.test_take_channel_alias(&alias).is_none());
+}
+
 #[test]
 fn local_alias_live_and_expired_paths_match_otp() {
     let mut scenario = Scenario::new();

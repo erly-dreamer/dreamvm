@@ -51170,11 +51170,15 @@ impl ProcessKernel {
         alias: &DreamRef,
         message: &OwnedTerm,
     ) -> Result<Option<(DreamPid, dreamvm_process::PreparedResidentSignalDelivery)>, ()> {
-        let Some(target) = self.state().resolve_alias(alias) else { return Ok(None); };
-        let Some(route) = self.state().prepare_resident_delivery_route(&target)? else { return Ok(None); };
+        let Some(target) = self.state().resolve_alias(alias) else {
+            return Ok(None);
+        };
+        let Some(route) = self.state().prepare_resident_delivery_route(&target)? else {
+            return Ok(None);
+        };
         let mut roots = Vec::new();
         roots.try_reserve_exact(1).map_err(|_| ())?;
-        let recipe = ResidentOwnedSendPayload::from_owned_message(message.clone())
+        let recipe = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone())
             .into_alias_signal_with_storage(alias.clone(), false, roots);
         match route.prepare_signal_recipe_recover(recipe) {
             Ok(delivery) => Ok(Some((target, delivery))),
@@ -51219,9 +51223,11 @@ impl ProcessKernel {
                     Err(()) => return retry(self, from, alias, message),
                 };
                 if let Some(sender) = reservation.and_then(|reservation| reservation.commit()) {
-                    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        sender.send_owned(message.clone());
-                    })) {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            sender.send_owned(message.clone());
+                        }))
+                    {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
                 }
@@ -51248,29 +51254,36 @@ impl ProcessKernel {
             this.pending_selected_off_vm_call = Some(PendingSelectedOffVmCall {
                 alias: reply_alias,
                 from,
-                dest: SendDest::LocalAliasRef { alias_ref: destination_alias },
+                dest: SendDest::LocalAliasRef {
+                    alias_ref: destination_alias,
+                },
                 state: PendingSelectedOffVmCallState::Owned(message),
             });
             true
         };
-        let (target, delivery) = match self.prepare_selected_off_vm_alias_message(&destination_alias, &message) {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => {
-                self.fail_selected_off_vm_call(&reply_alias, "noproc");
-                if let Some(incident) = retire_selected_send_values(message) {
-                    crate::host_attachment::retire_panic_contained(incident);
+        let (target, delivery) =
+            match self.prepare_selected_off_vm_alias_message(&destination_alias, &message) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => {
+                    self.fail_selected_off_vm_call(&reply_alias, "noproc");
+                    if let Some(incident) = retire_selected_send_values(message) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return true;
                 }
-                return true;
-            }
-            Err(()) => return retry(self, reply_alias, from, destination_alias, message),
-        };
+                Err(()) => return retry(self, reply_alias, from, destination_alias, message),
+            };
         let Some(sender) = self.take_pending_eval(&reply_alias) else {
             if let Some(incident) = retire_selected_send_values((delivery, message)) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
             return true;
         };
-        match self.state_mut().try_insert_monitored_channel_alias(reply_alias.clone(), target, sender) {
+        match self.state_mut().try_insert_monitored_channel_alias(
+            reply_alias.clone(),
+            target,
+            sender,
+        ) {
             Ok(()) => {}
             Err(dreamvm_process::SelectedMonitoredChannelAliasAdmissionFailure::Retry(sender)) => {
                 self.restore_pending_eval(reply_alias.clone(), sender);
@@ -51280,9 +51293,13 @@ impl ProcessKernel {
                 return retry(self, reply_alias, from, destination_alias, message);
             }
             Err(dreamvm_process::SelectedMonitoredChannelAliasAdmissionFailure::NoProc(sender)) => {
-                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    sender.server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")));
-                })) {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        sender.server_down_owned(OwnedTerm::portable_atom(
+                            erly_symbols::Atom::known("noproc"),
+                        ));
+                    }))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
                 if let Some(incident) = retire_selected_send_values((delivery, message)) {
@@ -51356,7 +51373,11 @@ impl ProcessKernel {
                     message,
                 )
             }
-            SendDest::AliasRef { alias_ref } if alias_ref.local_parts(self.state().identity_domain()).is_some() => {
+            SendDest::AliasRef { alias_ref }
+                if alias_ref
+                    .local_parts(self.state().identity_domain())
+                    .is_some() =>
+            {
                 self.settle_selected_off_vm_alias_send(from, alias_ref, message)
             }
             SendDest::AliasRef { alias_ref } => self.settle_selected_off_vm_remote_send(
@@ -51964,7 +51985,11 @@ impl ProcessKernel {
                     message,
                 )
             }
-            SendDest::AliasRef { alias_ref } if alias_ref.local_parts(self.state().identity_domain()).is_some() => {
+            SendDest::AliasRef { alias_ref }
+                if alias_ref
+                    .local_parts(self.state().identity_domain())
+                    .is_some() =>
+            {
                 self.settle_selected_off_vm_alias_call(alias, from, alias_ref, message)
             }
             SendDest::AliasRef { alias_ref } => {

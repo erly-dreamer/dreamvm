@@ -1442,6 +1442,10 @@ host generation guards resident sources; a semantic source becomes an owned
 value once, and local PID and alias delivery enters the selected ProcessState
 route and resident signal terminal. A refused route retains the owned value
 for retry. Process aliases stay as alias signals until receiver validation,
+including off-VM send and call requests. Retries retain the authored alias
+instead of replacing it with a resolved PID; local alias references take the
+same route regardless of their source destination spelling. This preserves
+reply-mode deactivation and drops an alias message invalidated before fold,
 while a channel alias consumes its one-shot completion route. The native-only
 runtime has no distribution service, so remote destinations have no delivery
 route in this build shape.

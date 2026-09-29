@@ -9,6 +9,7 @@
     call_send3_nontail/3,
     receive_one/0,
     receive_two/0,
+    off_vm_alias_owner/2,
     bang_after_receive/2,
     bang_pair_after_receive/3,
     send3_badopt_then_live_after_receive/2,
@@ -405,3 +406,15 @@ otp_matrix() ->
 
 normalize_exit({'EXIT', {badarg, _}}) -> badarg;
 normalize_exit(Value) -> Value.
+
+%% Publish the production alias to an off-VM observer, then expose message
+%% admission order. A reply alias drops the second authored alias message.
+off_vm_alias_owner(Observer, Options) ->
+    Alias = alias(Options),
+    Observer ! Alias,
+    receive
+        First ->
+            receive
+                Next -> {First, Next}
+            end
+    end.
