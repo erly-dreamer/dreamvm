@@ -72,9 +72,22 @@ pub enum InboxEntry {
         /// word in the same process heap as `term`.
         #[cfg(feature = "term-heap-kernel-migration")]
         token: ResidentInboxMsgToken,
+
+        /// Exact selected publication, stable across heap moves and deque edits.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        publication_epoch: Option<NonZeroU64>,
     },
     /// A typed control signal awaiting the receiver's next drain.
     Signal(Box<Signal>),
+}
+
+/// Exact identity of one selected message after mailbox publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub struct SelectedInboxMessageBookmark {
+    priority: bool,
+    epoch: NonZeroU64,
 }
 
 /// Preallocated selected mailbox rewrite for one purpose-specific flush.
@@ -923,7 +936,9 @@ impl ResidentStagedMessage {
     ) -> Result<Self, dreamvm_term::OwnedTerm> {
         Self::try_from_selected_system_payload(
             payload,
-            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("clock_service")),
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                "clock_service",
+            )),
         )
     }
 
@@ -4468,6 +4483,28 @@ impl SchedulerResidentInboxPostcommitPublication {
             SchedulerResidentInboxPostcommitKind::Signal { .. } => None,
         }
     }
+
+    /// Identify the exact message that this carrier will append.
+    #[doc(hidden)]
+    pub fn selected_message_bookmark(&self) -> Option<SelectedInboxMessageBookmark> {
+        let SchedulerResidentInboxPostcommitKind::Message {
+            entry:
+                InboxEntry::Message {
+                    publication_epoch: Some(epoch),
+                    ..
+                },
+            priority,
+            from: Some(_),
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        Some(SelectedInboxMessageBookmark {
+            priority: *priority,
+            epoch: *epoch,
+        })
+    }
 }
 
 /// Exact inbox authority for one allocation-complete postcommit publication.
@@ -5103,6 +5140,7 @@ impl PrevalidatedResidentInboxPublication {
                 commit.retirement_incident
             }
         };
+        let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -5110,6 +5148,7 @@ impl PrevalidatedResidentInboxPublication {
                 entry: InboxEntry::Message {
                     term: payload,
                     token,
+                    publication_epoch: Some(publication_epoch),
                 },
                 priority,
                 from: Some(from),
@@ -5205,6 +5244,7 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
             monitor_down.is_none(),
             "a system-task reply cannot consume monitor-DOWN reservation authority"
         );
+        let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -5212,6 +5252,7 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
                 entry: InboxEntry::Message {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
+                    publication_epoch: Some(publication_epoch),
                 },
                 priority,
                 from: None,
@@ -5319,6 +5360,7 @@ impl PrevalidatedResidentCallTracePublication {
             monitor_down.is_none(),
             "a call trace cannot consume monitor-DOWN reservation authority"
         );
+        let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -5326,6 +5368,7 @@ impl PrevalidatedResidentCallTracePublication {
                 entry: InboxEntry::Message {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
+                    publication_epoch: Some(publication_epoch),
                 },
                 priority,
                 from: None,
@@ -5417,6 +5460,7 @@ impl PrevalidatedResidentExitTracePublication {
             monitor_down.is_none(),
             "an exit trace cannot consume monitor-DOWN reservation authority"
         );
+        let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -5424,6 +5468,7 @@ impl PrevalidatedResidentExitTracePublication {
                 entry: InboxEntry::Message {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
+                    publication_epoch: Some(publication_epoch),
                 },
                 priority,
                 from: None,
@@ -5516,6 +5561,7 @@ impl PrevalidatedResidentSendTracePublication {
             monitor_down.is_none(),
             "a send trace cannot use DOWN metadata"
         );
+        let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -5523,6 +5569,7 @@ impl PrevalidatedResidentSendTracePublication {
                 entry: InboxEntry::Message {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
+                    publication_epoch: Some(publication_epoch),
                 },
                 priority,
                 from: None,
@@ -5617,6 +5664,7 @@ impl PrevalidatedResidentSeqTraceSendPublication {
             monitor_down.is_none(),
             "a seq SEND cannot use DOWN metadata"
         );
+        let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -5624,6 +5672,7 @@ impl PrevalidatedResidentSeqTraceSendPublication {
                 entry: InboxEntry::Message {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
+                    publication_epoch: Some(publication_epoch),
                 },
                 priority,
                 from: None,
@@ -5728,6 +5777,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
             monitor_down.is_none(),
             "a receive trace cannot consume monitor-DOWN reservation authority"
         );
+        let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -5735,6 +5785,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
                 entry: InboxEntry::Message {
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
+                    publication_epoch: Some(publication_epoch),
                 },
                 priority,
                 from: None,
@@ -9377,6 +9428,35 @@ pub struct Inbox {
 }
 
 impl Inbox {
+    /// Lend the exact published ordinary message retained by a receive trace.
+    ///
+    /// The epoch was minted by this inbox and never wraps. A deque removal or
+    /// later insertion cannot redirect the bookmark to another message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_bookmarked_message<R>(
+        &self,
+        bookmark: SelectedInboxMessageBookmark,
+        lend: impl FnOnce(ExecutionWord) -> R,
+    ) -> Option<R> {
+        let entries = if bookmark.priority {
+            &self.priority_messages
+        } else {
+            &self.entries
+        };
+        entries
+            .iter()
+            .find_map(|entry| match entry {
+                InboxEntry::Message {
+                    term,
+                    publication_epoch: Some(epoch),
+                    ..
+                } if *epoch == bookmark.epoch => Some(*term),
+                _ => None,
+            })
+            .map(lend)
+    }
+
     /// Reserve one cold-state builder placeholder before its source is moved.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -9516,6 +9596,7 @@ impl Inbox {
         self.entries[reservation.index] = InboxEntry::Message {
             term: messages[0],
             token: ResidentInboxMsgToken::Undefined,
+            publication_epoch: None,
         };
         for (offset, message) in messages.iter().copied().enumerate().skip(1) {
             self.entries.insert(
@@ -9523,6 +9604,7 @@ impl Inbox {
                 InboxEntry::Message {
                     term: message,
                     token: ResidentInboxMsgToken::Undefined,
+                    publication_epoch: None,
                 },
             );
         }
@@ -9676,6 +9758,7 @@ impl Inbox {
                 }
                 None => token,
             },
+            publication_epoch: Some(reservation.reservation.epoch),
         };
         let Some(InboxEntry::Signal(placeholder)) = self.entries.get(reservation.index) else {
             unreachable!("one signal-fold terminal retains its exact marker")
@@ -9947,7 +10030,11 @@ impl Inbox {
             }
             None => token,
         };
-        let entry = InboxEntry::Message { term, token };
+        let entry = InboxEntry::Message {
+            term,
+            token,
+            publication_epoch: Some(reservation.credit.reservation.epoch),
+        };
         if reservation.priority {
             self.priority_messages.push_back(entry);
         } else {
@@ -11390,7 +11477,7 @@ impl Inbox {
         lend: impl FnOnce(ExecutionWord, Option<(ExecutionWord, ResidentSeqTraceMetadata)>) -> R,
     ) -> Result<R, ResidentReceiveCandidateRejection> {
         let entry = self.validate_resident_mailbox_await_candidate(candidate)?;
-        let InboxEntry::Message { term, token } = entry else {
+        let InboxEntry::Message { term, token, .. } = entry else {
             unreachable!("a validated mailbox-await candidate remains a message")
         };
         Ok(lend(*term, token.live_trace_parts()))
@@ -11649,7 +11736,7 @@ impl Inbox {
         lend: impl FnOnce(ExecutionWord, Option<(ExecutionWord, ResidentSeqTraceMetadata)>) -> R,
     ) -> Result<R, ResidentReceiveCandidateRejection> {
         let entry = self.validate_resident_receive_candidate(candidate)?;
-        let InboxEntry::Message { term, token } = entry else {
+        let InboxEntry::Message { term, token, .. } = entry else {
             unreachable!("a validated receive candidate remains a message")
         };
         Ok(lend(*term, token.live_trace_parts()))
@@ -11668,7 +11755,7 @@ impl Inbox {
         lend: impl FnOnce(ExecutionWord, Option<(ExecutionWord, ResidentSeqTraceMetadata)>) -> R,
     ) -> Result<R, ResidentReceiveCandidateRejection> {
         let entry = self.validate_resident_receive_candidate(candidate)?;
-        let InboxEntry::Message { term, token } = entry else {
+        let InboxEntry::Message { term, token, .. } = entry else {
             unreachable!("a validated fiber receive candidate remains a message")
         };
         Ok(lend(*term, token.live_trace_parts()))
@@ -11825,7 +11912,7 @@ impl Inbox {
         let mut visited_roots = 0usize;
         for entry in priority_messages.iter_mut().chain(entries.iter_mut()) {
             match entry {
-                InboxEntry::Message { term, token } => {
+                InboxEntry::Message { term, token, .. } => {
                     visit(InboxRootKind::Message, term);
                     visited_roots += 1;
                     if let Some(label) = token.live_label_mut() {
@@ -13657,6 +13744,7 @@ mod migration_tests {
                         .small(value)
                         .expect("fixture small"),
                     token: ResidentInboxMsgToken::Nil,
+                    publication_epoch: None,
                 },
                 priority,
                 from: None,

@@ -39,7 +39,7 @@ use dreamvm_term::{AtomIndex, Pid, Port as DreamPort, Ref as DreamRef, VmIdentit
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     DetachedTerm, ExecutionWord, OwnedTerm, PreparedTermBuildPlan, RegionSetOwnerBuildRejection,
-    RegionSetTermBuildRejection, SchedulerTermLease,
+    RegionSetTermBuildRejection, RegionSetTermRef, RegionSetTermRefRejection, SchedulerTermLease,
 };
 
 use erly_symbols::Pid as ErlPid;
@@ -62,6 +62,7 @@ use crate::inbox::{
     ResidentSeqTraceToken, ResidentSignalFoldPublicationReservation,
     ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
     ResidentStagedMessage, SchedulerResidentInboxPostcommitPublication,
+    SelectedInboxMessageBookmark,
 };
 use crate::pending::PendingMessageTracker;
 use crate::pending_work_limits::PendingWorkLimits;
@@ -3950,6 +3951,10 @@ pub struct ProcessRareState {
     /// resident message root after a match.
     #[cfg(feature = "term-heap-kernel-migration")]
     selected_mailbox_await: Option<SelectedMailboxAwaitState>,
+    /// One already visible message awaiting its ordinary receive trace.
+    /// The inbox entry remains the sole process root until settlement.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_receive_trace: Option<SelectedPendingReceiveTrace>,
     /// Messages already forwarded out of the VM inbox but not yet received by
     /// this native process body's async or thread execution home.
     pub native_pending_messages: Option<PendingMessageTracker>,
@@ -4171,6 +4176,16 @@ pub struct ProcessRareState {
     pub fiber_wake_timer: Option<DreamRef>,
 }
 
+/// Frozen receiver event for one exact visible mailbox entry.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedPendingReceiveTrace {
+    pub bookmark: SelectedInboxMessageBookmark,
+    pub from: dreamvm_resources::SelectedMessageFrom,
+    pub routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+}
+
 impl ProcessRareState {
     /// Compile-time tripwire for the cold process state's root classification.
     ///
@@ -4201,6 +4216,8 @@ impl ProcessRareState {
             selected_mailbox_await_generation,
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_mailbox_await,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_receive_trace,
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,
@@ -4268,6 +4285,8 @@ impl ProcessRareState {
         let _: &u64 = selected_mailbox_await_generation;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<SelectedMailboxAwaitState> = selected_mailbox_await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<SelectedPendingReceiveTrace> = selected_receive_trace;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: fn(&SelectedMailboxAwaitState) = SelectedMailboxAwaitState::assert_gc_field_contract;
         let _: &Option<PendingMessageTracker> = native_pending_messages;
@@ -4376,6 +4395,8 @@ impl ProcessRareState {
             selected_mailbox_await_generation: 0,
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_mailbox_await: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_receive_trace: None,
             native_pending_messages: None,
             deferred_message_builders: HashMap::new(),
             next_deferred_message_id: 0,
@@ -6881,6 +6902,83 @@ impl Process {
                     .unwrap_or_else(|_| panic!("selected cold process state allocation failed"))
             })
         }
+    }
+
+    /// Reserve the cold holder before an ordinary message becomes visible.
+    ///
+    /// Publication then moves a frozen route snapshot into this slot without
+    /// allocating. A rejected reservation leaves the inbound source intact.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_receive_trace_holder(
+        &mut self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if self.rare.is_none() {
+            self.rare = Some(ProcessRareStateBox::try_new(self.identity_domain.clone())?);
+        }
+        Ok(())
+    }
+
+    /// Publish the exact receiver trace holder after inbox visibility.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_selected_receive_trace_holder(&mut self, holder: SelectedPendingReceiveTrace) {
+        let rare = self
+            .rare_opt_mut()
+            .expect("the receive trace cold holder was reserved before publication");
+        assert!(
+            rare.selected_receive_trace.replace(holder).is_none(),
+            "one receiver cannot advance to another arrival with a pending trace"
+        );
+    }
+
+    /// Observe whether an earlier visible arrival still owns trace work.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_selected_receive_trace_holder(&self) -> bool {
+        self.rare_opt()
+            .is_some_and(|rare| rare.selected_receive_trace.is_some())
+    }
+
+    /// Lend the holder's exact resident message through the receiver owner.
+    ///
+    /// The bookmark is checked against the inbox entry before its word enters
+    /// the lexical term view. Neither the word nor the view can outlive this
+    /// callback; the mailbox continues to root the message across retries.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_receive_trace_message<R>(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        read: impl for<'view> FnOnce(&SelectedPendingReceiveTrace, RegionSetTermRef<'view>) -> R,
+    ) -> Result<Option<R>, RegionSetTermRefRejection> {
+        let Some(holder) = self
+            .rare_opt()
+            .and_then(|rare| rare.selected_receive_trace.as_ref())
+        else {
+            return Ok(None);
+        };
+        let result = self
+            .inbox
+            .with_selected_bookmarked_message(holder.bookmark, |word| {
+                scope.with_term_ref(word, |message| read(holder, message))
+            })
+            .expect("a pending receive trace retains its exact published mailbox entry");
+        result.map(Some)
+    }
+
+    /// Take the process-owned holder for one bounded scheduler service step.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_receive_trace_holder(&mut self) -> Option<SelectedPendingReceiveTrace> {
+        self.rare_opt_mut()?.selected_receive_trace.take()
+    }
+
+    /// Restore the same event when destination admission or evaluation yields.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_selected_receive_trace_holder(&mut self, holder: SelectedPendingReceiveTrace) {
+        self.install_selected_receive_trace_holder(holder);
     }
 
     /// Preallocate and freeze one selected native mailbox-await state without
