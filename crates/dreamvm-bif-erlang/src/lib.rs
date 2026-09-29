@@ -166,6 +166,7 @@ impl dreamvm_error::ResumeRecipe for OwnedTrapReplyFailure {
 // VM-owned state named by `erlang:prepare_loading/2` reference handles.
 // `dreamvm-interp` receives the typed owner explicitly for `finish_loading/1`.
 pub mod lifecycle;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod magic_ref;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod math_constants_selected;
@@ -244,6 +245,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         binary_mod::bif_binary_first_1_selected_shim as *const (),
         binary_mod::bif_binary_last_1_selected_shim as *const (),
         binary_mod::bif_binary_at_2_selected_shim as *const (),
+        stdlib::bif_binary_to_list_selected_shim as *const (),
         binary_mod::bif_binary_match_2_selected_shim as *const (),
         binary_mod::bif_binary_match_3_selected_shim as *const (),
         binary_mod::bif_binary_matches_2_selected_shim as *const (),

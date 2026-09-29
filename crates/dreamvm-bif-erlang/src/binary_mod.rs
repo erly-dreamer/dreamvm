@@ -1652,6 +1652,8 @@ pub fn bif_binary_copy_2(subject: Term, n: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 /// `binary:bin_to_list(Subject) -> [byte()]`.
+/// OTP's BEAM body delegates to the selected `erlang:binary_to_list/1` BIF.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "bin_to_list", arity = 1, cost = 1)]
 pub fn bif_binary_bin_to_list_1(subject: Term) -> Result<Term, Exception> {
     match subject.view() {
