@@ -7,8 +7,8 @@
 //! outbound control channel; this test proves the *coordinator* wiring:
 //! `DreamNode::connect` establishes the peer connection through the pool, a
 //! `DreamNode::poll_all` drives the receive loop so an inbound REG_SEND from
-//! the peer reaches the runtime boundary. The default composition resolves the
-//! name through `ProcessTable` and delivers to a local mailbox. The selected
+//! the peer reaches the runtime boundary. The distribution inbox retains the
+//! typed registered-name event for scheduler routing.
 //! composition retains the exact registered name and message in the typed
 //! distribution FIFO for scheduler-owned resolution.
 //!
@@ -43,12 +43,7 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{ProcessTable, SpawnOpts};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::DistEvent as DreamDistEvent;
 use dreamvm_resources::DistInbox;
 
@@ -72,20 +67,11 @@ async fn dream_node_connects_and_routes_reg_send() {
     let peer_node = format!("{sname}@{host}");
 
     let atom_table = Arc::new(AtomTable::default());
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
 
-    // Register a local process under the name `echo` in the shared name table.
-    // The OTP peer can target it with `{echo, 'dream_node_test@HOST'} ! Msg`.
+    // Admit `echo` to the read-only REG_SEND name prefilter. The OTP peer can
+    // target it with `{echo, 'dream_node_test@HOST'} ! Msg`.
+    atom_table.intern("echo").expect("intern echo");
     let local_node = format!("dream_node_test@{host}");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let echo_pid = proc_table.spawn(SpawnOpts::default());
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let echo_name = atom_table.intern("echo").expect("intern echo");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    proc_table
-        .register_name(echo_name, echo_pid.clone())
-        .expect("register echo name");
 
     let mut node = DreamNode::start(
         erly_symbols::NodeName::parse(&local_node).unwrap(),
@@ -106,33 +92,16 @@ async fn dream_node_connects_and_routes_reg_send() {
     );
 
     // Drive the receive loop. Without the peer sending anything this routes
-    // zero messages. With an inbound REG_SEND to `echo`, default resolves the
-    // name against ProcessTable and delivers to the mailbox while selected
-    // retains the typed event for the scheduler. We poll a few times to give a
-    // manually-driven peer send time to arrive, then report what landed.
-    //
-    // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
+    // zero messages. An inbound REG_SEND to `echo` remains a typed event for
+    // scheduler routing. Poll a few times for a manually-driven peer send.
     let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
     let mut routed = 0usize;
-    #[cfg(feature = "term-heap-kernel-migration")]
     let mut selected_reg_sends = 0usize;
     for _ in 0..5 {
         routed += node
             .poll_all(&tx)
             .await
             .expect("poll_all must not error against a live peer");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
-            if !proc_table
-                .get(&echo_pid)
-                .map(|p| p.inbox.message_is_empty())
-                .unwrap_or(true)
-            {
-                break;
-            }
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             while let Some(event) = rx.take_front() {
                 if let DreamDistEvent::RegSend { to_name, message } = event {
@@ -148,15 +117,6 @@ async fn dream_node_connects_and_routes_reg_send() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    eprintln!(
-        "live_node: routed {routed} message(s); echo mailbox depth = {}",
-        proc_table
-            .get(&echo_pid)
-            .map(|p| p.inbox.message_len())
-            .unwrap_or(0)
-    );
-    #[cfg(feature = "term-heap-kernel-migration")]
     eprintln!(
         "live_node: routed {routed} message(s); typed echo REG_SEND count = \
          {selected_reg_sends}"

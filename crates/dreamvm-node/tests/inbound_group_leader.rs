@@ -10,14 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::signal_queue::Signal;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{ProcessTable, SpawnOpts};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::DistEvent as DreamDistEvent;
 use dreamvm_resources::DistInbox;
 use dreamvm_term::{Pid as DreamPid, VmIdentityDomain};
@@ -37,11 +30,6 @@ async fn inbound_group_leader_reaches_the_exact_local_target() {
     let daemon = EpmdGuard::start();
     let identity_domain = VmIdentityDomain::new();
     let atom_table = Arc::new(AtomTable::default());
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let mut processes =
-        ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let target = processes.spawn(SpawnOpts::default());
 
     let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(HUB).expect("valid DREAM node"),
@@ -55,7 +43,6 @@ async fn inbound_group_leader_reaches_the_exact_local_target() {
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("listen through private EPMD");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let target = identity_domain
         .mint_pid(7, 0)
         .expect("mint selected group-leader target");
@@ -78,25 +65,6 @@ async fn inbound_group_leader_reaches_the_exact_local_target() {
     let mut delivered = false;
     for _ in 0..100 {
         node.poll_all(&tx).await.expect("poll distribution peer");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            apply_events_to_table(rx.drain(), &mut processes, &atom_table);
-            if let Some(signal) = processes
-                .get_mut(&target)
-                .expect("target remains alive")
-                .next_signal()
-            {
-                match signal {
-                    Signal::SetGroupLeader { new_leader } => {
-                        assert_eq!(new_leader, leader);
-                        delivered = true;
-                        break;
-                    }
-                    other => panic!("unexpected inbound signal: {other:?}"),
-                }
-            }
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         if let Some(event) = rx.take_front() {
             match event {
                 DreamDistEvent::SetGroupLeader {

@@ -35,12 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{ProcessTable, SpawnOpts};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::DistEvent as DreamDistEvent;
 use dreamvm_resources::DistInbox;
 use dreamvm_term::VmIdentityDomain;
@@ -64,11 +59,6 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
 
     let atom_table = Arc::new(AtomTable::default());
     let identity_domain = VmIdentityDomain::new();
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let mut proc_table =
-        ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let local_target = proc_table.spawn(SpawnOpts::default());
 
     // DREAM hub: listening + EPMD-registered. Literal IPv4 host so initiator
     // `@host` resolution matches the 127.0.0.1 bind.
@@ -83,7 +73,6 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("DREAM hub must listen + register with EPMD");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let local_target = identity_domain
         .mint_pid(7, 0)
         .expect("mint selected concurrent-drive destination");
@@ -119,7 +108,7 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
     // (each poll_all is ~50 ms when no peer has new data), but bound the TOTAL
     // wall time well under a tick.
     //
-    // Chunk-3b: poll_all pushes to inbox; drain+apply delivers to proc_table.
+    // poll_all retains typed inbound events in the distribution inbox.
     let (tx, rx) = DistInbox::new_in_domain(identity_domain);
     let start = Instant::now();
     let deadline = Duration::from_secs(3);
@@ -129,21 +118,6 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
             .await
             .expect("poll_all must return promptly -- a quiet peer must not stall it")
             .expect("poll_all must not error");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
-            if n > 0
-                && !proc_table
-                    .get(&local_target)
-                    .expect("local target alive")
-                    .inbox
-                    .message_is_empty()
-            {
-                delivered = true;
-                break;
-            }
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let _ = n;
             while let Some(event) = rx.take_front() {

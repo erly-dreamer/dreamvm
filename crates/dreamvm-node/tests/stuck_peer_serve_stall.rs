@@ -3,9 +3,9 @@
 //!
 //! # What this proves (the no-surprises question)
 //!
-//! DREAM's plaintext send path is already non-blocking: `send_term` `enqueue`s a
-//! frame and drains it with a NON-BLOCKING `try_flush`, so a never-reading peer
-//! leaves the residual queued (its sender is suspended via `busy_dist`) instead
+//! DREAM's prepared send path queues an owned frame and drains it with a
+//! nonblocking `try_flush`, so a never-reading peer leaves the residual queued
+//! (its sender is suspended via `busy_dist`) instead
 //! of blocking the sender. BUT the SERVE loop's read step (`poll_all`) drives
 //! every peer's `poll_events` concurrently through `futures::join_all`, and
 //! erly's `poll_inner` -- BEFORE it reads -- flushes any residual write buffer.
@@ -39,33 +39,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_erlang::BifTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_distribution::apply_events_to_table;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_nif::Bytes;
 use dreamvm_node::DreamNode;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_node::PendingDistSendBatch;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{ProcessTable, SpawnOpts};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::DistEvent as DreamDistEvent;
 use dreamvm_resources::DistInbox;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_rust_process::RustProcess;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_sched::fiber::spawn_fiber;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{Term, VmIdentityDomain};
 use erly_erldist_tokio::{
     AsyncAdapter, ConnectOptions, DistMessage, HandshakeIdentity, HandshakeRole, connect,
 };
@@ -77,10 +62,8 @@ use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "stuckpeerstallcookie";
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedHealthyTarget;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl RustProcess for SelectedHealthyTarget {
     fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
         Vec::new()
@@ -120,22 +103,9 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
     let daemon = EpmdGuard::start();
     let epmd_addr = daemon.addr();
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let atom_table = Arc::new(AtomTable::default());
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let identity_domain = VmIdentityDomain::new();
-    #[cfg(feature = "term-heap-kernel-migration")]
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-    #[cfg(feature = "term-heap-kernel-migration")]
     let atom_table = scheduler.arc_atom_table();
-    #[cfg(feature = "term-heap-kernel-migration")]
     let identity_domain = scheduler.vm_identity_domain().clone();
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let mut proc_table =
-        ProcessTable::new_in_domain(Arc::clone(&atom_table), identity_domain.clone());
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let local_target = proc_table.spawn(SpawnOpts::default());
-    #[cfg(feature = "term-heap-kernel-migration")]
     let local_target = scheduler
         .admit_root_rust_host(
             SelectedHealthyTarget,
@@ -174,44 +144,15 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
     let stuck_conn = stuck.await.expect("stuck initiator task");
     let mut healthy_conn = healthy.await.expect("healthy initiator task");
 
-    // Saturate DREAM's outbound buffer to the stuck peer. The default path uses
-    // repeated raw frames. The selected path originates one large owned binary
-    // through Fiber::send, then moves its exact scheduler batch into the node's
-    // prepared FIFO before the non-blocking transport drive.
+    // Saturate DREAM's outbound buffer to the stuck peer. One large owned
+    // binary enters through Fiber::send and moves through the prepared FIFO.
     let stuck_pid = DreamPid::external(ErlPid::new(
         "stuck_peer@127.0.0.1".parse().expect("valid node atom"),
         100,
         0,
         0,
     ));
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let big = Term::binary(vec![0x5Au8; 1024 * 1024]);
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let big = dreamvm_term::OffHeapTerm::detach(&big);
     let mut queued = 0u64;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    for _ in 0..40 {
-        if node
-            .send(&stuck_pid, &big, None, false, None)
-            .await
-            .is_err()
-        {
-            // Write-buffer cap reached: residual is unambiguously present.
-            queued = node
-                .dist_peer_queue_size(
-                    &erly_symbols::NodeName::parse("stuck_peer@127.0.0.1").unwrap(),
-                )
-                .unwrap_or(0);
-            break;
-        }
-        queued = node
-            .dist_peer_queue_size(&erly_symbols::NodeName::parse("stuck_peer@127.0.0.1").unwrap())
-            .unwrap_or(0);
-        if queued > 2 * 1024 * 1024 {
-            break;
-        }
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
     {
         let stuck_for_fiber = stuck_pid.clone();
         let fiber = FiberFuture::from_body(
@@ -303,24 +244,12 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
             .await
             .expect("poll_all must return promptly -- a stuck (never-reading) peer must NOT wedge the shared serve loop")
             .expect("poll_all must not error");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
-        #[cfg(feature = "term-heap-kernel-migration")]
         while let Some(event) = rx.take_front() {
             if let DreamDistEvent::Send { to, message } = event {
                 assert_eq!(to, local_target);
                 drop(message);
                 delivered = true;
             }
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if !proc_table
-            .get(&local_target)
-            .expect("local target alive")
-            .inbox
-            .message_is_empty()
-        {
-            delivered = true;
         }
         if delivered {
             break;
