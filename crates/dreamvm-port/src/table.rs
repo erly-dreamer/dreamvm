@@ -563,6 +563,86 @@ fn selected_inet_control_reply(
     Ok(reply)
 }
 
+/// Private bind reply retained without allocation after a one-shot host bind.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectedInetBindReply {
+    bytes: [u8; 32],
+    len: u8,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedInetBindReply {
+    /// Encode the exact OTP private reply without allocating after `bind(2)`.
+    #[must_use]
+    pub fn from_result(result: Result<u16, InetDriverBindError>) -> Self {
+        let mut reply = Self {
+            bytes: [0; 32],
+            len: 1,
+        };
+        match result {
+            Ok(port) => {
+                reply.bytes[0] = 1;
+                reply.append(&port.to_be_bytes());
+            }
+            Err(error) => {
+                let name = match &error {
+                    InetDriverBindError::BadPort => Some("exbadport"),
+                    InetDriverBindError::Invalid => Some("einval"),
+                    InetDriverBindError::UnsupportedFamily => Some("eafnosupport"),
+                    InetDriverBindError::Host(error) => {
+                        error.raw_os_error().and_then(crate::errno::errno_name)
+                    }
+                };
+                if let Some(name) = name {
+                    reply.append(name.as_bytes());
+                } else if let InetDriverBindError::Host(error) = error {
+                    if let Some(code) = error.raw_os_error() {
+                        reply.append(b"errno_");
+                        let mut digits = [0u8; 11];
+                        let mut start = digits.len();
+                        let mut magnitude = code.unsigned_abs();
+                        loop {
+                            start -= 1;
+                            digits[start] = b'0' + (magnitude % 10) as u8;
+                            magnitude /= 10;
+                            if magnitude == 0 {
+                                break;
+                            }
+                        }
+                        if code < 0 {
+                            start -= 1;
+                            digits[start] = b'-';
+                        }
+                        reply.append(&digits[start..]);
+                    } else {
+                        reply.append(b"eio");
+                    }
+                }
+            }
+        }
+        reply
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        let start = usize::from(self.len);
+        let end = start + bytes.len();
+        assert!(
+            end <= self.bytes.len(),
+            "OTP bind reply exceeds fixed capacity"
+        );
+        self.bytes[start..end].copy_from_slice(bytes);
+        self.len = end as u8;
+    }
+
+    /// Return the complete private control reply, including its status byte.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
 /// Build OTP's private bind reply after an admitted one-shot host bind.
 ///
 /// This only encodes a typed result. It never calls `bind(2)` and must not
@@ -572,35 +652,13 @@ fn selected_inet_control_reply(
 pub fn selected_inet_bind_reply(
     result: Result<u16, InetDriverBindError>,
 ) -> Result<Vec<u8>, crate::ResidentPortControlError> {
-    match result {
-        Ok(port) => {
-            let mut reply = Vec::new();
-            reply
-                .try_reserve_exact(3)
-                .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
-            reply.push(1);
-            reply.extend_from_slice(&port.to_be_bytes());
-            Ok(reply)
-        }
-        Err(InetDriverBindError::BadPort) => {
-            let mut reply = Vec::new();
-            reply
-                .try_reserve_exact(1 + b"exbadport".len())
-                .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
-            reply.push(0);
-            reply.extend_from_slice(b"exbadport");
-            Ok(reply)
-        }
-        Err(InetDriverBindError::Invalid) => {
-            selected_inet_control_reply(Some(InetDriverOpenError::Invalid))
-        }
-        Err(InetDriverBindError::UnsupportedFamily) => {
-            selected_inet_control_reply(Some(InetDriverOpenError::UnsupportedFamily))
-        }
-        Err(InetDriverBindError::Host(error)) => {
-            selected_inet_control_reply(Some(InetDriverOpenError::Host(error)))
-        }
-    }
+    let fixed = SelectedInetBindReply::from_result(result);
+    let mut reply = Vec::new();
+    reply
+        .try_reserve_exact(fixed.as_bytes().len())
+        .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+    reply.extend_from_slice(fixed.as_bytes());
+    Ok(reply)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6649,6 +6707,13 @@ mod tests {
         let reply = selected_inet_bind_reply(Ok(bound_port)).expect("bound reply bytes");
         assert_eq!(&reply[..1], &[1]);
         assert_eq!(&reply[1..], &bound_port.to_be_bytes());
+        assert_eq!(
+            SelectedInetBindReply::from_result(Err(InetDriverBindError::Host(
+                std::io::Error::from_raw_os_error(i32::MIN),
+            )))
+            .as_bytes(),
+            b"\0errno_-2147483648",
+        );
         let bound_name = table
             .prepare_inet_driver_control(&port, name, &[])
             .expect("prepare bound name")

@@ -57,11 +57,11 @@ unknown complete option returns `einval` while committing its valid prefix.
 order, with OTP's 64 KiB reply bound and full `einval` reply for an invalid ID.
 `INET_REQ_NAME` reads the sole socket's local address into OTP's family, port,
 and address byte grammar; an unopened socket keeps OTP's `ebadf` reply.
-The lower `INET_REQ_BIND` seam parses an owned address and formats the private
-result bytes. Its separate one-shot method checks the saved socket generation,
-then binds the sole socket and returns the assigned port. The scheduler must
-still admit that effect before calling it and retain the reply across
-destination retries; bind is not yet routed through public `port_control/3`.
+Selected `INET_REQ_BIND` first parses an owned address. The scheduler admits
+the exact direct-port trap before the port table binds its sole socket, then
+stores the private reply in the trap recipe. Destination refusal rebuilds
+from those saved bytes without replaying the host bind. A stale socket
+generation produces the private bad-port reply without a syscall.
 Socket and event options, later control commands, and port commands remain
 required before pure BEAM `prim_inet` can use these slots end to end.
 

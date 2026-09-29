@@ -1102,6 +1102,11 @@ lexical terminal first. A post-build refusal reports the committed retirement
 before returning the same defined failure, so no port call is retried or
 replayed.
 
+The selected linked-inet BIND control admits its direct-port trap before the
+sole host `bind(2)` call. The trap owns a fixed private reply and retries its
+destination build from saved bytes, so a refused publication cannot bind the
+socket again.
+
 The six selected `counters` rows add one purpose-bounded once-terminal inside
 that existing resident holder. `new/2`, `get/2`, and `info/1` retain a rootless
 portable result plan; a decided error retains only its exception spec. On
