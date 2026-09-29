@@ -1026,6 +1026,8 @@ The selected `connect_node` request also begins on the trap's first poll;
 its boolean reply remains in a source-free recipe until caller publication.
 The selected `setnode/2` callback raises `badarg` because DREAM's daemon,
 rather than application bytecode, owns the node activation handoff.
+For a live peer, selected `disconnect_node/1` queues the request on the
+accepted trap's first poll and retains its `true` reply across heap retries.
 Certificate trust-store state follows OTP's `pubkey_os_cacerts.beam` through
 `persistent_term`, outside `VmRegistries`.
 Under the selected heap, the mutation future carries only `NetTicktimeReply`
@@ -1173,6 +1175,14 @@ A missing key returns `false`; a present value returns a charlist. On Unix,
 native values that are not UTF-8 become a list of their bytes, matching the
 existing OTP conversion contract. The selected callback builds the result in
 the destination and retains no resident argument or result owner.
+
+Selected `os:type/0` and `os:version/0` return the host classification and
+kernel version through lexical BIFs, building their tuples in the caller's
+destination. OTP's `os.erl` bodies delegate to `erlang:system_info(os_type)`
+and `erlang:system_info(os_version)`; the selected general system-info route
+does not yet own these host keys, so these existing `os` BIF rows remain the
+production provider. The version tuple uses the same `uname` parser as the
+previous callback.
 
 Port-spawned children begin with the VM snapshot and then apply per-port
 overrides. This keeps child behavior consistent with BEAM environment changes

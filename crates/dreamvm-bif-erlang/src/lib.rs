@@ -291,6 +291,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         lifecycle::bif_dreamvm_internal_set_net_ticktime_selected_shim as *const (),
         lifecycle::bif_dreamvm_internal_connect_node_selected_shim as *const (),
         lifecycle::bif_setnode_2_selected_shim as *const (),
+        lifecycle::bif_disconnect_node_selected_shim as *const (),
         lifecycle::bif_get_cookie_0_selected_shim as *const (),
         lifecycle::bif_get_cookie_1_selected_shim as *const (),
         lifecycle::bif_set_cookie_1_selected_shim as *const (),

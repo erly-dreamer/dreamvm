@@ -2277,6 +2277,7 @@ fn local_node_name_str() -> String {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `disconnect_node/1`;
 /// `lib/kernel/src/net_kernel.erl` `handle_call({disconnect, Node}, ...)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "disconnect_node", arity = 1, cost = 2)]
 pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
     match node.view() {
@@ -2306,6 +2307,56 @@ pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
             Ok(atom_true())
         }
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Return the selected disconnect result after the accepted trap queues any
+/// live peer request. The loaded BEAM caller observes the same atom replies.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "disconnect_node", arity = 1, cost = 2)]
+pub fn bif_disconnect_node_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let node = match selected_cookie_atom(args, 0) {
+        Ok(Some(node)) => node,
+        Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("disconnect argument terminal");
+        }
+        Err(spec) => return call.raise(spec).expect("disconnect argument terminal"),
+    };
+    if !is_alive_override() {
+        return selected_disconnect_node_reply(call, args, "ignored");
+    }
+    let node_name = match selected_cookie_string(&node) {
+        Ok(node_name) => node_name,
+        Err(spec) => return call.raise(spec).expect("disconnect node name terminal"),
+    };
+    if node_name == local_node_name_str() || !is_node_in_pool(&node_name) {
+        return selected_disconnect_node_reply(call, args, "false");
+    }
+    dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+        let _ = push_disconnect_request(&node_name);
+        dreamvm_error::TrapCompletion::Resume(Box::new(ConnectNodeResumeRecipe { connected: true }))
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_disconnect_node_reply<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reply: &'static str,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match call.return_built(args, &[], move |builder| {
+        let result = builder.atom(erly_symbols::Atom::known(reply))?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected disconnect result leaves the exception terminal available"),
     }
 }
 
