@@ -2840,6 +2840,17 @@ pub trait YieldingResumeDestination {
         target: YieldingBuildTarget,
     ) -> Result<(), YieldingResumeFailure>;
 
+    /// Atomically import one detached owner as the sole ExistingRoot role in
+    /// a final return graph. Refusal publishes neither the owner nor a result.
+    fn install_return_owned_term_build(
+        &mut self,
+        value: dreamvm_term::OwnedTerm,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (value, plan);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Atomically publish one retained root as the BIF's return value.
     fn install_return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure>;
 
@@ -3663,6 +3674,37 @@ impl<'resume> YieldingResumeContext<'resume> {
         }
     }
 
+    /// Atomically import one detached owner into a final return envelope.
+    /// The builder sees that owner as ExistingRoot ordinal zero. A rejected
+    /// plan or destination leaves this context active; callers that may retry
+    /// must retain their source and supply a fresh cheap owner clone.
+    pub fn return_owned_term_build(
+        &mut self,
+        value: dreamvm_term::OwnedTerm,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(1, build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_return_owned_term_build(value, plan)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
     /// Atomically publish one already prepared destination-local build plan.
     pub fn return_prepared_term_plan(
         &mut self,
@@ -4222,6 +4264,20 @@ mod selected_yielding_resume_tests {
             Ok(())
         }
 
+        fn install_return_owned_term_build(
+            &mut self,
+            _value: dreamvm_term::OwnedTerm,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), YieldingResumeFailure> {
+            self.install_attempts += 1;
+            if self.reject_install {
+                return Err(YieldingResumeFailure::RootInventory);
+            }
+            assert!(self.installed_target.is_none());
+            self.installed_target = Some(self.valid);
+            Ok(())
+        }
+
         fn install_return_root(
             &mut self,
             _root: YieldingRootId,
@@ -4607,6 +4663,49 @@ mod selected_yielding_resume_tests {
                 builder.select_result(value)
             })
             .unwrap();
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(destination.install_attempts, 2);
+        assert_eq!(destination.installed_target, Some(valid));
+    }
+
+    #[test]
+    fn owned_return_envelope_refusal_retains_active_context_for_exact_retry() {
+        let valid = root(1, 0, 1);
+        let mut destination = ProjectionDestination {
+            valid,
+            length_badarg: None,
+            reject_length_badarg: false,
+            window_behavior: WindowBehavior::Available,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: true,
+        };
+        let value = dreamvm_term::OwnedTerm::portable_small(17).unwrap();
+        fn build<'build>(
+            builder: &mut dreamvm_term::TermBuilder<'build>,
+            roots: dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+            let source = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            let result = builder.tuple(&[ok, source])?;
+            builder.select_result(result)
+        }
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context.return_owned_term_build(value.clone(), build),
+            Err(YieldingResumeFailure::RootInventory)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.install_attempts, 1);
+        assert_eq!(destination.installed_target, None);
+
+        destination.reject_install = false;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        context.return_owned_term_build(value, build).unwrap();
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
         assert_eq!(destination.install_attempts, 2);
         assert_eq!(destination.installed_target, Some(valid));
