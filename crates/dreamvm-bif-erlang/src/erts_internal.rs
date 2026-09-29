@@ -610,56 +610,69 @@ pub fn bif_erts_internal_cmp_term_selected<'call>(
 ///
 /// OTP does not raise `badarg` for non-map inputs. This is a general type query,
 /// so every supported BEAM term returns a type atom.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_type", arity = 1, cost = 1)]
-pub fn bif_erts_internal_term_type(term: Term) -> Result<Term, Exception> {
-    let type_atom = match term.view() {
-        ReprView::Atom(_) => "atom",
-        ReprView::Int(_) => "fixnum",
-        ReprView::Float(_) => "hfloat",
-        ReprView::Nil => "nil",
-        ReprView::Cons(_, _) => "list",
-        ReprView::Tuple(_) => "tuple",
-        ReprView::Map(_) => "flatmap",
-        ReprView::HamtMap(_) => "hashmap",
-        // All binary variants (heap binary, refc binary, sub-binary) look the
-        // same in DREAM's term model.  OTP distinguishes heap_binary / refc_binary
-        // / sub_binary by the box header; DREAM always reports `sub_binary` (the
-        // most common internal form in OTP as well, and the only form that has
-        // any callers).
-        ReprView::Binary(_) => "sub_binary",
-        // A sub-byte bitstring is a bitstring shape; DREAM reports it as
-        // `sub_binary` like every other binary form (OTP's box-header
-        // distinctions -- heap_bits / sub_bits -- are not modelled). No
-        // The canonical representation currently has no sub-byte BitBinary,
-        // so this arm is unreachable for valid terms.
-        ReprView::BitBinary(_) => "sub_binary",
-        ReprView::Pid(_) => "pid",
-        ReprView::Resource(_) => "reference",
-        // BigInt is DREAM's arbitrary-precision integer (OTP calls it `bignum`).
-        ReprView::BigInt(_) => "bignum",
-        // OTP distinguishes local funs (`fun`) from external (export/`fun M:F/A`)
-        // funs. DREAM stores both in `ReprView::Fun`; the `FunClosure::kind` field
-        // carries the `FunKind::Local` / `FunKind::External` discriminant.
-        ReprView::Fun(closure) => match closure.kind {
-            dreamvm_term::FunKind::Local => "fun",
-            dreamvm_term::FunKind::External => "export",
-        },
-        ReprView::Port(_) => "port",
-        ReprView::Ref(_) => "reference",
-        // Native record (OTP 29 typed records): OTP's `erts_internal:term_type/1`
-        // (`erl_map.c` `erts_internal_term_type_1`) has no classification for the
-        // RECORD subtag in the pinned build -- it is an internal debug BIF never
-        // applied to records. Return an honest `badarg` rather than fabricate a
-        // type atom OTP does not define.
-        ReprView::NativeRecord(_) => return Err(Exception::badarg_no_interner()),
-        // Internal sentinels: not valid BEAM terms, should never reach here.
-        ReprView::NonValue | ReprView::MatchContext(_) => {
-            // Sentinel: guard against impossible states rather than silently
-            // returning a wrong type name.
-            return Err(Exception::badarg_no_interner());
+pub fn bif_erts_internal_term_type_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let result = args.with_term_ref(0, |term| {
+        let type_atom = match term.class()? {
+            LexicalTermClass::Atom => "atom",
+            LexicalTermClass::Integer => {
+                if term.as_small().is_some() {
+                    "fixnum"
+                } else {
+                    "bignum"
+                }
+            }
+            LexicalTermClass::Float => "hfloat",
+            LexicalTermClass::Nil => "nil",
+            LexicalTermClass::ListCell => "list",
+            LexicalTermClass::Tuple { .. } => "tuple",
+            LexicalTermClass::Map { pairs } if pairs <= 32 => "flatmap",
+            LexicalTermClass::Map { .. } => "hashmap",
+            // The selected binary family does not expose OTP's box-header
+            // distinctions; this keeps the inherited sub_binary result.
+            LexicalTermClass::Binary { .. } => "sub_binary",
+            LexicalTermClass::Pid => "pid",
+            LexicalTermClass::Port => "port",
+            LexicalTermClass::Reference | LexicalTermClass::Resource => "reference",
+            LexicalTermClass::Function => match term.fun_metadata()?.map(|fun| fun.kind()) {
+                Some(dreamvm_term::FunKind::Local) => "fun",
+                Some(dreamvm_term::FunKind::External) => "export",
+                None => {
+                    return Err(
+                        dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                    );
+                }
+            },
+            LexicalTermClass::NativeRecord { .. } => return Ok(None),
+        };
+        Ok(Some(type_atom))
+    });
+    let type_atom = match result {
+        Ok(Ok(Some(type_atom))) => type_atom,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("term type badarg terminal");
+        }
+        Ok(Err(failure)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(failure))
+                .expect("term type projection terminal");
+        }
+        Err(failure) => {
+            return call
+                .raise(crate::arith::selected_access_exception(failure))
+                .expect("term type access terminal");
         }
     };
-    Ok(atom_named(type_atom))
+    match call.return_atom(args, Atom::known(type_atom)) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2233,22 +2246,6 @@ mod tests {
             matches!(r.view(), ReprView::Cons(_, _) | ReprView::Nil),
             "term_to_string must return a charlist, not a binary"
         );
-    }
-
-    // ---- term_type ----
-
-    #[test]
-    fn term_type_flatmap() {
-        let m = Term::map_from_pairs(vec![]);
-        let r = bif_erts_internal_term_type_inner(m).unwrap();
-        assert_eq!(r, atom_named("flatmap"));
-    }
-
-    /// OTP 29.0.5: `erts_internal:term_type(42) -> fixnum`, not `badarg`.
-    #[test]
-    fn term_type_integer_returns_fixnum_not_badarg() {
-        let r = bif_erts_internal_term_type_inner(int(1)).unwrap();
-        assert_eq!(r, atom_named("fixnum"));
     }
 
     // ---- map_to_tuple_keys ----

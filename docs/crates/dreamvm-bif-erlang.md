@@ -1899,6 +1899,13 @@ the continuation retains that scalar reply while preparing and publishing the
 destination term, so allocation and root-inventory refusals retry publication
 without scanning the binary again.
 
+Selected `erts_internal:term_type/1` classifies the caller's lexical term
+without copying its graph. It returns the pinned OTP type atoms for scalar,
+list, tuple, function, and flat versus large map inputs. The current selected
+binary representation reports `sub_binary` for every binary view; OTP also
+exposes storage-specific binary type atoms, so that distinction remains a
+compatibility gap for callers that inspect internal storage shape.
+
 ## Verification
 
 Run the crate suite and strict rustdoc:
