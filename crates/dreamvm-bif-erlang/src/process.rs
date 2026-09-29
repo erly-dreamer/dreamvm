@@ -1547,9 +1547,9 @@ fn bif_spawn_1(
     Ok(child_pid_term)
 }
 
-/// Decompose a `spawn/1` / `spawn_opt/2` first argument into the [`SpawnIntent`]
-/// the child runs under. The accepted shapes match OTP's preloaded `erlang.erl`
-/// (`spawn/1`, `spawn_opt/2`):
+/// Decompose a `spawn/1` or `spawn_link/1` first argument into the
+/// [`SpawnIntent`] the child runs under. The accepted shapes match OTP's
+/// preloaded `erlang.erl` fun-form spawn wrappers:
 ///
 /// - **Arity-0 fun closure** -> [`SpawnIntent::Mfa`]: the child dispatches
 ///   directly into the closure's defining function with its captured
@@ -1567,7 +1567,7 @@ fn bif_spawn_1(
 ///
 /// Returns `None` for any other shape (e.g. a non-atom tuple element, a tuple of
 /// the wrong size, a non-fun non-tuple); the caller raises `badarg` in the
-/// SPAWNING process, matching OTP's `spawn`/`spawn_opt` guards.
+/// SPAWNING process, matching OTP's fun-form spawn guards.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decompose_spawn_target(fun_or_mf: &Term) -> Option<SpawnIntent> {
     match fun_or_mf.view() {
@@ -1584,7 +1584,7 @@ fn decompose_spawn_target(fun_or_mf: &Term) -> Option<SpawnIntent> {
         }
         ReprView::Tuple(elems) if elems.len() == 2 => {
             // Both elements must be atoms; otherwise OTP's `is_atom(M),
-            // is_atom(F)` guard fails and `spawn`/`spawn_opt` raises `badarg`
+            // is_atom(F)` guard fails and the wrapper raises `badarg`
             // in the caller (it never reaches the `erlang:apply` lowering).
             if !matches!(elems[0].view(), ReprView::Atom(_))
                 || !matches!(elems[1].view(), ReprView::Atom(_))
@@ -1604,7 +1604,7 @@ fn decompose_spawn_target(fun_or_mf: &Term) -> Option<SpawnIntent> {
 }
 
 /// Build the `(erlang, apply, [Fun, []])` MFA components OTP reports for the
-/// fun-arity spawn forms (`spawn/1`, `spawn_link/1`, `spawn_opt/2`).
+/// fun-arity spawn forms (`spawn/1`, `spawn_link/1`).
 ///
 /// `fun_or_mf` is the ORIGINAL fun (or legacy `{M, F}`) term passed to the
 /// spawn BIF; OTP's trace MFA carries it verbatim as the first element of the
@@ -1622,7 +1622,7 @@ fn fun_apply_mfa(fun_or_mf: &Term) -> (Term, Term, Term) {
 }
 
 /// Pre-seed `process_info(Pid, initial_call)` to `{erlang, apply, 2}` for a
-/// fun-form spawn (`spawn/1`, `spawn_link/1`, `spawn_opt/2`, `spawn_monitor/1`).
+/// fun-form native spawn (`spawn/1`, `spawn_link/1`).
 ///
 /// OTP lowers `spawn(F)` -> `spawn(erlang, apply, [F, []])` and records
 /// `{erlang, apply, 2}` in `rp->u.initial`, NOT the closure's defining
@@ -2413,235 +2413,6 @@ fn bif_spawn_opt_4_selected<'call>(
             .expect("one selected process BIF installs at most one effect");
     }
     outcome
-}
-
-// ---------------------------------------------------------------------------
-// erlang:spawn_opt/2
-// ---------------------------------------------------------------------------
-
-/// `erlang:spawn_opt/2` -- spawn a process running a fun, with options.
-///
-/// OTP body (`erts/preloaded/src/erlang.erl`):
-///
-/// ```erlang
-/// spawn_opt(F, O) when erlang:is_function(F) ->
-///     erlang:spawn_opt(erlang, apply, [F, []], O);
-/// spawn_opt({M,F}=MF, O) when erlang:is_atom(M), erlang:is_atom(F) ->
-///     erlang:spawn_opt(erlang, apply, [MF, []], O);
-/// spawn_opt(F, O) ->
-///     badarg_with_info([F, O]).
-/// ```
-///
-/// DREAM implements this as a native BIF: the OTP body lowers through
-/// `apply(F, [])` which is a closure invocation, and DREAM's spawn_intent
-/// MFA path can resolve a closure's generated function directly when the
-/// closure's defining module is in `module_table` (the common case --
-/// the closure was just created in the caller's module). Implementing
-/// it natively also short-circuits the auto-loaded `erlang.beam` stub
-/// body (`erlang:nif_error(undef)` for `bif spawn_opt/2`), which would
-/// otherwise raise undef before the apply could resolve.
-///
-/// ## Fun encoding into a spawn intent
-///
-/// A `FunClosure` carries `(module, function, fun_arity, env)`. The
-/// generated function this closure points to has Erlang-visible arity
-/// `fun_arity + env.len()`; on call, the calling convention loads
-/// `env` into `x_regs[0..env.len()]` and the user args into
-/// `x_regs[env.len()..]`. `spawn_opt(F, O)` invokes `F()` -- zero user
-/// args -- so the entry function we want to dispatch into has arity
-/// exactly `env.len()`. Setting `intent.args = env` makes
-/// `drain_spawn_intents` look up `(function, env.len())` in the
-/// module's function table and land on the correct entry IP, with the
-/// captured environment loaded into the right registers.
-///
-/// `fun_arity != 0`: BEAM-faithful path. OTP `spawn_opt(F, O) when
-/// is_function(F) -> spawn_opt(erlang, apply, [F, []], O)` always
-/// succeeds (returns the pid) and the child crashes with
-/// `{badarity, {F, []}}` on first action. DREAM mirrors this by
-/// creating the child, establishing requested links and monitors, and
-/// recording a terminal `SpawnIntent::BadArityFun`. The scheduler consumes
-/// that intent at the first admission drain and closes the child through the
-/// ordinary exit path. The parent sees a real pid synchronously, and observers
-/// receive the same `{badarity, {F, []}}` reason they would observe from OTP.
-/// The earlier shape
-/// recorded a synthetic `erlang:apply/2` `SpawnIntent`; that worked
-/// in production where `erlang.beam` is autoloaded but exited the
-/// child with `noproc` in unit tests with no preload (the scheduler
-/// could not resolve `apply/2`'s entry IP). The direct-exit form has
-/// no autoload dependency.
-///
-/// ## Options
-///
-/// `link` and `monitor` are honoured (mirroring `spawn_opt/4`). Other
-/// recognized options use the same strict parser as `spawn_opt/4`.
-/// Consequently, `{scheduler, N}` has the same current validate-then-discard
-/// limitation documented on `spawn_opt/4`.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `spawn_opt/2` body
-/// (lowering rule) + `erts/emulator/beam/bif.c` `spawn_opt_4` (the
-/// BIF the OTP body delegates to).
-const SPAWN_OPT2_COST: u32 = 5;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "spawn_opt",
-    arity = 2,
-    cost = SPAWN_OPT2_COST,
-    wants_process = true
-)]
-fn bif_spawn_opt_2(
-    caller: &Pid,
-    fun_or_mf: Term,
-    opts_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Decompose F into the spawn intent. Accepted shapes: a fun closure
-    // (local or external) and a `{M, F}` tuple of two atoms (OTP
-    // `spawn_opt(MF=...) when is_atom(M), is_atom(F)`). A bad shape is a
-    // `badarg` in the SPAWNING process -- validate BEFORE creating the child
-    // so a rejected target leaves no orphan process.
-    let intent = match decompose_spawn_target(&fun_or_mf) {
-        Some(i) => i,
-        None => return Err(Exception::badarg_no_interner()),
-    };
-
-    // Parse opts through the same strict surface as spawn_opt/4.
-    let mut do_link = false;
-    let mut do_monitor = false;
-    let mut spawn_opts = SpawnOpts::default();
-    let mut cur = &opts_term;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(pair_h, pair_t) => {
-                let head = &pair_h;
-                if is_atom_named(head, "link") || opt_is_link_request(head)? {
-                    do_link = true;
-                } else if opt_is_monitor_request(head)? {
-                    do_monitor = true;
-                } else {
-                    parse_heap_spawn_opt(head, &mut spawn_opts)?;
-                }
-                cur = pair_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-
-    let child_erl = if do_link {
-        match table.try_spawn_beam_link(caller, spawn_opts, intent) {
-            Ok(Some(pid)) => pid,
-            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-            Ok(None) => return Err(Exception::badarg_no_interner()),
-        }
-    } else {
-        // No link, but the spawner is still recorded so the child inherits
-        // the caller's group leader (OTP `erl_create_process`).
-        match table.try_spawn_beam_from(caller, spawn_opts, intent) {
-            Ok(pid) => pid,
-            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-        }
-    };
-
-    let child_pid = child_erl.clone();
-    let child_pid_term = Term::pid(child_pid.clone());
-
-    // Establish the requested monitor BEFORE any potential exit so the
-    // DOWN message fires through the regular monitor-propagation path.
-    let mref_term = if do_monitor {
-        let mref = fresh_ref(table);
-        let term = Term::reference(mref.clone());
-        table.monitor(caller, &child_pid, mref);
-        Some(term)
-    } else {
-        None
-    };
-
-    // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
-    seed_fun_initial_call(table, &child_erl);
-
-    // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
-    // the `link` option is present): propagate parent trace flags + tracer.
-    inherit_spawn_trace(table, caller, &child_pid, do_link);
-
-    // Chain B: emit spawn trace event (+ paired `link` on a linked spawn) if
-    // the parent has TRACE_PROCS set. The fun-form spawn reports
-    // `{erlang, apply, [Fun, []]}` (the ORIGINAL fun / `{M, F}` term), NOT the
-    // closure's lowered `{Mod, '-fun-name-', []}`.
-    {
-        let (mfa_mod, mfa_fun, mfa_args) = fun_apply_mfa(&fun_or_mf);
-        maybe_emit_spawn_trace(
-            table,
-            caller,
-            &child_pid,
-            &mfa_mod,
-            &mfa_fun,
-            mfa_args.clone(),
-            do_link,
-        );
-        // Child-side `spawned` (+ `getting_linked` when linked) when the child
-        // inherited TRACE_PROCS via set_on_spawn.
-        maybe_emit_spawned_trace(
-            table, caller, &child_pid, &mfa_mod, &mfa_fun, mfa_args, do_link,
-        );
-    }
-
-    match mref_term {
-        Some(term) => Ok(Term::tuple(vec![child_pid_term, term])),
-        None => Ok(child_pid_term),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// erlang:spawn_monitor/1
-// ---------------------------------------------------------------------------
-
-/// `erlang:spawn_monitor/1` -- spawn a fun and monitor it atomically.
-///
-/// OTP body (`erts/preloaded/src/erlang.erl:10667`):
-///
-/// ```erlang
-/// spawn_monitor(F) when is_function(F, 0) ->
-///     erlang:spawn_opt(erlang, apply, [F, []], [monitor]).
-/// ```
-///
-/// Returns `{Pid, MonitorRef}`. Implemented as a thin shim over
-/// `bif_spawn_opt_2_inner` with a synthetic `[monitor]` options list,
-/// so the closure-spawn + atomic-monitor wiring is shared.
-const SPAWN_MONITOR_1_COST: u32 = 5;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "spawn_monitor",
-    arity = 1,
-    cost = SPAWN_MONITOR_1_COST,
-    wants_process = true
-)]
-fn bif_spawn_monitor_1(
-    caller: &Pid,
-    fun_arg: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // OTP guard: `spawn_monitor(F) when is_function(F, 0)` -- ONLY an arity-0
-    // fun is accepted; any other shape (including the legacy `{M, F}` tuple
-    // that `spawn/1` and `spawn_opt/2` DO accept) hits the `badarg_with_info`
-    // fallthrough and raises `error:badarg` in the CALLER. This is narrower
-    // than `spawn_opt/2`, so we cannot blindly delegate `{M, F}` to it.
-    // OTP source: `erts/preloaded/src/erlang.erl` `spawn_monitor/1`.
-    if !matches!(fun_arg.view(), ReprView::Fun(closure) if closure.arity == 0) {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // Build the `[monitor]` opts list as a single-element cons. atom_or
-    // helpers aren't in this file's vocabulary; use the same cached_atom
-    // pattern as other BIFs.
-    let monitor_atom = Term::atom(
-        erly_symbols::Atom::from_utf8(b"monitor").expect("monitor is a valid ASCII atom"),
-    );
-    let opts = Term::cons(monitor_atom, Term::nil());
-    bif_spawn_opt_2_inner(caller, fun_arg, opts, table)
 }
 
 // ---------------------------------------------------------------------------
@@ -5273,26 +5044,6 @@ fn bif_process_flag_selected<'call>(
             .expect("one selected process BIF installs at most one effect");
     }
     outcome
-}
-
-/// Convert a Term to a `ProcessPriority`.
-fn term_to_priority(t: &Term) -> Result<ProcessPriority, Exception> {
-    match t.view() {
-        ReprView::Atom(a) => {
-            if is_atom_named_idx(a, "normal") {
-                Ok(ProcessPriority::Normal)
-            } else if is_atom_named_idx(a, "high") {
-                Ok(ProcessPriority::High)
-            } else if is_atom_named_idx(a, "low") {
-                Ok(ProcessPriority::Low)
-            } else if is_atom_named_idx(a, "max") {
-                Ok(ProcessPriority::Max)
-            } else {
-                Err(Exception::badarg_no_interner())
-            }
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
 }
 
 /// Convert a `ProcessPriority` to an atom `Term`.
@@ -9477,184 +9228,6 @@ fn build_max_heap_size_map(size: usize, kill: bool, error_logger: bool) -> Term 
 // ---------------------------------------------------------------------------
 // Atom comparison helpers
 // ---------------------------------------------------------------------------
-
-/// Returns `true` if a `spawn_opt` option requests a monitor.
-///
-/// OTP accepts two shapes that both establish a monitor and flip the return
-/// value to `{Pid, Ref}`:
-///   - the bare atom `monitor`;
-///   - the tuple `{monitor, MonitorOpts}` where `MonitorOpts` is a *list*
-///     (e.g. `[]`, `[{alias, demonitor}]`, `[{tag, T}]`).
-///
-/// A non-list or malformed `MonitorOpts` is `badarg` in OTP. DREAM does not
-/// yet apply custom alias/tag semantics to the spawned monitor, but validates
-/// the list with the ordinary `monitor/3` parser before creating the child.
-///
-/// OTP source: `erts/emulator/beam/erl_create_process` option parse; the
-/// `am_monitor` arm accepts both the atom and the `{monitor, List}` tuple
-/// (`bif.c` `spawn_opt` / `erl_bif_info` spawn-option handling).
-fn opt_is_monitor_request(opt: &Term) -> Result<bool, Exception> {
-    if is_atom_named(opt, "monitor") {
-        return Ok(true);
-    }
-    if let ReprView::Tuple(elems) = opt.view()
-        && elems.len() == 2
-        && is_atom_named(&elems[0], "monitor")
-    {
-        let _ = parse_monitor_opts(&elems[1])?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-/// Recognize and validate the tuple-form spawn link option.
-fn opt_is_link_request(opt: &Term) -> Result<bool, Exception> {
-    let ReprView::Tuple(elems) = opt.view() else {
-        return Ok(false);
-    };
-    if elems.len() != 2 || !is_atom_named(&elems[0], "link") {
-        return Ok(false);
-    }
-    let mut cur = &elems[1];
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(true),
-            ReprView::Cons(head, tail) if is_atom_named(head, "priority") => cur = tail,
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
-/// Parse a single heap-related `spawn_opt` option into `opts`.
-///
-/// Handles: `{min_heap_size, N}`, `{fullsweep_after, N}`,
-/// `{min_bin_vheap_size, N}`, `{message_queue_data, off_heap | on_heap}`,
-/// `{max_heap_size, N | #{size=>N, kill=>Bool, error_logger=>Bool}}`,
-/// `{priority, normal | high | low | max}`.
-///
-/// Unrecognised options and invalid values return `badarg`.
-///
-/// OTP source: `bif.c` `spawn_opt_4` option-parsing loop.
-fn parse_heap_spawn_opt(opt: &Term, out: &mut SpawnOpts) -> Result<(), Exception> {
-    let (key, val) = match opt.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => (elems[0].clone(), elems[1].clone()),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    if is_atom_named(&key, "min_heap_size") {
-        // OTP: `{min_heap_size, N}` -- initial heap size in words.
-        // OTP source: `bif.c` spawn_opt loop `am_min_heap_size`.
-        match val.view() {
-            ReprView::Int(n) if n >= 0 => {
-                out.min_heap_size = Some(n as usize);
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    } else if is_atom_named(&key, "fullsweep_after") {
-        // OTP: `{fullsweep_after, N}` -- major GC after N minor GCs.
-        // OTP source: `bif.c` spawn_opt loop `am_fullsweep_after`.
-        match val.view() {
-            ReprView::Int(n) if n >= 0 => {
-                out.fullsweep_after = Some(n as u32);
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    } else if is_atom_named(&key, "min_bin_vheap_size") {
-        // OTP: `{min_bin_vheap_size, N}` -- minimum binary virtual heap size.
-        // OTP source: `bif.c` spawn_opt loop `am_min_bin_vheap_size`.
-        match val.view() {
-            ReprView::Int(n) if n >= 0 => {
-                out.min_bin_vheap_size = Some(n as usize);
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    } else if is_atom_named(&key, "message_queue_data") {
-        // OTP: `{message_queue_data, off_heap | on_heap}`.
-        // OTP source: `bif.c` spawn_opt loop `am_message_queue_data`.
-        if is_atom_named(&val, "off_heap") {
-            out.message_queue_data_off_heap = Some(true);
-        } else if is_atom_named(&val, "on_heap") {
-            out.message_queue_data_off_heap = Some(false);
-        } else {
-            return Err(Exception::badarg_no_interner());
-        }
-    } else if is_atom_named(&key, "max_heap_size") {
-        // OTP: `{max_heap_size, N | #{size=>N, kill=>Bool, error_logger=>Bool}}`.
-        // `0` means "no limit".
-        // OTP source: `bif.c` spawn_opt loop `am_max_heap_size`.
-        match val.view() {
-            ReprView::Int(n) if n >= 0 => {
-                out.max_heap_size = if n == 0 { None } else { Some(n as usize) };
-            }
-            ReprView::Map(map) => {
-                // Small (sorted-vec) map: `#{size => N, kill => Bool, error_logger => Bool}`.
-                for (k, v) in map.iter() {
-                    if is_atom_named(k, "size") {
-                        match v.view() {
-                            ReprView::Int(n) if n >= 0 => {
-                                out.max_heap_size = if n == 0 { None } else { Some(n as usize) };
-                            }
-                            _ => return Err(Exception::badarg_no_interner()),
-                        }
-                    } else if is_atom_named(k, "kill") {
-                        out.max_heap_size_kill = Some(is_atom_named(v, "true"));
-                    } else if is_atom_named(k, "error_logger") {
-                        out.max_heap_size_error_logger = Some(is_atom_named(v, "true"));
-                    }
-                    // `include_shared_binaries` accepted but not acted on.
-                }
-            }
-            ReprView::HamtMap(hamt) => {
-                // Large HAMT map: same keys, different representation.
-                for (k, v) in hamt.iter() {
-                    if is_atom_named(k, "size") {
-                        match v.view() {
-                            ReprView::Int(n) if n >= 0 => {
-                                out.max_heap_size = if n == 0 { None } else { Some(n as usize) };
-                            }
-                            _ => return Err(Exception::badarg_no_interner()),
-                        }
-                    } else if is_atom_named(k, "kill") {
-                        out.max_heap_size_kill = Some(is_atom_named(v, "true"));
-                    } else if is_atom_named(k, "error_logger") {
-                        out.max_heap_size_error_logger = Some(is_atom_named(v, "true"));
-                    }
-                }
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    } else if is_atom_named(&key, "priority") {
-        // OTP: `{priority, Level}` -- initial scheduling priority.
-        // OTP source: `bif.c` spawn_opt loop `am_priority`.
-        out.priority = Some(term_to_priority(&val)?);
-    } else if is_atom_named(&key, "async_dist") {
-        // OTP: `{async_dist, boolean()}` -> `SPO_ASYNC_DIST`, which becomes the
-        // child's `F_ASYNC_DIST` process flag. DREAM carries it to
-        // `ProcessFlags::async_dist`, the busy-dist-port park exemption.
-        // OTP source: `erl_process.c:12289-12304`.
-        out.async_dist = Some(if is_atom_named(&val, "true") {
-            true
-        } else if is_atom_named(&val, "false") {
-            false
-        } else {
-            return Err(Exception::badarg_no_interner());
-        });
-    } else if is_atom_named(&key, "scheduler") {
-        // Scheduler binding is applied above the ProcessTable layer. Validate
-        // the documented id range here rather than accepting an arbitrary
-        // value that cannot mean a scheduler.
-        let total = crate::vm_registries::current_or_fallback()
-            .total_schedulers
-            .load(std::sync::atomic::Ordering::Acquire);
-        match val.view() {
-            ReprView::Int(n) if n >= 0 && usize::try_from(n).is_ok_and(|n| n <= total) => {}
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    } else {
-        return Err(Exception::badarg_no_interner());
-    }
-    Ok(())
-}
 
 /// Returns `true` if `term` is an atom with the given name.
 fn is_atom_named(term: &Term, name: &str) -> bool {
@@ -18189,179 +17762,6 @@ mod tests {
                 }
             }
         });
-    }
-
-    // -----------------------------------------------------------------------
-    // erlang:spawn_opt/2 (fun_arity != 0)
-    //
-    // OTP semantics: `spawn_opt(F, O) when is_function(F) -> spawn_opt(
-    // erlang, apply, [F, []], O)`. The spawn ALWAYS succeeds and the
-    // child crashes with `{badarity, {F, []}}` on first action when F's
-    // arity does not match the empty arg list. Before this fix DREAM
-    // rejected `fun_arity != 0` synchronously at the parent with badarg,
-    // diverging from OTP's observable shape.
-    // -----------------------------------------------------------------------
-
-    fn make_local_fun(at: &Arc<AtomTable>, arity: u32) -> Term {
-        Term::fun(dreamvm_term::FunClosure {
-            module: at.intern("mymod").unwrap(),
-            function: at.intern("-fun-0-").unwrap(),
-            arity,
-            fun_label: 7,
-            env: vec![],
-            index: 0,
-            old_index: 0,
-            old_uniq: 0,
-            new_uniq: None,
-            kind: dreamvm_term::FunKind::Local,
-            creator: None,
-        })
-    }
-
-    #[test]
-    fn spawn_opt_rejects_unknown_and_malformed_options_before_spawning() {
-        let at = Arc::new(AtomTable::default());
-        let invalid_options = [
-            cached_atom!("unknown_spawn_option"),
-            Term::int(42),
-            Term::tuple(vec![cached_atom!("unknown_spawn_option"), Term::int(1)]),
-            Term::tuple(vec![
-                cached_atom!("priority"),
-                cached_atom!("normal"),
-                Term::int(1),
-            ]),
-            Term::tuple(vec![
-                cached_atom!("monitor"),
-                Term::cons(cached_atom!("unknown_monitor_option"), Term::nil()),
-            ]),
-            Term::tuple(vec![
-                cached_atom!("link"),
-                Term::cons(cached_atom!("unknown_link_option"), Term::nil()),
-            ]),
-        ];
-
-        for option in invalid_options {
-            let mut pt = make_table_with_atoms(Arc::clone(&at));
-            let caller = pt.spawn(SpawnOpts::default());
-            let before = pt.len();
-            let target = make_local_fun(&at, 0);
-            let opts = Term::cons(option, Term::nil());
-            let err = bif_spawn_opt_2_inner(
-                &caller,
-                target,
-                opts,
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-            )
-            .expect_err("invalid spawn option must raise");
-            assert!(
-                matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
-                "expected badarg, got {:?}",
-                err.value,
-            );
-            assert_eq!(pt.len(), before, "a rejected option must not spawn a child");
-        }
-    }
-
-    #[test]
-    fn spawn_opt_2_with_nonzero_arity_fun_returns_pid_no_exception() {
-        // Parent must observe a successful spawn (returns a pid Term),
-        // not a synchronous badarg. The badarity surfaces inside the
-        // child when its first dispatched instruction lands in
-        // erlang:apply/2's intercept -- not at this BIF layer.
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl;
-        let fun_term = make_local_fun(&at, 2); // arity 2 -- non-zero
-
-        let result = bif_spawn_opt_2_inner(
-            &caller,
-            fun_term,
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            matches!(result.view(), ReprView::Pid(_)),
-            "spawn_opt/2 must return a pid even for arity-mismatched fun, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn spawn_opt_2_with_nonzero_arity_fun_records_badarity_intent() {
-        // Replaces the earlier "encode as erlang:apply" test. The fixed
-        // path records `SpawnIntent::BadArityFun { closure: Fun }`; the
-        // scheduler drains it on the child's first slot and exits the
-        // child with `{badarity, {Fun, []}}`. No erlang.beam autoload
-        // dependency, and the parent observes a real pid. The child remains
-        // Created with its pending intent until the scheduler drain runs.
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl;
-        let fun_term = make_local_fun(&at, 3);
-
-        let result = bif_spawn_opt_2_inner(
-            &caller,
-            fun_term.clone(),
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let child_erl = match result.view() {
-            ReprView::Pid(p) => p.clone(),
-            _ => panic!("expected Pid"),
-        };
-        let child = pt.get(&child_erl).expect("child must be in table");
-        let intent = child
-            .spawn_intent
-            .as_ref()
-            .expect("child must carry a spawn intent");
-        match intent {
-            SpawnIntent::BadArityFun { closure } => assert_eq!(
-                closure, &fun_term,
-                "intent must carry the original fun term"
-            ),
-            other => {
-                panic!("intent must be BadArityFun for arity-mismatched spawn_opt, got {other:?}")
-            }
-        }
-    }
-
-    #[test]
-    fn spawn_opt_2_with_zero_arity_fun_keeps_direct_dispatch_intent() {
-        // Regression net: the zero-arity path must still encode the
-        // direct closure-body dispatch (module=closure.module,
-        // function=closure.function, args=env). Only the non-zero arity
-        // path swaps to `BadArityFun`.
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl;
-        let fun_term = make_local_fun(&at, 0); // arity 0 -- direct path
-
-        let result = bif_spawn_opt_2_inner(
-            &caller,
-            fun_term,
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let child_erl = match result.view() {
-            ReprView::Pid(p) => p.clone(),
-            _ => panic!("expected Pid"),
-        };
-        let child = pt.get(&child_erl).unwrap();
-        let intent = child.spawn_intent.as_ref().unwrap();
-        match intent {
-            SpawnIntent::Mfa {
-                module, function, ..
-            } => {
-                assert_eq!(module.atom().as_str(), "mymod");
-                assert_eq!(function.atom().as_str(), "-fun-0-");
-            }
-            other => panic!("arity-0 spawn must produce Mfa intent, got {other:?}"),
-        }
     }
 
     // -----------------------------------------------------------------------

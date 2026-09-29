@@ -1,5 +1,5 @@
 //! Focused OTP differential for monitor flushing, PID locality, registration
-//! liveness, default process information, local MFA spawn monitoring, and
+//! liveness, default process information, local spawn monitoring, and
 //! timer-access option validation.
 
 mod support;
@@ -91,6 +91,27 @@ main(_) ->
     io:format("spawn_monitor_mfa|~p~n",
               [{is_pid(MfaPid), is_reference(MfaRef), MfaDown, InvalidMfa}]),
 
+    ZeroFunPid = spawn_opt(fun() -> receive stop -> ok end end, []),
+    ZeroInitial = process_info(ZeroFunPid, initial_call),
+    ZeroFunPid ! stop,
+    io:format("spawn_opt_initial_call|~p~n",
+              [{is_pid(ZeroFunPid), ZeroInitial}]),
+
+    BadarityFun = fun(_) -> ok end,
+    {FunPid, FunRef} = spawn_opt(BadarityFun, [monitor]),
+    FunDown = receive
+        {'DOWN', FunRef, process, FunPid,
+         {{badarity, {BadarityFun, []}}, _}} -> badarity
+    after 2000 -> timeout
+    end,
+    InvalidFun = try spawn_monitor(BadarityFun) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> badarg
+    end,
+    io:format("spawn_opt_fun|~p~n",
+              [{is_pid(FunPid), is_reference(FunRef), FunDown, InvalidFun}]),
+
     Timer = erlang:start_timer(60000, self(), never),
     Read = try erlang:read_timer(Timer, [{info, false}]) of
         _ -> unexpected_success
@@ -133,6 +154,8 @@ message_queue_len,links,dictionary,trap_exit,error_handler,priority,\
 group_leader,total_heap_size,heap_size,stack_size,reductions,\
 garbage_collection,suspending],false,registered_name,process_info_probe,undefined,badarg}",
             "spawn_monitor_mfa|{true,true,normal,badarg}",
+            "spawn_opt_initial_call|{true,{initial_call,{erlang,apply,2}}}",
+            "spawn_opt_fun|{true,true,badarity,badarg}",
             "timer_option_split|{badarg,ok}",
             "read_timer_async|true",
         ],
