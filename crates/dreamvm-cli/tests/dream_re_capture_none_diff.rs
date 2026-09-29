@@ -59,32 +59,74 @@ use support::{
 /// post-processing clause turns an empty match list into `nomatch` before the
 /// `none` clause can see it, so "no captures" must not be allowed to report a
 /// successful match where there was none.
-const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
-    %%! -noshell\n\
-    main(_) ->\n\
-    \x20   S = <<\"a=>\\nb=>\\n\">>,\n\
-    \x20   P = <<\"=>\\n\">>,\n\
-    \x20   Miss = <<\"zzz\">>,\n\
-    \x20   Cases =\n\
-    \x20     [{\"ng_none\",       S,    P,    [{capture,none}]},\n\
-    \x20      {\"g_none\",        S,    P,    [global,{capture,none}]},\n\
-    \x20      {\"ng_empty\",      S,    P,    [{capture,[]}]},\n\
-    \x20      {\"g_empty\",       S,    P,    [global,{capture,[]}]},\n\
-    \x20      {\"ng_none_list\",  S,    P,    [{capture,none,list}]},\n\
-    \x20      {\"g_none_list\",   S,    P,    [global,{capture,none,list}]},\n\
-    \x20      {\"ng_none_bin\",   S,    P,    [{capture,none,binary}]},\n\
-    \x20      {\"g_none_bin\",    S,    P,    [global,{capture,none,binary}]},\n\
-    \x20      {\"ng_none_miss\",  S,    Miss, [{capture,none}]},\n\
-    \x20      {\"g_none_miss\",   S,    Miss, [global,{capture,none}]},\n\
-    \x20      {\"g_all\",         S,    P,    [global,{capture,all}]},\n\
-    \x20      {\"g_first\",       S,    P,    [global,{capture,first}]},\n\
-    \x20      {\"ng_all\",        S,    P,    [{capture,all}]},\n\
-    \x20      {\"g_group\",       <<\"cacb\">>, <<\"c(a|b)\">>, [global,{capture,[1]}]}],\n\
-    \x20   lists:foreach(\n\
-    \x20     fun({Name, Subj, Pat, Opts}) ->\n\
-    \x20             io:format(\"~s=~p~n\", [Name, re:run(Subj, Pat, Opts)])\n\
-    \x20     end, Cases),\n\
-    \x20   halt(0).\n";
+const PROBE_SRC: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    S = <<"a=>\nb=>\n">>,
+    P = <<"=>\n">>,
+    Miss = <<"zzz">>,
+    Cases =
+      [{"ng_none",       S,    P,    [{capture,none}]},
+       {"g_none",        S,    P,    [global,{capture,none}]},
+       {"ng_empty",      S,    P,    [{capture,[]}]},
+       {"g_empty",       S,    P,    [global,{capture,[]}]},
+       {"ng_none_list",  S,    P,    [{capture,none,list}]},
+       {"g_none_list",   S,    P,    [global,{capture,none,list}]},
+       {"ng_none_bin",   S,    P,    [{capture,none,binary}]},
+       {"g_none_bin",    S,    P,    [global,{capture,none,binary}]},
+       {"ng_none_miss",  S,    Miss, [{capture,none}]},
+       {"g_none_miss",   S,    Miss, [global,{capture,none}]},
+       {"g_all",         S,    P,    [global,{capture,all}]},
+       {"g_first",       S,    P,    [global,{capture,first}]},
+       {"ng_all",        S,    P,    [{capture,all}]},
+       {"g_group",       <<"cacb">>, <<"c(a|b)">>, [global,{capture,[1]}]}],
+    lists:foreach(
+      fun({Name, Subj, Pat, Opts}) ->
+              io:format("~s=~p~n", [Name, re:run(Subj, Pat, Opts)])
+      end, Cases),
+    Bg = fun(F) -> try F() catch error:badarg -> badarg end end,
+    Pr = fun(Name, Value) -> io:format("~s=~w~n", [Name, Value]) end,
+    {ok, MP} = re:compile(<<"(a)(b)">>),
+    Recovered = binary_to_term(term_to_binary(MP)),
+    Pr("live_etf", {re:run(<<"ab">>, Recovered),
+                    re:inspect(Recovered,namelist),
+                    re:replace(<<"ab">>,Recovered,<<"X">>,[{return,binary}]),
+                    re:split(<<"ab">>,Recovered,[{return,binary}])}),
+    Parent = self(),
+    {StalePid, StaleMonitor} = spawn_monitor(fun() ->
+        {ok, StaleMP} = re:compile(<<"a">>),
+        Parent ! {stale_bytes,term_to_binary(StaleMP)}
+    end),
+    StaleBytes = receive {stale_bytes,Bytes} -> Bytes end,
+    receive {'DOWN',StaleMonitor,process,StalePid,normal} -> ok end,
+    Pr("stale_etf", Bg(fun() -> re:run(<<"a">>,binary_to_term(StaleBytes)) end)),
+    {LivePid, LiveMonitor} = spawn_monitor(fun() ->
+        {ok, LiveMP} = re:compile(<<"a">>), Parent ! {live_pattern,LiveMP}
+    end),
+    Live = receive {live_pattern,Value} -> Value end,
+    receive {'DOWN',LiveMonitor,process,LivePid,normal} -> ok end,
+    Pr("transferred", re:run(<<"a">>,Live)),
+    Pr("bad_metadata", Bg(fun() -> re:run(<<"ab">>,setelement(2,MP,0.0)) end)),
+    Pr("bad_magic", Bg(fun() -> re:run(<<"ab">>,setelement(5,MP,make_ref())) end)),
+    Pr("count_zero", re:run(<<"ab">>,setelement(2,MP,0))),
+    Pr("count_three", re:run(<<"ab">>,setelement(2,MP,3))),
+    {ok, ByteDot} = re:compile(<<".">>),
+    {ok, UnicodeDot} = re:compile(<<".">>,[unicode]),
+    Pr("byte_utf8", re:run(<<195,169>>,ByteDot)),
+    Pr("unicode_chars", re:run([233],UnicodeDot,[{capture,all,list}])),
+    ModifiedUnicode = setelement(3,ByteDot,2),
+    Pr("modified_unicode", re:run([233],ModifiedUnicode)),
+    Pr("modified_unicode_list", re:run(<<195,169>>,ModifiedUnicode,[{capture,all,list}])),
+    {ok, CRLF} = re:compile(<<"a">>,[{newline,anycrlf}]),
+    Pr("crlf_metadata", element(4,CRLF)),
+    Original = [<<"abc">>|<<>>],
+    Pr("replace_nomatch_original", re:replace(Original,<<"z">>,<<"X">>) =:= Original),
+    Deep = lists:foldl(fun(_,Acc) -> [Acc] end,<<"a">>,lists:seq(1,2048)),
+    Pr("deep_iodata", re:run(Deep,Live)),
+    {match,[LongCapture]} = re:run(lists:duplicate(5000,$a),<<"a+">>,[{capture,all,list}]),
+    Pr("long_list_capture", length(LongCapture)),
+    halt(0).
+"#;
 
 #[test]
 fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
@@ -110,6 +152,21 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
         "g_empty=match",
         "g_none_miss=nomatch",
         "g_all={match,[[{1,3}],[{5,3}]]}",
+        "live_etf={{match,[{0,2},{0,1},{1,1}]},{namelist,[]},<<88>>,[<<>>,<<97>>,<<98>>,<<>>]}",
+        "stale_etf=badarg",
+        "transferred={match,[{0,1}]}",
+        "bad_metadata=badarg",
+        "bad_magic=badarg",
+        "count_zero=nomatch",
+        "count_three={match,[{0,2},{0,1},{1,1}]}",
+        "byte_utf8={match,[{0,1}]}",
+        "unicode_chars={match,[[233]]}",
+        "modified_unicode={match,[{0,1}]}",
+        "modified_unicode_list={match,[{incomplete,[],<<195>>}]}",
+        "crlf_metadata=1",
+        "replace_nomatch_original=true",
+        "deep_iodata={match,[{0,1}]}",
+        "long_list_capture=5000",
     ] {
         assert!(
             otp_norm.contains(expected),

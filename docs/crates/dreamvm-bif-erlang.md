@@ -1707,9 +1707,23 @@ domain. A typed payload owns the program and its exact reference identity;
 serialized bytes retain neither. Recovery validates the complete canonical
 reference, and consumers must also validate payload type, shell identity, and
 the owning VM registry. Final retirement removes the weak association before
-destroying the program outside the registry lock. The selected registry is a
-prerequisite for replacing the remaining raw regex producers and consumers;
-it does not register their existing programs or provide an alternate lookup.
+destroying the program outside the registry lock. Selected `compile`, `import`, `run`, `internal_run`, and
+`inspect` providers use this single authority. The actual pinned OTP BEAM
+`replace` and `split` wrappers reach those providers through ordinary call and
+apply resolution; there are no native replacement wrappers or reference-word
+lookup tables.
+
+Input projections advance bounded retained cursors in the existing yielding
+holder. Nested iodata grows the holder's root slab fallibly rather than imposing
+a depth cap. Byte mode maps each original byte to a Latin-1 scalar even when
+the bytes form UTF-8; Unicode mode accepts Unicode scalars and valid UTF-8
+binary segments. Captured indexes remain offsets into the original bytes.
+The host worker retains the whole typed payload and returns plain capture
+spans, names, or compile errors. The same parked holder resumes bounded list
+and fixed-shape result construction. Resource retries preserve its cursor,
+DTO, and payload without resubmitting the engine; cancellation drops the
+retained result through the existing parked destination. Public selected
+providers require the host runtime for worker execution.
 
 The default backend uses safe Rust. The `c-pcre2` feature selects PCRE2 for
 constructs the default backend cannot represent faithfully, including

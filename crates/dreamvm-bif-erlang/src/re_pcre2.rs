@@ -22,7 +22,7 @@
 //! it feeds the raw flattened subject bytes to `pcre2::bytes::Regex`, so reported
 //! offsets are already byte offsets into the original binary (OTP `index`
 //! semantics), with no latin1 remap or UTF-8 offset translation. Under `unicode`
-//! the subject is validated UTF-8 upstream (`super::run_inner`) and PCRE2_UTF is
+//! the subject is validated UTF-8 upstream (the selected input scanner) and PCRE2_UTF is
 //! set, so `.` and offsets are codepoint/byte-accurate exactly as OTP. Non-`unicode`
 //! runs byte-oriented (PCRE2 without UTF), which is OTP's non-unicode byte mode.
 //!
@@ -37,12 +37,13 @@
 
 use std::collections::HashMap;
 
-use dreamvm_term::Term;
+use std::sync::Arc;
+
+use super::selected::{Capture, RunResult, WorkerFailure};
 use pcre2::bytes::{Regex, RegexBuilder};
 
 use super::{
-    BsrMode, CaptureKey, CaptureSpec, CaptureType, CompileFlags, NewlineConvention, RegexError,
-    ReplaceOptions, ReplaceSegments, RunOptions, SplitOptions, SplitPart, atom_named,
+    BsrMode, CaptureKey, CaptureSpec, CompileFlags, NewlineConvention, RegexError, RunOptions,
     rewrite_no_auto_capture,
 };
 
@@ -277,67 +278,65 @@ fn first_match(prog: &Pcre2Program, subject: &[u8], start: usize, notempty: bool
 // re:run
 // ---------------------------------------------------------------------------
 
-/// `re:run` for a PCRE2-backed MP. Mirrors `super::run_with_regex`: honours
-/// `global`, the capture spec/type, `{offset, N}`, and `notempty`, returning the
-/// same `match | {match, [...]} | nomatch` shapes.
-pub(super) fn run(prog: &Pcre2Program, subject: &[u8], opts: &RunOptions) -> Term {
-    let spec = resolve_spec(&opts.capture_spec, prog);
-    if opts.global {
-        let matches = global_matches(prog, subject, opts, &spec);
-        if matches.is_empty() {
-            atom_named("nomatch")
-        } else {
-            let list = matches
-                .into_iter()
-                .rev()
-                .fold(Term::nil(), |acc, m| Term::cons(m, acc));
-            Term::tuple(vec![atom_named("match"), list])
-        }
-    } else {
-        match first_match(prog, subject, opts.offset, opts.notempty) {
-            Some(spans) => {
-                if matches!(spec, CaptureSpec::None) {
-                    atom_named("match")
-                } else {
-                    let captures = build_captures_term(&spans, subject, prog, &spec, opts);
-                    Term::tuple(vec![atom_named("match"), captures])
-                }
-            }
-            None => atom_named("nomatch"),
-        }
-    }
-}
-
-/// Collect every match for a `global` run, faithful to PCRE2/OTP's empty-match
-/// advancement (report a zero-width match adjacent to the previous match end,
-/// then step one char forward) -- the same discipline as `super::global_matches`.
-fn global_matches(
+/// Match against the original subject bytes; resident result construction is
+/// performed by the same selected continuation as the Rust engine.
+pub(super) fn run_selected(
     prog: &Pcre2Program,
-    subject: &[u8],
+    subject: &Arc<[u8]>,
     opts: &RunOptions,
-    spec: &CaptureSpec,
-) -> Vec<Term> {
-    let mut out = Vec::new();
+    count: Option<i64>,
+) -> Result<RunResult, WorkerFailure> {
+    if count.is_some_and(|count| count < 0) {
+        return Err(WorkerFailure::SystemLimit);
+    }
+    let spec = resolve_spec(&opts.capture_spec, prog);
+    let mut output = Vec::new();
+    let mut matched = false;
     let mut pos = opts.offset;
     while pos <= subject.len() {
-        let Some(spans) = spans_at(prog, subject, pos) else {
-            break;
+        let spans = if opts.global {
+            spans_at(prog, subject, pos)
+        } else {
+            first_match(prog, subject, pos, opts.notempty)
         };
-        let Some((s, e)) = spans[0] else { break };
-        let empty = s == e;
+        let Some(spans) = spans else { break };
+        let Some((start, end)) = spans[0] else { break };
+        if count.is_some_and(|count| participating(&spans) > (count as usize).saturating_add(1)) {
+            break;
+        }
+        let empty = start == end;
         if !(empty && opts.notempty) {
-            out.push(build_captures_term(&spans, subject, prog, spec, opts));
+            matched = true;
+            if !super::captures_nothing(&spec) {
+                let captures = build_captures(&spans, prog, &spec, opts)?;
+                output
+                    .try_reserve(1)
+                    .map_err(|_| WorkerFailure::SystemLimit)?;
+                output.push(captures);
+            }
+        }
+        if !opts.global {
+            break;
         }
         if empty {
-            match next_char_pos(subject, e, prog.unicode) {
-                Some(n) => pos = n,
+            match next_char_pos(subject, end, prog.unicode) {
+                Some(next) => pos = next,
                 None => break,
             }
         } else {
-            pos = e;
+            pos = end;
         }
     }
-    out
+    Ok(if !matched {
+        RunResult::Nomatch
+    } else if super::captures_nothing(&spec) {
+        RunResult::Match
+    } else {
+        RunResult::Captures {
+            global: opts.global,
+            matches: output,
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -375,321 +374,55 @@ fn participating(spans: &Spans) -> usize {
         .map_or(0, |i| i + 1)
 }
 
-/// Build the capture list Term for one match, per the resolved capture spec and
-/// type. Mirrors `super::build_captures_term` but over raw-byte spans.
-fn build_captures_term(
+/// Copy only capture spans and their requested result type into the worker DTO.
+fn build_captures(
     spans: &Spans,
-    subject: &[u8],
     prog: &Pcre2Program,
     spec: &CaptureSpec,
     opts: &RunOptions,
-) -> Term {
+) -> Result<Vec<Capture>, WorkerFailure> {
     let n = participating(spans);
-    let mut results: Vec<Term> = Vec::new();
+    let size = match spec {
+        CaptureSpec::None => 0,
+        CaptureSpec::All | CaptureSpec::AllNames => n,
+        CaptureSpec::First => 1,
+        CaptureSpec::AllButFirst => n.saturating_sub(1),
+        CaptureSpec::Named(keys) => keys.len(),
+    };
+    let mut results = Vec::new();
+    results
+        .try_reserve_exact(size)
+        .map_err(|_| WorkerFailure::SystemLimit)?;
     let span_of = |i: usize| spans.get(i).copied().flatten();
+    let capture = |span| Capture {
+        span,
+        ty: opts.capture_type,
+    };
     match spec {
-        CaptureSpec::None => return Term::nil(),
-        // AllNames is resolved to Named before reaching here; treat as All
-        // defensively (never panic), matching the fancy path.
+        CaptureSpec::None => {}
         CaptureSpec::All | CaptureSpec::AllNames => {
             for i in 0..n {
-                results.push(format_capture(
-                    span_of(i),
-                    subject,
-                    prog.unicode,
-                    opts.capture_type,
-                ));
+                results.push(capture(span_of(i)));
             }
         }
-        CaptureSpec::First => {
-            results.push(format_capture(
-                span_of(0),
-                subject,
-                prog.unicode,
-                opts.capture_type,
-            ));
-        }
+        CaptureSpec::First => results.push(capture(span_of(0))),
         CaptureSpec::AllButFirst => {
             for i in 1..n {
-                results.push(format_capture(
-                    span_of(i),
-                    subject,
-                    prog.unicode,
-                    opts.capture_type,
-                ));
+                results.push(capture(span_of(i)));
             }
         }
         CaptureSpec::Named(keys) => {
-            for k in keys {
-                let span = match k {
-                    // Pick the first PARTICIPATING group with this name (PCRE2's
-                    // by-name rule under `dupnames`; a single-index name reduces
-                    // to the obvious lookup).
+            for key in keys {
+                let span = match key {
                     CaptureKey::Name(name) => prog
                         .name_to_index
                         .get(name)
-                        .and_then(|idxs| idxs.iter().find_map(|&i| span_of(i))),
-                    CaptureKey::Index(idx) => span_of(*idx),
+                        .and_then(|indices| indices.iter().find_map(|&i| span_of(i))),
+                    CaptureKey::Index(index) => span_of(*index),
                 };
-                results.push(format_capture(
-                    span,
-                    subject,
-                    prog.unicode,
-                    opts.capture_type,
-                ));
+                results.push(capture(span));
             }
         }
     }
-    results
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |acc, t| Term::cons(t, acc))
-}
-
-/// Format one captured group per the requested capture TYPE. Mirrors
-/// `super::format_capture`, but offsets are already original-binary byte offsets
-/// (PCRE2 on raw bytes), so no remap is applied.
-fn format_capture(
-    span: Option<(usize, usize)>,
-    subject: &[u8],
-    unicode: bool,
-    ty: CaptureType,
-) -> Term {
-    match span {
-        Some((s, e)) => match ty {
-            CaptureType::Index => Term::tuple(vec![Term::int(s as i64), Term::int((e - s) as i64)]),
-            CaptureType::Binary => Term::binary(subject[s..e].to_vec()),
-            CaptureType::List => decode_list(&subject[s..e], unicode),
-        },
-        None => match ty {
-            CaptureType::Index => Term::tuple(vec![Term::int(-1), Term::int(0)]),
-            CaptureType::Binary => Term::binary(Vec::new()),
-            CaptureType::List => Term::nil(),
-        },
-    }
-}
-
-/// Decode a captured byte slice to a `{capture, _, list}` charlist: codepoints
-/// under `unicode` (valid UTF-8), else one codepoint per byte (latin1), matching
-/// OTP's byte-vs-unicode `list` return.
-fn decode_list(bytes: &[u8], unicode: bool) -> Term {
-    if unicode {
-        std::str::from_utf8(bytes)
-            .map(|s| {
-                s.chars()
-                    .rev()
-                    .fold(Term::nil(), |acc, c| Term::cons(Term::int(c as i64), acc))
-            })
-            .unwrap_or_else(|_| Term::nil())
-    } else {
-        bytes
-            .iter()
-            .rev()
-            .fold(Term::nil(), |acc, &b| Term::cons(Term::int(b as i64), acc))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// re:replace
-// ---------------------------------------------------------------------------
-
-/// `re:replace` segment build for a PCRE2-backed MP. Mirrors the fancy
-/// `do_replace` closure in `super::replace_inner`: builds the OTP `do_mlist`
-/// prefix/replacement/tail segment sequence over raw subject bytes.
-pub(super) fn replace(
-    prog: &Pcre2Program,
-    subject: &[u8],
-    repl: &[u8],
-    opts: &ReplaceOptions,
-) -> Option<ReplaceSegments> {
-    let mut segs = ReplaceSegments::default();
-    if opts.global {
-        let mut pos = 0usize;
-        let mut seg_start = 0usize;
-        let mut matched = false;
-        while pos <= subject.len() {
-            let Some(spans) = spans_at(prog, subject, pos) else {
-                break;
-            };
-            let Some((mstart, mend)) = spans[0] else {
-                break;
-            };
-            matched = true;
-            segs.prefixes.push(subject[seg_start..mstart].to_vec());
-            segs.replacements
-                .push(expand_replacement(repl, subject, &spans));
-            seg_start = mend;
-            if mstart == mend {
-                match next_char_pos(subject, mend, prog.unicode) {
-                    Some(n) => pos = n,
-                    None => break,
-                }
-            } else {
-                pos = mend;
-            }
-        }
-        if !matched {
-            return None;
-        }
-        segs.tail = subject[seg_start..].to_vec();
-        Some(segs)
-    } else {
-        let spans = spans_at(prog, subject, 0)?;
-        let (mstart, mend) = spans[0]?;
-        segs.prefixes.push(subject[..mstart].to_vec());
-        segs.replacements
-            .push(expand_replacement(repl, subject, &spans));
-        segs.tail = subject[mend..].to_vec();
-        Some(segs)
-    }
-}
-
-/// Expand an OTP replacement template against one match's spans. Same grammar as
-/// `super::expand_replacement` (`&`, `\N`, `\gN`, `\g{N}`, `\\`), but group
-/// contents come from raw-byte spans indexed positionally (OTP's replacement
-/// grammar references groups by NUMBER only, so no name lookup is needed).
-fn expand_replacement(template: &[u8], subject: &[u8], spans: &Spans) -> Vec<u8> {
-    let group = |n: usize| -> &[u8] {
-        match spans.get(n).copied().flatten() {
-            Some((s, e)) => &subject[s..e],
-            None => &[],
-        }
-    };
-    let mut out = Vec::with_capacity(template.len());
-    let mut i = 0;
-    while i < template.len() {
-        match template[i] {
-            b'&' => {
-                out.extend_from_slice(group(0));
-                i += 1;
-            }
-            b'\\' if i + 1 < template.len() => {
-                i += 1;
-                match template[i] {
-                    b'g' if i + 1 < template.len() && template[i + 1] == b'{' => {
-                        i += 2;
-                        let start = i;
-                        while i < template.len() && template[i].is_ascii_digit() {
-                            i += 1;
-                        }
-                        if i < template.len() && template[i] == b'}' {
-                            if let Some(n) = std::str::from_utf8(&template[start..i])
-                                .ok()
-                                .and_then(|s| s.parse::<usize>().ok())
-                            {
-                                out.extend_from_slice(group(n));
-                            }
-                            i += 1;
-                        } else {
-                            out.push(b'\\');
-                            out.push(b'g');
-                            out.push(b'{');
-                            out.extend_from_slice(&template[start..i]);
-                        }
-                    }
-                    b'g' if i + 1 < template.len() && template[i + 1].is_ascii_digit() => {
-                        i += 1;
-                        let start = i;
-                        while i < template.len() && template[i].is_ascii_digit() {
-                            i += 1;
-                        }
-                        if let Some(n) = std::str::from_utf8(&template[start..i])
-                            .ok()
-                            .and_then(|s| s.parse::<usize>().ok())
-                        {
-                            out.extend_from_slice(group(n));
-                        }
-                    }
-                    d @ b'1'..=b'9' => {
-                        out.extend_from_slice(group((d - b'0') as usize));
-                        i += 1;
-                    }
-                    other => {
-                        out.push(other);
-                        i += 1;
-                    }
-                }
-            }
-            other => {
-                out.push(other);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
-// re:split
-// ---------------------------------------------------------------------------
-
-/// `re:split` part collection for a PCRE2-backed MP. Mirrors the fancy
-/// `do_split` closure in `super::split_inner`, including the OTP `{0,true,0}`
-/// degenerate-empty-match skip, the `parts` limit, and `trim`.
-pub(super) fn split(prog: &Pcre2Program, subject: &[u8], opts: &SplitOptions) -> Vec<SplitPart> {
-    use super::PartsLimit;
-    let max_splits = match opts.parts {
-        PartsLimit::Unlimited => usize::MAX,
-        PartsLimit::Max(n) => n.saturating_sub(1),
-    };
-    let mut parts: Vec<SplitPart> = Vec::new();
-    let mut pos = 0usize;
-    let mut seg_start = 0usize;
-    let mut split_count = 0usize;
-
-    while split_count < max_splits && pos <= subject.len() {
-        let Some(spans) = spans_at(prog, subject, pos) else {
-            break;
-        };
-        let Some((mstart, mend)) = spans[0] else {
-            break;
-        };
-        let kept = &subject[seg_start..mstart];
-
-        let group_count = spans.len().saturating_sub(1);
-        let mut groups: Vec<Vec<u8>> = Vec::with_capacity(group_count);
-        let mut all_groups_empty = true;
-        for span in spans.iter().skip(1) {
-            match *span {
-                Some((s, e)) => {
-                    if e > s {
-                        all_groups_empty = false;
-                    }
-                    groups.push(subject[s..e].to_vec());
-                }
-                None => groups.push(Vec::new()),
-            }
-        }
-
-        let degenerate = kept.is_empty() && all_groups_empty && mstart == mend;
-        if !degenerate {
-            parts.push(SplitPart {
-                keep: kept.to_vec(),
-                groups,
-            });
-            split_count += 1;
-            seg_start = mend;
-        }
-
-        if mstart == mend {
-            match next_char_pos(subject, mend, prog.unicode) {
-                Some(n) => pos = n,
-                None => break,
-            }
-        } else {
-            pos = mend;
-        }
-    }
-
-    parts.push(SplitPart {
-        keep: subject[seg_start..].to_vec(),
-        groups: Vec::new(),
-    });
-
-    if opts.trim {
-        while parts.last().map(SplitPart::is_all_empty).unwrap_or(false) {
-            parts.pop();
-        }
-    }
-    parts
+    Ok(results)
 }

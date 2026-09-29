@@ -14978,14 +14978,6 @@ const ERLANG_IMPL_ERROR_INFO: &[(&str, &str, u32)] = &[
     ("os", "cmd", 2),
     ("os", "getenv", 2),
     ("os", "perf_counter", 1),
-    // `re.erl`'s `badarg_with_info/1` and `badarg_with_cause/2` call sites.
-    // `re:run/2,3` and `compile/1,2` are `bif.tab` entries; `replace` and
-    // `split` are Erlang wrappers over `re:run`, and DREAM implements both
-    // natively.
-    ("re", "replace", 3),
-    ("re", "replace", 4),
-    ("re", "split", 2),
-    ("re", "split", 3),
     // `unicode.erl`'s `error_with_info/2` call sites. Only `/2` of each pair is
     // in `bif.tab`; the `/1` and `/3` shells are Erlang, and DREAM implements
     // all five natively.
