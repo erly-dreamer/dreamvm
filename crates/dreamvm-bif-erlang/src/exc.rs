@@ -214,14 +214,14 @@ pub fn bif_error_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let display_args = args
-        .with_term_ref(1, |value| {
-            matches!(
-                value.class().expect("the error/2 Args role is valid"),
-                LexicalTermClass::ListCell | LexicalTermClass::Nil
-            )
-        })
-        .expect("the exact error/2 argument is resident");
+    let display_args = match args.with_term_ref(1, |value| value.class()) {
+        Ok(Ok(class)) => matches!(class, LexicalTermClass::ListCell | LexicalTermClass::Nil),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_raise_read_failure(call, true);
+        }
+        _ => return selected_raise_read_failure(call, false),
+    };
     call.raise_user(args, Class::Error, 0, display_args.then_some(1), None, true)
         .expect("original reason and optional Args install a caller-frame exception")
 }
