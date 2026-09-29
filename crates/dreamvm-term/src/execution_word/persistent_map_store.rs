@@ -6505,10 +6505,7 @@ impl OwnedSemanticMapLookupCursor {
                     work_charged: charged,
                 });
             }
-            let key_index = self
-                .next_pair
-                .checked_mul(2)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let key_index = self.next_pair;
             let map_key = PreparedSemanticLocusSource {
                 source: map_source,
                 locus: OwnedSemanticValueLocus::Child {
@@ -6537,8 +6534,8 @@ impl OwnedSemanticMapLookupCursor {
                 }
                 OwnedSemanticPairProgress::Ready { ordering, .. } => {
                     if ordering == Ordering::Equal {
-                        let value_index = key_index
-                            .checked_add(1)
+                        let value_index = pair_count
+                            .checked_add(self.next_pair)
                             .ok_or(PersistentMapRejection::CounterOverflow)?;
                         map_source.object_field_value_borrowed(map_object, value_index)?;
                         self.found = Some(OwnedSemanticValueLocus::Child {
@@ -20797,8 +20794,8 @@ mod tests {
     #[test]
     fn owned_semantic_pair_retains_independent_fragment_roots() {
         let domains = TestDomains::new();
-        let (left, left_probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
-        let (right, right_probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
+        let (left, left_probe) = domains.flat_map_of_small_pairs(&[(1, 10), (2, 20)]);
+        let (right, right_probe) = domains.flat_map_of_small_pairs(&[(1, 10), (2, 20)]);
         let PersistentMapPairRoot::Fragment(left) = left.into_map_pair_root() else {
             panic!("left fixture lost its Fragment root");
         };
@@ -20939,8 +20936,8 @@ mod tests {
                 }
             }
             pair.reset_after_ready().unwrap();
-            let mut left_key = OwnedSemanticRoleCursor::new(vec![0].into_boxed_slice());
-            let mut right_key = OwnedSemanticRoleCursor::new(vec![0].into_boxed_slice());
+            let mut left_key = OwnedSemanticRoleCursor::new(vec![1].into_boxed_slice());
+            let mut right_key = OwnedSemanticRoleCursor::new(vec![1].into_boxed_slice());
             loop {
                 match left_key.resume(&left, 1).unwrap() {
                     OwnedSemanticRoleProgress::Pending { work_charged: 1 } => {}
@@ -21002,7 +20999,7 @@ mod tests {
                 source: &left,
                 locus: lookup.selected_value().unwrap().unwrap(),
             };
-            let mut right_value = OwnedSemanticRoleCursor::new(vec![1].into_boxed_slice());
+            let mut right_value = OwnedSemanticRoleCursor::new(vec![3].into_boxed_slice());
             loop {
                 match right_value.resume(&right, 1).unwrap() {
                     OwnedSemanticRoleProgress::Pending { work_charged: 1 } => {}
