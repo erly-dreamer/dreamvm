@@ -305,7 +305,7 @@ impl VmNodeEntryDirectory {
     ) -> Result<VmNodeEntryLease, IdentityClassificationError> {
         let mut state = self.state.lock().unwrap();
         #[cfg(test)]
-        if state.fail_admission {
+        if std::mem::take(&mut state.fail_admission) {
             return Err(IdentityClassificationError::NodeEntryCapacity);
         }
         // A query or admission may do lazy deletion, but never scans unrelated
@@ -1620,6 +1620,21 @@ impl VmIdentityDomain {
     #[doc(hidden)]
     pub fn retire_node_entries(&self, budget: usize) -> usize {
         self.0.node_entries.retire_step(budget, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_node_identity_count(&self, node: &Atom) -> usize {
+        let state = self.0.node_entries.state.lock().unwrap();
+        state
+            .names
+            .get(node)
+            .and_then(|slot| state.slots[*slot].entry.as_ref())
+            .map_or(0, |entry| entry.identities)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_node_identity_admission(&self) {
+        self.0.node_entries.state.lock().unwrap().fail_admission = true;
     }
 
     /// Retain an external incarnation in this VM without changing its identity.
@@ -3158,10 +3173,15 @@ mod tests {
             Err(IdentityClassificationError::NodeEntryCapacity)
         ));
         // Already qualified clones require no new admission, even under refusal.
+        domain.fail_next_node_identity_admission();
         let clone = domain.retain_external_lease(&retained).unwrap();
         assert!(Arc::ptr_eq(&retained.0, &clone.0));
         {
             let state = domain.0.node_entries.state.lock().unwrap();
+            assert!(
+                state.fail_admission,
+                "qualified cloning does not attempt admission"
+            );
             assert_eq!(state.names.len(), 1);
             assert_eq!(
                 state.slots[state.names[&node]]

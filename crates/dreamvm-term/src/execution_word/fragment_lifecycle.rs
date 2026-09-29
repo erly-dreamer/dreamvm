@@ -294,6 +294,15 @@ impl FragmentExternalIdentityOwner {
         }
     }
 
+    fn retained_in(self, vm: &VmIdentityDomain) -> Result<Self, FragmentBuildRejection> {
+        let admission = |_| FragmentBuildRejection::ManifestStorage;
+        Ok(match self {
+            Self::Ref(identity) => Self::Ref(identity.retained_in(vm).map_err(admission)?),
+            Self::Port(identity) => Self::Port(identity.retained_in(vm).map_err(admission)?),
+            Self::Pid(identity) => Self::Pid(identity.retained_in(vm).map_err(admission)?),
+        })
+    }
+
     fn clone_exact(&self) -> Self {
         match self {
             Self::Ref(identity) => Self::Ref(identity.clone()),
@@ -2297,14 +2306,27 @@ impl FragmentVmDomain {
                     ContainedFragmentLeaseOwner::resource(owner),
                     ExternalLeaseKind::Resource,
                 ),
-                RegionSetDetachManifestOwner::Magic(owner) => (
-                    ContainedFragmentLeaseOwner::magic(owner),
-                    ExternalLeaseKind::Magic,
-                ),
-                RegionSetDetachManifestOwner::ExternalIdentity(owner) => (
-                    ContainedFragmentLeaseOwner::external_identity(owner),
-                    ExternalLeaseKind::ExternalIdentity,
-                ),
+                RegionSetDetachManifestOwner::Magic(mut owner) => {
+                    for carrier in &mut owner {
+                        carrier.identity = carrier
+                            .identity
+                            .retained_in(&self.0.vm)
+                            .map_err(|_| FragmentBuildRejection::ManifestStorage)?;
+                    }
+                    (
+                        ContainedFragmentLeaseOwner::magic(owner),
+                        ExternalLeaseKind::Magic,
+                    )
+                }
+                RegionSetDetachManifestOwner::ExternalIdentity(mut owner) => {
+                    for carrier in &mut owner {
+                        *carrier = carrier.clone_exact().retained_in(&self.0.vm)?;
+                    }
+                    (
+                        ContainedFragmentLeaseOwner::external_identity(owner),
+                        ExternalLeaseKind::ExternalIdentity,
+                    )
+                }
                 RegionSetDetachManifestOwner::PersistentMap(owner) => (
                     ContainedFragmentLeaseOwner::persistent_map(owner),
                     ExternalLeaseKind::PersistentMap,
@@ -2382,6 +2404,7 @@ impl FragmentVmDomain {
                     ExternalLeaseKind::Binary,
                 ),
                 ModuleLiteralManifestOwner::ExternalIdentity(owner) => {
+                    let owner = owner.retained_in(&self.0.vm)?;
                     let owner = exact_external_identity_owner_box(owner).map_err(|owner| {
                         drop(owner);
                         FragmentBuildRejection::ManifestStorage
@@ -10983,5 +11006,45 @@ mod tests {
             prop_assert_eq!(manifest_domain.conservation().retired_manifests, 1);
             prop_assert!(weak.upgrade().is_none());
         }
+    }
+
+    #[test]
+    fn module_literal_external_identity_admission_refuses_then_retains_the_vm_entry() {
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+        let node = erly_symbols::Atom::known("literal-qualified@identity.test");
+        let pid = Pid::external(erly_symbols::Pid::new(node.clone(), 11, 13, 43));
+        let port = Port::external(erly_symbols::Port::new(node.clone(), 17, 43));
+        let reference =
+            Ref::external(erly_symbols::Ref::new(node.clone(), 43, &[19, 23, 29]).unwrap());
+        let entries = || {
+            Box::new([
+                ModuleLiteralManifestEntry::external_pid(
+                    pid.clone(),
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(1).unwrap(),
+                ),
+                ModuleLiteralManifestEntry::external_port(
+                    port.clone(),
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(2).unwrap(),
+                ),
+                ModuleLiteralManifestEntry::external_ref(
+                    reference.clone(),
+                    SegmentId::new(1).unwrap(),
+                    WordOffset::new(3).unwrap(),
+                ),
+            ])
+        };
+        vm.fail_next_node_identity_admission();
+        assert!(matches!(
+            domain.module_literal_manifest(entries()),
+            Err(FragmentBuildRejection::ManifestStorage)
+        ));
+        assert_eq!(vm.retained_node_identity_count(&node), 0);
+        let manifest = domain.module_literal_manifest(entries()).unwrap();
+        assert_eq!(vm.retained_node_identity_count(&node), 3);
+        drop(manifest);
+        assert_eq!(vm.retained_node_identity_count(&node), 0);
     }
 }

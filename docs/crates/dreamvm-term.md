@@ -138,6 +138,14 @@ the foreign VM. The directory retires unreferenced names after OTP's deletion
 delay, using generation-stamped slots and a bounded cursor rather than an
 immortal history of node names. The process-wide node/creation registry remains
 solely the collision owner and never supplies a VM's known-node inventory.
+Destination term-plan preparation qualifies external refs, ports, pids, and
+magic-reference identities before writing a candidate. A local fun retains its
+normalized Internal init-process creator. ETF validates and discards the
+external wire creator, following OTP; it does not retain that identity as the
+resident fun's creator. Fragment manifest preparation applies the same
+admission to detached and module literal carriers. Refusal leaves the resident source unchanged; successful
+same-VM copies preserve the shared membership until the last resident or
+Fragment owner retires.
 
 ## Dependencies and non-goals
 

@@ -325,7 +325,8 @@ struct ResidentRefDescriptor {
 /// including its optional save hook, is retained unchanged but never invoked
 /// by B5 construction, projection, relocation, collection, or retirement.
 /// Internal identities must belong to the exact B5 VM; External identities
-/// retain their already-validated node-incarnation lease unchanged.
+/// retain their canonical node-incarnation lease with membership qualified to
+/// this descriptor's VM before publication.
 #[repr(C)]
 struct ResidentMagicRefDescriptor {
     identity: Ref,
@@ -32621,7 +32622,7 @@ impl RegionSetOwner {
         replacement_old_binary_words: usize,
     ) -> Result<PreparedRegionSetTermBuild, RegionSetTermBuildRejection> {
         let source = LiveB5Source::open(self).map_err(map_term_build_relocation_rejection)?;
-        validate_term_build_identities(&source, &plan.nodes)?;
+        retain_term_build_identities(&source, lease, &mut plan.nodes)?;
         for index in source.descriptor.young_len..source.descriptor.young_capacity {
             if source
                 .start(DirectSpace::Young, index)
@@ -33959,7 +33960,7 @@ impl RegionSetOwner {
         }
         let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
-            validate_term_build_identities(&source, &plan.nodes)
+            retain_term_build_identities(&source, lease, &mut plan.nodes)
                 .map_err(map_term_build_fragment_rejection)?;
         }
         for word in existing_roots.iter().copied() {
@@ -41000,6 +41001,54 @@ fn map_fragment_build_rejection(rejection: B5BuildRejection) -> FragmentHeapCopy
         }
         _ => FragmentHeapCopyRejection::Destination,
     }
+}
+
+fn retain_term_build_identities(
+    source: &LiveB5Source<'_>,
+    lease: &SchedulerTermLease,
+    nodes: &mut [TermBuildNode],
+) -> Result<(), RegionSetTermBuildRejection> {
+    // Validate every Internal carrier before qualifying any External one. The
+    // owned plan retains admitted memberships until the no-fallible publication
+    // tail or contained rollback. No resident descriptor is changed here.
+    validate_term_build_identities(source, nodes)?;
+    let vm = lease.vm_identity_domain();
+    if !source.marker().belongs_to_vm(&vm) {
+        return Err(RegionSetTermBuildRejection::TermDomain(
+            TermDomainClockRejection::DomainMismatch,
+        ));
+    }
+    for node in nodes {
+        match node {
+            TermBuildNode::Ref { identity } => {
+                *identity = identity
+                    .retained_in(&vm)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            }
+            TermBuildNode::MagicRef { descriptor } => {
+                let descriptor = descriptor
+                    .as_mut()
+                    .and_then(|descriptor| descriptor.0.as_mut())
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                descriptor.identity = descriptor
+                    .identity
+                    .retained_in(&vm)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            }
+            TermBuildNode::Port { identity } => {
+                *identity = identity
+                    .retained_in(&vm)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            }
+            TermBuildNode::Pid { identity } => {
+                *identity = identity
+                    .retained_in(&vm)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn validate_term_build_identities(
@@ -68010,6 +68059,98 @@ mod tests {
             })
             .unwrap();
         owner.close();
+    }
+
+    #[test]
+    fn direct_identity_admission_refusal_retries_and_fragment_copy_retains_vm_nodes() {
+        let domain = Domain::new();
+        let node = Atom::known("storage-qualified@identity.test");
+        let pid = Pid::external(erly_symbols::Pid::new(node.clone(), 7, 3, 41));
+        let port = Port::external(erly_symbols::Port::new(node.clone(), 29, 41));
+        let reference =
+            Ref::external(erly_symbols::Ref::new(node.clone(), 41, &[5, 6, 7]).unwrap());
+        let payload = MagicPayload::new(Arc::new(17_u64));
+        let normalized_creator = domain.vm.mint_pid(0, 0).unwrap();
+        let plan = || {
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let pid_term = builder.pid(pid.clone())?;
+                let port_term = builder.port(port.clone())?;
+                let reference_term = builder.reference(reference.clone())?;
+                let magic = builder.magic_reference(reference.clone(), payload.clone())?;
+                let captured = builder.small(19)?;
+                let fun = builder.local_fun(
+                    Atom::known("qualified_fun"),
+                    normalized_creator.clone(),
+                    1,
+                    7,
+                    5,
+                    91,
+                    [0x5a; 16],
+                    &[captured],
+                )?;
+                let result = builder.tuple(&[pid_term, port_term, reference_term, magic, fun])?;
+                builder.select_result(result)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |atom| -> Result<AtomIndex, core::convert::Infallible> {
+                    Ok(atom_registry::intern_atom(&atom))
+                },
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            )
+            .unwrap()
+        };
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let before = owner_projection_state(&owner);
+        domain.vm.fail_next_node_identity_admission();
+        let refusal = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan(),
+            )
+            .unwrap_err();
+        assert_eq!(refusal, RegionSetTermBuildRejection::Allocation);
+        assert_eq!(owner_projection_state(&owner), before);
+        assert_eq!(domain.vm.retained_node_identity_count(&node), 0);
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan(),
+            )
+            .unwrap();
+        // Pid, port, ordinary ref, and magic ref retain one VM membership each.
+        // The accepted fun creator is normalized Internal; context-free source
+        // clones retain no external membership.
+        assert_eq!(domain.vm.retained_node_identity_count(&node), 4);
+        let detached = owner
+            .detach_fragment_root_batch(&domain.lease, &[commit.exported_root])
+            .unwrap();
+        owner.close();
+        assert_eq!(domain.vm.retained_node_identity_count(&node), 4);
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let received = receiver
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([]),
+                detached.fragment,
+                1,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(domain.vm.retained_node_identity_count(&node), 4);
+        let mut pid_root = ExecutionWord::nil();
+        assert!(
+            receiver
+                .project_owner_tuple_element_into(received.exported_roots[0], 0, &mut pid_root)
+                .unwrap()
+        );
+        assert_resident_pid(&receiver, pid_root, &pid);
+        receiver.close();
+        assert_eq!(domain.vm.retained_node_identity_count(&node), 0);
     }
 
     #[test]
