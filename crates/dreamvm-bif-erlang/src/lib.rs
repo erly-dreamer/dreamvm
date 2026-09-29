@@ -252,6 +252,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         checksum::bif_adler32_2_selected_shim as *const (),
         checksum::bif_adler32_combine_3_selected_shim as *const (),
         cmp::bif_eq_selected_shim as *const (),
+        erl_debugger::bif_erl_debugger_supported_selected_shim as *const (),
+        erts_debug::bif_erts_debug_same_2_selected_shim as *const (),
         erts_internal::bif_erts_internal_cmp_term_selected_shim as *const (),
         erts_internal::bif_erts_internal_erase_persistent_terms_selected_shim as *const (),
         erts_internal::bif_erts_internal_no_aux_work_threads_selected_shim as *const (),
