@@ -184,7 +184,6 @@ pub mod prepared_code;
 mod prim_buffer;
 pub mod prim_tty;
 pub mod process;
-mod rand_mod;
 mod re;
 pub mod scheduler_wall_time;
 pub mod seq_trace;

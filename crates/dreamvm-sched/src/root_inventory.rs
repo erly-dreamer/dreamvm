@@ -165,8 +165,6 @@ define_root_categories! {
     InboxSignalAliasMessage => (MutableSlots, "inbox_signal_alias_message"),
     InboxSignalAliasSeqTraceLabel => (MutableSlots, "inbox_signal_alias_seq_trace_label"),
     DeferredMessage => (MutableSlots, "deferred_message"),
-    PendingProcessDictionaryKey => (MutableSlots, "pending_process_dictionary_key"),
-    PendingProcessDictionaryValue => (MutableSlots, "pending_process_dictionary_value"),
     IoOption => (MutableSlots, "io_option"),
     PendingOwnerExitReason => (MutableSlots, "pending_owner_exit_reason"),
     OpaqueTrapCapture => (TypedZero, "opaque_trap_capture"),
@@ -2186,14 +2184,6 @@ impl RootCountPlan {
                     ProcessExecutionRootKind::DeferredMessage,
                     RootCategory::DeferredMessage,
                 ),
-                (
-                    ProcessExecutionRootKind::PendingProcessDictionaryKey,
-                    RootCategory::PendingProcessDictionaryKey,
-                ),
-                (
-                    ProcessExecutionRootKind::PendingProcessDictionaryValue,
-                    RootCategory::PendingProcessDictionaryValue,
-                ),
                 (ProcessExecutionRootKind::IoOption, RootCategory::IoOption),
                 (
                     ProcessExecutionRootKind::PendingOwnerExitReason,
@@ -2238,14 +2228,6 @@ impl RootCountPlan {
                     .expect("deferred message root count overflowed");
                 self.counts
                     .record_n(RootCategory::DeferredMessage, deferred);
-                self.counts.record_n(
-                    RootCategory::PendingProcessDictionaryKey,
-                    rare.pending_pdict_writes.len(),
-                );
-                self.counts.record_n(
-                    RootCategory::PendingProcessDictionaryValue,
-                    rare.pending_pdict_writes.len(),
-                );
                 self.counts
                     .record_n(RootCategory::IoOption, rare.io_opts.len());
             }
@@ -5599,10 +5581,6 @@ fn visit_process<'roots>(
                 sink.root(RootCategory::DeferredMessage, slot);
             }
         }
-        for (key, value) in &mut rare.pending_pdict_writes {
-            sink.root(RootCategory::PendingProcessDictionaryKey, key);
-            sink.root(RootCategory::PendingProcessDictionaryValue, value);
-        }
         for value in rare.io_opts.values_mut() {
             sink.root(RootCategory::IoOption, value);
         }
@@ -5647,12 +5625,6 @@ fn visit_process<'roots>(
                 RootCategory::InboxSignalAliasSeqTraceLabel
             }
             ProcessExecutionRootKind::DeferredMessage => RootCategory::DeferredMessage,
-            ProcessExecutionRootKind::PendingProcessDictionaryKey => {
-                RootCategory::PendingProcessDictionaryKey
-            }
-            ProcessExecutionRootKind::PendingProcessDictionaryValue => {
-                RootCategory::PendingProcessDictionaryValue
-            }
             ProcessExecutionRootKind::IoOption => RootCategory::IoOption,
             ProcessExecutionRootKind::PendingOwnerExitReason => {
                 RootCategory::PendingOwnerExitReason
@@ -6531,8 +6503,6 @@ mod tests {
                         .inbox
                         .push_message(heap_term(11), MsgToken::Token(Box::default()));
                     let rare = process.rare_mut();
-                    rare.pending_pdict_writes
-                        .push((Term::int(12), heap_term(13)));
                     rare.io_opts.insert(io_key, heap_term(14));
                     rare.deferred_message_builders
                         .insert(1, Box::new(OneRootBuilder(heap_term(15))));
@@ -6542,8 +6512,8 @@ mod tests {
 
         let safe_report = harness.running_report_with_admission::<false>(2, 2);
         let arena_report = harness.running_report_with_admission::<true>(2, 2);
-        assert_eq!(safe_report.counts().total(), 18);
-        assert_eq!(arena_report.counts().total(), 16);
+        assert_eq!(safe_report.counts().total(), 16);
+        assert_eq!(arena_report.counts().total(), 14);
         let report = harness.running_report(2, 2);
         let counts = report.counts();
         assert_eq!(report.lifecycle(), RootLifecycle::Running);
@@ -6569,8 +6539,6 @@ mod tests {
             RootCategory::InboxMessage,
             RootCategory::InboxSeqTraceLabel,
             RootCategory::DeferredMessage,
-            RootCategory::PendingProcessDictionaryKey,
-            RootCategory::PendingProcessDictionaryValue,
             RootCategory::IoOption,
         ] {
             assert_eq!(counts.get(category), 1, "{category:?}");
@@ -6580,7 +6548,7 @@ mod tests {
         #[cfg(feature = "term-heap-kernel-migration")]
         assert_eq!(counts.get(RootCategory::CaughtCatchValue), 1);
         assert_eq!(counts.get(RootCategory::PendingApply), 0);
-        assert_eq!(counts.total(), expected_filtered_extent(2, 1) * 2 + 14);
+        assert_eq!(counts.total(), expected_filtered_extent(2, 1) * 2 + 12);
         for category in [
             RootCategory::OpaqueTrapCapture,
             RootCategory::OpaqueMailboxAwaitCapture,
@@ -6665,8 +6633,6 @@ mod tests {
                 let rare = process.rare_mut();
                 rare.deferred_message_builders
                     .insert(1, Box::new(OneRootBuilder(heap_term(76))));
-                rare.pending_pdict_writes
-                    .push((heap_term(77), heap_term(78)));
                 rare.io_opts.insert(io_key.clone(), heap_term(79));
             })
             .expect("resident process");
@@ -6739,8 +6705,6 @@ mod tests {
                 assert_singleton(builder_roots.next().expect("deferred root"), 76);
                 assert!(builder_roots.next().is_none());
                 drop(builder_roots);
-                assert_singleton(&rare.pending_pdict_writes[0].0, 77);
-                assert_singleton(&rare.pending_pdict_writes[0].1, 78);
                 assert_singleton(rare.io_opts.get(&io_key).expect("io option"), 79);
             })
             .expect("resident process");
@@ -6993,14 +6957,6 @@ mod tests {
                                 .collect(),
                         )),
                     );
-                    rare.pending_pdict_writes = (0..ROOTS)
-                        .map(|index| {
-                            (
-                                heap_term((13_000 + index) as i64),
-                                heap_term((14_000 + index) as i64),
-                            )
-                        })
-                        .collect();
                     for (index, key) in io_keys.into_iter().enumerate() {
                         rare.io_opts.insert(key, heap_term((15_000 + index) as i64));
                     }

@@ -4118,15 +4118,6 @@ pub struct ProcessRareState {
     /// `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`.
     pub last_calls: VecDeque<(AtomIndex, AtomIndex, u32)>,
 
-    /// Per-process PRNG state for `rand:*`. `None` until the first `rand:*`
-    /// draw lazily seeds from system time + the pid hash. The boxed-slice
-    /// length encodes the algorithm family (4 or 18 words).
-    pub rand_state: Option<Box<[u64]>>,
-
-    /// Resident process-dictionary writes awaiting the exact slot terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) pending_pdict_writes: Vec<(ExecutionWord, ExecutionWord)>,
-
     /// Parked cross-process introspection requests.
     ///
     /// Empty for ordinary processes; populated only while a target must serve
@@ -4249,8 +4240,6 @@ impl ProcessRareState {
             introspect_reply_waiters,
             pending_purge_scan,
             last_calls,
-            rand_state,
-            pending_pdict_writes,
             pending_introspect,
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_introspect_admission_status,
@@ -4325,10 +4314,6 @@ impl ProcessRareState {
         let _: &RefRegistryMap<IntrospectReplyCell> = introspect_reply_waiters;
         let _: &Option<PendingPurgeScan> = pending_purge_scan;
         let _: &VecDeque<(AtomIndex, AtomIndex, u32)> = last_calls;
-        let _: &Option<Box<[u64]>> = rand_state;
-
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let _: &Vec<(ExecutionWord, ExecutionWord)> = pending_pdict_writes;
         let _: &Vec<PendingIntrospect> = pending_introspect;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<ProcessStatus> = selected_introspect_admission_status;
@@ -4428,8 +4413,6 @@ impl ProcessRareState {
             introspect_reply_waiters: RefRegistryMap::new(identity_domain),
             pending_purge_scan: None,
             last_calls: VecDeque::new(),
-            rand_state: None,
-            pending_pdict_writes: Vec::new(),
             pending_introspect: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_introspect_admission_status: None,
@@ -4725,9 +4708,7 @@ pub struct Process {
     /// Cleared whenever the await or fiber park resolves.
     pub trap_wants_mailbox: bool,
 
-    // `rand_state` (per-process PRNG state for `rand:*`) lives on
-    // `ProcessRareState`; reach it via [`Process::rare_mut`].
-    // `pending_pdict_writes`, `pending_introspect`, and `pending_purge_scan`
+    // `pending_introspect` and `pending_purge_scan`
     // live on `ProcessRareState`; reach them via the non-materialising helper
     // methods below or, for purge, via [`Process::rare_mut`] /
     // [`Process::rare_opt_mut`].
@@ -4848,10 +4829,6 @@ pub enum ProcessExecutionRootKind {
     InboxSignalAliasSeqTraceLabel,
     /// Deferred message builder state.
     DeferredMessage,
-    /// Pending process-dictionary key.
-    PendingProcessDictionaryKey,
-    /// Pending process-dictionary value.
-    PendingProcessDictionaryValue,
     /// Process-local I/O option value.
     IoOption,
     /// Arbitrary reason parked for one scheduler owner-exit retry.
@@ -4870,7 +4847,7 @@ pub enum ProcessExecutionRootKind {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 22;
+    const COUNT: usize = 20;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -4887,15 +4864,13 @@ impl ProcessExecutionRootKind {
             Self::InboxSignalAliasMessage => 10,
             Self::InboxSignalAliasSeqTraceLabel => 11,
             Self::DeferredMessage => 12,
-            Self::PendingProcessDictionaryKey => 13,
-            Self::PendingProcessDictionaryValue => 14,
-            Self::IoOption => 15,
-            Self::PendingOwnerExitReason => 16,
-            Self::ResidentIntrospectSource => 17,
-            Self::ResidentProcessSendDetach => 18,
-            Self::ResidentNativeMailboxDetach => 19,
-            Self::ResidentSignalFold => 20,
-            Self::ResidentMailboxAwaitMessage => 21,
+            Self::IoOption => 13,
+            Self::PendingOwnerExitReason => 14,
+            Self::ResidentIntrospectSource => 15,
+            Self::ResidentProcessSendDetach => 16,
+            Self::ResidentNativeMailboxDetach => 17,
+            Self::ResidentSignalFold => 18,
+            Self::ResidentMailboxAwaitMessage => 19,
         }
     }
 }
@@ -5640,14 +5615,6 @@ impl Process {
                 .try_fold(0usize, usize::checked_add)
                 .expect("deferred-message root count overflowed");
             counts.set(ProcessExecutionRootKind::DeferredMessage, deferred);
-            counts.set(
-                ProcessExecutionRootKind::PendingProcessDictionaryKey,
-                rare.pending_pdict_writes.len(),
-            );
-            counts.set(
-                ProcessExecutionRootKind::PendingProcessDictionaryValue,
-                rare.pending_pdict_writes.len(),
-            );
             counts.set(ProcessExecutionRootKind::IoOption, rare.io_opts.len());
             counts.set(
                 ProcessExecutionRootKind::PendingSystemGcRequestId,
@@ -6540,15 +6507,6 @@ impl Process {
                     visited.increment(ProcessExecutionRootKind::DeferredMessage);
                 }
             }
-            for (key, value) in &mut rare.pending_pdict_writes {
-                visit(ProcessExecutionRootKind::PendingProcessDictionaryKey, key);
-                visit(
-                    ProcessExecutionRootKind::PendingProcessDictionaryValue,
-                    value,
-                );
-                visited.increment(ProcessExecutionRootKind::PendingProcessDictionaryKey);
-                visited.increment(ProcessExecutionRootKind::PendingProcessDictionaryValue);
-            }
             for value in rare.io_opts.values_mut() {
                 visit(ProcessExecutionRootKind::IoOption, value);
                 visited.increment(ProcessExecutionRootKind::IoOption);
@@ -6893,7 +6851,7 @@ impl Process {
     /// (`suspenders` / `suspending` / `suspending_remote` / `dist_busy_ports` /
     /// `links_unlinking` / `io_opts` / `io_reply_waiters`
     /// / `introspect_reply_waiters` / `pending_purge_scan` / `last_calls` /
-    /// `rand_state`). The box is allocated once per process lifetime, paid only
+    /// `last_calls`). The box is allocated once per process lifetime, paid only
     /// by a process that actually uses a rare feature; readers on a hot path
     /// that only need to check emptiness use [`Process::rare_opt`] instead so a
     /// never-touched process pays nothing.
@@ -7885,18 +7843,6 @@ impl Process {
     pub fn take_fiber_wake_timer(&mut self) -> Option<DreamRef> {
         self.rare_opt_mut()
             .and_then(|rare| rare.fiber_wake_timer.take())
-    }
-
-    /// Read-only view of deferred pdict writes without materialising the cold
-    /// cluster.
-    #[inline]
-
-    /// Clear deferred pdict writes without materialising the cold cluster.
-    #[inline]
-    pub fn clear_pending_pdict_writes(&mut self) {
-        if let Some(r) = self.rare_opt_mut() {
-            r.pending_pdict_writes.clear();
-        }
     }
 
     /// Mutable access to parked introspection requests, materialising the cold
@@ -9717,10 +9663,6 @@ mod migration_tests {
         let proof = dreamvm_term::execution_word_proof();
         let process = fixture.0.process_mut();
         let rare = process.rare_mut();
-        rare.pending_pdict_writes.push((
-            proof.small(12).expect("small key"),
-            proof.small(13).expect("small value"),
-        ));
         rare.io_opts.insert(
             AtomIndex::pack(erly_symbols::Atom::known("encoding"), 0, 0),
             proof.small(14).expect("small option"),
@@ -9728,27 +9670,15 @@ mod migration_tests {
 
         let counts = process.execution_root_counts();
         assert_eq!(counts.get(ProcessExecutionRootKind::InboxMessage), 0);
-        assert_eq!(
-            counts.get(ProcessExecutionRootKind::PendingProcessDictionaryKey),
-            1
-        );
-        assert_eq!(
-            counts.get(ProcessExecutionRootKind::PendingProcessDictionaryValue),
-            1
-        );
         assert_eq!(counts.get(ProcessExecutionRootKind::IoOption), 1);
-        assert_eq!(counts.total(), 3);
+        assert_eq!(counts.total(), 1);
 
         let mut roles = Vec::new();
         let authority = process.visit_execution_roots_mut(|kind, _slot| roles.push(kind));
         authority.retain_selected();
         assert_eq!(
             roles,
-            vec![
-                ProcessExecutionRootKind::PendingProcessDictionaryKey,
-                ProcessExecutionRootKind::PendingProcessDictionaryValue,
-                ProcessExecutionRootKind::IoOption,
-            ]
+            vec![ProcessExecutionRootKind::IoOption]
         );
     }
 

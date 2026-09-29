@@ -6,9 +6,8 @@
 //! `rand` is a documented deterministic algorithm suite: a state seeded with a
 //! given value must reproduce OTP's exact draw stream, byte for byte, for
 //! anyone who pins an algorithm for reproducibility (recorded-seed property
-//! tests, deterministic shuffles). DREAM implements the OTP `rand.erl`
-//! generators natively (`rand.beam` cannot be IR-lowered), so this pins the
-//! seeded sequence against the reference.
+//! tests, deterministic shuffles). DREAM runs the pinned OTP `rand.beam`
+//! bodies, so this checks their seeded sequences against the reference.
 //!
 //! ## What it covers (and the DREAM bug it closes)
 //!

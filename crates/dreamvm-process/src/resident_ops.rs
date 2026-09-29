@@ -7240,25 +7240,6 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Read an owned copy of a process's packed random state.
-    #[must_use]
-    pub fn random_state(&self, pid: &Pid) -> Option<Box<[u64]>> {
-        self.read_process(pid, |process| {
-            process?.rare_opt()?.rand_state.as_ref().cloned()
-        })
-    }
-
-    /// Store a process's packed random state.
-    pub fn set_random_state(&mut self, pid: &Pid, state: Box<[u64]>) -> bool {
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process.rare_mut().rand_state = Some(state);
-            true
-        })
-    }
-
     /// Read an owned copy of a process's sequential-trace token.
     #[must_use]
 
@@ -7712,15 +7693,6 @@ impl<'a> ResidentOps<'a> {
     /// Arm the immediate system-task yield obligation.
     pub fn arm_pending_self_system_task(&mut self) {
         self.backend.arm_pending_self_system_task();
-    }
-
-    /// Discard deferred process-dictionary writes after a failed BIF call.
-    pub fn clear_pending_pdict_writes(&mut self, pid: &Pid) {
-        self.write_process(pid, |process| {
-            if let Some(process) = process {
-                process.clear_pending_pdict_writes();
-            }
-        });
     }
 
     /// Capture the process-control fields needed by `process_info`.

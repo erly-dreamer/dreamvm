@@ -49334,61 +49334,6 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     })
 }
 
-// ---------------------------------------------------------------------------
-// Pending pdict-write helpers (F1/F2 fix)
-// ---------------------------------------------------------------------------
-
-/// Drain deferred pdict writes produced by a successful process-BIF call into
-/// the process dictionary.
-///
-/// BIFs such as `rand:uniform/0` push `(key, value)` pairs onto
-/// the resident process record (the layer-6 `Process` struct accessed via
-/// `ctx.resident_ops`) rather than writing directly, because they cannot borrow the
-/// layer-7 `ProcessImpl`.  After each
-/// successful BIF dispatch the interpreter must drain those pairs into
-/// `process.pdict` so that `erlang:get(rand_seed)` observes the post-call
-/// state.  Call this in every `NativeOutcome::Return` arm that follows a
-/// `ctx.process_bif_table.dispatch(...)` call.
-///
-/// Takes `process` and `ctx` as separate arguments so the caller can hold a
-/// `&mut ProcessBifCtx<'_>` already reborrowed from `proc_ctx` alongside a
-/// `&mut ProcessImpl<P>` -- Rust permits the split borrow but cannot allow
-/// `&mut Dispatcher` and `&mut ProcessBifCtx<'_>` simultaneously.
-///
-/// Safe to call when no writes are pending -- the drain loop is a no-op.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn drain_pending_pdict_writes<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
-    ctx: &mut ProcessBifCtx<'_>,
-) {
-    let caller_id = process.pid.clone();
-    let pending = ctx.resident_ops.drain_pending_pdict_writes(&caller_id);
-    for (key, val) in pending {
-        process.pdict_put(key, val);
-    }
-}
-
-/// Discard any deferred pdict writes accumulated in the resident process
-/// without applying them to the process dictionary.
-///
-/// Call this:
-///
-/// * **before** each `ctx.process_bif_table.dispatch(...)` so that stale
-///   writes left by a previous errored BIF cannot leak into the current
-///   call's drain (F1/F2 guard).
-/// * in `NativeOutcome::Trap`, `NativeOutcome::ApplyFunCall`, and `Err` arms so the
-///   scheduling boundary is crossed with an empty vec (invariant:
-///   `pending_pdict_writes` is always empty at scheduling boundaries).
-///
-/// Safe to call when the vec is already empty -- `clear` is a no-op.
-fn discard_pending_pdict_writes<P: SchedulingPolicy>(
-    process: &mut ProcessImpl<P>,
-    ctx: &mut ProcessBifCtx<'_>,
-) {
-    let caller_id = process.pid.clone();
-    ctx.resident_ops.clear_pending_pdict_writes(&caller_id);
-}
-
 /// Owned loaded-resource state for one linked process-BIF invocation.
 ///
 /// Resolution happens before the mutable call `Env` exists. The capability is
@@ -56558,7 +56503,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     name: "nif_start_process_bif_without_context",
                 });
             };
-            discard_pending_pdict_writes(self.process, ctx);
             let outcome = with_caught_dispatch(|| {
                 with_loaded_resource_call_route(loaded_resource_call, || {
                     dispatch_process_bif_with_args(idx, self.process, ctx, &args)
@@ -56566,14 +56510,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
             self.process
                 .charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if matches!(&outcome, NativeOutcome::Return(_)) {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                drain_pending_pdict_writes(self.process, ctx);
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 ctx.signal_wakeups
                     .extend(ctx.resident_ops.take_pending_wakeups());
-            } else {
-                discard_pending_pdict_writes(self.process, ctx);
             }
             outcome
         } else {
@@ -71850,7 +71790,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         arity,
                         DispatchOutcome::ProcessBif,
                     );
-                    discard_pending_pdict_writes(self.process, ctx);
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     self.native_call_entry_trace(module_name, func_name, arity, arg_count, is_tail);
                     let selected_site = if is_tail {
@@ -71906,7 +71845,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         u64::from(self.process.pid.id()),
                         &self.process.x_regs[..arg_count],
                     );
-                    discard_pending_pdict_writes(self.process, ctx);
                     // Chain B (f): OTP's single callee-entry breakpoint,
                     // reached here through the PROCESS-BIF table. `ctx` is
                     // reborrowed afterwards because the seam needs `&mut self`.
@@ -72002,35 +71940,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 }
                             }
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            drain_pending_pdict_writes(self.process, ctx);
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             ctx.signal_wakeups
                                 .extend(ctx.resident_ops.take_pending_wakeups());
                             self.advance_after_intercept(is_tail)
                         }
                         NativeOutcome::Trap(future) => {
-                            let ctx = self.proc_ctx.as_mut().expect("checked above");
-                            discard_pending_pdict_writes(self.process, ctx);
                             self.bif_trap_step(future, is_tail)
                         }
                         NativeOutcome::Yielding(continuation) => {
-                            let ctx = self.proc_ctx.as_mut().expect("checked above");
-                            discard_pending_pdict_writes(self.process, ctx);
                             self.bif_yielding_step(continuation, is_tail)
                         }
                         NativeOutcome::AwaitMailbox(spec) => {
-                            let ctx = self.proc_ctx.as_mut().expect("checked above");
-                            discard_pending_pdict_writes(self.process, ctx);
                             self.bif_await_mailbox_step(spec, is_tail)
                         }
                         NativeOutcome::ApplyFunCall { cont, execution } => {
-                            let ctx = self.proc_ctx.as_mut().expect("checked above");
-                            discard_pending_pdict_writes(self.process, ctx);
                             self.bif_apply_fun_call_step(cont, execution, is_tail)
                         }
                         NativeOutcome::Except(exc) => {
-                            let ctx = self.proc_ctx.as_mut().expect("checked above");
-                            discard_pending_pdict_writes(self.process, ctx);
                             let args: SmallVec<[Term; 4]> = (0..arg_count)
                                 .map(|i| self.process.x_regs[i].clone())
                                 .collect();
@@ -75744,19 +75670,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     0,
                     DispatchOutcome::ProcessBif,
                 );
-                discard_pending_pdict_writes(self.process, ctx);
                 // P6: the process-BIF Bif0 fallback dispatches directly, so guard
                 // the dispatch call. Arity 0, so both poles see an empty arg slice.
                 match with_caught_dispatch(|| dispatch_process_bif_slot(idx, self.process, ctx, 0))
                 {
                     NativeOutcome::Return(result) => {
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        drain_pending_pdict_writes(self.process, ctx);
                         store_register(*dst, result, self.process)?;
                         self.process.ip += 1;
                     }
                     NativeOutcome::Trap(future) => {
-                        discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
                             future: DebugFuture(future),
@@ -75766,11 +75688,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         unreachable!("process-aware Bif0 bodies do not yield CPU continuations")
                     }
                     NativeOutcome::AwaitMailbox(spec) => {
-                        discard_pending_pdict_writes(self.process, ctx);
                         return Err(self.await_mailbox_nontail(spec));
                     }
                     NativeOutcome::ApplyFunCall { cont, execution } => {
-                        discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::ApplyFunRequested {
                             execution,
                             resume_ip: self.process.ip + 1,
@@ -75780,7 +75700,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         });
                     }
                     NativeOutcome::Except(exc) => {
-                        discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::Exception(exc));
                     }
                 }
@@ -110572,138 +110491,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // F1 regression: pending_pdict_writes drain at all process-BIF dispatch sites.
-    //
-    // `rand:uniform/0` pushes a `(rand_seed, StateTuple)` pair onto
-    // `Process::pending_pdict_writes`.  The fix wires `drain_pending_pdict_writes`
-    // (and the guard `discard_pending_pdict_writes`) at every dispatch site so
-    // that the write is applied to `ProcessImpl::pdict` regardless of which
-    // opcode (CallExt, CallExtOnly, CallExtLast, CallBif, Apply, ApplyLast) was
-    // used for the call.
-    //
-    // Fixture: `rand_pdict_drain.beam` (sources/rand_pdict_drain.erl).
-    //   - `tail_uniform/0` tail-calls `rand:uniform()` (compiles to CallExtOnly).
-    //   - `get_seed/0`     calls `erlang:get(rand_seed)` (compiles to CallExt).
-    //   - `seed_default/0` calls `rand:seed(exsss, 42)` for deterministic state.
-    //
-    // OTP discipline: tests use the committed `.beam` bytes produced by `erlc`
-    // against the mise-pinned OTP 29.0.5.  No synthetic instruction streams.
-    // -----------------------------------------------------------------------
-
-    /// `rand:uniform/0` called via a tail-call (`op_call_ext_only`) must
-    /// drain its deferred `rand_seed` pdict write into the process dictionary.
-    ///
-    /// Concrete assertion: after `seed_default/0` + `tail_uniform/0`, calling
-    /// `erlang:get(rand_seed)` must return a state tuple (not `undefined`).
-    /// Pre-fix this would return `undefined` because `op_call_ext_only` never
-    /// drained `pending_pdict_writes`.
-    #[test]
-    fn pending_pdict_writes_drained_after_tail_call_to_process_bif() {
-        use dreamvm_bif_erlang::ProcessBifTable;
-        use dreamvm_process::{ProcessTable, SpawnOpts};
-        use std::sync::Arc;
-
-        let atom_table = Arc::new(AtomTable::default());
-        let bif_table = BifTable::new();
-        let process_bif_table = ProcessBifTable::new();
-
-        let bytes = dreamvm_test_fixtures::fixture_bytes("rand_pdict_drain");
-        let module = load_module(bytes, &atom_table, &bif_table);
-
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
-
-        // Build the process bound to the spawned pid.
-        let mut process = Process::new(caller_pid.clone());
-        process.ip = 0;
-
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-
-        // Step 1: seed_default/0 -- sets rand_seed via rand:seed(exsss, 42).
-        // This also exercises the CallExt site's drain (already covered), but
-        // we run it so rand:uniform/0 can read from an initialised state.
-        let seed_fn = atom_table.intern("seed_default").expect("intern");
-        process.ip = module
-            .module()
-            .resolve_function(seed_fn.atom(), 0)
-            .expect("seed_default/0 must exist in the fixture");
-
-        dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
-            .expect("seed_default/0 must succeed");
-
-        // After seeding: erlang:get(rand_seed) must be a tuple (the initial state).
-        let get_fn = atom_table.intern("get_seed").expect("intern");
-        let get_ip = module
-            .module()
-            .resolve_function(get_fn.atom(), 0)
-            .expect("get_seed/0 must exist in the fixture");
-        process.ip = get_ip;
-        process.call_stack.clear();
-
-        let after_seed = dispatch_loop::<LatencyPolicy>(
-            &mut process,
-            &module,
-            &bif_table,
-            Some(&mut ctx),
-            false,
-        )
-        .expect("get_seed/0 must succeed");
-
-        assert!(
-            matches!(after_seed.view(), ReprView::Tuple(_)),
-            "after seed_default/0, rand_seed must be a state tuple; got {after_seed:?}"
-        );
-
-        // Step 2: tail_uniform/0 -- tail-calls rand:uniform() via CallExtOnly.
-        // The pending rand_seed write must be drained into pdict at this site.
-        let uniform_fn = atom_table.intern("tail_uniform").expect("intern");
-        process.ip = module
-            .module()
-            .resolve_function(uniform_fn.atom(), 0)
-            .expect("tail_uniform/0 must exist in the fixture");
-        process.call_stack.clear();
-
-        let uniform_result = dispatch_loop::<LatencyPolicy>(
-            &mut process,
-            &module,
-            &bif_table,
-            Some(&mut ctx),
-            false,
-        )
-        .expect("tail_uniform/0 must succeed");
-
-        // The return value is a float in [0.0, 1.0).
-        assert!(
-            matches!(uniform_result.view(), ReprView::Float(_)),
-            "rand:uniform/0 must return a float; got {uniform_result:?}"
-        );
-
-        // Step 3: get_seed/0 -- read rand_seed from pdict.
-        // Pre-fix: returns `undefined` (the write was never drained from
-        //          pending_pdict_writes into ProcessImpl::pdict at the
-        //          CallExtOnly site).
-        // Post-fix: returns the updated state tuple from tail_uniform/0's call.
-        process.ip = get_ip;
-        process.call_stack.clear();
-
-        let seed_after_uniform = dispatch_loop::<LatencyPolicy>(
-            &mut process,
-            &module,
-            &bif_table,
-            Some(&mut ctx),
-            false,
-        )
-        .expect("get_seed/0 must succeed");
-
-        assert!(
-            matches!(seed_after_uniform.view(), ReprView::Tuple(_)),
-            "after tail_uniform/0, rand_seed must be a state tuple; \
-             got {seed_after_uniform:?} (pre-fix: `undefined` if drain was missing at CallExtOnly)"
-        );
-    }
-
     /// A `BifFn` that traps -- the shape `prim_tty:read_nif/3` had before the
     /// 2026-06-11 sync-read reshape, and the shape any future async
     /// NIF-intercepted BIF reached via a LOCAL call will hit. The future
@@ -110818,113 +110605,6 @@ mod tests {
                  return InterpError::Trapped; got {other:?}"
             ),
         }
-    }
-
-    /// Stale `pending_pdict_writes` left from a previous dispatch cycle must NOT
-    /// leak into the next BIF call's drain.
-    ///
-    /// Mechanism: `discard_pending_pdict_writes` is called before each dispatch,
-    /// so any bytes left over from a prior call (e.g. a BIF that pushed a write
-    /// then was trapped or errored) are cleared before the next call runs.
-    ///
-    /// This test verifies the clear-at-start invariant by manually stashing a
-    /// stale write into `pending_pdict_writes` for the process, then running a
-    /// process-BIF call and asserting the stale value was NOT applied.
-    ///
-    /// Concretely: stash `(stale_key, stale_value)` in the process table entry's
-    /// `pending_pdict_writes`, then call `rand:uniform/0` (which pushes its own
-    /// `rand_seed` write), and assert that `erlang:get(stale_key) == undefined`
-    /// after the call -- proving the stale write was discarded by discard-at-start.
-    #[test]
-    fn pending_pdict_writes_stale_write_cleared_before_next_dispatch() {
-        use dreamvm_bif_erlang::ProcessBifTable;
-        use dreamvm_process::{ProcessTable, SpawnOpts};
-        use std::sync::Arc;
-
-        let atom_table = Arc::new(AtomTable::default());
-        let bif_table = BifTable::new();
-        let process_bif_table = ProcessBifTable::new();
-
-        let bytes = dreamvm_test_fixtures::fixture_bytes("rand_pdict_drain");
-        let module = load_module(bytes, &atom_table, &bif_table);
-
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = resident_test_pid(&process_table, &caller_erl_pid);
-
-        let mut process = Process::new(caller_pid.clone());
-        process.ip = 0;
-
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-
-        // First seed so rand:uniform/0 has a valid state to draw from.
-        let seed_fn = atom_table.intern("seed_default").expect("intern");
-        process.ip = module
-            .module()
-            .resolve_function(seed_fn.atom(), 0)
-            .expect("seed_default/0 must exist");
-        dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
-            .expect("seed_default/0 must succeed");
-
-        // Drop ctx to release the borrow on process_table, then inject a stale
-        // write, then re-borrow via a fresh ctx.
-        drop(ctx);
-
-        // Inject a stale write for a key that rand:uniform/0 does not touch.
-        // This simulates a BIF that pushed a write then errored before the
-        // interp drained it.
-        let stale_key = {
-            let idx = atom_table.intern("stale_key").expect("intern stale_key");
-            Term::atom_indexed(idx)
-        };
-        let stale_val = Term::from(9999i64);
-        {
-            let proc_entry = process_table
-                .get_mut(&caller_erl_pid)
-                .expect("caller process must exist");
-            proc_entry
-                .pending_pdict_writes_mut()
-                .push((stale_key.clone(), stale_val.clone()));
-        }
-
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-
-        // Now call tail_uniform/0. The discard-at-start must clear the stale
-        // write before dispatching; only rand_seed must end up in pdict.
-        let uniform_fn = atom_table.intern("tail_uniform").expect("intern");
-        process.ip = module
-            .module()
-            .resolve_function(uniform_fn.atom(), 0)
-            .expect("tail_uniform/0 must exist");
-        process.call_stack.clear();
-
-        dispatch_loop::<LatencyPolicy>(&mut process, &module, &bif_table, Some(&mut ctx), false)
-            .expect("tail_uniform/0 must succeed");
-
-        // The stale_key must NOT be in pdict -- discard-at-start must have
-        // cleared it before the dispatch ran.
-        let stale_key_in_pdict = process.pdict_get(&stale_key);
-        let undefined_atom = {
-            let idx = atom_table.intern("undefined").expect("intern undefined");
-            Term::atom_indexed(idx)
-        };
-        assert!(
-            stale_key_in_pdict.cmp_equiv_eq(&undefined_atom),
-            "stale_key must NOT be in pdict after tail_uniform/0; \
-             discard_pending_pdict_writes must have cleared it before dispatch; \
-             got {stale_key_in_pdict:?}"
-        );
-
-        // rand_seed MUST be in pdict (drain ran for the current call).
-        let rand_seed_key = {
-            let idx = atom_table.intern("rand_seed").expect("intern rand_seed");
-            Term::atom_indexed(idx)
-        };
-        let rand_seed_val = process.pdict_get(&rand_seed_key);
-        assert!(
-            matches!(rand_seed_val.view(), ReprView::Tuple(_)),
-            "rand_seed must be in pdict after tail_uniform/0; got {rand_seed_val:?}"
-        );
     }
 
     // -----------------------------------------------------------------------

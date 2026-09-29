@@ -648,6 +648,9 @@ OTP's file layout exactly:
   builds one destination terminal. Binary fields originating in the input
   retain source ranges through the selected binary-part builder, including
   byte-length bitstrings at unaligned backing offsets.
+  Pinned OTP `rand.beam` owns random seeding, state transitions, and output.
+  Its `rand_seed` state lives in the ordinary process dictionary; selected
+  `bs_get_float2` supports the BEAM body, and no native rand state mirrors it.
   `is_integer/1` is true for bignums, so
   an argument guarded that way is *entered* rather than rejected, and what the
   boxed case then meets is the argument's own bound: a `rand:bytes/1` count no

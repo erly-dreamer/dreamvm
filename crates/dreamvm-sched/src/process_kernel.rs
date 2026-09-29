@@ -68549,8 +68549,6 @@ mod tests {
                 let rare = process.rare_mut();
                 rare.deferred_message_builders
                     .insert(1, Box::new(TasklessRootBuilder(taskless_heap_term(104))));
-                rare.pending_pdict_writes
-                    .push((taskless_heap_term(105), taskless_heap_term(106)));
                 rare.io_opts.insert(io_key.clone(), taskless_heap_term(107));
             })
             .expect("resident process");
@@ -68590,8 +68588,6 @@ mod tests {
                 assert_taskless_singleton(builder_roots.next().expect("deferred root"), 104);
                 assert!(builder_roots.next().is_none());
                 drop(builder_roots);
-                assert_taskless_singleton(&rare.pending_pdict_writes[0].0, 105);
-                assert_taskless_singleton(&rare.pending_pdict_writes[0].1, 106);
                 assert_taskless_singleton(rare.io_opts.get(&io_key).expect("io option"), 107);
             })
             .expect("resident process");

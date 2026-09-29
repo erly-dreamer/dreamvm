@@ -1707,21 +1707,6 @@ static G3_CC_EXCEPTION_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_exce
 static G3_CC_UNDEF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/g3_cc_undef_test.beam");
 
 // ---------------------------------------------------------------------------
-// Deferred process-dictionary write coverage.
-//
-// `rand_pdict_drain` exercises the deferred pdict-write drain at the
-// `op_call_ext_only` (tail-call) dispatch site:
-//   - `tail_uniform/0` performs a tail call to `rand:uniform/0`; the interp
-//     must drain the pending `rand_seed` write even on this non-`op_call_ext`
-//     path.
-//   - `get_seed/0` reads `erlang:get(rand_seed)`.
-//   - `seed_default/0` calls `rand:seed(exsss, 42)` for deterministic seeding.
-//
-// Compiled from sources/rand_pdict_drain.erl against OTP 29.0.5.
-// ---------------------------------------------------------------------------
-static RAND_PDICT_DRAIN_BEAM: &[u8] = include_bytes!("../fixtures/rand_pdict_drain.beam");
-
-// ---------------------------------------------------------------------------
 // Release-handler `sys` call-chain fixtures.
 // A driver drives the relup suspend -> change_code -> resume cycle over a real
 // gen_server, gen_statem, and supervisor on DREAM's interpreter, asserting the
@@ -2430,8 +2415,6 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "g3_cc_error_test" => G3_CC_ERROR_TEST_BEAM,
         "g3_cc_exception_test" => G3_CC_EXCEPTION_TEST_BEAM,
         "g3_cc_undef_test" => G3_CC_UNDEF_TEST_BEAM,
-        // pending_pdict_writes drain fixture.
-        "rand_pdict_drain" => RAND_PDICT_DRAIN_BEAM,
         // sys protocol fidelity fixtures.
         "r2_sys_chain_driver" => R2_SYS_CHAIN_DRIVER_BEAM,
         "r2_sys_gen_server" => R2_SYS_GEN_SERVER_BEAM,
@@ -3094,7 +3077,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "raise_reraise_test",
         "ranch_acceptor_model_echo",
         "rand_max_parity",
-        "rand_pdict_drain",
         "rec_hold",
         "rec_mutual",
         "rec_raise",
