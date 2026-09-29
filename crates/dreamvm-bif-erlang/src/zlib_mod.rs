@@ -85,6 +85,8 @@ use dreamvm_error::{
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermProjectionRejection;
 
 use crate::zlib_deflate_ffi::{
@@ -430,6 +432,10 @@ pub(crate) struct ZlibStreamResource {
     /// stream buffer and shares this resource's controller/state lifetime.
     #[cfg(feature = "term-heap-kernel-migration")]
     selected_input: Mutex<VecDeque<SelectedZlibInputChunk>>,
+    /// OTP's private progress stash owns one arbitrary term independent of
+    /// the caller's heap. A selected setter detaches it before publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_stash: Mutex<Option<OwnedTerm>>,
     /// The controlling process, recorded at `open/0` and updated by
     /// `set_controlling_process/2`. `None` when the stream was opened off a
     /// scheduler slot (unit tests) where no caller pid is attributable; in that
@@ -451,6 +457,8 @@ impl ZlibStreamResource {
             state: Mutex::new(StreamState::Uninit),
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_input: Mutex::new(VecDeque::new()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_stash: Mutex::new(None),
             owner: Mutex::new(None),
         })
     }
@@ -477,6 +485,11 @@ impl ErasedResource for ZlibStreamResource {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clear();
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.selected_stash
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
         }
     }
 
@@ -825,6 +838,11 @@ pub fn bif_zlib_close_nif_selected<'call>(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clear();
+    stream
+        .selected_stash
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
     outcome
 }
 
@@ -870,6 +888,191 @@ fn selected_zlib_int(args: BifArgs<'_>, index: usize) -> Result<c_int, Exception
         Ok(None) => Err(ExceptionSpec::Badarg),
         Err(rejection) => Err(crate::arith::selected_access_exception(rejection)),
     }
+}
+
+/// Store one arbitrary caller term in the resource-owned OTP progress stash.
+/// Detachment is a complete root-inventory transaction. The detached owner
+/// remains in the continuation until an `ok` terminal installs, so retry
+/// cannot duplicate a store or lose the source.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "setStash_nif",
+    arity = 2,
+    cost = 8,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_set_stash_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    if stream
+        .selected_stash
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some()
+    {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("error"));
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedZlibSetStashSeed { resource }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibSetStashSeed {
+    resource: ResourceRef,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedZlibSetStashSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(1))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [value] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedZlibSetStash {
+            resource: self.resource,
+            value_root: Some(*value),
+            value: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibSetStash {
+    resource: ResourceRef,
+    value_root: Option<YieldingRootId>,
+    value: Option<OwnedTerm>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedZlibSetStash {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let result = (|| {
+            if self.value.is_none() {
+                let root = self
+                    .value_root
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                let mut detached = context.take_owned_roots(&[root])?;
+                let value = detached
+                    .pop()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                self.value = Some(value);
+                self.value_root = None;
+            }
+            let stream = self
+                .resource
+                .as_erased_any()
+                .downcast_ref::<ZlibStreamResource>()
+                .expect("the checked zlib resource retains its type");
+            let state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(&*state, StreamState::Closed) {
+                context.raise_error(&[], |builder, _| {
+                    let reason = builder.atom(erly_symbols::Atom::known("not_initialized"))?;
+                    builder.select_result(reason)
+                })?;
+                return Ok(YieldingBifStep::Complete { reductions: 8 });
+            }
+            let mut stash = stream
+                .selected_stash
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if stash.is_some() {
+                context.raise_error(&[], |builder, _| {
+                    let reason = builder.atom(erly_symbols::Atom::known("error"))?;
+                    builder.select_result(reason)
+                })?;
+                return Ok(YieldingBifStep::Complete { reductions: 8 });
+            }
+            context.return_term(&[], |builder, _| {
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                builder.select_result(ok)
+            })?;
+            *stash = self.value.take();
+            Ok(YieldingBifStep::Complete { reductions: 8 })
+        })();
+        match result {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
+/// Drop exactly one saved progress owner after the caller sees `ok`. OTP
+/// raises `error:error` if no stash exists; the resource need not be in an
+/// initialized codec state for this private operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "clearStash_nif",
+    arity = 1,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_clear_stash_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    // Close and force-close take state before stash. Retain that order through
+    // this terminal so a successful clear and close cannot interleave.
+    let _state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut stash = stream
+        .selected_stash
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if stash.is_none() {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("error"));
+    }
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            return selected_zlib_raise(call, crate::arith::selected_install_exception(rejection));
+        }
+    };
+    stash.take();
+    outcome
 }
 
 /// Private OTP initializer. Its numeric options have already passed the
