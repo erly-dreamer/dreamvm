@@ -4137,9 +4137,9 @@ fn parse_endianness(endianness: &Term) -> Result<bool, Exception> {
 // -spec list_to_bin(ByteList) -> binary() when ByteList :: iolist().
 // list_to_bin(_) -> erlang:nif_error(undef).
 // ```
-// It is a NIF stub in OTP that delegates directly to the same C implementation
-// as `erlang:list_to_binary/1`. In DREAM, we call our existing `list_to_binary`
-// logic directly.
+// It is a NIF stub in OTP that delegates to the same C implementation as
+// `erlang:list_to_binary/1`. DREAM uses the selected bounded traversal for
+// both lexical registrations.
 //
 // The top-level argument must be a list, though its final improper tail may
 // be a whole-byte binary. A bare binary is not accepted.
@@ -4153,13 +4153,6 @@ fn parse_endianness(endianness: &Term) -> Result<bool, Exception> {
 /// OTP source: `lib/stdlib/src/binary.erl` `list_to_bin/1` (~line 427):
 /// `list_to_bin(_) -> erlang:nif_error(undef)` -- NIF delegating to
 /// `erlang:list_to_binary/1`'s C path.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "list_to_bin", arity = 1, cost = 1)]
-pub fn bif_binary_list_to_bin_1(iolist: Term) -> Result<Term, Exception> {
-    // Delegate directly to the erlang:list_to_binary inner function.
-    crate::stdlib::bif_list_to_binary_inner(iolist)
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "list_to_bin", arity = 1, cost = 1)]
 pub fn bif_binary_list_to_bin_1_selected<'call>(
