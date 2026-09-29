@@ -90,7 +90,7 @@ use std::sync::{Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_error::{Exception, NativeOutcome};
@@ -1520,6 +1520,7 @@ pub fn drain_connect_requests_on(
     state.drain()
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn net_ticktime_u64(term: &Term) -> Option<u64> {
     match term.view() {
         ReprView::Int(value) => u64::try_from(value).ok(),
@@ -1528,6 +1529,7 @@ fn net_ticktime_u64(term: &Term) -> Option<u64> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn net_ticktime_integer(value: u64) -> Term {
     Term::bigint_or_int(num_bigint::BigInt::from(value))
 }
@@ -1592,6 +1594,7 @@ pub fn bif_dreamvm_internal_get_net_ticktime_selected<'call>(
 /// Ask the distribution owner to execute OTP's live ticktime transition.
 ///
 /// stability: internal -- VM plumbing behind `net_kernel:set_net_ticktime/1,2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "dreamvm_internal",
     name = "set_net_ticktime",
@@ -1610,35 +1613,64 @@ pub fn bif_dreamvm_internal_set_net_ticktime(
     let receiver = current_or_fallback()
         .net_ticktime_state
         .request(milliseconds, transition_period_ms);
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    Ok(NativeOutcome::Trap(Box::pin(async move {
+        let reply = tokio::task::unconstrained(receiver)
+            .await
+            .unwrap_or(NetTicktimeReply::SystemLimit);
+        net_ticktime_reply_term(reply)
+    })))
+}
+
+/// Queue a validated ticktime mutation only after the selected trap is armed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "dreamvm_internal",
+    name = "set_net_ticktime",
+    arity = 2,
+    cost = 2
+)]
+pub fn bif_dreamvm_internal_set_net_ticktime_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let milliseconds = match selected_net_ticktime_u64(args, 0) {
+        Ok(value) if value > 0 => value,
+        Ok(_) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("ticktime value terminal");
+        }
+        Err(spec) => return call.raise(spec).expect("ticktime value terminal"),
+    };
+    let transition_period_ms = match selected_net_ticktime_u64(args, 1) {
+        Ok(value) => value,
+        Err(spec) => return call.raise(spec).expect("ticktime period terminal"),
+    };
+    let vm = current_or_fallback();
+    dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+        let receiver = vm
+            .net_ticktime_state
+            .request(milliseconds, transition_period_ms);
+        let reply = tokio::task::unconstrained(receiver)
+            .await
+            .unwrap_or(NetTicktimeReply::SystemLimit);
+        dreamvm_error::TrapCompletion::Resume(Box::new(NetTicktimeResumeRecipe { reply }))
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_net_ticktime_u64(args: BifArgs<'_>, index: usize) -> Result<u64, ExceptionSpec> {
+    match args
+        .with_term_ref(index, |value| value.integer_sign_magnitude())
+        .map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?
     {
-        Ok(NativeOutcome::Trap(Box::pin(async move {
-            let reply = tokio::task::unconstrained(receiver)
-                .await
-                .unwrap_or(NetTicktimeReply::SystemLimit);
-            net_ticktime_reply_term(reply)
-        })))
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        dreamvm_resources::native_trap::trap_future_resume_with(
-            async move {
-                tokio::task::unconstrained(receiver)
-                    .await
-                    .unwrap_or(NetTicktimeReply::SystemLimit)
-            },
-            net_ticktime_reply_term,
-            net_ticktime_worker_died,
-            |reply| Box::new(NetTicktimeResumeRecipe { reply }),
-            || {
-                Box::new(NetTicktimeResumeRecipe {
-                    reply: NetTicktimeReply::SystemLimit,
-                })
-            },
-        )
+        TermIntegerSignMagnitude::Nonnegative(value) => Ok(value),
+        _ => Err(ExceptionSpec::Badarg),
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn net_ticktime_reply_term(reply: NetTicktimeReply) -> Result<Term, Exception> {
     Ok(match reply {
         NetTicktimeReply::Unchanged => atom(b"unchanged"),
@@ -1652,11 +1684,6 @@ fn net_ticktime_reply_term(reply: NetTicktimeReply) -> Result<Term, Exception> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn net_ticktime_worker_died() -> Result<Term, Exception> {
-    Err(Exception::system_limit_no_interner())
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 struct NetTicktimeResumeRecipe {
     reply: NetTicktimeReply,
 }
@@ -1667,19 +1694,22 @@ impl ResumeRecipe for NetTicktimeResumeRecipe {
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        match self.reply {
-            NetTicktimeReply::Unchanged => context.return_term(|builder, roots| {
+        let reply = self.reply;
+        match reply {
+            NetTicktimeReply::Unchanged => context.return_term_or_retry(self, |builder, roots| {
                 debug_assert!(roots.is_empty());
                 let unchanged = builder.atom(erly_symbols::Atom::known("unchanged"))?;
                 builder.select_result(unchanged)
             }),
-            NetTicktimeReply::ChangeInitiated => context.return_term(|builder, roots| {
-                debug_assert!(roots.is_empty());
-                let initiated = builder.atom(erly_symbols::Atom::known("change_initiated"))?;
-                builder.select_result(initiated)
-            }),
+            NetTicktimeReply::ChangeInitiated => {
+                context.return_term_or_retry(self, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let initiated = builder.atom(erly_symbols::Atom::known("change_initiated"))?;
+                    builder.select_result(initiated)
+                })
+            }
             NetTicktimeReply::OngoingChangeTo(milliseconds) => {
-                context.return_term(move |builder, roots| {
+                context.return_term_or_retry(self, move |builder, roots| {
                     debug_assert!(roots.is_empty());
                     let tag = builder.atom(erly_symbols::Atom::known("ongoing_change_to"))?;
                     let milliseconds = builder.unsigned_integer(milliseconds)?;
@@ -1687,11 +1717,13 @@ impl ResumeRecipe for NetTicktimeResumeRecipe {
                     builder.select_result(tuple)
                 })
             }
-            NetTicktimeReply::SystemLimit => context.raise_term(Class::Error, |builder, roots| {
-                debug_assert!(roots.is_empty());
-                let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
-                builder.select_result(reason)
-            }),
+            NetTicktimeReply::SystemLimit => {
+                context.raise_term_or_retry(Class::Error, self, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                    builder.select_result(reason)
+                })
+            }
         }
     }
 }

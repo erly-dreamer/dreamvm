@@ -1002,6 +1002,9 @@ immediate, while mutation traps until that owner returns OTP's `unchanged`,
 The selected internal getter snapshots the same per-VM state and builds its
 integer or `{ongoing_change_to, Milliseconds}` result in the caller's heap;
 the loaded `net_kernel` wrapper converts that internal value to seconds.
+The selected setter validates both millisecond arguments before trapping,
+queues the request when the accepted future first polls, and retains the
+owner's reply across caller heap allocation retries.
 Certificate trust-store state follows OTP's `pubkey_os_cacerts.beam` through
 `persistent_term`, outside `VmRegistries`.
 Under the selected heap, the mutation future carries only `NetTicktimeReply`

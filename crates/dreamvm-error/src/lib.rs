@@ -1000,6 +1000,101 @@ impl<'resume> ResumeContext<'resume> {
         Ok(ResumeDisposition::committed_return())
     }
 
+    /// Publish a rootless result while retaining its completed source on a
+    /// prepublication resource refusal.
+    ///
+    /// The recipe must own only source-free data and reconstruct the same
+    /// result on retry. The destination has not committed when it reports a
+    /// retryable refusal; the scheduler parks the returned recipe again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a settled failure when the destination disappeared, an owner
+    /// retired with an incident, or the build violated its contract.
+    pub fn return_term_or_retry(
+        &mut self,
+        recipe: Box<dyn ResumeRecipe + Send>,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.term_or_retry(None, recipe, build)
+    }
+
+    /// Publish a rootless exception while retaining its completed reason on a
+    /// prepublication resource refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a settled failure for an unavailable destination, contained
+    /// retirement incident, or invalid build contract.
+    pub fn raise_term_or_retry(
+        &mut self,
+        class: Class,
+        recipe: Box<dyn ResumeRecipe + Send>,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.term_or_retry(Some(class), recipe, build)
+    }
+
+    fn term_or_retry(
+        &mut self,
+        class: Option<Class>,
+        recipe: Box<dyn ResumeRecipe + Send>,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        use dreamvm_term::RegionSetTermBuildRejection as BuildRejection;
+
+        self.begin_attempt()?;
+        let plan = match dreamvm_term::PreparedTermBuildPlan::build(0, build) {
+            Ok(plan) => plan,
+            Err(BuildRejection::Allocation | BuildRejection::Capacity) => {
+                self.terminal = ResumeContextTerminal::Unattempted;
+                return Ok(ResumeDisposition::retry(recipe));
+            }
+            Err(_) => return Err(ResumeFailure::new(ResumeFailureKind::Build, false)),
+        };
+        let installed = match class {
+            Some(class) => self.destination.install_raise_term(class, plan),
+            None => self.destination.install_return_term(plan),
+        };
+        match installed {
+            Ok(()) => {
+                self.terminal = if class.is_some() {
+                    ResumeContextTerminal::Raised
+                } else {
+                    ResumeContextTerminal::Returned
+                };
+                Ok(if class.is_some() {
+                    ResumeDisposition::committed_raise()
+                } else {
+                    ResumeDisposition::committed_return()
+                })
+            }
+            Err(failure)
+                if !failure.retirement_incident()
+                    && matches!(
+                        failure.kind(),
+                        ResumeFailureKind::RootInventory
+                            | ResumeFailureKind::AtomResolution
+                            | ResumeFailureKind::Build
+                            | ResumeFailureKind::Install
+                    ) =>
+            {
+                self.terminal = ResumeContextTerminal::Unattempted;
+                Ok(ResumeDisposition::retry(recipe))
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+
     /// Install one already sealed destination-independent result plan.
     ///
     /// Semantic providers use this after compiling a process-independent wire
