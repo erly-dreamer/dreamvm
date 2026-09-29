@@ -179,6 +179,8 @@ pub mod scheduler_wall_time;
 pub mod seq_trace;
 pub(crate) mod stdlib;
 pub mod system_profile;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod term_printer;
 mod term_to_binary;
 mod termcap_ffi;
 pub(crate) mod time_calendar;

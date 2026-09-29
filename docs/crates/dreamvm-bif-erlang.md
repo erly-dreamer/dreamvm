@@ -2044,6 +2044,32 @@ returns a checked binary slice of a nonempty chunk or `undefined` when it is
 absent, empty, or the BEAM bytes are malformed. Its raw callback is
 retired too.
 
+Selected `erts_internal:term_to_string/2` reads resident values through a
+retained control stack and builds its result byte charlist in bounded
+chunks. OTP's preloaded `/1` wrapper supplies the unlimited precision. The
+printer follows `erl_printf_term.c`: one signed counter covers term entries,
+atom UTF-8 byte lengths, printable-list characters, and binary octets, while
+punctuation does not consume precision. Exhaustion appends `"... "` and can
+leave delimiters open. Native DREAM resources use the additive stable
+`#Resource<type>` spelling; NIF resources remain MagicRefs. The raw callbacks,
+Unicode-codepoint helper, and approximate character-cap tests are removed.
+Map associations are VM-local physical diagnostics. Small-map observations
+sort atom keys by raw runtime index, using the selected exact comparator for
+other keys. Large maps retain the sole Store's physical association order.
+The reverse snapshot accumulates a forward physical walk, and the small
+sort keeps bounded pair and key roots rather than another map owner. OTP's
+`erl_printf_term.c` traverses its flat keys or HAMT nodes directly;
+`erl_term_hashing.c` documents that its internal hashes are nonportable
+between VM instances and incorporates live node and permanent Export
+allocation addresses. The `erts_internal.erl` specification promises a
+string without an association-order guarantee. Equal maps can therefore
+have different diagnostic byte strings after different atom admission or
+runtime histories. Exact lexical tokens, precision, byte output, and parsed
+map values remain compatibility obligations; a C BEAM pointer-hash mirror
+or a replacement Store routing policy is not required for this diagnostic
+observation. Physical engine and layout policy remain separate from this
+producer and consumer cut.
+
 ## Verification
 
 Run the crate suite and strict rustdoc:

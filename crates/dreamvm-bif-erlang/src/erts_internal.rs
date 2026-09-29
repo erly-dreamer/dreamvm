@@ -480,79 +480,67 @@ pub fn bif_erts_internal_binary_to_integer_selected<'call>(
 // erts_internal:term_to_string/1,2
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:term_to_string(Term) -> string()`.
+/// Render a term as ERTS diagnostic bytes in a proper integer list.
 ///
-/// Internal pretty-print: renders a term as a charlist (list of Unicode
-/// codepoints). Used by OTP's `init:things_to_string/1` and crash-dump
-/// paths, both of which use `++` (list concatenation) on the result.
+/// `Limit` is `undefined` or a small integer with `1 < Limit < 2147483647`.
+/// ERTS uses one shared precision counter for terms, atom UTF-8 bytes, and
+/// string or binary elements. Atomic values and punctuation can exceed that
+/// precision; exhaustion appends `"... "`, including its trailing space.
+/// The result contains bytes, including atom UTF-8 and printable Latin-1
+/// string bytes, rather than Unicode codepoints.
 ///
-/// OTP C implementation uses `buf_to_intlist` which converts bytes to a list
-/// of integers -- i.e. returns a charlist, NOT a binary.
+/// Small maps order atom keys by their runtime atom indices and other keys
+/// by exact term order. Large maps follow the runtime's physical traversal.
+/// Map association order is diagnostic and can vary between VM instances.
 ///
-/// OTP source: `erts/emulator/beam/bif.c:4146` (`erts_internal_term_to_string_2`);
-/// called by `erts/preloaded/src/init.erl:666` as `" (" ++ term_to_string(X,
-/// 32768) ++ ")"`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_to_string", arity = 1, cost = 2)]
-pub fn bif_erts_internal_term_to_string_1(term: Term) -> Result<Term, Exception> {
-    let s = format!("{term}");
-    Ok(str_to_charlist(&s))
-}
-
-/// `erts_internal:term_to_string(Term, Limit) -> string()`.
+/// Native DREAM resources render as `#Resource<type>` with their Rust type
+/// name. NIF resources retain their ordinary `#Ref<...>` representation.
+/// The preloaded Erlang `term_to_string/1` wrapper supplies `undefined`.
 ///
-/// Two-argument form; `Limit` is a positive integer (> 1) capping the output
-/// length in characters, or `undefined` for no limit.  When the rendered
-/// string exceeds `Limit` characters, it is truncated to `Limit` chars and
-/// `"..."` is appended (matching OTP's `%.*T` precision behaviour in
-/// `erts_dsprintf`).
-///
-/// OTP source: `erts/emulator/beam/bif.c:4146`
-/// (`erts_internal_term_to_string_2`).  OTP validates:
-///   - integer and `2 < val < INT_MAX` -> use as limit
-///   - atom `undefined` -> no limit (INT_MAX)
-///   - anything else -> badarg
-///
-/// OTP's limit is a depth-printer precision (`%.*T`), not a strict char
-/// count; DREAM approximates this with a simple char-count cap which is
-/// close enough for all callers (`init.erl` uses 32768 as a "don't crash"
-/// guard, not a pixel-precise truncation point).
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_to_string", arity = 2, cost = 2)]
-pub fn bif_erts_internal_term_to_string_2(term: Term, limit: Term) -> Result<Term, Exception> {
-    // Decode the limit: integer > 1, or the atom `undefined`.
-    let max_chars: Option<usize> = match limit.view() {
-        ReprView::Int(n) if n > 1 && n < i64::MAX => Some(n as usize),
-        ReprView::Atom(a) if a.atom().as_str() == "undefined" => None,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    let s = format!("{term}");
-    let truncated = match max_chars {
-        None => s,
-        Some(max) => {
-            // Count Unicode chars (not bytes) to match OTP char-level semantics.
-            let char_count = s.chars().count();
-            if char_count <= max {
-                s
-            } else {
-                // Take at most `max` chars and append the truncation marker.
-                let head: String = s.chars().take(max).collect();
-                head + "..."
-            }
+/// OTP source: `erts_internal_term_to_string_2` in `bif.c` and the `%T`
+/// renderer in `erl_printf_term.c`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "term_to_string",
+    arity = 2,
+    cost = 2,
+    charge_owner = "continuation"
+)]
+pub fn bif_erts_internal_term_to_string_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let precision = match args.with_term_ref(1, |value| {
+        if value
+            .as_atom()?
+            .is_some_and(|atom| atom.as_str() == "undefined")
+        {
+            Ok(Some(i64::from(i32::MAX)))
+        } else {
+            Ok(value
+                .as_small()
+                .filter(|limit| *limit > 1 && *limit < i64::from(i32::MAX)))
+        }
+    }) {
+        Ok(Ok(Some(precision))) => precision,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("printer limit terminal");
+        }
+        Ok(Err(failure)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(failure))
+                .expect("printer limit projection terminal");
+        }
+        Err(failure) => {
+            return call
+                .raise(crate::arith::selected_access_exception(failure))
+                .expect("printer limit access terminal");
         }
     };
-    Ok(str_to_charlist(&truncated))
-}
-
-/// Convert a Rust `&str` to an Erlang charlist (proper list of integer codepoints).
-///
-/// This matches OTP's `buf_to_intlist` in `bif.c`, which is what all the
-/// `*_to_string` C BIFs ultimately call to produce their return value.
-fn str_to_charlist(s: &str) -> Term {
-    let mut list = Term::nil();
-    for cp in s.chars().rev() {
-        list = Term::cons(Term::int(cp as i64), list);
-    }
-    list
+    NativeOutcome::YieldingBifStart(crate::term_printer::start(precision))
 }
 
 // ---------------------------------------------------------------------------
@@ -2339,76 +2327,6 @@ mod tests {
 
     fn nil() -> Term {
         Term::nil()
-    }
-
-    // ---- term_to_string ----
-    //
-    // term_to_string must return a charlist (list of integer codepoints), not a
-    // binary. OTP's C implementation calls buf_to_intlist; callers like
-    // init:things_to_string/1 use ++ (list concat) on the result.
-
-    /// Build a charlist from a &str for test assertions.
-    fn charlist(s: &str) -> Term {
-        super::str_to_charlist(s)
-    }
-
-    #[test]
-    fn term_to_string_integer_returns_charlist() {
-        let r = bif_erts_internal_term_to_string_1_inner(int(42)).unwrap();
-        assert_eq!(r, charlist("42"));
-    }
-
-    #[test]
-    fn term_to_string_atom_returns_charlist() {
-        let t = atom_named("hello");
-        let r = bif_erts_internal_term_to_string_1_inner(t).unwrap();
-        assert_eq!(r, charlist("hello"));
-    }
-
-    #[test]
-    fn term_to_string_2_with_undefined_limit_returns_same_as_1() {
-        let t = int(7);
-        let r1 = bif_erts_internal_term_to_string_1_inner(t.clone()).unwrap();
-        // `undefined` means no limit; should return the same result as /1.
-        let r2 = bif_erts_internal_term_to_string_2_inner(t, atom_named("undefined")).unwrap();
-        assert_eq!(r1, r2);
-    }
-
-    #[test]
-    fn term_to_string_2_truncates_at_limit() {
-        // A long atom rendered as a string longer than the limit.
-        let long_term = atom_named("abcdefghijklmnopqrstuvwxyz");
-        // "abcdefghijklmnopqrstuvwxyz" is 26 chars; limit = 5 gives "abcde..."
-        let r = bif_erts_internal_term_to_string_2_inner(long_term, int(5)).unwrap();
-        // Expected charlist: "abcde..."
-        let expected = charlist("abcde...");
-        assert_eq!(r, expected);
-    }
-
-    #[test]
-    fn term_to_string_2_no_truncation_when_under_limit() {
-        // Term renders as "hello" (5 chars); limit = 10 does not truncate.
-        let t = atom_named("hello");
-        let r = bif_erts_internal_term_to_string_2_inner(t, int(10)).unwrap();
-        assert_eq!(r, charlist("hello"));
-    }
-
-    #[test]
-    fn term_to_string_2_bad_limit_is_badarg() {
-        // limit = 0 is not > 1 -> badarg.
-        assert!(bif_erts_internal_term_to_string_2_inner(int(1), int(0)).is_err());
-        // limit = nil is neither integer nor undefined atom -> badarg.
-        assert!(bif_erts_internal_term_to_string_2_inner(int(1), nil()).is_err());
-    }
-
-    #[test]
-    fn term_to_string_is_list_not_binary() {
-        // `init:things_to_string/1` concatenates this result as a list.
-        let r = bif_erts_internal_term_to_string_1_inner(int(1)).unwrap();
-        assert!(
-            matches!(r.view(), ReprView::Cons(_, _) | ReprView::Nil),
-            "term_to_string must return a charlist, not a binary"
-        );
     }
 
     // ---- map_to_tuple_keys ----
