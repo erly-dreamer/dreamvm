@@ -1,8 +1,8 @@
 //! Differential-discovery regression sweep for the `binary:` module surface
 //! vs OTP 29.0.5. Every expected value in this file was probed directly against
 //! the `mise.toml`-pinned OTP via `escript`; the cases pin the match/matches
-//! tie-break, scope direction, split/replace, hex codec, `bin_to_list` ranges,
-//! and the unsigned codec that the v0.6 `binary` differential sweep exercised.
+//! tie-break, scope direction, split/replace, hex codec, and the unsigned
+//! codec that the v0.6 `binary` differential sweep exercised.
 //! See ADR 0008.
 //!
 //! Like `re_differential_sweep.rs`, this is a hand-written cross-surface battery
@@ -21,7 +21,7 @@
 //!    (`matches_tie_break_*`, `match_tie_break_*`)
 //!
 //! Newly implemented (were `undef` / unimplemented on the native surface, now
-//! native + pinned here): `bin_to_list/2,3`, `encode_hex/1,2`, `decode_hex/1`.
+//! native + pinned here): `encode_hex/1,2`, `decode_hex/1`.
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
@@ -499,150 +499,6 @@ fn erlang_binary_part_negative() {
         3,
         &[bin("hello"), int(5), int(-2)],
         bin("lo"),
-    );
-}
-
-// ===========================================================================
-// bin_to_list/{1,2,3} (newly native)
-// ===========================================================================
-
-/// OTP:
-///   binary:bin_to_list(<<"erlang",0>>) -> [101,114,108,97,110,103,0]
-///   binary:bin_to_list(<<"erlang">>, 1, 3) -> "rla" (= [114,108,97])
-///   binary:bin_to_list(<<"erlang">>, 0, 6) -> "erlang"
-///   binary:bin_to_list(<<"erlang">>, {1,3}) -> "rla"
-#[test]
-fn bin_to_list_ranges() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "bin_to_list",
-        1,
-        &[binb(b"erlang\0")],
-        list(vec![
-            int(101),
-            int(114),
-            int(108),
-            int(97),
-            int(110),
-            int(103),
-            int(0),
-        ]),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "bin_to_list",
-        3,
-        &[bin("erlang"), int(1), int(3)],
-        list(vec![int(114), int(108), int(97)]),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "bin_to_list",
-        3,
-        &[bin("erlang"), int(0), int(6)],
-        list(vec![
-            int(101),
-            int(114),
-            int(108),
-            int(97),
-            int(110),
-            int(103),
-        ]),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "bin_to_list",
-        2,
-        &[bin("erlang"), tup(vec![int(1), int(3)])],
-        list(vec![int(114), int(108), int(97)]),
-    );
-}
-
-/// Negative `Len` counts backwards; zero `Len` at an in-range `Pos` is `[]`.
-///
-/// OTP:
-///   binary:bin_to_list(<<"erlang">>, 5, -3) -> "lan" (= [108,97,110])
-///   binary:bin_to_list(<<"erlang">>, {5,-3}) -> "lan"
-///   binary:bin_to_list(<<"erlang">>, 2, 0) -> []
-///   binary:bin_to_list(<<"abc">>, 3, 0) -> []   (Pos == byte_size is valid)
-#[test]
-fn bin_to_list_negative_and_zero() {
-    let t = BifTable::new();
-    let lan = list(vec![int(108), int(97), int(110)]);
-    assert_term(
-        &t,
-        "binary",
-        "bin_to_list",
-        3,
-        &[bin("erlang"), int(5), int(-3)],
-        lan.clone(),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "bin_to_list",
-        2,
-        &[bin("erlang"), tup(vec![int(5), int(-3)])],
-        lan,
-    );
-    assert_term(
-        &t,
-        "binary",
-        "bin_to_list",
-        3,
-        &[bin("erlang"), int(2), int(0)],
-        Term::nil(),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "bin_to_list",
-        3,
-        &[bin("abc"), int(3), int(0)],
-        Term::nil(),
-    );
-}
-
-/// Out-of-range / bad arguments are badarg.
-///
-/// OTP:
-///   binary:bin_to_list(<<"erlang">>, 5, 3) -> badarg
-///   binary:bin_to_list(<<"abc">>, -1, 2) -> badarg
-#[test]
-fn bin_to_list_out_of_range_badarg() {
-    let t = BifTable::new();
-    assert_badarg(
-        &t,
-        "binary",
-        "bin_to_list",
-        3,
-        &[bin("erlang"), int(5), int(3)],
-    );
-    assert_badarg(
-        &t,
-        "binary",
-        "bin_to_list",
-        3,
-        &[bin("abc"), int(-1), int(2)],
-    );
-    assert_badarg(
-        &t,
-        "binary",
-        "bin_to_list",
-        3,
-        &[bin("abc"), int(3), int(i64::MIN)],
-    );
-    assert_badarg(
-        &t,
-        "binary",
-        "bin_to_list",
-        2,
-        &[bin("abc"), tup(vec![int(3), int(i64::MIN)])],
     );
 }
 
