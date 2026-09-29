@@ -13340,6 +13340,126 @@ impl TermBuildNode {
             _ => Ok(0),
         }
     }
+
+    fn selected_seal_placement(
+        &self,
+        direct_words: &mut usize,
+        cold_descriptors: &mut usize,
+        young_binary_words: &mut usize,
+    ) -> Result<TermBuildNodePlacement, RegionSetTermBuildRejection> {
+        match self {
+            Self::Cons { .. } => {
+                let placement = TermBuildNodePlacement::Direct {
+                    offset: *direct_words,
+                    kind: DirectKind::Cons,
+                };
+                *direct_words = direct_words
+                    .checked_add(2)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok(placement)
+            }
+            Self::Tuple { .. } | Self::TupleUpdate { .. } => {
+                let field_count = match self {
+                    Self::Tuple { fields } => fields.len(),
+                    Self::TupleUpdate { fields, .. } => fields.len(),
+                    _ => unreachable!("matched tuple family"),
+                };
+                let placement = TermBuildNodePlacement::Direct {
+                    offset: *direct_words,
+                    kind: DirectKind::Boxed,
+                };
+                *direct_words = direct_words
+                    .checked_add(
+                        field_count
+                            .checked_add(1)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                    )
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok(placement)
+            }
+            Self::Binary { payload, .. } => {
+                let payload = payload
+                    .as_ref()
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let lease_ordinal = if payload.is_leased() {
+                    let ordinal = *cold_descriptors;
+                    *cold_descriptors = cold_descriptors
+                        .checked_add(1)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    *young_binary_words = young_binary_words
+                        .checked_add(payload.retained_words())
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    Some(ordinal)
+                } else {
+                    None
+                };
+                let placement = TermBuildNodePlacement::Binary {
+                    offset: *direct_words,
+                    lease_ordinal,
+                };
+                let words = if lease_ordinal.is_some() {
+                    if payload.active_writable_epoch().is_some() {
+                        7
+                    } else {
+                        6
+                    }
+                } else {
+                    3_usize
+                        .checked_add(payload.bytes().len().div_ceil(BEAM_WORD_BYTES))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?
+                };
+                *direct_words = direct_words
+                    .checked_add(words)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok(placement)
+            }
+            _ => {
+                let placement = TermBuildNodePlacement::Cold {
+                    ordinal: *cold_descriptors,
+                };
+                *cold_descriptors = cold_descriptors
+                    .checked_add(1)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok(placement)
+            }
+        }
+    }
+
+    fn selected_seal_direct_shape(
+        &self,
+    ) -> Result<Option<(DirectStartShape, usize)>, RegionSetTermBuildRejection> {
+        match self {
+            Self::Cons { .. } => Ok(Some((DirectStartShape::Cons, 2))),
+            Self::Tuple { .. } | Self::TupleUpdate { .. } => Ok(Some((
+                DirectStartShape::Boxed,
+                match self {
+                    Self::Tuple { fields } => fields.len(),
+                    Self::TupleUpdate { fields, .. } => fields.len(),
+                    _ => unreachable!("matched tuple family"),
+                }
+                    .checked_add(1)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?,
+            ))),
+            Self::Binary { payload, .. } => {
+                let payload = payload
+                    .as_ref()
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let words = if payload.is_leased() {
+                    if payload.active_writable_epoch().is_some() {
+                        7
+                    } else {
+                        6
+                    }
+                } else {
+                    3_usize
+                        .checked_add(payload.bytes().len().div_ceil(BEAM_WORD_BYTES))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?
+                };
+                Ok(Some((DirectStartShape::Boxed, words)))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 fn canonical_map_comparison_bound(pair_count: usize) -> Result<usize, RegionSetTermBuildRejection> {
@@ -15402,6 +15522,240 @@ pub struct SelectedTermBuildSession {
     builder: TermBuilder<'static>,
     stack: Vec<BuiltTerm<'static>>,
     pending: Option<SelectedTermBuildPending>,
+    seal: Option<SelectedTermBuildSeal>,
+}
+
+struct SelectedTermBuildSeal {
+    root: usize,
+    marks: Vec<u8>,
+    work: Vec<SelectedTermBuildSealTask>,
+    placements: Vec<TermBuildNodePlacement>,
+    starts: Vec<DirectStartShape>,
+    direct_words: usize,
+    cold_descriptors: usize,
+    young_binary_words: usize,
+    phase: SelectedTermBuildSealPhase,
+}
+
+enum SelectedTermBuildSealTask {
+    Children { node: usize, next: usize },
+}
+
+enum SelectedTermBuildSealPhase {
+    Initialize { next: usize },
+    Traverse,
+    CheckMarks { next: usize },
+    Place { next: usize },
+    Starts { node: usize, interior: usize },
+    Done,
+}
+
+impl SelectedTermBuildSeal {
+    fn new(
+        builder: &TermBuilder<'static>,
+        root: usize,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let node_count = builder.nodes.len();
+        let mut marks = Vec::new();
+        let mut work = Vec::new();
+        let mut placements = Vec::new();
+        marks
+            .try_reserve_exact(node_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        work.try_reserve_exact(node_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        placements
+            .try_reserve_exact(node_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&marks, node_count)
+            || !has_exact_capacity(&work, node_count)
+            || !has_exact_capacity(&placements, node_count)
+        {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        Ok(Self {
+            root,
+            marks,
+            work,
+            placements,
+            starts: Vec::new(),
+            direct_words: 0,
+            cold_descriptors: 0,
+            young_binary_words: 0,
+            phase: SelectedTermBuildSealPhase::Initialize { next: 0 },
+        })
+    }
+
+    fn advance(
+        &mut self,
+        builder: &TermBuilder<'static>,
+        budget: usize,
+    ) -> Result<(bool, usize), RegionSetTermBuildRejection> {
+        let node_count = builder.nodes.len();
+        let mut charged = 0usize;
+        while charged < budget {
+            let phase = std::mem::replace(&mut self.phase, SelectedTermBuildSealPhase::Done);
+            match phase {
+                SelectedTermBuildSealPhase::Initialize { mut next } => {
+                    let take = (node_count - next).min(budget - charged);
+                    self.marks.extend(core::iter::repeat_n(0_u8, take));
+                    next += take;
+                    charged += take;
+                    if next < node_count {
+                        self.phase = SelectedTermBuildSealPhase::Initialize { next };
+                        continue;
+                    }
+                    if let Some(TermBuildValue::Node(root_node)) = builder.values.get(self.root) {
+                        self.marks[*root_node] = 1;
+                        self.work
+                            .try_reserve(1)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        self.work.push(SelectedTermBuildSealTask::Children {
+                            node: *root_node,
+                            next: 0,
+                        });
+                    }
+                    self.phase = SelectedTermBuildSealPhase::Traverse;
+                }
+                SelectedTermBuildSealPhase::Traverse => {
+                    let Some(SelectedTermBuildSealTask::Children { node, next }) = self.work.pop()
+                    else {
+                        self.phase = SelectedTermBuildSealPhase::CheckMarks { next: 0 };
+                        continue;
+                    };
+                    let node_ref = builder
+                        .nodes
+                        .get(node)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let count = node_ref.selected_census_child_count()?;
+                    if next < count {
+                        let child_value = node_ref.selected_census_child(next);
+                        self.work
+                            .try_reserve(2)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        if next + 1 < count {
+                            self.work.push(SelectedTermBuildSealTask::Children {
+                                node,
+                                next: next + 1,
+                            });
+                        }
+                        if let Some(child_value) = child_value {
+                            let child_value = builder
+                                .values
+                                .get(child_value)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                            if let TermBuildValue::Node(child) = child_value {
+                                if *child >= node || *child >= node_count {
+                                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                                }
+                                if self.marks[*child] == 0 {
+                                    self.marks[*child] = 1;
+                                    self.work.push(SelectedTermBuildSealTask::Children {
+                                        node: *child,
+                                        next: 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    self.phase = SelectedTermBuildSealPhase::Traverse;
+                    charged += 1;
+                }
+                SelectedTermBuildSealPhase::CheckMarks { mut next } => {
+                    let end = node_count.min(next.saturating_add(budget - charged));
+                    if self.marks[next..end].contains(&0) {
+                        return Err(RegionSetTermBuildRejection::UnreachableNode);
+                    }
+                    charged += end - next;
+                    next = end;
+                    self.phase = if next < node_count {
+                        SelectedTermBuildSealPhase::CheckMarks { next }
+                    } else {
+                        SelectedTermBuildSealPhase::Place { next: 0 }
+                    };
+                }
+                SelectedTermBuildSealPhase::Place { mut next } => {
+                    if let Some(node) = builder.nodes.get(next) {
+                        self.placements.push(node.selected_seal_placement(
+                            &mut self.direct_words,
+                            &mut self.cold_descriptors,
+                            &mut self.young_binary_words,
+                        )?);
+                        next += 1;
+                        charged += 1;
+                        self.phase = SelectedTermBuildSealPhase::Place { next };
+                    } else {
+                        self.starts
+                            .try_reserve_exact(self.direct_words)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        if !has_exact_capacity(&self.starts, self.direct_words) {
+                            return Err(RegionSetTermBuildRejection::Allocation);
+                        }
+                        self.phase = SelectedTermBuildSealPhase::Starts {
+                            node: 0,
+                            interior: 0,
+                        };
+                    }
+                }
+                SelectedTermBuildSealPhase::Starts {
+                    mut node,
+                    mut interior,
+                } => {
+                    if interior != 0 {
+                        let take = interior.min(budget - charged);
+                        self.starts
+                            .extend(core::iter::repeat_n(DirectStartShape::Interior, take));
+                        interior -= take;
+                        charged += take;
+                    } else if let Some(shape) = builder.nodes.get(node) {
+                        if let Some((first, words)) = shape.selected_seal_direct_shape()? {
+                            self.starts.push(first);
+                            interior = words - 1;
+                        }
+                        node += 1;
+                        charged += 1;
+                    } else {
+                        if self.starts.len() != self.direct_words {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        }
+                        self.phase = SelectedTermBuildSealPhase::Done;
+                        return Ok((true, charged.max(1)));
+                    }
+                    self.phase = SelectedTermBuildSealPhase::Starts { node, interior };
+                }
+                SelectedTermBuildSealPhase::Done => {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+            }
+        }
+        Ok((false, charged.max(1)))
+    }
+
+    fn into_plan(
+        self,
+        builder: TermBuilder<'static>,
+    ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        if !matches!(self.phase, SelectedTermBuildSealPhase::Done) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let node_count = builder.nodes.len();
+        let node_placements = finish_exact_box(self.placements, node_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let direct_starts = finish_exact_box(self.starts, self.direct_words)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        Ok(PreparedTermBuildPlan {
+            values: builder.values,
+            nodes: builder.nodes,
+            root: self.root,
+            local_root_count: builder.local_root_count,
+            node_placements,
+            direct_starts,
+            direct_words: self.direct_words,
+            cold_descriptors: self.cold_descriptors,
+            young_binary_words: self.young_binary_words,
+            _thread_bound: PhantomData,
+        })
+    }
 }
 
 enum SelectedTermBuildPending {
@@ -15975,6 +16329,7 @@ impl SelectedTermBuildSession {
             builder: TermBuilder::new(0),
             stack: Vec::new(),
             pending: None,
+            seal: None,
         }
     }
 
@@ -15989,6 +16344,9 @@ impl SelectedTermBuildSession {
         step: SelectedTermBuildStep<'_>,
         budget: usize,
     ) -> Result<SelectedTermBuildProgress, RegionSetTermBuildRejection> {
+        if self.seal.is_some() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
         let budget = budget.max(1);
         match step {
             SelectedTermBuildStep::Binary(bytes) => self.resume_binary(bytes, None, budget),
@@ -16422,11 +16780,45 @@ impl SelectedTermBuildSession {
     /// Returns the term builder's reachability, capacity, or allocation
     /// rejection; the caller retains its recipe for a complete retry.
     pub fn finish(mut self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        loop {
+            if let (Some(plan), _) = self.finish_bounded(usize::MAX)? {
+                return Ok(plan);
+            }
+        }
+    }
+
+    /// Advance final reachability and placement sealing without publishing a
+    /// destination term. A rejected partial seal leaves the caller's immutable
+    /// ETF recipe available for a complete source-free retry.
+    pub fn finish_bounded(
+        &mut self,
+        budget: usize,
+    ) -> Result<(Option<PreparedTermBuildPlan>, usize), RegionSetTermBuildRejection> {
         if self.pending.is_some() || self.stack.len() != 1 {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        self.builder.select_result(self.stack[0])?;
-        self.builder.prepare()
+        if self.seal.is_none() {
+            self.builder.select_result(self.stack[0])?;
+            let root = self
+                .builder
+                .root
+                .ok_or(RegionSetTermBuildRejection::ResultSelection)?;
+            self.seal = Some(SelectedTermBuildSeal::new(&self.builder, root)?);
+        }
+        let seal = self
+            .seal
+            .as_mut()
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let (done, work) = seal.advance(&self.builder, budget.max(1))?;
+        if done {
+            let seal = self
+                .seal
+                .take()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let builder = std::mem::replace(&mut self.builder, TermBuilder::new(0));
+            return Ok((Some(seal.into_plan(builder)?), work));
+        }
+        Ok((None, work))
     }
 }
 

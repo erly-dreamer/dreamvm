@@ -1814,11 +1814,18 @@ impl SelectedEtfTermBuildRecipe {
         if session.next != self.ops.len() {
             return Ok((None, work));
         }
+        if work == budget {
+            return Ok((None, work));
+        }
         let term = session
             .term
-            .take()
+            .as_mut()
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        Ok((Some(term.finish()?), work))
+        let (plan, charged) = term.finish_bounded(budget - work)?;
+        if plan.is_some() {
+            session.term = None;
+        }
+        Ok((plan, work + charged))
     }
 
     fn map_budget(
@@ -3171,6 +3178,35 @@ mod tests {
             }
             assert!(paused_inside_op);
         }
+    }
+
+    #[test]
+    fn selected_plan_session_yields_within_final_seal() {
+        let count = 64;
+        let ops = (0..count)
+            .map(|value| BuildOp::Small(value as i64))
+            .chain([BuildOp::Nil, BuildOp::List(count)])
+            .collect::<Vec<_>>();
+        let recipe = SelectedEtfTermBuildRecipe {
+            ops: ops.into_boxed_slice(),
+            atoms: Box::new([]),
+            semantic_work: 1_000,
+            scalar_bytes: 0,
+        };
+        let mut session = recipe.start_plan_session();
+        let mut seal_yields = 0;
+        loop {
+            let (plan, work) = recipe.resume_plan_session(&mut session, 7).unwrap();
+            assert!((1..=7).contains(&work));
+            if plan.is_none() && session.next == recipe.ops.len() {
+                seal_yields += 1;
+            }
+            if plan.is_some() {
+                break;
+            }
+        }
+        assert!(seal_yields > 1);
+        assert!(recipe.prepare_plan().is_ok());
     }
 
     #[test]

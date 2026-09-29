@@ -51,8 +51,9 @@ heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.
   copy. Canonical-map merge ordering and exact key comparisons retain a
   bounded pair cursor across yields, with last-input values winning exact
   duplicate keys. The pre-sort key-graph census now retains visited state and
-  advances by one root, value, or child edge per slice. Final plan sealing
-  still requires a bounded cursor.
+  advances by one root, value, or child edge per slice. Final reachability,
+  placement, and direct-start sealing also advance in bounded slices before
+  the destination resolves the plan.
 - `ResourceRef`, `MagicPayload`, native resource binary leases, and the
   external manifest retain typed payloads without granting an execution-word
   projection to a higher layer.

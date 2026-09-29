@@ -33,8 +33,9 @@ borrow a process heap after its destination scope ends.
   Canonical-map merge ordering and key comparison also yield through the
   term-owned session. Its key-graph census advances through wide nested keys
   in bounded slices. The direct decoder already stages scalar bytes in
-  bounded slices. Final plan sealing still needs a bounded cursor before
-  unrestricted scheduler fairness holds.
+  bounded slices. Final reachability and placement sealing also yields;
+  destination plan resolution and installation have their own admission
+  boundary.
 - `owned_to_etf` consumes an `OwnedTerm` into an `erly_etf::Term` for
   distribution. It retires the owner on both success and failure.
 - `DecodeLimits` bounds version-prefixed input and declared inflated size.
