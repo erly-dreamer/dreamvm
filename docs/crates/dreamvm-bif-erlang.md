@@ -1603,7 +1603,8 @@ until its scheduler terminal can carry every session route. Private
 `erts_internal:trace/4` parses a custom session and exact process target
 through selected native calls. Its yielding scheduler terminal admits the
 count before updating the target PCB and session membership under the trace
-registry guard. Bulk targets and future-process inheritance still need a
+registry guard. OTP `trace:process/4` reaches this row; its displaced raw
+callback is retired. Bulk targets and future-process inheritance still need a
 complete VM-wide settlement. Selected `trace_pattern` compiles
 nonempty source through one process-owned cohort detach and the owned ETS
 compiler, then publishes it only when the program is the live rootless

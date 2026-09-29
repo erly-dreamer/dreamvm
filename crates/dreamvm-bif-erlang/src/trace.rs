@@ -2851,61 +2851,6 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:trace/4 -- session-scoped (OTP 27+)
-// ---------------------------------------------------------------------------
-
-/// `erts_internal:trace(Session, PidPortSpec, How, FlagList) -> integer()`.
-///
-/// Session-scoped (OTP 27+). Routes to the live per-session registry identified
-/// by `session`. Invalid and destroyed handles raise `badarg`; the legacy
-/// default session is available only through `erts_internal:trace/3`.
-///
-/// OTP source: `kernel/src/trace.erl:632`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "trace",
-    arity = 4,
-    cost = 4,
-    wants_process = true
-)]
-pub fn bif_erts_internal_trace_4(
-    caller: &DreamPid,
-    session: Term,
-    pid_port_spec: Term,
-    how: Term,
-    flag_list: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let session_id = live_session_id_from_term(&session)?;
-    let how_bool = match how.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "true" => true,
-        ReprView::Atom(a) if a.atom().as_str() == "false" => false,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    let parsed = parse_flag_list(&flag_list)?;
-    local_pid_key(caller, table)?;
-
-    if let Some(port) = &parsed.port_tracer {
-        record_port_tracer(&pid_port_spec, port, how_bool);
-    }
-    if let Some((module, state)) = &parsed.module_tracer {
-        record_module_tracer(&pid_port_spec, module.clone(), state, how_bool);
-    }
-    let count = apply_trace_spec(
-        table,
-        &pid_port_spec,
-        parsed.flags,
-        parsed.tracer,
-        caller,
-        how_bool,
-        session_id,
-    )?;
-    Ok(Term::int(count as i64))
-}
-
-// ---------------------------------------------------------------------------
 // Match-spec parsing
 // ---------------------------------------------------------------------------
 
@@ -11782,30 +11727,17 @@ mod tests {
         );
     }
 
-    /// Session-scoped writes reject a destroyed strong handle and leave its
-    /// registry absent. This guards the write-side check as well as the initial
-    /// handle validation, so a teardown race cannot recreate the map entry.
+    /// Session-scoped pattern writes reject a destroyed strong handle and
+    /// leave its registry absent, so teardown cannot recreate the map entry.
     #[test]
-    fn destroyed_session_writes_do_not_recreate_registry() {
+    fn destroyed_session_pattern_write_does_not_recreate_registry() {
         let _vm = VmGuard::new();
         let mut table = _vm.process_table();
         let caller = table.spawn(SpawnOpts::default());
-        let target = Term::pid(caller.clone());
         let session = trace_session_allocate(None, Some("dead_write".into()));
         let sid = session_id_from_term(&session).expect("valid handle");
         assert!(trace_session_free(&session));
 
-        assert!(
-            bif_erts_internal_trace_4_inner(
-                &caller,
-                session.clone(),
-                target,
-                atom("false"),
-                list1(atom("call")),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
         assert!(
             bif_erts_internal_trace_pattern_4_impl_inner(
                 &caller,
