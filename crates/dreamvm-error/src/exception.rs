@@ -412,6 +412,18 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare the genuine `erlang:nif_error/1,2` BIF frame with its original
+    /// reason. The two-argument form carries OTP's `EXF_ARGLIST` flag, while
+    /// both forms display the complete BIF argument cohort in that frame.
+    #[must_use]
+    pub fn nif_error_with_synthetic_frame(has_arglist: bool) -> Self {
+        let mut metadata = Self::bif_error_with_synthetic_frame(0);
+        if has_arglist {
+            metadata.flags = metadata.flags.with_bits(ExceptionFlags::FLAG_ARGLIST);
+        }
+        metadata
+    }
+
     /// Prepare one selected BIF `badarg` with an exact synthetic frame and
     /// EEP-54 `badopt` extended information.
     #[must_use]

@@ -1229,6 +1229,9 @@ pub enum ExceptionSpec {
     NoRuntime,
     /// Error-class exception with one static named reason atom.
     ErrorName(&'static str),
+    /// `erlang:nif_error/1,2` raises its original first argument while keeping
+    /// a genuine BIF frame over all evaluated arguments.
+    NifError,
     /// OTP socket accept rejects a second pending request from one process
     /// with the structured reason `{invalid, state}`.
     SocketInvalidState,

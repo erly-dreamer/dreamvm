@@ -8230,8 +8230,9 @@ fn term_to_display_string(t: &Term) -> String {
 /// distinguishes it from `error/1`).
 ///
 /// OTP source: `erts/emulator/beam/bif.c:1502` (`nif_error_1`):
-/// `BIF_P->fvalue = BIF_ARG_1; BIF_ERROR(BIF_P, EXC_ERROR);` -- equivalent
-/// to `erlang:error(Reason)`.
+/// `BIF_P->fvalue = BIF_ARG_1; BIF_ERROR(BIF_P, EXC_ERROR);` preserves the
+/// reason but keeps the `nif_error` BIF frame, unlike `erlang:error/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nif_error", arity = 1, cost = 1)]
 pub fn bif_nif_error_1(reason: Term) -> Result<Term, Exception> {
     Err(Exception::error(reason))
@@ -8242,11 +8243,11 @@ pub fn bif_nif_error_1(reason: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/bif.c:1515` (`nif_error_2`):
 /// `BIF_P->fvalue = TUPLE2(hp, BIF_ARG_1, BIF_ARG_2); BIF_ERROR(BIF_P, EXC_ERROR_2);`
-/// OTP raises with the `EXF_ARGLIST` flag set (same as `error/2`) so
-/// `build_stacktrace` substitutes `Args` for the arity in the innermost frame.
-/// DREAM uses `Exception::error_2` which records `Args` as `top_frame_args`,
-/// matching OTP's behaviour: the caught reason is `Reason`, and the top
-/// stacktrace frame shows `{M, F, Args, Loc}`.
+/// OTP raises with `EXF_ARGLIST`, retaining the genuine `nif_error` BIF
+/// frame with both evaluated arguments. The selected callback installs that
+/// frame; this inverse-only callback keeps the older exception shape until
+/// the owning-Term path is deleted.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nif_error", arity = 2, cost = 1)]
 pub fn bif_nif_error_2(reason: Term, args: Term) -> Result<Term, Exception> {
     Err(Exception::error_2(reason, args))

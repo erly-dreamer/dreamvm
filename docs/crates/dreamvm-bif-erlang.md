@@ -544,6 +544,13 @@ list of `{error_info, Map}` rows, and pins the final valid map for the EEP-54
 top-frame location. Any invalid row or improper tail drops that role while
 preserving the original reason and Args behavior of `error/2`.
 
+Selected `erlang:nif_error/1,2` retains the original reason too, but it is a
+genuine BIF failure: OTP keeps `{erlang, nif_error, [OriginalArguments], Loc}`
+as the top frame and attaches `#{module => erl_erts_errors}` in its location.
+The selected scheduler builds that frame from the exact resident argument
+cohort; `/2` retains OTP's arglist flag without replacing the BIF frame's
+argument list. The old owning-term callbacks are inverse-only.
+
 ## Surface organization
 
 The source modules are grouped by the state they need rather than mirroring

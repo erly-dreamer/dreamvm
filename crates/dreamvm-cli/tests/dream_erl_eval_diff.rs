@@ -458,3 +458,52 @@ fn dream_erts_internal_spawn_init_beam_body_matches_otp() {
         "DREAM spawn_init BEAM body diverged"
     );
 }
+
+/// `nif_error/1,2` keeps a genuine BIF frame with the complete original
+/// argument list and EEP-54 module map, unlike caller-frame `error/1,2`.
+#[test]
+fn dream_erl_eval_nif_error_bif_frame_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let cases = [
+        "erlang:nif_error({opaque,17}).",
+        "erlang:nif_error({opaque,17},[a,b]).",
+    ];
+    let expected = [
+        "{error,{opaque,17},erlang,nif_error,[{opaque,17}],{error_info,#{module => erl_erts_errors}}}",
+        "{error,{opaque,17},erlang,nif_error,[{opaque,17},[a,b]],{error_info,#{module => erl_erts_errors}}}",
+    ];
+    let mut body = String::from("#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->\n");
+    for (i, expr) in cases.iter().enumerate() {
+        body.push_str(&format!("    tf({i}, {expr:?}),\n"));
+    }
+    body.push_str("    halt(0).\n");
+    body.push_str(
+        "tf(I, S) ->\n\
+         \x20   {ok,T,_} = erl_scan:string(S),\n\
+         \x20   {ok,E} = erl_parse:parse_exprs(T),\n\
+         \x20   R = try erl_eval:exprs(E, erl_eval:new_bindings()) of\n\
+         \x20           {value,_,_} -> no_raise\n\
+         \x20       catch C:Reason:St ->\n\
+         \x20           case St of\n\
+         \x20               [{M,F,A,L}|_] -> {C,Reason,M,F,A,lists:keyfind(error_info,1,L)};\n\
+         \x20               _ -> St\n\
+         \x20           end\n\
+         \x20       end,\n\
+         \x20   io:format(\"~b|~0tp~n\", [I, R]).\n",
+    );
+    let script = write_escript(&body, "nif-error-st");
+    let want: Vec<String> = expected
+        .iter()
+        .enumerate()
+        .map(|(i, top)| format!("{i}|{top}"))
+        .collect();
+    let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert_eq!(
+        otp_lines, want,
+        "pinned OTP 29.0.5 nif_error baseline drifted"
+    );
+    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(dream_lines, otp_lines, "DREAM nif_error BIF frame diverged");
+}

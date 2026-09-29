@@ -15,7 +15,7 @@
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativePinned, TermRef, TermRefListItem, TermRefListVisit,
+    NativeOutcome, NativePinned, TermRef, TermRefListItem, TermRefListVisit,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::Class;
@@ -394,6 +394,28 @@ pub fn bif_exit_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     selected_raise_value(call, args, Class::Exit)
+}
+
+/// Keep OTP's genuine `erlang:nif_error/1` frame and original reason.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nif_error", arity = 1, cost = 1)]
+pub fn bif_nif_error_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.raise(ExceptionSpec::NifError)
+        .expect("one original reason installs a genuine BIF exception")
+}
+
+/// Keep OTP's genuine `erlang:nif_error/2` frame with both arguments.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nif_error", arity = 2, cost = 1)]
+pub fn bif_nif_error_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.raise(ExceptionSpec::NifError)
+        .expect("original reason and Args install a genuine BIF exception")
 }
 
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]

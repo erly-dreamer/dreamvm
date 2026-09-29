@@ -27290,6 +27290,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .unwrap_or("erl_erts_errors");
                         let is_exit =
                             matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
+                        let is_nif_error =
+                            matches!(spec, dreamvm_bif_traits::ExceptionSpec::NifError);
+                        if is_nif_error
+                            && (entry_module != "erlang"
+                                || entry_function != "nif_error"
+                                || !matches!(entry_arity, 1 | 2))
+                        {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        }
                         let is_crypto_nif = matches!(
                             spec,
                             dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
@@ -27313,6 +27322,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ("no_runtime", 0, false)
                             }
                             dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => (name, 0, false),
+                            dreamvm_bif_traits::ExceptionSpec::NifError => ("undefined", 0, false),
                             dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
                                 ("invalid", 0, false)
                             }
@@ -27362,7 +27372,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     args = builder.cons(argument, args)?;
                                 }
                                 let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
-                                let built_reason = if let dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
+                                let built_reason = if is_nif_error {
+                                    selected_existing_build_root(builder, roots, 0)?
+                                } else if let dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
                                     file,
                                     line,
                                     argument,
@@ -27468,6 +27480,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             ResidentExceptionInstallMetadata::crypto_private_nif_error(
                                 request.site()
                                     == dreamvm_interp::ResidentStatelessBifSite::NifStartBifIntercept,
+                            )
+                        } else if is_nif_error {
+                            ResidentExceptionInstallMetadata::nif_error_with_synthetic_frame(
+                                entry_arity == 2,
                             )
                         } else {
                             ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
@@ -28681,6 +28697,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .unwrap_or("erl_erts_errors");
                             let is_exit =
                                 matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
+                            let is_nif_error =
+                                matches!(spec, dreamvm_bif_traits::ExceptionSpec::NifError);
+                            if is_nif_error
+                                && (entry.module != "erlang"
+                                    || entry.function != "nif_error"
+                                    || !matches!(entry.arity, 1 | 2))
+                            {
+                                return Err(ResidentStatelessBifFailure::Dispatch);
+                            }
                             let is_crypto_nif = matches!(
                                 spec,
                                 dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
@@ -28707,6 +28732,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => {
                                     (name, 0, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::NifError => {
+                                    ("undefined", 0, false)
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
                                     ("invalid", 0, false)
@@ -28764,7 +28792,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         args = builder.cons(argument, args)?;
                                     }
                                     let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
-                                    let built_reason = if let dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
+                                    let built_reason = if is_nif_error {
+                                        selected_existing_build_root(builder, roots, 0)?
+                                    } else if let dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
                                         file,
                                         line,
                                         argument,
@@ -28863,6 +28893,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
                             } else if is_crypto_nif {
                                 ResidentExceptionInstallMetadata::crypto_private_nif_error(false)
+                            } else if is_nif_error {
+                                ResidentExceptionInstallMetadata::nif_error_with_synthetic_frame(
+                                    entry.arity == 2,
+                                )
                             } else {
                                 ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                     reason.1,
