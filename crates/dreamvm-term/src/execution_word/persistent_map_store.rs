@@ -4224,6 +4224,32 @@ enum PreparedSemanticOwners<'source> {
         nested_stores: &'source [(usize, PersistentNestedStoreEdge)],
         nested_indices: &'source SemanticTable<usize, usize>,
     },
+    Borrowed {
+        fragment_edge: &'source dyn Fn(usize) -> Option<&'source PersistentFragmentSemanticEdge>,
+        nested_store: &'source dyn Fn(usize) -> Option<&'source Arc<PersistentMapStore>>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PreparedNestedStoreOwner<'source> {
+    Edge(&'source PersistentNestedStoreEdge),
+    Shared(&'source Arc<PersistentMapStore>),
+}
+
+impl<'source> PreparedNestedStoreOwner<'source> {
+    fn store(self) -> &'source PersistentMapStore {
+        match self {
+            Self::Edge(edge) => edge.store(),
+            Self::Shared(store) => store.as_ref(),
+        }
+    }
+
+    fn clone_for_root(self) -> PersistentNestedStoreEdge {
+        match self {
+            Self::Edge(edge) => edge.clone_for_root(),
+            Self::Shared(store) => PersistentNestedStoreEdge::from_shared(Arc::clone(store)),
+        }
+    }
 }
 
 impl<'source> PreparedSemanticSource<'source> {
@@ -4245,16 +4271,19 @@ impl<'source> PreparedSemanticSource<'source> {
                 .filter(|(ordinal, _)| *ordinal == owner.0)
                 .map(|(_, edge)| edge)
                 .ok_or(PersistentMapRejection::SemanticPlanBindingExpired),
+            PreparedSemanticOwners::Borrowed { fragment_edge, .. } => fragment_edge(owner.0)
+                .ok_or(PersistentMapRejection::SemanticPlanBindingExpired),
         }
     }
 
     fn nested_store_edge(
         &self,
         store: usize,
-    ) -> Result<&'source PersistentNestedStoreEdge, PersistentMapRejection> {
+    ) -> Result<PreparedNestedStoreOwner<'source>, PersistentMapRejection> {
         match &self.owners {
             PreparedSemanticOwners::Dense { nested_stores, .. } => nested_stores
                 .get(store)
+                .map(PreparedNestedStoreOwner::Edge)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection),
             PreparedSemanticOwners::Sparse {
                 nested_stores,
@@ -4265,6 +4294,10 @@ impl<'source> PreparedSemanticSource<'source> {
                 .and_then(|index| nested_stores.get(*index))
                 .filter(|(ordinal, _)| *ordinal == store)
                 .map(|(_, edge)| edge)
+                .map(PreparedNestedStoreOwner::Edge)
+                .ok_or(PersistentMapRejection::SemanticPlanBindingExpired),
+            PreparedSemanticOwners::Borrowed { nested_store, .. } => nested_store(store)
+                .map(PreparedNestedStoreOwner::Shared)
                 .ok_or(PersistentMapRejection::SemanticPlanBindingExpired),
         }
     }
