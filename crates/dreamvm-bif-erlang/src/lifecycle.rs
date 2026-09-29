@@ -1535,6 +1535,7 @@ fn net_ticktime_integer(value: u64) -> Term {
 /// Read the live net tick time in OTP's internal millisecond shape.
 ///
 /// stability: internal -- VM plumbing behind `net_kernel:get_net_ticktime/0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "dreamvm_internal",
     name = "get_net_ticktime",
@@ -1549,6 +1550,43 @@ pub fn bif_dreamvm_internal_get_net_ticktime() -> Result<Term, Exception> {
             net_ticktime_integer(milliseconds),
         ]),
     })
+}
+
+/// Read the per-VM ticktime snapshot into the selected destination.
+///
+/// The internal result remains in milliseconds; OTP's `net_kernel.beam`
+/// converts its public result to seconds.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "dreamvm_internal",
+    name = "get_net_ticktime",
+    arity = 0,
+    cost = 1
+)]
+pub fn bif_dreamvm_internal_get_net_ticktime_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let snapshot = current_or_fallback().net_ticktime_state.snapshot();
+    match call.return_built(args, &[], move |builder| {
+        let milliseconds = match snapshot {
+            NetTicktimeSnapshot::Stable(value) | NetTicktimeSnapshot::ChangingTo(value) => value,
+        };
+        let value = builder.bigint(num_bigint::BigInt::from(milliseconds))?;
+        let result = match snapshot {
+            NetTicktimeSnapshot::Stable(_) => value,
+            NetTicktimeSnapshot::ChangingTo(_) => {
+                let tag = builder.atom(erly_symbols::Atom::known("ongoing_change_to"))?;
+                builder.tuple(&[tag, value])?
+            }
+        };
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected ticktime result leaves the exception terminal available"),
+    }
 }
 
 /// Ask the distribution owner to execute OTP's live ticktime transition.
