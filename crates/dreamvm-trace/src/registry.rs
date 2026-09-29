@@ -1207,8 +1207,6 @@ impl SessionMap {
     pub fn selected_call_routes(
         &self,
         tracee: &ErlPid,
-        pcb_tracer: Option<&ErlPid>,
-        pcb_flags: u32,
         module: &str,
         function: &str,
         arity: u32,
@@ -1228,15 +1226,6 @@ impl SessionMap {
                     (*flags, destination)
                 }
                 Some(_) => continue,
-                None if *session_id == SESSION_DEFAULT => {
-                    let Some(tracer) = pcb_tracer else {
-                        continue;
-                    };
-                    if pcb_flags & crate::flags::TRACE_CALLS == 0 {
-                        continue;
-                    }
-                    (pcb_flags, SelectedTraceDestination::Process(tracer.clone()))
-                }
                 None => continue,
             };
             if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == tracee)
@@ -1278,8 +1267,6 @@ impl SessionMap {
     pub fn selected_message_routes(
         &self,
         tracee: &ErlPid,
-        pcb_tracer: Option<&ErlPid>,
-        pcb_flags: u32,
         class: SelectedMessageTraceClass,
     ) -> Vec<SelectedMessageTraceRoute> {
         let flag = match class {
@@ -1296,12 +1283,6 @@ impl SessionMap {
                     (*flags, destination)
                 }
                 Some(_) => continue,
-                None if *session_id == SESSION_DEFAULT && pcb_flags & flag != 0 => {
-                    let Some(tracer) = pcb_tracer else {
-                        continue;
-                    };
-                    (pcb_flags, SelectedTraceDestination::Process(tracer.clone()))
-                }
                 None => continue,
             };
             if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == tracee)

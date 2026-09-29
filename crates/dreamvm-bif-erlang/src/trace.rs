@@ -1325,8 +1325,6 @@ pub fn publish_selected_message_pattern(
 pub fn snapshot_selected_call_routes(
     vm: &crate::vm_registries::VmRegistries,
     tracee: &DreamPid,
-    pcb_tracer: Option<&DreamPid>,
-    pcb_flags: u32,
     module: &str,
     function: &str,
     arity: u32,
@@ -1336,8 +1334,7 @@ pub fn snapshot_selected_call_routes(
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let generation = selected_trace_pattern_generation(vm);
-    let mut routes =
-        sessions.selected_call_routes(tracee, pcb_tracer, pcb_flags, module, function, arity);
+    let mut routes = sessions.selected_call_routes(tracee, module, function, arity);
     for route in &mut routes {
         route.generation = generation;
     }
@@ -1350,8 +1347,6 @@ pub fn snapshot_selected_call_routes(
 pub fn snapshot_selected_message_routes(
     vm: &crate::vm_registries::VmRegistries,
     tracee: &DreamPid,
-    pcb_tracer: Option<&DreamPid>,
-    pcb_flags: u32,
     class: SelectedMessageTraceClass,
 ) -> Vec<SelectedMessageTraceRoute> {
     let generation = selected_trace_pattern_generation(vm);
@@ -1359,7 +1354,7 @@ pub fn snapshot_selected_message_routes(
         .trace
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .selected_message_routes(tracee, pcb_tracer, pcb_flags, class);
+        .selected_message_routes(tracee, class);
     for route in &mut routes {
         route.generation = generation;
     }
