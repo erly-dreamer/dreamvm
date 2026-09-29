@@ -1796,9 +1796,9 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(_prio: Term) -> Resul
 //
 // The `#[bif]` entries below keep these MFAs registered for built-in queries
 // and BIF resolution. Normal VM calls enter `try_intercept_port` first. The
-// selected `port_connect/2` off-slot body returns OTP's raw `badarg` atom;
-// the remaining inverse-only lifecycle stubs raise `badarg` without a port
-// table.
+// selected `port_connect/2` and `port_close/1` off-slot bodies return OTP's
+// raw `badarg` atom; the remaining inverse-only lifecycle stubs raise
+// `badarg` without a port table.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:183`   (open_port/2)
@@ -1886,18 +1886,24 @@ pub fn bif_erts_internal_port_connect_selected<'call>(
 /// `erts_internal:port_close(Port) -> true | Ref | Error`.
 ///
 /// The lower-level entry point backing `erlang:port_close/1`.  Closes the
-/// port and delivers `{Port, closed}` to the owner.  DREAM routes it to
-/// `dreamvm_port::ops::port_close` via `try_intercept_port`.
+/// port without a `{Port, closed}` owner message. DREAM routes it through the
+/// selected port-close transaction in `try_intercept_port` and the scheduler.
 ///
-/// This off-slot stub returns `badarg` when there is no scheduler context.
+/// Without a scheduler-owned port table, the selected body returns OTP's raw
+/// `badarg` atom. The public `erlang.erl` wrapper turns it into an exception.
 ///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:202` (NIF stub);
+/// OTP source: `erts/emulator/beam/erl_bif_port.c::erts_internal_port_close_1`;
 /// `erts/preloaded/src/erlang.erl:12109` (calling wrapper).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_close", arity = 1, cost = 2)]
-pub fn bif_erts_internal_port_close(_port: Term) -> Result<Term, Exception> {
-    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
-    Err(Exception::badarg_no_interner())
+pub fn bif_erts_internal_port_close_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_atom(args, Atom::known("badarg")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2833,25 +2839,6 @@ mod tests {
         assert!(
             result.is_err(),
             "erts_internal:open_port/2 off-slot must return badarg (no port table)"
-        );
-    }
-
-    /// erts_internal:port_close/1 off-slot stub returns badarg.
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl:202`.
-    #[test]
-    fn port_close_off_slot_stub_returns_badarg() {
-        // Build a fake port term; without a port table it must still return badarg.
-        let fake_erl_port = erly_symbols::Port::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            1,
-            0,
-        );
-        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
-        let result = bif_erts_internal_port_close_inner(port_term);
-        assert!(
-            result.is_err(),
-            "erts_internal:port_close/1 off-slot must return badarg"
         );
     }
 

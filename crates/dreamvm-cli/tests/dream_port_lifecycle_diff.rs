@@ -191,6 +191,32 @@ fn port_close_bif_is_silent_like_otp() {
     );
 }
 
+/// The private close NIF returns a raw `badarg` atom for invalid and already
+/// closed ports; the public wrapper raises on that sentinel.
+#[test]
+fn port_close_private_sentinel_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: port_close_private_sentinel_matches_otp requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "close-private",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20Catch = fun(F) -> try F() of V -> {ok, V} catch C:R -> {C, R} end end,\n\
+         \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio]),\n\
+         \x20\x20\x20\x20Invalid = [erts_internal:port_close(0),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_close(dream_absent_port_18b),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Catch(fun() -> erlang:port_close(0) end)],\n\
+         \x20\x20\x20\x20Live = erts_internal:port_close(P),\n\
+         \x20\x20\x20\x20Closed = erts_internal:port_close(P),\n\
+         \x20\x20\x20\x20io:format(\"port_close=~p~n\", [{Invalid, Live, Closed}]),\n\
+         \x20\x20\x20\x20halt(0).\n",
+    );
+}
+
 /// `port_info(Port, registered_name)` on an unnamed port returns the bare `[]`,
 /// not `{registered_name, []}`.
 #[test]

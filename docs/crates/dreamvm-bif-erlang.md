@@ -831,7 +831,10 @@ OTP's file layout exactly:
   targets before validating an info item. Selected
   `erts_internal:port_connect/2` returns OTP's raw `badarg` sentinel off slot
   and for invalid targets or owners. A live local transfer remains owned by
-  the scheduler port transaction. The remaining off-slot raw port stubs are
+  the scheduler port transaction. Selected `erts_internal:port_close/1`
+  returns raw `badarg` off slot and for invalid or closed targets; a live close
+  settles through the scheduler's prepared terminal and effect. The remaining
+  off-slot raw port stubs are
   inverse-only. The selected lexical
   `erts_internal:port_control/3` fallback returns the raw `badarg` atom for
   ports without a control callback; `erts_internal:port_call/3` has no

@@ -66546,9 +66546,43 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         data_argument: 2,
                     }
                 }
-                ("port_close", 1) => ResidentPortCallRecipe::Close {
-                    target: resolve_target(0)?,
-                },
+                ("port_close", 1) => {
+                    // The private NIF returns a raw badarg atom when the port
+                    // is absent or closed. erlang.erl raises it at the public
+                    // boundary (erl_bif_port.c::erts_internal_port_close_1).
+                    let badarg = || {
+                        ResidentPortCallRecipe::Immediate(
+                            dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known("badarg")),
+                        )
+                    };
+                    let target = match resolve_target(0) {
+                        Ok(ResidentPortTarget::Port(port)) => port,
+                        Ok(ResidentPortTarget::Registered(name)) => {
+                            let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                            match ctx.services.whereis_name(&name) {
+                                Some(dreamvm_process::RegName::Port(port)) => port,
+                                _ => return Ok(badarg()),
+                            }
+                        }
+                        Err(ResidentStatelessBifFailure::Dispatch) => return Ok(badarg()),
+                        Err(error) => return Err(error),
+                    };
+                    match ctx
+                        .port_table
+                        .as_ref()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                        .is_port_open(&target)
+                    {
+                        Ok(true) => ResidentPortCallRecipe::Close {
+                            target: ResidentPortTarget::Port(target),
+                        },
+                        Ok(false) | Err(dreamvm_port::PortIdentityError::NonLocalPort) => badarg(),
+                        Err(dreamvm_port::PortIdentityError::Storage) => {
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                        Err(_) => return Err(ResidentStatelessBifFailure::Dispatch),
+                    }
+                }
                 ("port_connect", 2) => {
                     // The private NIF returns the raw badarg sentinel for an
                     // absent port or invalid new owner. erlang.erl raises it
