@@ -3364,6 +3364,7 @@ impl PortTable {
         const INET_REQ_SETOPTS: u32 = 7;
         const INET_REQ_GETOPTS: u32 = 8;
         const INET_REQ_GETTYPE: u32 = 15;
+        const INET_REQ_GETSTATUS: u32 = 16;
 
         let port_id = self
             .require_local_port(port)
@@ -3376,6 +3377,18 @@ impl PortTable {
         };
         let command = operation.checked_sub(INET_CONTROL_MAGIC);
         match command {
+            Some(INET_REQ_GETSTATUS) => {
+                let reply = driver.local_status_reply();
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(reply.len())
+                    .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                owned.extend_from_slice(&reply);
+                Ok(Some(PreparedInetPortControl {
+                    reply: owned,
+                    effect: PreparedInetPortControlEffect::None,
+                }))
+            }
             Some(INET_REQ_GETTYPE) => {
                 let type_reply = driver.local_type_reply();
                 let reply: &[u8] = match &type_reply {
@@ -6630,6 +6643,14 @@ mod tests {
         let name = 0x03f1_a300 + 5;
         let setopts = 0x03f1_a300 + 7;
         let gettype = 0x03f1_a300 + 15;
+        let getstatus = 0x03f1_a300 + 16;
+
+        let unopened_status = table
+            .prepare_inet_driver_control(&port, getstatus, &[255])
+            .expect("prepare unopened status")
+            .expect("inet control");
+        assert_eq!(unopened_status.reply_bytes(), &[1, 0, 0, 0, 0]);
+        unopened_status.commit();
 
         let unopened_type = table
             .prepare_inet_driver_control(&port, gettype, &[255])
@@ -6746,6 +6767,12 @@ mod tests {
         assert_eq!(prepared.reply_bytes(), &[1]);
         prepared.commit();
         assert!(table.inet_drivers[&port_id].0.has_socket());
+        let open_status = table
+            .prepare_inet_driver_control(&port, getstatus, &[])
+            .expect("prepare opened status")
+            .expect("inet control");
+        assert_eq!(open_status.reply_bytes(), &[1, 0, 0, 0, 1]);
+        open_status.commit();
         assert!(matches!(
             table
                 .prepare_inet_listen_request(&port, &[])
@@ -6838,12 +6865,19 @@ mod tests {
                 .expect("local port"),
             Some(InetDriverListenEffectResult::Finished(Ok(())))
         ));
+        let listening_status = table
+            .prepare_inet_driver_control(&port, getstatus, &[])
+            .expect("prepare listening status")
+            .expect("inet control");
+        assert_eq!(listening_status.reply_bytes(), &[1, 0, 0, 0, 9]);
+        listening_status.commit();
 
         let mut udp_stream = dreamvm_bif_inet::InetDriverPort::new(
             dreamvm_bif_inet::InetDriverProtocol::Udp,
             "udp_inet".to_owned(),
             true,
         );
+        assert_eq!(udp_stream.local_status_reply(), [1, 0, 0, 0, 0]);
         udp_stream
             .prepare_open(&[1, 1, 0])
             .expect("OTP udp driver permits a generic stream socket")
@@ -6852,6 +6886,7 @@ mod tests {
             udp_stream.local_type_reply(),
             Some([1, 0, 0, 0, 1, 0, 0, 0, 1])
         );
+        assert_eq!(udp_stream.local_status_reply(), [1, 0, 0, 0, 1]);
         assert!(matches!(
             udp_stream.prepare_listen_request(&[0, 5]),
             Err(InetDriverListenError::BadPort)

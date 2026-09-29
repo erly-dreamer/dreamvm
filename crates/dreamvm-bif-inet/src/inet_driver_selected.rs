@@ -433,6 +433,23 @@ impl InetDriverPort {
         Some(reply)
     }
 
+    /// Read OTP's current four-byte descriptor state for GETSTATUS.
+    ///
+    /// OPEN sets `INET_F_OPEN` (1), and successful LISTEN sets
+    /// `INET_F_OPEN | INET_F_LISTEN` (9). Request data is ignored.
+    #[must_use]
+    pub fn local_status_reply(&self) -> [u8; 5] {
+        let state = match self.state {
+            InetDriverState::Unopened => 0u32,
+            InetDriverState::Open => 1,
+            InetDriverState::Listening => 9,
+        };
+        let mut reply = [0; 5];
+        reply[0] = 1;
+        reply[1..].copy_from_slice(&state.to_be_bytes());
+        reply
+    }
+
     /// Parse TCP LISTEN after checking OTP's unopened-state precedence.
     ///
     /// A UDP driver answers `exbadport` even when it owns an opened socket.

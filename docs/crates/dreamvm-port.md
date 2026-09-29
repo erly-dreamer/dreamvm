@@ -59,6 +59,8 @@ order, with OTP's 64 KiB reply bound and full `einval` reply for an invalid ID.
 and address byte grammar; an unopened socket keeps OTP's `ebadf` reply.
 `INET_REQ_GETTYPE` reads the family and actual socket type committed by OPEN.
 Before OPEN it returns `einval`, and request data is ignored.
+`INET_REQ_GETSTATUS` reads the same descriptor's OTP state word: unopened 0,
+open or bound 1, listening 9. It also ignores request data.
 Selected `INET_REQ_BIND` first parses an owned address. The scheduler admits
 the exact direct-port trap before the port table binds its sole socket, then
 stores the private reply in the trap recipe. Destination refusal rebuilds

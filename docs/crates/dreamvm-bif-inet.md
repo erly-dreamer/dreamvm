@@ -41,7 +41,8 @@ publishing it, so a refused caller result drops only the candidate socket.
 The selected SETOPTS descriptor-local fields also commit after the caller
 result, and GETOPTS reads those same fields from the port descriptor. Socket
 NAME reads its local address without changing state. GETTYPE reads the family
-and actual socket type from the committed OPEN descriptor. Socket and event
+and actual socket type from the committed OPEN descriptor. GETSTATUS reads the
+descriptor state set by OPEN and LISTEN. Socket and event
 options, later control and command operations still
 need their selected producer and scheduler terminal before that route has
 public parity.
