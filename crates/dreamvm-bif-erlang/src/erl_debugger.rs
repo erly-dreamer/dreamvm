@@ -11,8 +11,7 @@
 //! ## Implemented (attach + install + auto-hit + enumeration + full taxonomy)
 //!
 //! - `supported/0` - the selected runtime reads the per-VM `+D` boot mode,
-//!   returning `false` by default and `true` with `+D`, as OTP does. The inverse
-//!   profile retains its older always-enabled debugger behavior.
+//!   returning `false` by default and `true` with `+D`, as OTP does.
 //! - `instrumentations/0` / `toggle_instrumentations/1` - the
 //!   `line_breakpoint` instrumentation, which DREAM applies to every module it
 //!   loads. OTP snapshots the flag into each module's code header at load
@@ -143,17 +142,6 @@ fn session_arg(t: &Term) -> Result<i64, Exception> {
         ReprView::Int(n) => Ok(n),
         _ => Err(Exception::badarg_no_interner()),
     }
-}
-
-/// `erl_debugger:supported() -> boolean()`.
-///
-/// DREAM always supports the debugger (no `+D` gate). OTP returns `true` when
-/// started with `+D`; see the module doc for the differential-testing note.
-///
-/// OTP source: `erl_debugger.c::erl_debugger_supported_0`.
-#[dreamvm_bif_macro::bif(module = "erl_debugger", name = "supported", arity = 0, cost = 1)]
-pub fn bif_erl_debugger_supported() -> Result<Term, Exception> {
-    Ok(atom("true"))
 }
 
 /// `erl_debugger:instrumentations() -> #{instrumentation() => boolean()}`.
@@ -365,11 +353,6 @@ mod tests {
             .resident_pid(&key)
             .expect("spawned pid belongs to this process table");
         (table, pid)
-    }
-
-    #[test]
-    fn supported_is_true() {
-        assert_eq!(bif_erl_debugger_supported_inner().unwrap(), atom("true"));
     }
 
     #[test]
