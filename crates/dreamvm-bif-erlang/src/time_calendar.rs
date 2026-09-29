@@ -424,20 +424,6 @@ pub fn bif_erlang_localtime_0_selected<'call>(
 ///
 /// OTP source: `bif.c` `universaltime_0` (NIF stub in `erlang.erl:5099`).
 /// Returns the current wall-clock time as a nested tuple in UTC.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "universaltime", arity = 0, cost = 1)]
-pub fn bif_erlang_universaltime_0() -> Result<Term, Exception> {
-    let dt = Utc::now();
-    Ok(datetime_tuple(
-        dt.year() as i64,
-        dt.month() as i64,
-        dt.day() as i64,
-        dt.hour() as i64,
-        dt.minute() as i64,
-        dt.second() as i64,
-    ))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "universaltime", arity = 0, cost = 1)]
 pub fn bif_erlang_universaltime_0_selected<'call>(
@@ -1011,29 +997,6 @@ mod tests {
             mega * 1_000_000_000_000 + secs * 1_000_000 + us
         }
         assert!(to_us(&t2) > to_us(&t1), "now/0 must be strictly increasing");
-    }
-
-    // -- universaltime/0 --
-
-    #[test]
-    fn universaltime_returns_nested_tuple() {
-        let t = bif_erlang_universaltime_0_inner().expect("universaltime ok");
-        let ReprView::Tuple(top) = t.view() else {
-            panic!("expected tuple")
-        };
-        assert_eq!(top.len(), 2, "universaltime/0 must be {{Date,Time}}");
-        let ReprView::Tuple(date) = top[0].view() else {
-            panic!("expected date tuple")
-        };
-        let ReprView::Tuple(time) = top[1].view() else {
-            panic!("expected time tuple")
-        };
-        assert_eq!(date.len(), 3, "date 3-tuple");
-        assert_eq!(time.len(), 3, "time 3-tuple");
-        let ReprView::Int(y) = date[0].view() else {
-            panic!("year")
-        };
-        assert!(y >= 2024, "universaltime year >= 2024");
     }
 
     // -- universaltime_to_posixtime/1 --
