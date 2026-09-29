@@ -649,6 +649,11 @@ pub struct TraceRegistry {
     /// field above remains for the old profile and is never read by selected
     /// event snapshots or selected session publication.
     pub selected_tracees: HashMap<ErlPid, (u32, SelectedTraceeAssociation)>,
+    /// Future process membership for this session. A new process imports this
+    /// exact association at spawn; keeping it separate from the inverse
+    /// `new_process_flags` pair preserves custom session and port/module
+    /// tracer identity without a second selected owner.
+    pub selected_new_process_trace: Option<(u32, SelectedTraceeAssociation)>,
     /// The session's deferred `trace_pattern(on_load, ...)` pattern, replayed
     /// at module scope every time a module's code becomes current.
     pub on_load: OnLoadPattern,
@@ -921,6 +926,36 @@ pub struct SelectedTraceePublicationFailure {
     pub publication: SelectedTraceePublication,
 }
 
+/// Pins the exact custom session admitted under the trace write guard.
+/// Keep this value alive until after releasing that guard: its last drop may
+/// retire detached tracer state and run resource finalizers.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedTraceeReservation {
+    session_id: u64,
+    session_handle: Option<Arc<SelectedTraceSessionHandle>>,
+}
+
+impl SelectedTraceeReservation {
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+}
+
+fn selected_tracee_reservation_matches(
+    row: &TraceRegistry,
+    reservation: &SelectedTraceeReservation,
+) -> bool {
+    match (&row.selected_session_handle, &reservation.session_handle) {
+        (None, None) => reservation.session_id == SESSION_DEFAULT,
+        (Some(weak), Some(handle)) => {
+            reservation.session_id != SESSION_DEFAULT
+                && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(handle))
+        }
+        _ => false,
+    }
+}
+
 impl SessionMap {
     /// Reserve the complete selected tracee transaction before any process
     /// flags or return terminal are published. The caller holds the trace
@@ -929,7 +964,7 @@ impl SessionMap {
         &mut self,
         session_id: u64,
         additional: usize,
-    ) -> Result<(), SelectedTraceePublicationRejection> {
+    ) -> Result<SelectedTraceeReservation, SelectedTraceePublicationRejection> {
         if session_id == SESSION_DEFAULT && !self.0.contains_key(&session_id) {
             self.0
                 .try_reserve(1)
@@ -940,18 +975,23 @@ impl SessionMap {
             .0
             .get_mut(&session_id)
             .ok_or(SelectedTraceePublicationRejection::MissingSession)?;
-        if session_id != SESSION_DEFAULT
-            && row
-                .selected_session_handle
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .is_none()
-        {
-            return Err(SelectedTraceePublicationRejection::MissingSession);
-        }
         row.selected_tracees
             .try_reserve(additional)
-            .map_err(|_| SelectedTraceePublicationRejection::Allocation)
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        let session_handle = if session_id == SESSION_DEFAULT {
+            None
+        } else {
+            Some(
+                row.selected_session_handle
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .ok_or(SelectedTraceePublicationRejection::MissingSession)?,
+            )
+        };
+        Ok(SelectedTraceeReservation {
+            session_id,
+            session_handle,
+        })
     }
 
     /// Publish one selected tracee after its count terminal and process flags
@@ -962,23 +1002,17 @@ impl SessionMap {
     #[must_use]
     pub fn publish_selected_tracee(
         &mut self,
-        session_id: u64,
+        reservation: &SelectedTraceeReservation,
         tracee: ErlPid,
         publication: SelectedTraceePublication,
     ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
-        let Some(row) = self.0.get_mut(&session_id) else {
+        let Some(row) = self.0.get_mut(&reservation.session_id) else {
             return Err(SelectedTraceePublicationFailure {
                 rejection: SelectedTraceePublicationRejection::MissingSession,
                 publication,
             });
         };
-        if session_id != SESSION_DEFAULT
-            && row
-                .selected_session_handle
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .is_none()
-        {
+        if !selected_tracee_reservation_matches(row, reservation) {
             return Err(SelectedTraceePublicationFailure {
                 rejection: SelectedTraceePublicationRejection::MissingSession,
                 publication,
@@ -995,6 +1029,47 @@ impl SessionMap {
                 row.selected_tracees.insert(tracee, (flags, association))
             }
             SelectedTraceePublication::Remove => row.selected_tracees.remove(&tracee),
+        })
+    }
+
+    /// Borrow future-process flags for a session while the caller retains the
+    /// trace registry guard. The association remains session scoped; a spawn
+    /// consumer must publish a new per-process association under that guard.
+    #[must_use]
+    pub fn selected_new_process_trace(
+        &self,
+        session_id: u64,
+    ) -> Option<&(u32, SelectedTraceeAssociation)> {
+        self.0.get(&session_id)?.selected_new_process_trace.as_ref()
+    }
+
+    /// Publish a prepared future-process change after its count terminal is
+    /// installed. The displaced association is returned for retirement after
+    /// releasing the trace guard, just like per-process publication.
+    #[must_use]
+    pub fn publish_selected_new_process_trace(
+        &mut self,
+        reservation: &SelectedTraceeReservation,
+        publication: SelectedTraceePublication,
+    ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
+        let Some(row) = self.0.get_mut(&reservation.session_id) else {
+            return Err(SelectedTraceePublicationFailure {
+                rejection: SelectedTraceePublicationRejection::MissingSession,
+                publication,
+            });
+        };
+        if !selected_tracee_reservation_matches(row, reservation) {
+            return Err(SelectedTraceePublicationFailure {
+                rejection: SelectedTraceePublicationRejection::MissingSession,
+                publication,
+            });
+        }
+        Ok(match publication {
+            SelectedTraceePublication::Set { flags, association } => {
+                assert_ne!(flags, 0, "a zero-flag future trace is removed");
+                row.selected_new_process_trace.replace((flags, association))
+            }
+            SelectedTraceePublication::Remove => row.selected_new_process_trace.take(),
         })
     }
     /// Borrow the registry for `session_id`, inserting a default entry
