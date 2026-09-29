@@ -4174,32 +4174,6 @@ pub fn bif_os_system_time_1(unit: Term) -> Result<Term, Exception> {
 /// `<chrono>` and SQLite's date funcs. Verified against OTP:
 /// `erlang:posixtime_to_universaltime(0) = {{1970,1,1},{0,0,0}}`,
 /// `erlang:posixtime_to_universaltime(1700000000) = {{2023,11,14},{22,13,20}}`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "posixtime_to_universaltime",
-    arity = 1,
-    cost = 1
-)]
-pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Exception> {
-    let secs = match seconds.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    // Split into days-since-epoch and seconds-within-day, with proper
-    // flooring for negative values (pre-1970 timestamps). Rust's `/` and
-    // `%` truncate toward zero; `div_euclid` / `rem_euclid` floor.
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let (y, m, d) = days_to_civil(days);
-    let h = sod / 3_600;
-    let mi = (sod % 3_600) / 60;
-    let s = sod % 60;
-    let date = Term::tuple(vec![Term::int(y), Term::int(m as i64), Term::int(d as i64)]);
-    let time = Term::tuple(vec![Term::int(h), Term::int(mi), Term::int(s)]);
-    Ok(Term::tuple(vec![date, time]))
-}
-
 /// Selected `erlang:posixtime_to_universaltime/1` accepts an exact signed
 /// 64-bit integer, including bignums in that range, and builds the calendar
 /// tuple directly in the destination region.
@@ -4333,47 +4307,6 @@ mod selected_posix_time_tests {
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `universaltime_to_localtime_1`
 /// and `erl_time_sup.c` `univ_to_local`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "universaltime_to_localtime",
-    arity = 1,
-    cost = 1
-)]
-pub fn bif_erlang_universaltime_to_localtime_1(dt: Term) -> Result<Term, Exception> {
-    use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
-    // Delegate structure validation + field extraction to time_calendar.
-    let (y, mo, d, h, mi, s) = crate::time_calendar::extract_datetime_pub(&dt)
-        .ok_or_else(Exception::badarg_no_interner)?;
-    // OTP `erl_time_sup.c` `univ_to_local`: IN_RANGE(BASEYEAR=1902, year,
-    // INT_MAX-1). The 1902 floor is the earliest year OTP's localtime
-    // conversion guarantees on all platforms; years below it raise badarg,
-    // mirroring the bound `localtime_to_universaltime` already applies.
-    if !(1902..=i64::from(i32::MAX - 1)).contains(&y) {
-        return Err(Exception::badarg_no_interner());
-    }
-    // Build a UTC DateTime, then convert to Local.
-    let utc_result = Utc.with_ymd_and_hms(y as i32, mo, d, h, mi, s);
-    let utc_dt: DateTime<Utc> = match utc_result {
-        chrono::LocalResult::Single(dt) => dt,
-        chrono::LocalResult::Ambiguous(dt, _) => dt,
-        chrono::LocalResult::None => return Ok(dt), // non-existent; pass through
-    };
-    let local_dt = utc_dt.with_timezone(&Local);
-    Ok(Term::tuple(vec![
-        Term::tuple(vec![
-            Term::int(local_dt.year() as i64),
-            Term::int(local_dt.month() as i64),
-            Term::int(local_dt.day() as i64),
-        ]),
-        Term::tuple(vec![
-            Term::int(local_dt.hour() as i64),
-            Term::int(local_dt.minute() as i64),
-            Term::int(local_dt.second() as i64),
-        ]),
-    ]))
-}
-
 /// Convert a borrowed UTC calendar tuple through the host timezone and build
 /// the local calendar in the destination region. No owning term leaves the
 /// argument cohort.
@@ -15592,41 +15525,6 @@ mod phase4_iter_tests {
     // INT_MAX-1). Years below 1902 raise badarg -- the same bound
     // `localtime_to_universaltime` already enforces.
 
-    /// Build `{{Y,Mo,D},{H,Mi,S}}`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn datetime(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
-        Term::tuple(vec![
-            Term::tuple(vec![Term::int(y), Term::int(mo), Term::int(d)]),
-            Term::tuple(vec![Term::int(h), Term::int(mi), Term::int(s)]),
-        ])
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn universaltime_to_localtime_below_1902_is_badarg() {
-        // OTP 29.0.5: universaltime_to_localtime({{1901,12,31},{23,59,59}})
-        // -> badarg.
-        let dt = datetime(1901, 12, 31, 23, 59, 59);
-        assert!(super::bif_erlang_universaltime_to_localtime_1_inner(dt).is_err());
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn universaltime_to_localtime_year_1900_is_badarg() {
-        // OTP 29.0.5: universaltime_to_localtime({{1900,1,1},{0,0,0}}) -> badarg.
-        let dt = datetime(1900, 1, 1, 0, 0, 0);
-        assert!(super::bif_erlang_universaltime_to_localtime_1_inner(dt).is_err());
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn universaltime_to_localtime_1902_is_accepted() {
-        // OTP 29.0.5: the year-1902 floor is inclusive -- {{1902,1,1},{0,0,0}}
-        // converts successfully (returns a {{Y,Mo,D},{H,Mi,S}} tuple).
-        let dt = datetime(1902, 1, 1, 0, 0, 0);
-        let r = super::bif_erlang_universaltime_to_localtime_1_inner(dt).unwrap();
-        assert!(matches!(r.view(), ReprView::Tuple(t) if t.len() == 2));
-    }
 }
 
 // ---------------------------------------------------------------------------

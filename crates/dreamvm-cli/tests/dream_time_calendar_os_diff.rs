@@ -402,6 +402,13 @@ erlang_datetime_shapes() ->
     %% localtime_to_universaltime/1 shape
     LU = erlang:localtime_to_universaltime({{2024,6,15},{12,0,0}}),
     p("erl_l2u_shape", case LU of {{_,_,_},{_,_,_}} -> datetime_tuple; _ -> bad end),
+    p("erl_posix_epoch", erlang:posixtime_to_universaltime(0)),
+    p("erl_posix_negative", erlang:posixtime_to_universaltime(-1)),
+    p("erl_posix_known", erlang:posixtime_to_universaltime(1700000000)),
+    p("erl_posix_badarg", try erlang:posixtime_to_universaltime(no) catch error:badarg -> badarg end),
+    p("erl_u2l_below_floor", try erlang:universaltime_to_localtime({{1901,12,31},{23,59,59}}) catch error:badarg -> badarg end),
+    p("erl_u2l_floor_shape", case erlang:universaltime_to_localtime({{1902,1,1},{0,0,0}}) of
+        {{_,_,_},{_,_,_}} -> datetime_tuple; _ -> bad end),
     %% system_info(os_monotonic_time_source)
     OMTS = erlang:system_info(os_monotonic_time_source),
     p("erl_omts_is_list",  norm_bool(is_list(OMTS))).
