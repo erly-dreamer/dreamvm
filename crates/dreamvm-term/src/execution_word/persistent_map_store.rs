@@ -12707,6 +12707,182 @@ impl OwnedSemanticNestedStoreDiscovery {
     }
 }
 
+pub(super) enum OwnedSemanticForeignFragmentProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required_sources: usize,
+        required_indices: usize,
+    },
+    NeedMapCapacity {
+        work_charged: usize,
+        source: usize,
+        required: OwnedSemanticMapDiscoveryCapacity,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+/// Groups the Store census's retained Fragment roots by exact backing. One
+/// source discovery accepts every root in that backing and yields on each
+/// graph step; a later cross-backing coordinator will feed any opaque maps it
+/// finds back into the Store census before semantic comparison is published.
+pub(super) struct OwnedSemanticForeignFragmentDiscovery {
+    sources: Vec<OwnedSemanticMapDiscovery>,
+    indices: SemanticTable<UniqueFragmentIdentity, usize>,
+    next_root: usize,
+    next_source: usize,
+}
+
+impl OwnedSemanticForeignFragmentDiscovery {
+    pub(super) fn new(
+        nested: &OwnedSemanticNestedStoreDiscovery,
+    ) -> Result<Self, PersistentMapRejection> {
+        if !nested.complete {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic foreign Fragment census is incomplete",
+            });
+        }
+        Ok(Self {
+            sources: Vec::new(),
+            indices: SemanticTable::default(),
+            next_root: 0,
+            next_source: 0,
+        })
+    }
+
+    pub(super) fn reserve_capacity(
+        &mut self,
+        required_sources: usize,
+        required_indices: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        if required_sources > self.sources.len() {
+            let additional = required_sources - self.sources.len();
+            reserve_semantic_vec(
+                &mut self.sources,
+                additional,
+                false,
+                "owned semantic foreign Fragment sources",
+            )?;
+        }
+        if required_indices > self.indices.len() {
+            let additional = required_indices - self.indices.len();
+            reserve_semantic_table(
+                &mut self.indices,
+                additional,
+                "owned semantic foreign Fragment indices",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_map_capacity(
+        &mut self,
+        source: usize,
+        required: OwnedSemanticMapDiscoveryCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        self.sources
+            .get_mut(source)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .reserve_capacity(required)
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        nested: &OwnedSemanticNestedStoreDiscovery,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticForeignFragmentProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic foreign Fragment discovery needs work budget",
+            });
+        }
+        if !nested.complete {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic foreign Fragment census is incomplete",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            if let Some(root) = nested.fragment_roots.get(self.next_root) {
+                let identity = root
+                    .fragment_storage_identity()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                if let Some(source) = self.indices.get(&identity).copied() {
+                    self.sources
+                        .get_mut(source)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                        .register_same_backing_root(root)?;
+                    self.next_source = self.next_source.min(source);
+                } else {
+                    let required_sources = self
+                        .sources
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    let required_indices = self
+                        .indices
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    if self.sources.capacity() < required_sources
+                        || self.indices.capacity() < required_indices
+                    {
+                        return Ok(OwnedSemanticForeignFragmentProgress::NeedCapacity {
+                            work_charged: charged,
+                            required_sources,
+                            required_indices,
+                        });
+                    }
+                    let PersistentMapPairRoot::Fragment(fragment) =
+                        root.clone_for_map_pair_import()
+                    else {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    };
+                    let source = self.sources.len();
+                    self.sources.push(OwnedSemanticMapDiscovery::new(
+                        OwnedTerm::from_persistent_map_pair_fragment(fragment),
+                    ));
+                    self.indices.insert(identity, source);
+                }
+                self.next_root += 1;
+                charged += 1;
+                continue;
+            }
+            let Some(source) = self.sources.get_mut(self.next_source) else {
+                return Ok(OwnedSemanticForeignFragmentProgress::Ready {
+                    work_charged: charged,
+                });
+            };
+            match source.resume(1)? {
+                OwnedSemanticMapDiscoveryProgress::Pending { work_charged } => {
+                    charged += work_charged;
+                }
+                OwnedSemanticMapDiscoveryProgress::NeedCapacity {
+                    work_charged,
+                    required,
+                } => {
+                    return Ok(OwnedSemanticForeignFragmentProgress::NeedMapCapacity {
+                        work_charged: charged + work_charged,
+                        source: self.next_source,
+                        required,
+                    });
+                }
+                OwnedSemanticMapDiscoveryProgress::Ready { work_charged } => {
+                    self.next_source += 1;
+                    charged += work_charged.max(1);
+                }
+            }
+        }
+        Ok(OwnedSemanticForeignFragmentProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct OwnedSemanticNestedStoreOrderCapacity {
     orders: usize,
@@ -18065,6 +18241,27 @@ mod tests {
         }
         assert_eq!(nested.stores.len(), 2);
         assert_eq!(nested.fragment_roots.len(), 1);
+        let mut foreign = OwnedSemanticForeignFragmentDiscovery::new(&nested).unwrap();
+        loop {
+            match foreign.resume(&nested, 1).unwrap() {
+                OwnedSemanticForeignFragmentProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticForeignFragmentProgress::NeedCapacity {
+                    required_sources,
+                    required_indices,
+                    ..
+                } => foreign
+                    .reserve_capacity(required_sources, required_indices)
+                    .unwrap(),
+                OwnedSemanticForeignFragmentProgress::NeedMapCapacity {
+                    source, required, ..
+                } => foreign.reserve_map_capacity(source, required).unwrap(),
+                OwnedSemanticForeignFragmentProgress::Ready { .. } => break,
+                _ => panic!("foreign Fragment discovery exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(foreign.sources.len(), 1);
+        assert_eq!(foreign.sources[0].maps.len(), 1);
+        drop(foreign);
         let mut builder = OwnedSemanticNestedStoreOrderBuilder::new(nested).unwrap();
         loop {
             match builder.resume(1).unwrap() {
