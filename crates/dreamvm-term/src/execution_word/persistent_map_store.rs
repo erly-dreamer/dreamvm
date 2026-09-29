@@ -13852,6 +13852,10 @@ pub(super) enum OwnedSemanticNestedStoreSortProgress {
     Pending {
         work_charged: usize,
     },
+    NeedDependencyCapacity {
+        work_charged: usize,
+        required: usize,
+    },
     NeedCapacity {
         work_charged: usize,
         required_scratch: usize,
@@ -13891,6 +13895,12 @@ enum OwnedSemanticNestedStoreSortStep {
 pub(super) struct OwnedSemanticNestedStoreSorter {
     builder: OwnedSemanticNestedStoreOrderBuilder,
     scratch: Vec<usize>,
+    dependency_states: Vec<NestedVisitState>,
+    dependency_stack: Vec<NestedDfsFrame>,
+    postorder: Vec<usize>,
+    dependency_start: usize,
+    dependencies_ready: bool,
+    sort_ordinal: usize,
     store_index: usize,
     step: OwnedSemanticNestedStoreSortStep,
     awaiting: Option<OwnedSemanticNestedStoreSortCompare>,
@@ -13908,6 +13918,12 @@ impl OwnedSemanticNestedStoreSorter {
         Ok(Self {
             builder,
             scratch: Vec::new(),
+            dependency_states: Vec::new(),
+            dependency_stack: Vec::new(),
+            postorder: Vec::new(),
+            dependency_start: 0,
+            dependencies_ready: false,
+            sort_ordinal: 0,
             store_index: 0,
             step: OwnedSemanticNestedStoreSortStep::Prepare,
             awaiting: None,
@@ -13925,6 +13941,166 @@ impl OwnedSemanticNestedStoreSorter {
             )?;
         }
         Ok(())
+    }
+
+    pub(super) fn reserve_dependency_capacity(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        if required > self.dependency_states.len() {
+            let additional = required - self.dependency_states.len();
+            reserve_semantic_vec(
+                &mut self.dependency_states,
+                additional,
+                false,
+                "owned semantic nested Store dependency states",
+            )?;
+        }
+        if required > self.dependency_stack.len() {
+            let additional = required - self.dependency_stack.len();
+            reserve_semantic_vec(
+                &mut self.dependency_stack,
+                additional,
+                false,
+                "owned semantic nested Store dependency stack",
+            )?;
+        }
+        if required > self.postorder.len() {
+            let additional = required - self.postorder.len();
+            reserve_semantic_vec(
+                &mut self.postorder,
+                additional,
+                false,
+                "owned semantic nested Store postorder",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Visit one Store entry root or DFS edge. The immutable census already
+    /// owns every directly nested Store, so no new source is acquired here.
+    fn resume_dependencies(&mut self) -> Result<OwnedSemanticNestedStoreSortProgress, PersistentMapRejection> {
+        let count = self.builder.discovery.stores.len();
+        if self.dependency_states.len() < count {
+            if self.dependency_states.capacity() < count {
+                return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                    work_charged: 0,
+                    required: count,
+                });
+            }
+            self.dependency_states.push(NestedVisitState::Unseen);
+            return Ok(OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 });
+        }
+        if let Some(frame) = self.dependency_stack.last().copied() {
+            let order = *self
+                .builder
+                .orders
+                .get(frame.store)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let sides = order
+                .len
+                .checked_mul(2)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            if frame.next_dependency == sides {
+                if self.postorder.capacity() < count {
+                    return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                        work_charged: 0,
+                        required: count,
+                    });
+                }
+                self.postorder.push(frame.store);
+                self.dependency_states[frame.store] = NestedVisitState::Done;
+                self.dependency_stack.pop();
+                return Ok(OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 });
+            }
+            let physical = frame.next_dependency / 2;
+            let checkpoint = *self
+                .builder
+                .discovery
+                .entry_checkpoints
+                .get(
+                    order
+                        .checkpoint_start
+                        .checked_add(physical)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                )
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let store = self
+                .builder
+                .discovery
+                .stores
+                .get(frame.store)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let entry = store
+                .map
+                .entry_from_checkpoint(checkpoint)
+                .map_err(map_snapshot_resume_error)?;
+            let root = if frame.next_dependency % 2 == 0 {
+                entry.key()
+            } else {
+                entry.value()
+            };
+            let child = root
+                .nested_store_edge()
+                .map(|edge| {
+                    self.builder
+                        .discovery
+                        .indices
+                        .get(&edge.identity())
+                        .copied()
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+                })
+                .transpose()?;
+            let frame_index = self.dependency_stack.len() - 1;
+            if let Some(child) = child {
+                match self.dependency_states[child] {
+                    NestedVisitState::Unseen => {
+                        if self.dependency_stack.capacity() < count {
+                            return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                                work_charged: 0,
+                                required: count,
+                            });
+                        }
+                        self.dependency_states[child] = NestedVisitState::Visiting;
+                        self.dependency_stack.push(NestedDfsFrame {
+                            store: child,
+                            next_dependency: 0,
+                        });
+                    }
+                    NestedVisitState::Visiting => {
+                        return Err(PersistentMapRejection::CyclicNestedMapGraph);
+                    }
+                    NestedVisitState::Done => {}
+                }
+            }
+            self.dependency_stack
+                .get_mut(frame_index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                .next_dependency += 1;
+            return Ok(OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 });
+        }
+        if self.dependency_start < count {
+            let start = self.dependency_start;
+            self.dependency_start += 1;
+            if self.dependency_states[start] == NestedVisitState::Unseen {
+                if self.dependency_stack.capacity() < count {
+                    self.dependency_start -= 1;
+                    return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                        work_charged: 0,
+                        required: count,
+                    });
+                }
+                self.dependency_states[start] = NestedVisitState::Visiting;
+                self.dependency_stack.push(NestedDfsFrame {
+                    store: start,
+                    next_dependency: 0,
+                });
+            }
+            return Ok(OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 });
+        }
+        self.dependencies_ready = true;
+        self.store_index = self.postorder.first().copied().unwrap_or(0);
+        Ok(OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 })
     }
 
     fn current_order(&self) -> Result<NestedMapOrder, PersistentMapRejection> {
@@ -14033,11 +14209,34 @@ impl OwnedSemanticNestedStoreSorter {
         }
         let mut charged = 0;
         while charged < work_budget {
-            let Some(store) = self.builder.discovery.stores.get(self.store_index) else {
+            if !self.dependencies_ready {
+                match self.resume_dependencies()? {
+                    OwnedSemanticNestedStoreSortProgress::Pending { work_charged } => {
+                        charged += work_charged;
+                        continue;
+                    }
+                    OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                        required, ..
+                    } => {
+                        return Ok(OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                            work_charged: charged,
+                            required,
+                        });
+                    }
+                    _ => unreachable!("dependency stage only advances its own cursor"),
+                }
+            }
+            if self.sort_ordinal == self.postorder.len() {
                 return Ok(OwnedSemanticNestedStoreSortProgress::Ready {
                     work_charged: charged,
                 });
-            };
+            }
+            let store = self
+                .builder
+                .discovery
+                .stores
+                .get(self.store_index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             if let Some(request) = self.awaiting {
                 return Ok(OwnedSemanticNestedStoreSortProgress::Compare {
                     work_charged: charged,
@@ -14046,7 +14245,8 @@ impl OwnedSemanticNestedStoreSorter {
             }
             let len = self.current_order()?.len;
             if !store.order_lineage.is_dynamic() {
-                self.store_index += 1;
+                self.sort_ordinal += 1;
+                self.store_index = self.postorder.get(self.sort_ordinal).copied().unwrap_or(0);
                 charged += 1;
                 continue;
             }
@@ -14157,7 +14357,8 @@ impl OwnedSemanticNestedStoreSorter {
                     charged += 1;
                 }
                 OwnedSemanticNestedStoreSortStep::CompleteStore => {
-                    self.store_index += 1;
+                    self.sort_ordinal += 1;
+                    self.store_index = self.postorder.get(self.sort_ordinal).copied().unwrap_or(0);
                     self.step = OwnedSemanticNestedStoreSortStep::Prepare;
                     charged += 1;
                 }
@@ -14419,6 +14620,7 @@ pub(super) enum OwnedSemanticCrossBackingScheduleProgress {
         work_charged: usize,
         required: OwnedSemanticNestedStoreOrderCapacity,
     },
+    NeedDependencyCapacity { work_charged: usize, required: usize },
     NeedScratch {
         work_charged: usize,
         required: usize,
@@ -14594,6 +14796,19 @@ impl OwnedSemanticCrossBackingSchedule {
             });
         };
         sorter.reserve_scratch(required)
+    }
+
+    pub(super) fn reserve_dependency_capacity(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        let Some(OwnedSemanticCrossBackingStoreState::Sort { sorter, .. }) = self.store.as_mut()
+        else {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Store dependency order is not active",
+            });
+        };
+        sorter.reserve_dependency_capacity(required)
     }
 
     pub(super) fn reserve_pair_capacity(
@@ -14772,6 +14987,17 @@ impl OwnedSemanticCrossBackingSchedule {
                     match sorter.resume(1)? {
                         OwnedSemanticNestedStoreSortProgress::Pending { work_charged } => {
                             charged += work_charged;
+                        }
+                        OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                            work_charged,
+                            required,
+                        } => {
+                            return Ok(
+                                OwnedSemanticCrossBackingScheduleProgress::NeedDependencyCapacity {
+                                    work_charged: charged + work_charged,
+                                    required,
+                                },
+                            );
                         }
                         OwnedSemanticNestedStoreSortProgress::NeedCapacity {
                             work_charged,
@@ -19741,6 +19967,9 @@ mod tests {
                 OwnedSemanticCrossBackingScheduleProgress::NeedOrderCapacity {
                     required, ..
                 } => schedule.reserve_order_capacity(required).unwrap(),
+                OwnedSemanticCrossBackingScheduleProgress::NeedDependencyCapacity {
+                    required, ..
+                } => schedule.reserve_dependency_capacity(required).unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedScratch { required, .. } => {
                     schedule.reserve_scratch(required).unwrap();
                 }
@@ -19761,6 +19990,7 @@ mod tests {
         };
         assert_eq!(sorter.builder.orders.len(), 2);
         assert_eq!(sorter.builder.order_indices.len(), 3);
+        assert_eq!(sorter.postorder, [1, 0]);
         let store_root = PersistentRoot::from_nested_store_edge(
             PersistentNestedStoreEdge::from_shared(Arc::clone(
                 &sorter.builder.discovery.stores[0],
@@ -19944,6 +20174,9 @@ mod tests {
         loop {
             match sorter.resume(1).unwrap() {
                 OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticNestedStoreSortProgress::NeedDependencyCapacity {
+                    required, ..
+                } => sorter.reserve_dependency_capacity(required).unwrap(),
                 OwnedSemanticNestedStoreSortProgress::NeedCapacity {
                     required_scratch, ..
                 } => sorter.reserve_scratch(required_scratch).unwrap(),
