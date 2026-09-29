@@ -839,17 +839,17 @@ OTP's file layout exactly:
   BEAM spawn form constructs its detached execution intent before calling the
   scheduler owner's typed BEAM admission path; no published child is retrofitted
   with an intent. Its
-  `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` paths accept only
-  bounded proper lists of byte integers, matching OTP's `intlist_to_buf`
-  boundary rather than treating binaries or Unicode character lists as
-  alternate spellings. A non-local numeric channel must resolve through the
-  per-VM connected-peer snapshot, and the resulting external identity uses
-  the peer creation advertised by the current distribution handshake; an
-  interned node-name atom alone grants no authority. Remote references
-  preserve one through five words, while local references follow OTP's exact
-  three-or-five shape, 18-bit first-word limit, fixed ordinary-scheduler
-  bound, and five-word pid-before-magic precedence. A missing magic payload
-  becomes an ordinary local reference with the same first three encoded words.
+  textual identity conversions use the selected lexical native call and its
+  destination build transaction. `ref_to_list/1` shares the diagnostic
+  printer's canonical reversed-word spelling and saves an existing weak magic
+  association before publishing text. The inverse paths accept bounded proper
+  byte lists, preserve OTP's C-string NUL termination and wrapping decimal
+  accumulation, and resolve non-local channels only through this VM's admitted
+  atoms and live distribution creation. An interned atom alone grants no
+  authority. Remote references preserve one through five words; local
+  references follow OTP's exact three-or-five shape, 18-bit first-word limit,
+  fixed ordinary-scheduler bound, and pid-before-magic precedence. Missing
+  magic payloads become ordinary references without retaining an allocation.
   The selected interpreter owns `erlang:send/2,3`, callable `erlang:'!'/2`,
   and the send opcode through the same rooted send transaction. Callable bang
   shares the two-argument send continuation. OTP `bif.c::ebif_bang_2`

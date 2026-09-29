@@ -233,6 +233,14 @@ impl LexicalResourceRef<'_> {
 }
 
 impl LexicalMagicRef<'_> {
+    /// Publish this existing weak association before formatting its identity.
+    ///
+    /// Returns no payload owner or resident storage handle.
+    pub fn save_text_identity(self) -> Result<Ref, dreamvm_term::MagicReferenceSaveError> {
+        self.payload.save_reference(self.identity)?;
+        Ok(self.identity.clone())
+    }
+
     /// Whether this shell carries the exact expected reference identity.
     #[must_use]
     pub fn identity_matches(self, expected: &Ref) -> bool {
@@ -511,7 +519,6 @@ impl<'view> TermRef<'view> {
                 RegionSetIntegerSignMagnitude::NotInteger => TermIntegerSignMagnitude::NotInteger,
             })
     }
-
 
     /// Classify one `is_function/2` arity operand without retaining it.
     ///
@@ -1447,7 +1454,6 @@ impl<'build> NativeBuild<'_, 'build> {
     ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
         self.inner.bigint(value).map(|inner| NativeBuilt { inner })
     }
-
 
     /// Stage one finite floating-point value.
     ///

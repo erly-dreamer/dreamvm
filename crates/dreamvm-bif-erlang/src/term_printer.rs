@@ -254,9 +254,9 @@ impl Printer {
                 reference_bytes(context, &reference)?
             }
             YieldingEtfIdentity::Pid(pid) => Self::channel(context, &pid.node_atom())?
-                .map(|channel| format!("<{channel}.{}.{}>", pid.id(), pid.serial()).into_bytes()),
+                .map(|channel| format_pid_identity(channel, &pid)),
             YieldingEtfIdentity::Port(port) => Self::channel(context, &port.node_atom())?
-                .map(|channel| format!("#Port<{channel}.{}>", port.id()).into_bytes()),
+                .map(|channel| format_port_identity(channel, &port)),
         };
         if let Some(text) = text {
             self.append(&text)
@@ -1059,12 +1059,7 @@ fn reference_bytes(
     let Some(channel) = Printer::channel(context, &reference.node_atom())? else {
         return Ok(None);
     };
-    let mut text = format!("#Ref<{channel}");
-    for id in reference.ids().iter().rev() {
-        text.push_str(&format!(".{id}"));
-    }
-    text.push('>');
-    Ok(Some(text.into_bytes()))
+    Ok(Some(format_reference_identity(channel, reference)))
 }
 
 fn printable_list_byte(value: i64) -> bool {
@@ -1115,4 +1110,24 @@ fn atom_bytes(atom: &Atom) -> Vec<u8> {
         bytes.push(b'\'');
     }
     bytes
+}
+
+/// Canonical OTP reference spelling, with words in reverse wire order.
+pub(crate) fn format_reference_identity(channel: u32, reference: &dreamvm_term::Ref) -> Vec<u8> {
+    let mut text = format!("#Ref<{channel}");
+    for id in reference.ids().iter().rev() {
+        text.push_str(&format!(".{id}"));
+    }
+    text.push('>');
+    text.into_bytes()
+}
+
+/// Canonical OTP PID spelling.
+pub(crate) fn format_pid_identity(channel: u32, pid: &dreamvm_term::Pid) -> Vec<u8> {
+    format!("<{channel}.{}.{}>", pid.id(), pid.serial()).into_bytes()
+}
+
+/// Canonical OTP port spelling.
+pub(crate) fn format_port_identity(channel: u32, port: &dreamvm_term::Port) -> Vec<u8> {
+    format!("#Port<{channel}.{}>", port.id()).into_bytes()
 }

@@ -72617,6 +72617,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             };
             let vm_registries = ctx.vm_registries;
+            let text_ref_scheduler_count = vm_registries.and_then(|vm| {
+                u16::try_from(vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed)).ok()
+            });
             let port_liveness = |port: &dreamvm_term::Port| {
                 vm_registries.and_then(|vm| vm.system_profile_port_is_alive(port))
             };
@@ -72624,6 +72627,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops)
                     .with_local_fun_name_lookup(&local_fun_name_lookup)
                     .with_coverage_module_loaded(&coverage_module_loaded)
+                    .with_text_ref_scheduler_count(text_ref_scheduler_count)
                     .with_port_liveness(&port_liveness);
             if let Some(source) = loader_file_source {
                 process = process.with_loader_file_source(source);

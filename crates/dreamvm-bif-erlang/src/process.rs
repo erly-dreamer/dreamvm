@@ -40,11 +40,11 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, BifCostModel as SelectedBifCostModel, ExceptionSpec,
     NativeCall, TermRef, TermRefListItem, TermRefListVisit,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
 use dreamvm_bif_traits::{
     BifCostMetadata, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, ResolvedBifCostProvenance,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{BifCostModel, Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -355,118 +355,304 @@ fn bif_node_0_selected<'call>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// erlang:ref_to_list/1 / pid_to_list/1 / port_to_list/1
-//
-// These format identity terms (Pid / Port / Ref) into the OTP shell-charlist
-// shape.  The format matches OTP's `erl_printf_term.c` exactly:
-//
-//   #Ref<channel_no.id[n-1]...id[0]>
-//   <channel_no.number.serial>
-//   #Port<channel_no.id>
-//
-// where `channel_no` is:
-//   - 0 (ERST_INTERNAL_CHANNEL_NO) for any term whose node atom equals the
-//     live local node atom.
-//   - the atom-table index of the node-name atom for external terms.
-//
-// This mirrors OTP's `ref_channel_no` / `pid_channel_no` macros
-// (`erts/emulator/beam/erl_node_container_utils.h:102-116`):
-//   "For this node (and previous incarnations of this node), 0 is used as
-//    channel no.  For other nodes, the atom index of the atom corresponding
-//    to the node name is used as channel no."
-//
-// Using a numeric channel_no (rather than the literal node-name string)
-// keeps the charlist within the 0-255 byte range that Elixir's
-// `IO.iodata_to_binary` requires, fixing the ArgumentError that fires when
-// a non-ASCII node name is embedded as codepoints.
-//
-// `list_to_ref/1` and `list_to_port/1` are the inverses: they parse N as a
-// raw atom-table index, call `AtomTable::by_raw_index` to recover the node
-// name, and reconstruct the term.
-// ---------------------------------------------------------------------------
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_identity_channel(
+    process: &mut ProcessBifContext<'_>,
+    node: &Atom,
+) -> Result<u32, ExceptionSpec> {
+    if process.is_local_node(node) {
+        return Ok(0);
+    }
+    process
+        .intern_atom_name(node.as_str())
+        .map_err(|_| ExceptionSpec::SystemLimit)?;
+    dreamvm_term::atom_registry::try_intern_atom(node)
+        .map(|atom| atom.index())
+        .map_err(|_| ExceptionSpec::SystemLimit)
+}
 
-/// Format the node slot for the OTP shell shape: `0` for local, the atom-
-/// table index of the node atom for remote.
-///
-/// Interns `term_node` into `atom_table` if not already present.  Returns
-/// 0 if `term_node == local_node`, otherwise the global 24-bit atom-table
-/// index for `term_node`.
-///
-/// OTP source: `erl_node_container_utils.h` `dist_entry_channel_no` (lines
-/// 102-117) -- local node always 0, external node uses `atom_val(sysname)`.
-fn ref_node_slot(
-    term_node: &erly_symbols::Atom,
-    local_node: &erly_symbols::Atom,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) -> u32 {
-    if term_node == local_node {
-        0
-    } else {
-        // Intern the remote node atom and return its global index.  On a
-        // healthy VM the atom is almost certainly already in the table (it
-        // arrived via the distribution wire or was produced by a prior
-        // `erlang:node/0` call), so the intern is usually a fast-path
-        // read-lock hit.
-        atom_table
-            .intern(term_node.as_str())
-            .map(|idx| idx.index())
-            .unwrap_or(0)
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_text_node(
+    process: &ProcessBifContext<'_>,
+    channel: u64,
+) -> Result<Option<(Atom, u32)>, ExceptionSpec> {
+    if channel == 0 {
+        return Ok(None);
+    }
+    let channel = u32::try_from(channel).map_err(|_| ExceptionSpec::Badarg)?;
+    let node = process
+        .text_channel_atom(channel)
+        .ok_or(ExceptionSpec::Badarg)?;
+    if process.is_local_node(&node) {
+        return Ok(None);
+    }
+    let creation = process
+        .text_identity_domain()
+        .connected_node_entry(&node)
+        .ok_or(ExceptionSpec::Badarg)?
+        .creation;
+    Ok(Some((node, creation)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_identity_bytes(args: BifArgs<'_>, limit: usize) -> Result<Vec<u8>, ExceptionSpec> {
+    args.with_term_ref(0, |term| {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(limit)
+            .map_err(|_| ExceptionSpec::SystemLimit)?;
+        let mut invalid = false;
+        let visit = term
+            .visit_list(limit + 1, |item| {
+                let TermRefListItem::Element(value) = item else {
+                    invalid = true;
+                    return false;
+                };
+                let Some(byte) = value.as_small().and_then(|value| u8::try_from(value).ok()) else {
+                    invalid = true;
+                    return false;
+                };
+                if bytes.len() == limit {
+                    invalid = true;
+                    return false;
+                }
+                bytes.push(byte);
+                true
+            })
+            .map_err(|_| ExceptionSpec::RustPanic)?;
+        if invalid || !matches!(visit, TermRefListVisit::Proper { .. }) {
+            return Err(ExceptionSpec::Badarg);
+        }
+        // OTP parses a C string after copying the entire bounded proper list.
+        if let Some(nul) = bytes.iter().position(|byte| *byte == 0) {
+            bytes.truncate(nul);
+        }
+        Ok(bytes)
+    })
+    .map_err(|_| ExceptionSpec::RustPanic)?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn text_decimal(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(bytes.iter().fold(0u64, |value, byte| {
+        value.wrapping_mul(10).wrapping_add(u64::from(byte - b'0'))
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_identity_text<'call>(
+    kind: u8,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let text = args
+        .with_term_ref(0, |term| -> Result<Vec<u8>, ExceptionSpec> {
+            match kind {
+                0 => {
+                    let reference = if let Some(reference) = term
+                        .with_ordinary_ref(Clone::clone)
+                        .map_err(|_| ExceptionSpec::RustPanic)?
+                    {
+                        reference
+                    } else {
+                        term.with_magic_ref(|reference| reference.save_text_identity())
+                            .map_err(|_| ExceptionSpec::RustPanic)?
+                            .ok_or(ExceptionSpec::Badarg)?
+                            .map_err(|_| ExceptionSpec::Badarg)?
+                    };
+                    let channel = selected_identity_channel(process, &reference.node_atom())?;
+                    Ok(crate::term_printer::format_reference_identity(
+                        channel, &reference,
+                    ))
+                }
+                1 => {
+                    let pid = term
+                        .with_pid(Clone::clone)
+                        .map_err(|_| ExceptionSpec::RustPanic)?
+                        .ok_or(ExceptionSpec::Badarg)?;
+                    let channel = selected_identity_channel(process, &pid.node_atom())?;
+                    Ok(crate::term_printer::format_pid_identity(channel, &pid))
+                }
+                _ => {
+                    let port = term
+                        .as_port()
+                        .map_err(|_| ExceptionSpec::RustPanic)?
+                        .ok_or(ExceptionSpec::Badarg)?;
+                    let channel = selected_identity_channel(process, &port.node_atom())?;
+                    Ok(crate::term_printer::format_port_identity(channel, &port))
+                }
+            }
+        })
+        .map_err(|_| ExceptionSpec::RustPanic)
+        .and_then(|text| text);
+    let text = match text {
+        Ok(text) => text,
+        Err(error) => return selected_process_observation_raise(call, error),
+    };
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for byte in text.into_iter().rev() {
+            let head = builder.small(i64::from(byte))?;
+            list = builder.cons(head, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => selected_process_observation_install_failure(call, error),
     }
 }
 
-/// A distribution entry resolved from an OTP textual identity channel.
-enum TextIdentityNode {
-    /// The current VM's distribution entry.
-    Local,
-    /// A currently connected peer and its exact advertised creation.
-    Remote {
-        node: erly_symbols::Atom,
-        creation: u32,
-    },
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_parse_identity<'call>(
+    kind: u8,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let parsed = (|| -> Result<_, ExceptionSpec> {
+        let bytes = selected_identity_bytes(
+            args,
+            match kind {
+                0 => 71,
+                1 => 64,
+                _ => 38,
+            },
+        )?;
+        let prefix: &[u8] = match kind {
+            0 => b"#Ref<",
+            1 => b"<",
+            _ => b"#Port<",
+        };
+        let inner = bytes
+            .strip_prefix(prefix)
+            .and_then(|bytes| bytes.strip_suffix(b">"))
+            .ok_or(ExceptionSpec::Badarg)?;
+        let mut numbers = Vec::new();
+        numbers
+            .try_reserve_exact(6)
+            .map_err(|_| ExceptionSpec::SystemLimit)?;
+        for part in inner.split(|byte| *byte == b'.') {
+            if numbers.len() == 6 {
+                return Err(ExceptionSpec::Badarg);
+            }
+            numbers.push(text_decimal(part).ok_or(ExceptionSpec::Badarg)?);
+        }
+        if !match kind {
+            0 => (2..=6).contains(&numbers.len()),
+            1 => numbers.len() == 3,
+            _ => numbers.len() == 2,
+        } {
+            return Err(ExceptionSpec::Badarg);
+        }
+        if kind == 2 {
+            numbers[0] = u64::from(numbers[0] as u32);
+        }
+        if kind == 0 && numbers.iter().any(|value| *value > u64::from(u32::MAX)) {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let remote = selected_text_node(process, numbers[0])?;
+        Ok((numbers, remote))
+    })();
+    let (numbers, remote) = match parsed {
+        Ok(value) => value,
+        Err(error) => return selected_process_observation_raise(call, error),
+    };
+    let domain = process.text_identity_domain();
+    let result = match kind {
+        1 => {
+            let pid = match remote {
+                Some((node, creation)) => Ok(Pid::external(erly_symbols::Pid::new(
+                    node,
+                    numbers[1] as u32,
+                    numbers[2] as u32,
+                    creation,
+                ))),
+                None => u32::try_from(numbers[1])
+                    .ok()
+                    .zip(u32::try_from(numbers[2]).ok())
+                    .and_then(|(id, serial)| domain.mint_pid(id, serial).ok())
+                    .ok_or(()),
+            };
+            match pid {
+                Ok(pid) => call.return_pid(args, pid),
+                Err(()) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+            }
+        }
+        2 => {
+            let port = match remote {
+                Some((node, creation)) => Ok(Port::external(erly_symbols::Port::new(
+                    node, numbers[1], creation,
+                ))),
+                None => domain.mint_port(numbers[1]).map_err(|_| ()),
+            };
+            let port = match port {
+                Ok(port) => port,
+                Err(()) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+            };
+            call.return_built(args, &[], move |builder| {
+                let value = builder.port(port)?;
+                builder.select(value)
+            })
+        }
+        _ => {
+            let mut ids_storage = [0u32; 5];
+            let ids = &mut ids_storage[..numbers.len() - 1];
+            for (destination, value) in ids.iter_mut().zip(numbers[1..].iter().rev()) {
+                *destination = *value as u32;
+            }
+            let (reference, payload) = match remote {
+                Some((node, creation)) => {
+                    let reference = erly_symbols::Ref::new(node, creation, ids)
+                        .expect("validated ETF reference words");
+                    (Ref::external(reference), None)
+                }
+                None => {
+                    let Some(total) = process.text_ref_scheduler_count() else {
+                        return selected_process_observation_raise(
+                            call,
+                            ExceptionSpec::SystemLimit,
+                        );
+                    };
+                    let classified = domain.classify_local_text_ref(ids, total).ok();
+                    let Some(classified) = classified else {
+                        return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+                    };
+                    let kind = classified.kind();
+                    let reference = match domain.materialize_local_text_ref(classified) {
+                        Ok(reference) => reference,
+                        Err(_) => {
+                            return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+                        }
+                    };
+                    let payload = if kind == LocalTextRefKind::MagicCandidate {
+                        domain.recover_magic_reference(&reference)
+                    } else {
+                        None
+                    };
+                    (reference, payload)
+                }
+            };
+            call.return_built(args, &[], move |builder| {
+                let value = match payload {
+                    Some(payload) => builder.magic_reference(reference, payload)?,
+                    None => builder.reference(reference)?,
+                };
+                builder.select(value)
+            })
+        }
+    };
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => selected_process_observation_install_failure(call, error),
+    }
 }
 
-/// Resolve a numeric channel number to a live distribution entry.
-///
-/// Inverse of `ref_node_slot`: given the `N` parsed from a
-/// `"#Ref<N.X.Y.Z>"` or `"#Port<N.Id>"` string, recover the
-/// corresponding current node incarnation.
-///
-/// `0` (`ERST_INTERNAL_CHANNEL_NO`) maps to the local node. A nonzero value
-/// must resolve to an atom and then to the daemon-maintained connected-peer
-/// snapshot. Merely interning an atom does not create a distribution entry.
-///
-/// OTP analogue: `erts_channel_no_to_dist_entry` in `erl_node_tables.c`,
-/// followed by the `dep->cid` live-connection check in each parser BIF.
-fn resolve_text_identity_node(
-    channel_no: u32,
-    table: &dreamvm_process::ResidentOps<'_>,
-) -> Result<TextIdentityNode, Exception> {
-    if channel_no == 0 {
-        return Ok(TextIdentityNode::Local);
-    }
-    let name = table
-        .atom_table()
-        .by_raw_index(channel_no)
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let node = erly_symbols::Atom::from_utf8(name.as_bytes())
-        .map_err(|_| Exception::badarg_no_interner())?;
-    if node == table.local_node() {
-        return Ok(TextIdentityNode::Local);
-    }
-    let creation = crate::lifecycle::connected_peer_creation_bif(node.as_str())
-        .ok_or_else(Exception::badarg_no_interner)?;
-    Ok(TextIdentityNode::Remote { node, creation })
-}
-
-/// `erlang:ref_to_list/1` -- format a reference as the Erlang shell charlist
-/// `#Ref<NodeIdx.id0.id1...>` where `NodeIdx` is `0` for a local ref and
-/// the node name otherwise.
-///
-/// Elixir's `Inspect.Reference.inspect/2` pattern-matches `#Ref` and runs
-/// the tail through `IO.iodata_to_binary`; the OTP-shape format is what
-/// Phoenix's logger crash-translator expects.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// Canonical OTP textual identity conversion through the lexical resident call.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "ref_to_list",
@@ -474,77 +660,17 @@ fn resolve_text_identity_node(
     cost = 1,
     wants_process = true
 )]
-fn bif_ref_to_list_proc(
+fn bif_ref_to_list_selected<'call>(
     _caller: &Pid,
-    reference: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Diagnostic trace for the `Inspect.Reference` ArgumentError path
-    // (task #34). Enable with
-    // `DREAM_LOG=dreamvm_bif_erlang::ref_to_list=trace`.
-    if tracing::enabled!(target: "dreamvm_bif_erlang::ref_to_list", tracing::Level::TRACE) {
-        let (term_kind, non_ref_repr) = match reference.view() {
-            ReprView::Ref(_) => ("ref", None),
-            other => ("non-ref", Some(format!("{other:?}"))),
-        };
-        tracing::trace!(
-            target: "dreamvm_bif_erlang::ref_to_list",
-            caller = ?_caller,
-            term_kind,
-            non_ref_repr,
-            "ref_to_list",
-        );
-    }
-    // In OTP, NIF resources are magic references: they carry _TAG_HEADER_REF
-    // and therefore pass is_ref() and ref_to_list/1 formats them as #Ref<...>
-    // using their node/id words (erl_printf_term.c REF_DEF fall-through for
-    // BIN_REF_DEF / magic refs). DREAM stores resources as Repr::Resource --
-    // a separate term variant -- so is_reference/1 explicitly accepts them
-    // (see interp is_reference_accepts_resource test) but the pattern match
-    // below must also handle them. We format using the Arc pointer address
-    // split into two 32-bit words, which gives a stable, unique identity that
-    // makes Inspect.Reference.inspect/2 succeed without crashing.
-    // OTP ref: erts/emulator/beam/bif.c:4449-4454; erl_printf_term.c:493-506.
-    match reference.view() {
-        ReprView::Resource(res) => {
-            let addr = res.as_ptr() as usize;
-            let hi = (addr >> 32) as u32;
-            let lo = addr as u32;
-            let s = format!("#Ref<0.{lo}.{hi}.0>");
-            return Ok(crate::stdlib::string_to_charlist(&s));
-        }
-        ReprView::Ref(_) => {}
-        _ => return Err(Exception::badarg_no_interner()),
-    }
-    let ReprView::Ref(r) = reference.view() else {
-        unreachable!("matched above")
-    };
-    // OTP's ref_to_list_1 publishes the same weak association through
-    // erts_magic_ref_save_bin before exposing the textual identity.
-    if let Some(payload) = reference.magic_payload() {
-        payload
-            .save_reference(r)
-            .map_err(|_| Exception::badarg_no_interner())?;
-    }
-    let channel_no = ref_node_slot(&r.node_atom(), &table.local_node(), table.atom_table());
-    let mut s = String::with_capacity(32);
-    s.push_str("#Ref<");
-    s.push_str(&channel_no.to_string());
-    // OTP prints ids from highest index to lowest (erl_printf_term.c REF_DEF:
-    // `for (i = ref_no_numbers-1; i >= 0; i--)`).  erly stores them in
-    // ascending wire order; we must reverse to match.
-    for word in r.ids().iter().rev() {
-        use std::fmt::Write;
-        let _ = write!(s, ".{word}");
-    }
-    s.push('>');
-    Ok(crate::stdlib::string_to_charlist(&s))
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_identity_text(0, call, args, process)
 }
 
-/// `erlang:pid_to_list/1` -- format a pid as the Erlang shell charlist
-/// `<NodeIdx.id.serial>`. `NodeIdx` follows the same OTP `0`-for-local
-/// rule as `ref_to_list/1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// Canonical OTP textual identity conversion through the lexical resident call.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "pid_to_list",
@@ -552,23 +678,17 @@ fn bif_ref_to_list_proc(
     cost = 1,
     wants_process = true
 )]
-fn bif_pid_to_list_proc(
+fn bif_pid_to_list_selected<'call>(
     _caller: &Pid,
-    pid: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let ReprView::Pid(p) = pid.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let channel_no = ref_node_slot(&p.node_atom(), &table.local_node(), table.atom_table());
-    let s = format!("<{}.{}.{}>", channel_no, p.id(), p.serial());
-    Ok(crate::stdlib::string_to_charlist(&s))
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_identity_text(1, call, args, process)
 }
 
-/// `erlang:port_to_list/1` -- format a port as the Erlang shell charlist
-/// `#Port<NodeIdx.id>` where `NodeIdx` follows the same OTP `0`-for-local
-/// rule as `ref_to_list/1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// Canonical OTP textual identity conversion through the lexical resident call.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "port_to_list",
@@ -576,139 +696,17 @@ fn bif_pid_to_list_proc(
     cost = 1,
     wants_process = true
 )]
-fn bif_port_to_list_proc(
+fn bif_port_to_list_selected<'call>(
     _caller: &Pid,
-    port: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let ReprView::Port(p) = port.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let channel_no = ref_node_slot(&p.node_atom(), &table.local_node(), table.atom_table());
-    let s = format!("#Port<{}.{}>", channel_no, p.id());
-    Ok(crate::stdlib::string_to_charlist(&s))
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_identity_text(2, call, args, process)
 }
 
-// ---------------------------------------------------------------------------
-// erlang:list_to_port/1 and erlang:list_to_ref/1
-// ---------------------------------------------------------------------------
-//
-// Inverses of `port_to_list/1` and `ref_to_list/1`. Parse the string
-// representation produced by their counterparts and reconstruct the term.
-// Both are process-BIFs because they need the local node atom to
-// correctly stamp the identity of the reconstructed term.
-
-const LIST_TO_PID_MAX_BYTES: usize = 64;
-const LIST_TO_PORT_MAX_BYTES: usize = 38;
-const LIST_TO_REF_MAX_BYTES: usize = 71;
-
-/// Copy an OTP integer list into a bounded byte string.
-///
-/// `utils.c::intlist_to_buf` accepts only a proper list whose elements are
-/// integers in `0..=255`, and fails before writing beyond the caller's fixed
-/// buffer. In particular, these BIFs do not accept binaries or Unicode
-/// codepoints above one byte.
-fn bounded_byte_list_to_string(term: &Term, max_len: usize) -> Option<String> {
-    let mut bytes = Vec::with_capacity(max_len.min(32));
-    let mut cursor = term;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return String::from_utf8(bytes).ok(),
-            ReprView::Cons(head, tail) => {
-                let ReprView::Int(value) = head.view() else {
-                    return None;
-                };
-                let byte = u8::try_from(value).ok()?;
-                if bytes.len() == max_len {
-                    return None;
-                }
-                bytes.push(byte);
-                cursor = tail;
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn parse_decimal_u32(text: &str) -> Option<u32> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-fn parse_decimal_u64(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-/// `erlang:list_to_port/1` -- parse "#Port<N.Num>" into a Port term.
-///
-/// Inverse of `port_to_list/1`. Accepts the canonical OTP shell format
-/// `"#Port<N.Num>"` where `N` is a numeric atom-table index: `0` for the
-/// local node, or the `AtomTable::intern` index of the remote node atom.
-/// DREAM maps `0` to the local node; any non-zero `N` must resolve through
-/// `AtomTable::by_raw_index` to a currently connected peer.
-///
-/// Raises `error:badarg` on any malformed or invalid input.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `list_to_port_1`; channel-number
-/// reverse-lookup via `erts_channel_no_to_dist_entry` (`erl_node_tables.c`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "list_to_port",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_list_to_port_proc(
-    _caller: &Pid,
-    arg: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let s = bounded_byte_list_to_string(&arg, LIST_TO_PORT_MAX_BYTES)
-        .ok_or_else(Exception::badarg_no_interner)?;
-    // Expected: "#Port<N.Num>" where N is a numeric atom-table index.
-    let s = s
-        .strip_prefix("#Port<")
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let s = s
-        .strip_suffix('>')
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let (node_str, num_str) = s
-        .rsplit_once('.')
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let num = parse_decimal_u64(num_str).ok_or_else(Exception::badarg_no_interner)?;
-    // Resolve node: 0 means local; non-zero is a raw atom-table index.
-    let node_idx = parse_decimal_u32(node_str).ok_or_else(Exception::badarg_no_interner)?;
-    let port = match resolve_text_identity_node(node_idx, table)? {
-        TextIdentityNode::Local => table
-            .identity_domain()
-            .mint_port(num)
-            .map_err(|_| Exception::badarg_no_interner())?,
-        TextIdentityNode::Remote { node, creation } => {
-            Port::external(erly_symbols::Port::new(node, num, creation))
-        }
-    };
-    Ok(Term::port(port))
-}
-
-/// `erlang:list_to_ref/1` -- parse "#Ref<N.X.Y.Z>" into a Ref term.
-///
-/// Inverse of `ref_to_list/1`. Accepts `"#Ref<N.id0.id1...>"` where `N` is a
-/// numeric atom-table index: `0` for the local node, or the index produced by
-/// `ref_to_list` for a remote node atom. OTP requires exactly three or five
-/// words for a local reference; remote references retain ETF's one-through-five
-/// word range.
-///
-/// Raises `error:badarg` on any malformed input.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `list_to_ref_1`; channel-number
-/// reverse-lookup via `erts_channel_no_to_dist_entry` (`erl_node_tables.c`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// Canonical OTP textual identity conversion through the lexical resident call.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "list_to_ref",
@@ -716,108 +714,17 @@ fn bif_list_to_port_proc(
     cost = 1,
     wants_process = true
 )]
-fn bif_list_to_ref_proc(
+fn bif_list_to_ref_selected<'call>(
     _caller: &Pid,
-    arg: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let s = bounded_byte_list_to_string(&arg, LIST_TO_REF_MAX_BYTES)
-        .ok_or_else(Exception::badarg_no_interner)?;
-    // Expected: "#Ref<N.id0.id1...>" -- N is a numeric atom-table index.
-    let s = s
-        .strip_prefix("#Ref<")
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let s = s
-        .strip_suffix('>')
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let mut parts = s.splitn(2, '.');
-    let node_str = parts.next().ok_or_else(Exception::badarg_no_interner)?;
-    let rest = parts.next().ok_or_else(Exception::badarg_no_interner)?;
-
-    let node_idx = parse_decimal_u32(node_str).ok_or_else(Exception::badarg_no_interner)?;
-    let node = resolve_text_identity_node(node_idx, table)?;
-
-    // Parse no more than ETF's maximum 1..=5 u32 values. The local arm applies
-    // OTP's narrower exact-three-or-five rule after reversing the print order;
-    // remote references retain this complete range.
-    // The string carries them high-to-low (matching OTP's erl_printf_term.c
-    // `for (i = ref_no_numbers-1; i >= 0; i--)` printing order).  We must
-    // reverse back to the ascending internal / wire order that erly stores.
-    // OTP's list_to_ref_1 does the same: `for (n = 0; i > 0; i--) refn[n++] = ints[i]`.
-    let mut ids: Vec<u32> = Vec::new();
-    for part in rest.split('.') {
-        let value = parse_decimal_u32(part).ok_or_else(Exception::badarg_no_interner)?;
-        ids.push(value);
-        if ids.len() > 5 {
-            return Err(Exception::badarg_no_interner());
-        }
-    }
-    if ids.is_empty() {
-        return Err(Exception::badarg_no_interner());
-    }
-    ids.reverse();
-
-    match node {
-        TextIdentityNode::Local => {
-            let total_schedulers = crate::vm_registries::current_or_fallback()
-                .total_schedulers
-                .load(std::sync::atomic::Ordering::Relaxed);
-            let max_scheduler_id =
-                u16::try_from(total_schedulers).map_err(|_| Exception::badarg_no_interner())?;
-            let classified = table
-                .identity_domain()
-                .classify_local_text_ref(&ids, max_scheduler_id)
-                .map_err(|_| Exception::badarg_no_interner())?;
-            let kind = classified.kind();
-            let reference = table
-                .identity_domain()
-                .materialize_local_text_ref(classified)
-                .map_err(|_| Exception::badarg_no_interner())?;
-            // OTP's list_to_ref_1 checks pid references first, then consults
-            // erts_magic_ref_lookup_bin, and otherwise materializes an
-            // ordinary reference with the same validated words.
-            if kind == LocalTextRefKind::MagicCandidate
-                && let Some(payload) = table.identity_domain().recover_magic_reference(&reference)
-            {
-                Ok(Term::magic_reference(reference, payload))
-            } else {
-                Ok(Term::reference(reference))
-            }
-        }
-        TextIdentityNode::Remote { node, creation } => {
-            let reference = erly_symbols::Ref::new(node, creation, &ids)
-                .map_err(|_| Exception::badarg_no_interner())?;
-            Ok(Term::reference(Ref::external(reference)))
-        }
-    }
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_parse_identity(0, call, args, process)
 }
 
-// ---------------------------------------------------------------------------
-// erlang:list_to_pid/1
-// ---------------------------------------------------------------------------
-//
-// Inverse of `pid_to_list/1`. Parses `"<NodeIdx.Id.Serial>"` where NodeIdx
-// is a numeric atom-table index (0 = local node). For a remote channel OTP
-// requires a live distribution entry and uses that entry's current creation.
-//
-// OTP source: `erts/emulator/beam/bif.c` `list_to_pid_1` (~line 4515).
-// Key semantics (from OTP source):
-//   - `<a.b.c>` where a = channel (node index), b = id, c = serial.
-//   - All three components must be non-negative integers; the string must be
-//     exactly `<a.b.c>` with no extra characters.
-//   - a = 0 (local node) or a known dist-entry channel number.
-//   - OTP: string longer than 64 chars -> badarg immediately.
-//
-/// `erlang:list_to_pid/1` -- parse `"<NodeIdx.Id.Serial>"` into a Pid term.
-///
-/// Inverse of `pid_to_list/1`. Accepts a proper byte list containing exactly
-/// `<N.Id.Serial>` where `N` is a numeric atom-table index: `0` for the local
-/// node, or the index produced by `pid_to_list` for a connected remote node.
-///
-/// Raises `error:badarg` on any malformed or invalid input.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `list_to_pid_1` (~line 4515).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// Canonical OTP textual identity conversion through the lexical resident call.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "list_to_pid",
@@ -825,47 +732,31 @@ fn bif_list_to_ref_proc(
     cost = 1,
     wants_process = true
 )]
-fn bif_list_to_pid_proc(
+fn bif_list_to_pid_selected<'call>(
     _caller: &Pid,
-    arg: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let s = bounded_byte_list_to_string(&arg, LIST_TO_PID_MAX_BYTES)
-        .ok_or_else(Exception::badarg_no_interner)?;
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_parse_identity(1, call, args, process)
+}
 
-    // Expected: "<N.Id.Serial>" where all three are decimal integers.
-    let inner = s
-        .strip_prefix('<')
-        .ok_or_else(Exception::badarg_no_interner)?
-        .strip_suffix('>')
-        .ok_or_else(Exception::badarg_no_interner)?;
-
-    let mut parts = inner.splitn(4, '.');
-    let node_str = parts.next().ok_or_else(Exception::badarg_no_interner)?;
-    let id_str = parts.next().ok_or_else(Exception::badarg_no_interner)?;
-    let serial_str = parts.next().ok_or_else(Exception::badarg_no_interner)?;
-    // Must be exactly three components (no trailing dot / fourth part).
-    if parts.next().is_some() {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // Each component must be a decimal non-negative integer.
-    let node_idx = parse_decimal_u32(node_str).ok_or_else(Exception::badarg_no_interner)?;
-    let id = parse_decimal_u32(id_str).ok_or_else(Exception::badarg_no_interner)?;
-    let serial = parse_decimal_u32(serial_str).ok_or_else(Exception::badarg_no_interner)?;
-
-    // Resolve the node atom: 0 is the local node, non-zero is the atom-table
-    // index stamped by pid_to_list (mirroring list_to_port / list_to_ref).
-    let pid = match resolve_text_identity_node(node_idx, table)? {
-        TextIdentityNode::Local => table
-            .identity_domain()
-            .mint_pid(id, serial)
-            .map_err(|_| Exception::badarg_no_interner())?,
-        TextIdentityNode::Remote { node, creation } => {
-            Pid::external(erly_symbols::Pid::new(node, id, serial, creation))
-        }
-    };
-    Ok(Term::pid(pid))
+/// Canonical OTP textual identity conversion through the lexical resident call.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "list_to_port",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_list_to_port_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_parse_identity(2, call, args, process)
 }
 
 // erlang:send/2,3 and callable !/2 enter the same selected interpreter
@@ -9476,54 +9367,6 @@ mod tests {
         })
     }
 
-    fn list_to_ref_text(
-        table: &mut dreamvm_process::ResidentOps<'_>,
-        caller: &Pid,
-        text: &str,
-    ) -> Result<Ref, Exception> {
-        let charlist = crate::stdlib::string_to_charlist(text);
-        let term = bif_list_to_ref_proc_inner(caller, charlist, table)?;
-        match term.view() {
-            ReprView::Ref(reference) => Ok(reference.clone()),
-            other => panic!("list_to_ref returned {other:?}"),
-        }
-    }
-
-    #[derive(Debug)]
-    struct TextResource(u32);
-
-    fn text_resource(
-        table: &dreamvm_process::ResidentOps<'_>,
-        words: [u32; 3],
-    ) -> (dreamvm_resources::NativeResourceArc<TextResource>, Term) {
-        use dreamvm_resources::{
-            NativeResourceDomain, NativeResourceRegistration, NativeResourceTransaction,
-        };
-
-        let domain = Arc::new(NativeResourceDomain::new());
-        domain.bind_identity_domain(table.identity_domain());
-        let mut transaction =
-            NativeResourceTransaction::new("text_resource_mod", "process-bif-tests");
-        transaction
-            .register(NativeResourceRegistration::new::<TextResource>().with_name("text_resource"))
-            .unwrap();
-        let set = Arc::new(
-            transaction
-                .finish()
-                .bind_to_domain(domain, "text_resource_mod"),
-        );
-        let reference = table.identity_domain().mint_magic_ref(words).unwrap();
-        let resource = dreamvm_resources::NativeResourceArc::new(
-            TextResource(41),
-            set.lease_for::<TextResource>().unwrap(),
-            reference.clone(),
-        )
-        .unwrap();
-        let erased = resource.erase();
-        let term = Term::magic_reference(reference, erased.magic_payload());
-        (resource, term)
-    }
-
     /// Unwrap a synchronously-returned `NativeOutcome::Return` value. The local
     /// (self-owned target) suspend / resume paths never trap, so their inner-BIF
     /// results are always `Return`; a `Trap` here is a bug in the test's setup
@@ -9869,26 +9712,6 @@ mod tests {
     // erlang:ref_to_list/1, pid_to_list/1, port_to_list/1
     // -----------------------------------------------------------------------
 
-    fn charlist_to_string(term: &Term) -> String {
-        let mut s = String::new();
-        let mut cur = term;
-        loop {
-            match cur.view() {
-                ReprView::Nil => break,
-                ReprView::Cons(cell_h, cell_t) => {
-                    if let ReprView::Int(n) = cell_h.view() {
-                        s.push(char::from_u32(n as u32).expect("valid codepoint"));
-                    } else {
-                        panic!("non-int element in charlist");
-                    }
-                    cur = cell_t;
-                }
-                _ => panic!("improper charlist"),
-            }
-        }
-        s
-    }
-
     fn make_named_table(node: &str) -> ProcessTable {
         make_named_table_with_creation(node, 4)
     }
@@ -10046,898 +9869,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ref_to_list_local_uses_zero_node_index() {
-        // OTP prints ids high-to-low (erl_printf_term.c `for (i = n-1; i >= 0; i--)`)
-        // so ids=[1,2,3] prints as #Ref<0.3.2.1>.
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
-        let ref_val = erly_symbols::Ref::new(node, 0, &[1, 2, 3]).expect("valid ref");
-        let term = Term::reference(external_ref(ref_val));
-        let caller = make_pid();
-        let result = bif_ref_to_list_proc_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(charlist_to_string(&result), "#Ref<0.3.2.1>");
-    }
-
-    #[test]
-    fn ref_to_list_remote_uses_atom_table_index() {
-        // Remote node: channel_no is the atom-table index of the node atom,
-        // NOT the literal node-name string.  ids=[4,5] prints reversed.
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let remote_idx = pt
-            .atom_table()
-            .intern("n2@127.0.0.1")
-            .expect("intern must succeed")
-            .index();
-        let node: erly_symbols::Atom = "n2@127.0.0.1".parse().unwrap();
-        let ref_val = erly_symbols::Ref::new(node, 7, &[4, 5]).expect("valid ref");
-        let term = Term::reference(external_ref(ref_val));
-        let caller = make_pid();
-        let result = bif_ref_to_list_proc_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(
-            charlist_to_string(&result),
-            format!("#Ref<{}.5.4>", remote_idx)
-        );
-    }
-
-    #[test]
-    fn ref_to_list_non_ascii_node_emits_numeric_index() {
-        // Non-ASCII node name: if the literal string were embedded, each
-        // codepoint > 127 would exceed the 0-255 byte range required by
-        // Elixir's IO.iodata_to_binary, causing ArgumentError.  The fix emits
-        // a numeric atom-table index, which is always ASCII-safe.
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let non_ascii = "nodo\u{00e9}@example"; // 'e' with acute accent
-        let remote_idx = pt
-            .atom_table()
-            .intern(non_ascii)
-            .expect("intern must succeed")
-            .index();
-        let node: erly_symbols::Atom = non_ascii.parse().unwrap();
-        let ref_val = erly_symbols::Ref::new(node, 0, &[1]).expect("valid ref");
-        let term = Term::reference(external_ref(ref_val));
-        let caller = make_pid();
-        let result = bif_ref_to_list_proc_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let s = charlist_to_string(&result);
-        // Every character in the output must be ASCII (codepoint <= 127).
-        assert!(
-            s.is_ascii(),
-            "ref_to_list output must be ASCII-safe, got: {s:?}"
-        );
-        assert_eq!(s, format!("#Ref<{}.1>", remote_idx));
-    }
-
-    #[test]
-    fn list_to_ref_requires_exactly_three_or_five_local_words() {
-        let _vm = CurrentVmGuard::with_scheduler_counts(1, 1);
-        let mut table = make_table();
-        let caller = make_pid();
-
-        for text in [
-            "#Ref<0.1>",
-            "#Ref<0.2.1>",
-            "#Ref<0.4.3.2.1>",
-            "#Ref<0.6.5.4.3.2.1>",
-        ] {
-            assert!(
-                list_to_ref_text(
-                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                    &caller,
-                    text
-                )
-                .is_err(),
-                "local word-count case {text} must be badarg"
-            );
-        }
-
-        let three = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.3.0.1>",
-        )
-        .unwrap();
-        assert_eq!(
-            three.local_parts(table.identity_domain()),
-            Some(&[1, 0, 3][..])
-        );
-
-        let five = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.5.4.3.0.1>",
-        )
-        .unwrap();
-        assert_eq!(
-            five.local_parts(table.identity_domain()),
-            Some(&[1, 0, 3][..]),
-            "an unmarked five-word local reference canonicalizes to three words"
-        );
-    }
-
-    #[test]
-    fn list_to_ref_keeps_remote_one_through_five_word_range() {
-        let _peer = ConnectedPeerGuard::new("remote@reference.test");
-        let mut table = make_named_table("local@reference.test");
-        let remote_index = table
-            .atom_table()
-            .intern("remote@reference.test")
-            .unwrap()
-            .index();
-        let caller = make_pid();
-
-        let one = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            &format!("#Ref<{remote_index}.7>"),
-        )
-        .unwrap();
-        assert_eq!(one.to_erly().ids(), &[7]);
-        assert_eq!(one.node_atom().as_str(), "remote@reference.test");
-        assert_eq!(one.creation(), 7);
-        assert!(
-            one.local_parts(table.identity_domain()).is_none(),
-            "a known remote textual source must remain external"
-        );
-
-        let five = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            &format!("#Ref<{remote_index}.5.4.3.2.1>"),
-        )
-        .unwrap();
-        assert_eq!(five.to_erly().ids(), &[1, 2, 3, 4, 5]);
-        assert_eq!(five.node_atom().as_str(), "remote@reference.test");
-        assert_eq!(five.creation(), 7);
-    }
-
-    #[test]
-    fn text_identity_parsers_require_a_live_peer_and_use_its_creation() {
-        let _peer = ConnectedPeerGuard::new("remote@identity.test");
-        let mut table = make_named_table("local@identity.test");
-        let remote_index = table
-            .atom_table()
-            .intern("remote@identity.test")
-            .unwrap()
-            .index();
-        let caller = make_pid();
-
-        let pid = bif_list_to_pid_proc_inner(
-            &caller,
-            crate::stdlib::string_to_charlist(&format!("<{remote_index}.7.1>")),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .unwrap();
-        let ReprView::Pid(pid) = pid.view() else {
-            panic!("expected pid")
-        };
-        assert_eq!(pid.creation(), 7);
-        assert_eq!(pid.node_atom().as_str(), "remote@identity.test");
-        assert!(pid.local_parts(table.identity_domain()).is_none());
-
-        let port = bif_list_to_port_proc_inner(
-            &caller,
-            crate::stdlib::string_to_charlist(&format!("#Port<{remote_index}.9>")),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .unwrap();
-        let ReprView::Port(port) = port.view() else {
-            panic!("expected port")
-        };
-        assert_eq!(port.creation(), 7);
-        assert_eq!(port.node_atom().as_str(), "remote@identity.test");
-        assert!(port.local_parts(table.identity_domain()).is_none());
-
-        let disconnected_index = table
-            .atom_table()
-            .intern("interned-but-disconnected@identity.test")
-            .unwrap()
-            .index();
-        for input in [
-            format!("<{disconnected_index}.7.1>"),
-            format!("#Port<{disconnected_index}.9>"),
-            format!("#Ref<{disconnected_index}.3.2.1>"),
-        ] {
-            let arg = crate::stdlib::string_to_charlist(&input);
-            let result = if input.starts_with('<') {
-                bif_list_to_pid_proc_inner(
-                    &caller,
-                    arg,
-                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                )
-            } else if input.starts_with("#Port") {
-                bif_list_to_port_proc_inner(
-                    &caller,
-                    arg,
-                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                )
-            } else {
-                bif_list_to_ref_proc_inner(
-                    &caller,
-                    arg,
-                    &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                )
-            };
-            assert!(
-                result.is_err(),
-                "an interned atom without a live peer must not authorize {input}"
-            );
-        }
-    }
-
-    #[test]
-    fn text_identity_parsers_accept_only_bounded_proper_byte_lists() {
-        let mut table = make_table();
-        let caller = make_pid();
-
-        assert!(
-            bif_list_to_pid_proc_inner(
-                &caller,
-                Term::binary(b"<0.1.0>".to_vec()),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
-        assert!(
-            bif_list_to_port_proc_inner(
-                &caller,
-                Term::binary(b"#Port<0.1>".to_vec()),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
-        assert!(
-            bif_list_to_ref_proc_inner(
-                &caller,
-                Term::binary(b"#Ref<0.3.0.1>".to_vec()),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
-
-        let non_byte = Term::cons(Term::int(256), Term::nil());
-        let improper = Term::cons(Term::int(b'<' as i64), Term::int(0));
-        for invalid in [non_byte, improper] {
-            assert!(
-                bif_list_to_pid_proc_inner(
-                    &caller,
-                    invalid.clone(),
-                    &mut dreamvm_process::ResidentOps::bind(&mut table, None)
-                )
-                .is_err()
-            );
-            assert!(
-                bif_list_to_port_proc_inner(
-                    &caller,
-                    invalid.clone(),
-                    &mut dreamvm_process::ResidentOps::bind(&mut table, None)
-                )
-                .is_err()
-            );
-            assert!(
-                bif_list_to_ref_proc_inner(
-                    &caller,
-                    invalid,
-                    &mut dreamvm_process::ResidentOps::bind(&mut table, None)
-                )
-                .is_err()
-            );
-        }
-
-        let overlong_pid = format!("<0.{}.0>", "0".repeat(LIST_TO_PID_MAX_BYTES));
-        let overlong_port = format!("#Port<0.{}>", "0".repeat(LIST_TO_PORT_MAX_BYTES));
-        let overlong_ref = format!("#Ref<0.{}.0.1>", "0".repeat(LIST_TO_REF_MAX_BYTES));
-        assert!(
-            bif_list_to_pid_proc_inner(
-                &caller,
-                crate::stdlib::string_to_charlist(&overlong_pid),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
-        assert!(
-            bif_list_to_port_proc_inner(
-                &caller,
-                crate::stdlib::string_to_charlist(&overlong_port),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
-        assert!(
-            bif_list_to_ref_proc_inner(
-                &caller,
-                crate::stdlib::string_to_charlist(&overlong_ref),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn list_to_ref_checks_reference_and_fixed_scheduler_bounds() {
-        let _vm = CurrentVmGuard::with_scheduler_counts(4, 1);
-        let mut table = make_table();
-        let caller = make_pid();
-
-        let largest_ref_number = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.0.0.262143>",
-        )
-        .unwrap();
-        assert_eq!(
-            largest_ref_number.local_parts(table.identity_domain()),
-            Some(&[262_143, 0, 0][..])
-        );
-        assert!(
-            list_to_ref_text(
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                &caller,
-                "#Ref<0.0.0.262144>"
-            )
-            .is_err(),
-            "OTP's first local-reference word is exactly 18 bits"
-        );
-
-        let fixed_total = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.0.4.1>",
-        )
-        .unwrap();
-        assert_eq!(
-            fixed_total.local_parts(table.identity_domain()),
-            Some(&[1, 4, 0][..]),
-            "the fixed total remains the bound after the online count is lowered"
-        );
-        assert!(
-            list_to_ref_text(
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                &caller,
-                "#Ref<0.0.5.1>"
-            )
-            .is_err(),
-            "a scheduler id above the configured total is badarg"
-        );
-    }
-
-    #[test]
-    fn list_to_ref_never_truncates_an_unrepresentable_scheduler_total() {
-        let _vm = CurrentVmGuard::with_scheduler_counts(usize::from(u16::MAX) + 1, 1);
-        let mut table = make_table();
-        let caller = make_pid();
-
-        assert!(
-            list_to_ref_text(
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                &caller,
-                "#Ref<0.0.0.1>"
-            )
-            .is_err(),
-            "a future scheduler total wider than OTP's encoded field must fail instead of truncate"
-        );
-    }
-
-    #[test]
-    fn list_to_ref_preserves_pid_and_magic_precedence_and_fallback() {
-        const PID: u32 = 1 << 16;
-        const MAGIC: u32 = 1 << 17;
-        let _vm = CurrentVmGuard::with_scheduler_counts(1, 1);
-        let mut table = make_table();
-        let caller = make_pid();
-
-        let short_pid = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.3.65536.1>",
-        )
-        .unwrap();
-        assert_eq!(
-            short_pid.local_parts(table.identity_domain()),
-            Some(&[1, PID, 3][..]),
-            "a three-word pid marker falls through to an ordinary reference"
-        );
-
-        let missed_magic = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.3.131072.1>",
-        )
-        .unwrap();
-        assert_eq!(
-            missed_magic.local_parts(table.identity_domain()),
-            Some(&[1, MAGIC, 3][..]),
-            "a missing weak magic entry falls back to the same ordinary identity"
-        );
-
-        let short_both = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.3.196608.1>",
-        )
-        .unwrap();
-        assert_eq!(
-            short_both.local_parts(table.identity_domain()),
-            Some(&[1, PID | MAGIC, 3][..]),
-            "a short pid marker reaches magic lookup and ordinary fallback"
-        );
-
-        let truncated_magic = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.5.4.3.131072.1>",
-        )
-        .unwrap();
-        assert_eq!(
-            truncated_magic.local_parts(table.identity_domain()),
-            Some(&[1, MAGIC, 3][..]),
-            "five-word magic lookup and fallback use only the first three internal words"
-        );
-
-        let pid_words = [1, PID, 3, 0x43, 0];
-        let pid = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.0.67.3.65536.1>",
-        )
-        .unwrap();
-        assert_eq!(
-            pid.local_parts(table.identity_domain()),
-            Some(&pid_words[..])
-        );
-
-        let both_words = [1, PID | MAGIC, 3, 0x43, 0];
-        let both = list_to_ref_text(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &caller,
-            "#Ref<0.0.67.3.196608.1>",
-        )
-        .unwrap();
-        assert_eq!(
-            both.local_parts(table.identity_domain()),
-            Some(&both_words[..]),
-            "a valid five-word pid wins before magic lookup"
-        );
-        assert!(
-            list_to_ref_text(
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-                &caller,
-                "#Ref<0.0.68.3.196608.1>"
-            )
-            .is_err(),
-            "an invalid five-word pid is badarg instead of falling through to magic"
-        );
-    }
-
-    /// ref_to_list / list_to_ref are inverses: round-trip must recover the
-    /// original ids in the internal (ascending) order.
-    #[test]
-    fn ref_to_list_and_back_roundtrip() {
-        let _vm = CurrentVmGuard::with_scheduler_counts(20, 1);
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
-        let ref_val = erly_symbols::Ref::new(node, 0, &[10, 20, 30]).expect("valid ref");
-        let term = Term::reference(external_ref(ref_val.clone()));
-        let caller = make_pid();
-        // ref_to_list emits ids high-to-low: #Ref<0.30.20.10>
-        let list = bif_ref_to_list_proc_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(charlist_to_string(&list), "#Ref<0.30.20.10>");
-        // list_to_ref must recover the original ascending internal order
-        let recovered = bif_list_to_ref_proc_inner(
-            &caller,
-            list,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let ReprView::Ref(rr) = recovered.view() else {
-            panic!("expected Ref")
-        };
-        assert_eq!(rr.to_erly().ids(), &[10, 20, 30]);
-    }
-
-    #[test]
-    fn resource_text_round_trip_recovers_only_a_live_same_vm_allocation() {
-        let _vm = CurrentVmGuard::with_scheduler_counts(1, 1);
-        let mut table = make_table();
-        let caller = make_pid();
-        let (resource, term) = text_resource(
-            &dreamvm_process::ResidentOps::bind(&mut table, None),
-            [7, 1 << 17, 9],
-        );
-
-        let text = bif_ref_to_list_proc_inner(
-            &caller,
-            term.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .unwrap();
-        assert_eq!(charlist_to_string(&text), "#Ref<0.9.131072.7>");
-        let recovered = bif_list_to_ref_proc_inner(
-            &caller,
-            text.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .unwrap();
-        let recovered_resource = recovered
-            .magic_payload()
-            .and_then(|payload| payload.downcast_ref::<dreamvm_resources::ErasedNativeResource>())
-            .expect("a live same-VM textual reference recovers its resource");
-        assert!(resource.same_erased_allocation(recovered_resource));
-        assert_eq!(resource.0, 41);
-
-        let mut foreign_table = make_table();
-        let foreign_caller = make_pid();
-        let foreign = bif_list_to_ref_proc_inner(
-            &foreign_caller,
-            text.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut foreign_table, None),
-        )
-        .unwrap();
-        assert!(
-            foreign.magic_payload().is_none(),
-            "the same visible textual identity cannot cross VM ownership domains"
-        );
-
-        drop(recovered);
-        drop(term);
-        drop(resource);
-        let expired = bif_list_to_ref_proc_inner(
-            &caller,
-            text,
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .unwrap();
-        assert!(
-            expired.magic_payload().is_none(),
-            "text keeps reference identity but cannot own or resurrect the allocation"
-        );
-    }
-
-    #[test]
-    fn terminal_vm_rejects_local_text_reference_materialization() {
-        let _caller_table = make_table();
-        let caller = make_pid();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
-        drop(owner);
-        let mut table = ProcessTable::new_in_domain(Arc::new(AtomTable::default()), domain);
-
-        assert!(
-            bif_list_to_ref_proc_inner(
-                &caller,
-                crate::stdlib::string_to_charlist("#Ref<0.3.0.1>"),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err(),
-            "a terminal VM must reject an exact-current textual reference"
-        );
-    }
-
-    /// `erlang:ref_to_list/1` on a Resource must return a valid `#Ref<...>`
-    /// charlist rather than raising badarg.
-    ///
-    /// OTP rationale: NIF resources are magic references at the C level
-    /// (_TAG_HEADER_REF), so OTP's `ref_to_list/1` formats them as
-    /// `#Ref<channel.id0.id1...>` via `term2list_dsprintf`. DREAM stores
-    /// resources as `Repr::Resource` (a separate variant), but
-    /// `is_reference/1` already accepts them for BEAM compat. Without this
-    /// fix the `Inspect.Reference.inspect/2` call in Elixir's protocol
-    /// dispatch would raise badarg whenever a Resource appears in gen_server
-    /// state/last_message during crash reporting, cascading into secondary
-    /// logger errors on every LV or channel process crash that owns a TLS
-    /// socket resource.
-    #[test]
-    fn ref_to_list_resource_returns_ref_charlist() {
-        use dreamvm_term::{ErasedResource, ResourceRef, Term as T};
-        use std::any::Any;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct DummyResource {
-            closed: AtomicBool,
-        }
-        impl ErasedResource for DummyResource {
-            fn is_closed(&self) -> bool {
-                self.closed.load(Ordering::Relaxed)
-            }
-            fn force_close(&self) {
-                self.closed.store(true, Ordering::Relaxed);
-            }
-            fn as_any(&self) -> &dyn Any {
-                self
-            }
-        }
-
-        let inner: Arc<dyn ErasedResource> = Arc::new(DummyResource {
-            closed: AtomicBool::new(false),
-        });
-        let res_ref = ResourceRef::from_erased(inner, "tests::DummyResource");
-        let term = T::resource(res_ref);
-
-        let mut pt = make_table();
-        let caller = make_pid();
-        let result = bif_ref_to_list_proc_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("ref_to_list on Resource must succeed, not raise badarg");
-        let s = charlist_to_string(&result);
-        assert!(
-            s.starts_with("#Ref<"),
-            "ref_to_list on Resource must return a #Ref<...> charlist; got: {s:?}"
-        );
-        assert!(s.is_ascii(), "ref_to_list output must be ASCII; got: {s:?}");
-        // Verify Elixir Inspect.Reference pattern match: [?#,?R,?e,?f] ++ rest
-        // The result starts with '#','R','e','f' so the LV Logger path won't crash.
-        let bytes: Vec<u8> = s.bytes().collect();
-        assert_eq!(
-            &bytes[..4],
-            b"#Ref",
-            "must start with #Ref for Inspect.Reference"
-        );
-    }
-
-    #[test]
-    fn pid_to_list_local_uses_zero_node_index() {
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
-        let pid = erly_symbols::Pid::new(node, 42, 0, 0);
-        let term = Term::pid(internal_pid(pid));
-        let caller = make_pid();
-        let result = bif_pid_to_list_proc_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(charlist_to_string(&result), "<0.42.0>");
-    }
-
-    #[test]
-    fn pid_to_list_remote_uses_atom_table_index() {
-        // Remote pid: channel_no is the atom-table index of the node atom.
-        let mut pt = make_named_table("n1@127.0.0.1");
-        // Intern the LOCAL node atom first so the remote one cannot land on
-        // index 0. A fresh table hands out 0, and 0 is also the channel number
-        // a local pid renders, so without this the expected string collapses
-        // to "<0.7.1>" and the assertion below passes for a local pid too --
-        // precisely the case this test exists to rule out.
-        let _ = pt.atom_table().intern("n1@127.0.0.1");
-        let remote_idx = pt
-            .atom_table()
-            .intern("n3@127.0.0.1")
-            .expect("intern must succeed")
-            .index();
-        assert_ne!(
-            remote_idx, 0,
-            "a remote node atom at index 0 is indistinguishable from a local \
-             pid's channel number, which would make this test unfalsifiable"
-        );
-        let node: erly_symbols::Atom = "n3@127.0.0.1".parse().unwrap();
-        let pid = erly_symbols::Pid::new(node, 7, 1, 1);
-        let term = Term::pid(external_pid(pid));
-        let caller = make_pid();
-        let result = bif_pid_to_list_proc_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(charlist_to_string(&result), format!("<{}.7.1>", remote_idx));
-    }
-
-    #[test]
-    fn port_to_list_local_uses_zero_node_index() {
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
-        let port = erly_symbols::Port::new(node, 3, 0);
-        let term = Term::port(internal_port(port));
-        let caller = make_pid();
-        let result = bif_port_to_list_proc_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(charlist_to_string(&result), "#Port<0.3>");
-    }
-
-    #[test]
-    fn pid_to_list_default_table_treats_sentinel_as_local() {
-        let mut pt = make_table();
-        let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let pid = erly_symbols::Pid::new(node, 5, 0, 0);
-        let term = Term::pid(internal_pid(pid));
-        let caller = make_pid();
-        let result = bif_pid_to_list_proc_inner(
-            &caller,
-            term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(charlist_to_string(&result), "<0.5.0>");
-    }
-
-    // -----------------------------------------------------------------------
-    // erlang:list_to_pid/1
-    // -----------------------------------------------------------------------
-
-    /// `erlang:list_to_pid("<0.42.0>")` -> local pid with id=42, serial=0.
-    ///
-    /// OTP `bif.c:list_to_pid_1`: `<a.b.c>` with a=0 (local node),
-    /// b=42 (id), c=0 (serial). The compact local identity retains the
-    /// current VM incarnation; creation is not a textual field.
-    #[test]
-    fn list_to_pid_local_canonical_form() {
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let caller = make_pid();
-        let input = crate::stdlib::string_to_charlist("<0.42.0>");
-        let result = bif_list_to_pid_proc_inner(
-            &caller,
-            input,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let ReprView::Pid(p) = result.view() else {
-            panic!("expected Pid, got {:?}", result)
-        };
-        assert_eq!(p.to_erly().id(), 42);
-        assert_eq!(p.to_erly().serial(), 0);
-        // Local node: channel_no 0 maps to the table's local node atom.
-        assert_eq!(p.to_erly().node(), &pt.local_node());
-    }
-
-    /// `erlang:list_to_pid("<0.1.2>")` round-trips through `pid_to_list/1`.
-    ///
-    /// OTP: `list_to_pid(pid_to_list(Pid)) == Pid` for any local pid.
-    #[test]
-    fn pid_to_list_and_back_roundtrip() {
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let node: erly_symbols::Atom = "n1@127.0.0.1".parse().unwrap();
-        let pid = erly_symbols::Pid::new(node, 7, 3, 0);
-        let pid_term = Term::pid(internal_pid(pid));
-        let caller = make_pid();
-
-        let list = bif_pid_to_list_proc_inner(
-            &caller,
-            pid_term.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let recovered = bif_list_to_pid_proc_inner(
-            &caller,
-            list,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let ReprView::Pid(rp) = recovered.view() else {
-            panic!("expected Pid, got {:?}", recovered)
-        };
-        assert_eq!(rp.to_erly().id(), 7);
-        assert_eq!(rp.to_erly().serial(), 3);
-        assert_eq!(rp.to_erly().node(), &pt.local_node());
-    }
-
-    /// Malformed string (missing `<`) is badarg.
-    ///
-    /// OTP `bif.c:list_to_pid_1`: `if (*cp++ != '<') goto bad`.
-    #[test]
-    fn list_to_pid_malformed_no_angle_bracket_is_badarg() {
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let caller = make_pid();
-        let input = crate::stdlib::string_to_charlist("0.42.0");
-        assert!(
-            bif_list_to_pid_proc_inner(
-                &caller,
-                input,
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_err()
-        );
-    }
-
-    /// Extra characters after `>` are badarg.
-    ///
-    /// OTP: `if (*cp != '\0') goto bad`.
-    #[test]
-    fn list_to_pid_trailing_chars_is_badarg() {
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let caller = make_pid();
-        let input = crate::stdlib::string_to_charlist("<0.42.0>extra");
-        assert!(
-            bif_list_to_pid_proc_inner(
-                &caller,
-                input,
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_err()
-        );
-    }
-
-    /// Non-numeric component is badarg.
-    #[test]
-    fn list_to_pid_non_numeric_component_is_badarg() {
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let caller = make_pid();
-        let input = crate::stdlib::string_to_charlist("<0.abc.0>");
-        assert!(
-            bif_list_to_pid_proc_inner(
-                &caller,
-                input,
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_err()
-        );
-    }
-
-    /// Non-charlist argument is badarg.
-    #[test]
-    fn list_to_pid_non_string_arg_is_badarg() {
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let caller = make_pid();
-        assert!(
-            bif_list_to_pid_proc_inner(
-                &caller,
-                Term::int(42),
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_err()
-        );
-    }
-
-    /// Too many components (four dots) is badarg.
-    #[test]
-    fn list_to_pid_four_components_is_badarg() {
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let caller = make_pid();
-        let input = crate::stdlib::string_to_charlist("<0.1.2.3>");
-        assert!(
-            bif_list_to_pid_proc_inner(
-                &caller,
-                input,
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None)
-            )
-            .is_err()
-        );
-    }
-
     // -----------------------------------------------------------------------
     // erlang:send/2
     // -----------------------------------------------------------------------
 
-
-
-
-
-
-
-
     // -----------------------------------------------------------------------
     // erlang:send/3
     // -----------------------------------------------------------------------
-
-
-
 
     // -----------------------------------------------------------------------
     // erlang:link/1 and erlang:unlink/1

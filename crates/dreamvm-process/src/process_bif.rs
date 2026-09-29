@@ -633,6 +633,7 @@ trait SelectedProcessBifResidents {
         name: &str,
     ) -> Result<erly_symbols::Atom, SelectedAtomInternRejection>;
     fn existing_atom_name(&self, name: &str) -> Option<erly_symbols::Atom>;
+    fn text_channel_atom(&self, channel: u32) -> Option<erly_symbols::Atom>;
     fn current_pid(&self) -> Option<&Pid>;
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
     fn timer_is_sibling_owned(&self, arming_home: usize) -> bool;
@@ -679,6 +680,11 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         ResidentOps::atom_table(self)
             .existing(name)
             .map(|index| index.atom().clone())
+    }
+
+    fn text_channel_atom(&self, channel: u32) -> Option<erly_symbols::Atom> {
+        let name = ResidentOps::atom_table(self).by_raw_index(channel)?;
+        erly_symbols::Atom::from_utf8(name.as_bytes()).ok()
     }
 
     fn current_pid(&self) -> Option<&Pid> {
@@ -850,10 +856,12 @@ impl SelectedLoaderFileSource {
 /// boundary through closed staged recipes.
 pub struct ProcessBifContext<'resident> {
     residents: &'resident mut dyn SelectedProcessBifResidents,
-    local_fun_name_lookup:
-        Option<&'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>>,
+    local_fun_name_lookup: Option<
+        &'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>,
+    >,
     port_liveness: Option<&'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>>,
     coverage_module_loaded: Option<&'resident dyn Fn(&erly_symbols::Atom) -> Option<bool>>,
+    text_ref_scheduler_count: Option<u16>,
     effect: Option<SelectedProcessBifEffect>,
     #[cfg(feature = "term-heap-kernel-migration")]
     loader_file_source: Option<SelectedLoaderFileSource>,
@@ -889,6 +897,7 @@ impl<'resident> ProcessBifContext<'resident> {
             local_fun_name_lookup: None,
             port_liveness: None,
             coverage_module_loaded: None,
+            text_ref_scheduler_count: None,
             effect: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             loader_file_source: None,
@@ -1217,6 +1226,33 @@ impl<'resident> ProcessBifContext<'resident> {
         }
         self.effect = Some(SelectedProcessBifEffect::ProcessFlag(flag));
         Ok(())
+    }
+
+    /// Bind the exact calling VM's configured ordinary scheduler bound.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_text_ref_scheduler_count(mut self, count: Option<u16>) -> Self {
+        self.text_ref_scheduler_count = count;
+        self
+    }
+
+    /// Return the explicitly bound ordinary scheduler count.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn text_ref_scheduler_count(&self) -> Option<u16> {
+        self.text_ref_scheduler_count
+    }
+
+    /// Resolve a textual channel through this VM's admitted atom table.
+    #[doc(hidden)]
+    pub fn text_channel_atom(&self, channel: u32) -> Option<erly_symbols::Atom> {
+        self.residents.text_channel_atom(channel)
+    }
+
+    /// Borrow canonical identity authority without exposing resident storage.
+    #[doc(hidden)]
+    pub fn text_identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
+        self.residents.identity_domain()
     }
 
     /// Mint one selected trace-delivery reference in this VM identity domain.
@@ -1669,6 +1705,11 @@ mod selected_atom_intern_tests {
             self.atoms.existing(name).map(|index| index.atom().clone())
         }
 
+        fn text_channel_atom(&self, channel: u32) -> Option<erly_symbols::Atom> {
+            let name = self.atoms.by_raw_index(channel)?;
+            erly_symbols::Atom::from_utf8(name.as_bytes()).ok()
+        }
+
         fn current_pid(&self) -> Option<&Pid> {
             None
         }
@@ -1749,6 +1790,7 @@ mod selected_atom_intern_tests {
             local_fun_name_lookup: None,
             port_liveness: None,
             coverage_module_loaded: None,
+            text_ref_scheduler_count: None,
             effect: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             loader_file_source: None,
