@@ -20466,6 +20466,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             containment,
                         )
                     }
+                    Ok(dreamvm_port::SelectedPortCommandPreparation::IpTracer(prepared)) => {
+                        if let Err(incident) =
+                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            drop((prepared, return_message));
+                            let failure = task
+                                .interp
+                                .abort_selected_send(&request)
+                                .err()
+                                .unwrap_or(Failure::Publication);
+                            return RunningResidentSendSettlement::Fatal(failure);
+                        }
+                        let profiled = prepared.commit(port_table);
+                        if let Some(source) = return_message {
+                            retain_first_panic(
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    drop(source)
+                                })),
+                                &mut containment.terminal.holder_drop_panic,
+                            );
+                        }
+                        let settlement = self.finish_selected_beam_send_after_publication(
+                            task,
+                            heap_scope,
+                            request,
+                            normal_result,
+                            containment,
+                        );
+                        match settlement {
+                            RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::BeamContinue,
+                            ) if profiled => RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::BeamYield,
+                            ),
+                            other => other,
+                        }
+                    }
                     Ok(dreamvm_port::SelectedPortCommandPreparation::Prepared(mut prepared)) => {
                         let return_value = match return_message {
                             Some(message) => dreamvm_port::SelectedPortWriteReturn::Owned(message),
@@ -30438,6 +30476,50 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         task.interp
                             .finish_direct_port_return_word(armed, false_word);
                         return Ok(RunningSelectedPortSettlement::Continue);
+                    }
+                    dreamvm_port::SelectedPortCommandPreparation::IpTracer(prepared) => {
+                        let request = pending_request.take();
+                        let armed = match task.interp.arm_direct_port_call(request) {
+                            Ok(armed) => armed,
+                            Err((failure, request)) => {
+                                if let Err(payload) = request.retire() {
+                                    crate::host_attachment::retire_panic_contained(payload);
+                                }
+                                return Err(failure);
+                            }
+                        };
+                        task.interp.finish_direct_port_return_word(armed, true_word);
+                        let caller = self.process().pid.clone();
+                        let inactive =
+                            dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                vm,
+                                caller.clone(),
+                                false,
+                                profile_mfa.clone(),
+                            );
+                        let mut process_profiled = inactive.is_some();
+                        if let Some(event) = inactive {
+                            profile_events.push(event);
+                        }
+                        let port_profiled = prepared.commit(port_table);
+                        let active =
+                            dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                                vm,
+                                caller,
+                                true,
+                                profile_mfa,
+                            );
+                        process_profiled |= active.is_some();
+                        if let Some(event) = active {
+                            profile_events.push(event);
+                        }
+                        return Ok(if port_profiled || process_profiled {
+                            RunningSelectedPortSettlement::ProfiledContinue {
+                                resume_ip: task.interp.ip,
+                            }
+                        } else {
+                            RunningSelectedPortSettlement::Continue
+                        });
                     }
                     dreamvm_port::SelectedPortCommandPreparation::Prepared(mut prepared) => {
                         let future = prepared.take_trap();

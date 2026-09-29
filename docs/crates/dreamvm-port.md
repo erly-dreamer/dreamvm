@@ -459,6 +459,11 @@ one-shot host syscall and `inactive` when that syscall finishes; destination
 retry uses the saved reply without repeating either the effect or the edges.
 The IP tracer's `$p` control holds the live tracer, reserves the same pair,
 and returns its binary listen-port reply before publishing callback activity.
+Direct IP tracer `port_command` accepts arbitrary bytes, including data that
+is not ETF. Its frame, possible drop notice, and activity pair are prepared
+before the `true` terminal installs. Versioned ETF remains mandatory for
+generic trace fanout; every admitted IP route records the callback pair even
+when its bounded queue drops the frame or no trace client is attached.
 
 `ram_file.erl` emits a complete four-byte size word for every read command.
 Raw `port_command/2` callers can bypass that wrapper. DREAM checks read

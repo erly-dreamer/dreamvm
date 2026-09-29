@@ -444,7 +444,20 @@ impl IpTracerPort {
         &mut self,
         payload: Vec<u8>,
     ) -> Result<PreparedEncodedIpTrace, Vec<u8>> {
-        if payload.first() != Some(&131) || self.queue.try_reserve(1).is_err() {
+        if payload.first() != Some(&131) {
+            return Err(payload);
+        }
+        self.prepare_output(payload)
+    }
+
+    /// Prepare arbitrary direct `port_command` bytes for the same driver
+    /// callback. Only trace fanout imposes the external-term version byte.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_output(
+        &mut self,
+        payload: Vec<u8>,
+    ) -> Result<PreparedEncodedIpTrace, Vec<u8>> {
+        if self.queue.try_reserve(1).is_err() {
             return Err(payload);
         }
         let Some(drop_frame) = TraceIpMessage::try_drop() else {

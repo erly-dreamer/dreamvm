@@ -245,12 +245,14 @@ pub struct PreparedPortOpenCommit<'table> {
 pub struct PreparedSelectedIpTrace<'table> {
     tracer: &'table mut IpTracerPort,
     frame: crate::ip_tracer::PreparedEncodedIpTrace,
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedIpTrace<'_> {
     /// Publish the complete ETF frame or OTP drop notice without allocation.
     pub fn commit(self) -> bool {
+        let _ = self.profile_activity.activate();
         self.frame.commit(self.tracer)
     }
 }
@@ -280,7 +282,12 @@ pub struct PreparedSelectedTracePortBatch {
 enum PreparedSelectedTracePortBatchEntry {
     Skipped(DreamPort, Vec<u8>),
     InetUnconnected(DreamPort, u64, Vec<u8>),
-    Ip(DreamPort, u64, crate::ip_tracer::PreparedEncodedIpTrace),
+    Ip(
+        DreamPort,
+        u64,
+        crate::ip_tracer::PreparedEncodedIpTrace,
+        Arc<crate::profile_activity::PortActivityToken>,
+    ),
     Ram(
         DreamPort,
         u64,
@@ -298,7 +305,7 @@ impl PreparedSelectedTracePortBatchEntry {
                 (port, payload)
             }
             Self::Ram(port, _, payload, _) => (port, payload),
-            Self::Ip(port, _, frame) => (port, frame.into_payload()),
+            Self::Ip(port, _, frame, _) => (port, frame.into_payload()),
             Self::Os(port, _, write) => (port, write.into_payload()),
         }
     }
@@ -330,10 +337,11 @@ impl PreparedSelectedTracePortBatch {
                 }
                 Some(false)
             }
-            PreparedSelectedTracePortBatchEntry::Ip(_, id, frame) => {
+            PreparedSelectedTracePortBatchEntry::Ip(_, id, frame, activity) => {
                 let Some((tracer, _, _, _)) = table.ip_tracers.get_mut(&id) else {
                     return Some(false);
                 };
+                let _ = activity.activate();
                 Some(frame.commit(tracer))
             }
             PreparedSelectedTracePortBatchEntry::Ram(_, id, payload, activity) => {
@@ -364,20 +372,28 @@ impl PreparedSelectedTracePortBatch {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedSelectedIpTraceBatchEntry {
     Skipped(DreamPort, Vec<u8>),
-    Ready(DreamPort, u64, crate::ip_tracer::PreparedEncodedIpTrace),
+    Ready(
+        DreamPort,
+        u64,
+        crate::ip_tracer::PreparedEncodedIpTrace,
+        Arc<crate::profile_activity::PortActivityToken>,
+    ),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedIpTraceBatch {
     /// Commit the next port route in the frozen fanout order.
     pub fn commit_next(&mut self, table: &mut PortTable) -> Option<bool> {
-        let (_port, id, frame) = match self.entries.pop()? {
+        let (_port, id, frame, activity) = match self.entries.pop()? {
             PreparedSelectedIpTraceBatchEntry::Skipped(_port, _payload) => return Some(false),
-            PreparedSelectedIpTraceBatchEntry::Ready(port, id, frame) => (port, id, frame),
+            PreparedSelectedIpTraceBatchEntry::Ready(port, id, frame, activity) => {
+                (port, id, frame, activity)
+            }
         };
         let Some((tracer, _, _, _)) = table.ip_tracers.get_mut(&id) else {
             return Some(false);
         };
+        let _ = activity.activate();
         Some(frame.commit(tracer))
     }
 
@@ -480,6 +496,38 @@ pub struct PreparedPortRamCommand<'table, 'command> {
     io_accounting: Arc<IoAccounting>,
     pending_messages: Arc<AtomicUsize>,
     payload_len: usize,
+}
+
+/// Allocation-complete immediate IP tracer output callback.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "install the command return before committing the IP callback"]
+pub struct PreparedPortIpTracerCommand {
+    port_id: u64,
+    frame: crate::ip_tracer::PreparedEncodedIpTrace,
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
+    payload_len: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedPortIpTracerCommand {
+    /// Run the callback after the caller's `true` terminal installs.
+    /// Returns whether its activity captured a runnable-port edge.
+    pub fn commit(self, table: &mut PortTable) -> bool {
+        let Self {
+            port_id,
+            frame,
+            profile_activity,
+            payload_len,
+        } = self;
+        let Some((tracer, _, _, _)) = table.ip_tracers.get_mut(&port_id) else {
+            return false;
+        };
+        let captured = profile_activity.activate();
+        let _ = frame.commit(tracer);
+        table.io_accounting.record_output(payload_len);
+        captured
+    }
 }
 
 /// Read-only IP tracer control with its callback activity already reserved.
@@ -835,6 +883,8 @@ pub enum SelectedPortCommandPreparation<'table> {
     Busy,
     /// One OS-port command is fully admitted but remains dormant.
     Prepared(PreparedPortCommand<'table>),
+    /// One linked IP tracer callback is admitted without a worker.
+    IpTracer(PreparedPortIpTracerCommand),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2591,10 +2641,21 @@ impl PortTable {
         let Some((tracer, _, _, _)) = self.ip_tracers.get_mut(&id) else {
             return Ok(None);
         };
-        tracer
+        let frame = tracer
             .prepare_encoded(payload)
-            .map(|frame| Some(PreparedSelectedIpTrace { tracer, frame }))
-            .map_err(|payload| (PortIdentityError::Storage, payload))
+            .map_err(|payload| (PortIdentityError::Storage, payload))?;
+        let profile_activity = match self
+            .profile_activity
+            .reserve(port.clone(), Arc::clone(&tracer.profile_active_workers))
+        {
+            Ok(activity) => activity,
+            Err(()) => return Err((PortIdentityError::Storage, frame.into_payload())),
+        };
+        Ok(Some(PreparedSelectedIpTrace {
+            tracer,
+            frame,
+            profile_activity,
+        }))
     }
 
     /// Admit a complete ordered selected IP trace fanout before any queue
@@ -2646,10 +2707,23 @@ impl PortTable {
                 entries.push(PreparedSelectedIpTraceBatchEntry::Skipped(port, payload));
                 continue;
             };
-            match tracer.prepare_encoded(payload) {
-                Ok(frame) => {
-                    entries.push(PreparedSelectedIpTraceBatchEntry::Ready(port, id, frame))
-                }
+            let prepared = match tracer.prepare_encoded(payload) {
+                Ok(frame) => match self
+                    .profile_activity
+                    .reserve(port.clone(), Arc::clone(&tracer.profile_active_workers))
+                {
+                    Ok(activity) => Ok(PreparedSelectedIpTraceBatchEntry::Ready(
+                        port.clone(),
+                        id,
+                        frame,
+                        activity,
+                    )),
+                    Err(()) => Err(frame.into_payload()),
+                },
+                Err(payload) => Err(payload),
+            };
+            match prepared {
+                Ok(entry) => entries.push(entry),
                 Err(payload) => {
                     payloads.push((port, payload));
                     while let Some(entry) = entries.pop() {
@@ -2657,7 +2731,7 @@ impl PortTable {
                             PreparedSelectedIpTraceBatchEntry::Skipped(port, payload) => {
                                 payloads.push((port, payload));
                             }
-                            PreparedSelectedIpTraceBatchEntry::Ready(port, _, frame) => {
+                            PreparedSelectedIpTraceBatchEntry::Ready(port, _, frame, _) => {
                                 payloads.push((port, frame.into_payload()));
                             }
                         }
@@ -2722,10 +2796,23 @@ impl PortTable {
                 .require_local_port(&port)
                 .expect("one preflighted local Port retains its identity");
             let prepared = if let Some((tracer, _, _, _)) = self.ip_tracers.get_mut(&id) {
-                tracer
-                    .prepare_encoded(payload)
-                    .map(|frame| PreparedSelectedTracePortBatchEntry::Ip(port.clone(), id, frame))
-                    .map_err(|payload| (SelectedTracePortBatchError::Storage, payload))
+                match tracer.prepare_encoded(payload) {
+                    Ok(frame) => match self
+                        .profile_activity
+                        .reserve(port.clone(), Arc::clone(&tracer.profile_active_workers))
+                    {
+                        Ok(activity) => Ok(PreparedSelectedTracePortBatchEntry::Ip(
+                            port.clone(),
+                            id,
+                            frame,
+                            activity,
+                        )),
+                        Err(()) => {
+                            Err((SelectedTracePortBatchError::Storage, frame.into_payload()))
+                        }
+                    },
+                    Err(payload) => Err((SelectedTracePortBatchError::Storage, payload)),
+                }
             } else if let Some((file, _, _)) = self.ram_files.get(&id) {
                 match self
                     .profile_activity
@@ -3529,6 +3616,24 @@ impl PortTable {
         }
         if self.ram_files.contains_key(&port_id) {
             return Err(crate::ResidentPortCommandError::Badarg);
+        }
+        if let Some((tracer, _, _, _)) = self.ip_tracers.get_mut(&port_id) {
+            let payload_len = data.len();
+            let frame = tracer
+                .prepare_output(data)
+                .map_err(|_| crate::ResidentPortCommandError::SystemLimit)?;
+            let profile_activity = self
+                .profile_activity
+                .reserve(port.clone(), Arc::clone(&tracer.profile_active_workers))
+                .map_err(|()| crate::ResidentPortCommandError::SystemLimit)?;
+            return Ok(SelectedPortCommandPreparation::IpTracer(
+                PreparedPortIpTracerCommand {
+                    port_id,
+                    frame,
+                    profile_activity,
+                    payload_len,
+                },
+            ));
         }
         let Some(os_port) = self.ports.get(&port_id) else {
             return Err(crate::ResidentPortCommandError::Badarg);
@@ -7497,6 +7602,60 @@ mod tests {
         assert!(active.sequence < inactive.sequence);
         table.selected_port_profile_pop();
         assert!(table.selected_port_profile_front().is_none());
+
+        let policy = crate::ResidentPortCommandPolicy {
+            force: false,
+            nosuspend: false,
+        };
+        let rejected = table
+            .prepare_port_command_owned(&port, vec![1], policy)
+            .expect("prepare arbitrary driver bytes");
+        assert!(matches!(
+            &rejected,
+            SelectedPortCommandPreparation::IpTracer(_)
+        ));
+        drop(rejected);
+        assert!(table.selected_port_profile_front().is_none());
+        assert_eq!(
+            table
+                .ip_tracers
+                .values()
+                .next()
+                .unwrap()
+                .0
+                .queued_record_count(),
+            0
+        );
+
+        let SelectedPortCommandPreparation::IpTracer(prepared) = table
+            .prepare_port_command_owned(&port, vec![1], policy)
+            .expect("prepare arbitrary driver bytes")
+        else {
+            panic!("live IP tracer accepts arbitrary direct command bytes");
+        };
+        assert!(prepared.commit(&mut table));
+        let active = table
+            .selected_port_profile_front()
+            .expect("output active edge");
+        assert_eq!(active.port, port);
+        assert!(active.active);
+        table.selected_port_profile_pop();
+        let inactive = table
+            .selected_port_profile_front()
+            .expect("output inactive edge");
+        assert_eq!(inactive.port, port);
+        assert!(!inactive.active);
+        table.selected_port_profile_pop();
+        assert_eq!(
+            table
+                .ip_tracers
+                .values()
+                .next()
+                .unwrap()
+                .0
+                .queued_record_count(),
+            1
+        );
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -7621,16 +7780,22 @@ mod tests {
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut activity = Vec::new();
         let mut ram_activity = Vec::new();
+        let mut ip_activity = Vec::new();
         while Instant::now() < deadline {
             while let Some(edge) = table.selected_port_profile_front() {
                 if edge.port == os {
                     activity.push(edge.active);
                 } else if edge.port == ram {
                     ram_activity.push(edge.active);
+                } else if edge.port == ip {
+                    ip_activity.push(edge.active);
                 }
                 table.selected_port_profile_pop();
             }
-            if activity.last() == Some(&false) && ram_activity.last() == Some(&false) {
+            if activity.last() == Some(&false)
+                && ram_activity.last() == Some(&false)
+                && ip_activity.last() == Some(&false)
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -7638,6 +7803,7 @@ mod tests {
         assert_eq!(activity.first(), Some(&true));
         assert_eq!(activity.last(), Some(&false));
         assert_eq!(ram_activity, vec![true, false]);
+        assert_eq!(ip_activity, vec![true, false]);
 
         for port in [os, ram, ip] {
             table

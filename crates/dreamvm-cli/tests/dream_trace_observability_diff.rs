@@ -246,6 +246,19 @@ const PROBE_BODY: &str = r#"
     Pr("sp_ip_reply_shape", case IpProfileReply of <<0, _:16>> -> true;
                                                _ -> false end),
     Pr("sp_ip_edges", IpProfileEdges),
+    erlang:system_profile(self(), [runnable_ports, monotonic_timestamp]),
+    IpRawCommand = erlang:port_command(IpProfilePort, <<1>>),
+    IpEtfCommand = erlang:port_command(IpProfilePort, <<131,97,1>>),
+    IpCommandEdges = IpDrain(4, []),
+    erlang:system_profile(undefined, []),
+    Pr("sp_ip_command_returns", {IpRawCommand, IpEtfCommand}),
+    Pr("sp_ip_command_edges", IpCommandEdges),
+    erlang:system_profile(self(), [runnable_ports, monotonic_timestamp]),
+    IpBangReturn = (IpProfilePort ! {self(), {command, <<1>>}}),
+    IpBangEdges = IpDrain(2, []),
+    erlang:system_profile(undefined, []),
+    Pr("sp_ip_bang_return", IpBangReturn =:= {self(), {command, <<1>>}}),
+    Pr("sp_ip_bang_edges", IpBangEdges),
     erlang:port_close(IpProfilePort),
 
     %% BIND and LISTEN carry a saved reply across their admitted host syscall.
@@ -410,6 +423,14 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_ip_reply_shape=true\nsp_ip_edges=[active,inactive]\n"),
         "OTP sanity: IP tracer control retains its binary reply and profile edges; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_ip_command_returns={true,true}\nsp_ip_command_edges=[active,inactive,active,inactive]\n"),
+        "OTP sanity: arbitrary IP tracer output is profiled at each callback; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_ip_bang_return=true\nsp_ip_bang_edges=[active,inactive]\n"),
+        "OTP sanity: IP tracer bang-send uses the same profiled output callback; got:\n{otp}"
     );
     assert!(
         otp.contains("sp_bind_listen_reply_shape=true\nsp_bind_listen_edges=[active,inactive,active,inactive,active,inactive,active,inactive,active,inactive]\n"),
