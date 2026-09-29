@@ -443,6 +443,16 @@ impl PersistentRoot {
         }
     }
 
+    /// Clone one already-published detached root for a read-only semantic
+    /// workspace. The `OwnedTerm` remains the caller's exact source authority;
+    /// this private wrapper only lends the Store's map-aware source machinery
+    /// to a bounded comparison cursor.
+    pub(super) fn from_owned_semantic_fragment(root: SharedFragmentRoot) -> Self {
+        Self {
+            repr: PersistentRootRepr::Fragment(root),
+        }
+    }
+
     /// Consume a complete shared Fragment root group into one cohort root.
     ///
     /// All validation and the optional deterministic fault happen before the

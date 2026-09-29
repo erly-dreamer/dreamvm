@@ -47,6 +47,7 @@ use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ResourceRef, VmIdentityDoma
 use super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT;
 #[cfg(test)]
 use super::StructuralFragmentSealReport;
+use super::persistent_map::PersistentRoot;
 use super::persistent_map_store::{
     ModuleLiteralMapLineage, ModuleLiteralMapLineageOwner, ModuleLiteralMapRepresentation,
     PersistentMapStore,
@@ -4177,6 +4178,18 @@ impl DoubleEndedIterator for OwnedTermCohortIter {
 impl std::iter::FusedIterator for OwnedTermCohortIter {}
 
 impl OwnedTerm {
+    /// Retain one private semantic source without moving the detached owner.
+    /// A comparison retry therefore keeps the same exact Fragment or portable
+    /// immediate even when its scratch allocation is refused.
+    pub(super) fn clone_persistent_root_for_semantics(&self) -> PersistentRoot {
+        match &self.storage {
+            OwnedTermStorage::Inline(value) => PersistentRoot::inline(value.clone()),
+            OwnedTermStorage::FragmentRoot(root) => {
+                PersistentRoot::from_owned_semantic_fragment(root.clone())
+            }
+        }
+    }
+
     /// Clone the exact resource handle retained by a resource-shaped root.
     ///
     /// Portable immediates and other Fragment shapes return `None`. The

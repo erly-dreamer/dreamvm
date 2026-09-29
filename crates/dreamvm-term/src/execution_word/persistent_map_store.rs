@@ -46,7 +46,7 @@ use super::fragment_lifecycle::{
     FragmentHeapCopySource, JoinedFragmentBinarySemanticView,
     JoinedFragmentExternalIdentityNumericRef, JoinedFragmentExternalIdentitySemantic,
     JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
-    LocalFragmentBuilding, ModuleLiteralInternalRootRejection, RootResolutionRejection,
+    LocalFragmentBuilding, ModuleLiteralInternalRootRejection, OwnedTerm, RootResolutionRejection,
 };
 use super::persistent_map::{
     PersistentFragmentSemanticEdge, PersistentFragmentSemanticWeakEdge, PersistentMapPairRoot,
@@ -10561,6 +10561,343 @@ struct FragmentMapDiscoveryFrame {
     object: ResolvedFragmentRoot,
     next_field: usize,
     field_count: usize,
+}
+
+/// Capacity requested before a detached semantic source advances one graph
+/// edge. The caller may reserve it and retry the same edge after refusal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OwnedSemanticMapDiscoveryCapacity {
+    visits: usize,
+    frames: usize,
+    maps: usize,
+    map_indices: usize,
+    opaque_maps: usize,
+    postorder: usize,
+}
+
+/// Reduction-sized progress over one immutable detached source.
+pub(super) enum OwnedSemanticMapDiscoveryProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required: OwnedSemanticMapDiscoveryCapacity,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+struct OwnedSemanticOpaqueMap {
+    locus: ResolvedFragmentRoot,
+    store: Arc<PersistentMapStore>,
+}
+
+enum OwnedSemanticMapKind {
+    None,
+    Structural,
+    Opaque(Arc<PersistentMapStore>),
+}
+
+struct OwnedSemanticDiscoveryObject {
+    object: ResolvedFragmentRoot,
+    fields: usize,
+    kind: OwnedSemanticMapKind,
+}
+
+/// Source-retaining first stage of an owned semantic pair. It discovers every
+/// reachable structural map in bounded graph steps, retaining canonical map
+/// loci for the later order and pair stages. It never publishes a partial
+/// schedule. An allocation refusal leaves the current source edge unconsumed.
+pub(super) struct OwnedSemanticMapDiscovery {
+    source: OwnedTerm,
+    root: PersistentRoot,
+    edge: Option<PersistentFragmentSemanticEdge>,
+    started: bool,
+    complete: bool,
+    visits: SemanticTable<ResolvedFragmentRoot, NestedVisitState>,
+    frames: Vec<FragmentMapDiscoveryFrame>,
+    maps: Vec<ResolvedFragmentRoot>,
+    map_indices: SemanticTable<ResolvedFragmentRoot, usize>,
+    opaque_maps: Vec<OwnedSemanticOpaqueMap>,
+    postorder: Vec<usize>,
+}
+
+impl OwnedSemanticMapDiscovery {
+    pub(super) fn new(source: OwnedTerm) -> Self {
+        let root = source.clone_persistent_root_for_semantics();
+        // One fixed source slot needs no backing deduplication or Vec reserve.
+        let edge = root.clone_fragment_for_semantic_operation();
+        Self {
+            source,
+            root,
+            edge,
+            started: false,
+            complete: false,
+            visits: SemanticTable::default(),
+            frames: Vec::new(),
+            maps: Vec::new(),
+            map_indices: SemanticTable::default(),
+            opaque_maps: Vec::new(),
+            postorder: Vec::new(),
+        }
+    }
+
+    /// Return the unchanged detached owner after cancellation or completion.
+    pub(super) fn into_source(self) -> OwnedTerm {
+        self.source
+    }
+
+    /// Grow only host scratch. The source, current edge, and discovery state
+    /// remain retained if any individual reserve is refused.
+    pub(super) fn reserve_capacity(
+        &mut self,
+        required: OwnedSemanticMapDiscoveryCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        if required.visits > self.visits.len() {
+            let additional = required.visits - self.visits.len();
+            reserve_semantic_table(
+                &mut self.visits,
+                additional,
+                "owned semantic map visits",
+            )?;
+        }
+        if required.frames > self.frames.len() {
+            let additional = required.frames - self.frames.len();
+            reserve_semantic_vec(
+                &mut self.frames,
+                additional,
+                false,
+                "owned semantic map frames",
+            )?;
+        }
+        if required.maps > self.maps.len() {
+            let additional = required.maps - self.maps.len();
+            reserve_semantic_vec(
+                &mut self.maps,
+                additional,
+                false,
+                "owned semantic map loci",
+            )?;
+        }
+        if required.map_indices > self.map_indices.len() {
+            let additional = required.map_indices - self.map_indices.len();
+            reserve_semantic_table(
+                &mut self.map_indices,
+                additional,
+                "owned semantic map indices",
+            )?;
+        }
+        if required.opaque_maps > self.opaque_maps.len() {
+            let additional = required.opaque_maps - self.opaque_maps.len();
+            reserve_semantic_vec(
+                &mut self.opaque_maps,
+                additional,
+                false,
+                "owned semantic opaque maps",
+            )?;
+        }
+        if required.postorder > self.postorder.len() {
+            let additional = required.postorder - self.postorder.len();
+            reserve_semantic_vec(
+                &mut self.postorder,
+                additional,
+                false,
+                "owned semantic map postorder",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn prepare_object(
+        edge: &PersistentFragmentSemanticEdge,
+        object: ResolvedFragmentRoot,
+    ) -> Result<OwnedSemanticDiscoveryObject, PersistentMapRejection> {
+        let kind = if matches!(
+            object.shape(),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+        ) {
+            if edge.is_opaque_persistent_map(object)? {
+                OwnedSemanticMapKind::Opaque(
+                    edge.clone_opaque_persistent_map(object)?
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                )
+            } else {
+                OwnedSemanticMapKind::Structural
+            }
+        } else {
+            OwnedSemanticMapKind::None
+        };
+        let fields = fragment_object_field_count(edge, edge.fragment_backing()?, object)?;
+        Ok(OwnedSemanticDiscoveryObject {
+            object,
+            fields,
+            kind,
+        })
+    }
+
+    fn required_for_object(
+        &self,
+        object: &OwnedSemanticDiscoveryObject,
+    ) -> Result<OwnedSemanticMapDiscoveryCapacity, PersistentMapRejection> {
+        let add = |value: usize, amount: usize| {
+            value
+                .checked_add(amount)
+                .ok_or(PersistentMapRejection::CounterOverflow)
+        };
+        let structural = usize::from(matches!(&object.kind, OwnedSemanticMapKind::Structural));
+        let opaque = usize::from(matches!(&object.kind, OwnedSemanticMapKind::Opaque(_)));
+        Ok(OwnedSemanticMapDiscoveryCapacity {
+            visits: add(self.visits.len(), 1)?,
+            frames: add(self.frames.len(), 1)?,
+            maps: add(self.maps.len(), structural)?,
+            map_indices: add(self.map_indices.len(), structural)?,
+            opaque_maps: add(self.opaque_maps.len(), opaque)?,
+            postorder: self.postorder.len(),
+        })
+    }
+
+    fn has_capacity(&self, required: OwnedSemanticMapDiscoveryCapacity) -> bool {
+        self.visits.capacity() >= required.visits
+            && self.frames.capacity() >= required.frames
+            && self.maps.capacity() >= required.maps
+            && self.map_indices.capacity() >= required.map_indices
+            && self.opaque_maps.capacity() >= required.opaque_maps
+            && self.postorder.capacity() >= required.postorder
+    }
+
+    fn publish_object(&mut self, object: OwnedSemanticDiscoveryObject) {
+        self.visits
+            .insert(object.object, NestedVisitState::Visiting);
+        match object.kind {
+            OwnedSemanticMapKind::None => {}
+            OwnedSemanticMapKind::Structural => {
+                let index = self.maps.len();
+                self.maps.push(object.object);
+                self.map_indices.insert(object.object, index);
+            }
+            OwnedSemanticMapKind::Opaque(store) => self.opaque_maps.push(OwnedSemanticOpaqueMap {
+                locus: object.object,
+                store,
+            }),
+        }
+        self.frames.push(FragmentMapDiscoveryFrame {
+            object: object.object,
+            next_field: 0,
+            field_count: object.fields,
+        });
+    }
+
+    /// Advance at most `work_budget` graph edges or completed nodes.
+    pub(super) fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticMapDiscoveryProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map discovery needs work budget",
+            });
+        }
+        if self.complete {
+            return Ok(OwnedSemanticMapDiscoveryProgress::Ready { work_charged: 0 });
+        }
+        let Some(edge) = self.edge.take() else {
+            self.complete = true;
+            return Ok(OwnedSemanticMapDiscoveryProgress::Ready { work_charged: 1 });
+        };
+        let result = self.resume_with_edge(&edge, work_budget);
+        self.edge = Some(edge);
+        result
+    }
+
+    fn resume_with_edge(
+        &mut self,
+        edge: &PersistentFragmentSemanticEdge,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticMapDiscoveryProgress, PersistentMapRejection> {
+        let backing = edge.fragment_backing()?;
+        let mut charged = 0;
+        while charged < work_budget {
+            if !self.started {
+                let root = self
+                    .root
+                    .resolve_fragment()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                let prepared = Self::prepare_object(&edge, root)?;
+                let required = self.required_for_object(&prepared)?;
+                if !self.has_capacity(required) {
+                    return Ok(OwnedSemanticMapDiscoveryProgress::NeedCapacity {
+                        work_charged: charged,
+                        required,
+                    });
+                }
+                self.publish_object(prepared);
+                self.started = true;
+                charged += 1;
+                continue;
+            }
+            let Some(frame_index) = self.frames.len().checked_sub(1) else {
+                self.complete = true;
+                return Ok(OwnedSemanticMapDiscoveryProgress::Ready {
+                    work_charged: charged.max(1),
+                });
+            };
+            let frame = self.frames[frame_index];
+            if frame.next_field < frame.field_count {
+                let word = fragment_object_field(backing, frame.object, frame.next_field)?;
+                if let DecodedFragmentStorageWord::Local(reference) = word.decode()? {
+                    let child = backing.resolve_reference(reference)?;
+                    match self.visits.get(&child).copied() {
+                        None | Some(NestedVisitState::Unseen) => {
+                            let prepared = Self::prepare_object(&edge, child)?;
+                            let required = self.required_for_object(&prepared)?;
+                            if !self.has_capacity(required) {
+                                return Ok(OwnedSemanticMapDiscoveryProgress::NeedCapacity {
+                                    work_charged: charged,
+                                    required,
+                                });
+                            }
+                            self.publish_object(prepared);
+                        }
+                        Some(NestedVisitState::Visiting) => {
+                            return Err(PersistentMapRejection::CyclicFragmentGraph);
+                        }
+                        Some(NestedVisitState::Done) => {}
+                    }
+                } else if matches!(word.decode()?, DecodedFragmentStorageWord::Header(_)) {
+                    return Err(PersistentMapRejection::InvalidFragmentWord);
+                }
+                self.frames[frame_index].next_field += 1;
+                charged += 1;
+                continue;
+            }
+            if let Some(map) = self.map_indices.get(&frame.object).copied() {
+                let required = OwnedSemanticMapDiscoveryCapacity {
+                    postorder: self
+                        .postorder
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    ..OwnedSemanticMapDiscoveryCapacity::default()
+                };
+                if !self.has_capacity(required) {
+                    return Ok(OwnedSemanticMapDiscoveryProgress::NeedCapacity {
+                        work_charged: charged,
+                        required,
+                    });
+                }
+                self.postorder.push(map);
+            }
+            self.frames.pop();
+            self.visits.insert(frame.object, NestedVisitState::Done);
+            charged += 1;
+        }
+        Ok(OwnedSemanticMapDiscoveryProgress::Pending {
+            work_charged: charged,
+        })
+    }
 }
 
 fn fragment_object_field_count(
