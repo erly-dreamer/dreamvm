@@ -231,6 +231,41 @@ pub enum SelectedEtfEncodeEvent {
     End,
 }
 
+/// Encode one rootless scalar as a canonical, version-free ETF body.
+///
+/// This is the same scalar writer used by the selected semantic stream. It
+/// lets an owner assemble a trace envelope around separately bounded owned
+/// values without creating a raw term tree or hand-writing identity tags.
+///
+/// # Errors
+///
+/// Rejects a compound or source-bearing event and returns typed ETF capacity
+/// and identity failures before any output becomes visible.
+#[doc(hidden)]
+pub fn selected_encode_scalar_body(
+    event: SelectedEtfEncodeEvent,
+) -> Result<Vec<Box<[u8]>>, SelectedEtfEncodeFailure> {
+    if !matches!(
+        &event,
+        SelectedEtfEncodeEvent::Small(_)
+            | SelectedEtfEncodeEvent::Atom(_)
+            | SelectedEtfEncodeEvent::Nil
+            | SelectedEtfEncodeEvent::Float(_)
+            | SelectedEtfEncodeEvent::Reference(_)
+            | SelectedEtfEncodeEvent::Port(_)
+            | SelectedEtfEncodeEvent::Pid(_)
+    ) {
+        return Err(SelectedEtfEncodeFailure::Etf(projection(
+            "scalar ETF body requires a rootless scalar event",
+        )));
+    }
+    let mut visitor = SelectedEtfChunkVisitor::new(u32::MAX as usize);
+    visitor
+        .visit_selected(event)
+        .map_err(SelectedEtfEncodeFailure::Etf)?;
+    visitor.finish().map_err(SelectedEtfEncodeFailure::Etf)
+}
+
 struct SelectedEtfMagicSave {
     reference: dreamvm_term::Ref,
     payload: MagicPayload,
@@ -1767,6 +1802,12 @@ pub struct SelectedOwnedEtfTerm {
 }
 
 impl SelectedOwnedEtfTerm {
+    /// Number of already bounded version-free wire segments.
+    #[must_use]
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
     /// Exact version-free ETF body length admitted before any segment was
     /// allocated.
     #[must_use]
@@ -2159,6 +2200,18 @@ mod tests {
             ])
         );
         drop(source);
+    }
+
+    #[test]
+    fn selected_scalar_body_uses_the_canonical_identity_writer() {
+        let scalar =
+            super::selected_encode_scalar_body(SelectedEtfEncodeEvent::Atom(Atom::known("trace")))
+                .unwrap();
+        assert_eq!(decode_chunks(scalar), Term::Atom(Atom::known("trace")));
+        assert!(
+            super::selected_encode_scalar_body(SelectedEtfEncodeEvent::BeginTuple { arity: 0 })
+                .is_err()
+        );
     }
 
     #[test]

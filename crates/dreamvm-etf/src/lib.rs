@@ -179,4 +179,5 @@ pub use selected_encode::{
     SelectedEtfEncodeStream, SelectedEtfEncodedTerm, SelectedEtfMagicSaveCursor,
     SelectedEtfMagicSaveRequest, SelectedEtfMagicSaveStep, SelectedEtfMinorVersion,
     SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession, SelectedOwnedEtfTerm,
+    selected_encode_scalar_body,
 };
