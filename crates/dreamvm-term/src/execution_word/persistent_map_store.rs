@@ -6407,6 +6407,160 @@ impl ExactMapKeySemanticSource for PreparedSemanticLocusSource<'_, '_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnedSemanticMapLookupProgress {
+    Pending { work_charged: usize },
+    NeedCapacity {
+        work_charged: usize,
+        required_tasks: usize,
+        required_seen: usize,
+    },
+    Found { work_charged: usize },
+    Missing { work_charged: usize },
+}
+
+/// Retains a map value's source-relative locus while the prepared source owns
+/// every backing. Comparison of one candidate key can span many reductions;
+/// allocation refusal leaves that candidate and its pair cursor intact.
+struct OwnedSemanticMapLookupCursor {
+    map: OwnedSemanticValueLocus<PreparedSemanticObject>,
+    key: OwnedSemanticValueLocus<PreparedSemanticObject>,
+    next_pair: usize,
+    pair: OwnedSemanticPairCursor<PreparedSemanticObject>,
+    found: Option<OwnedSemanticValueLocus<PreparedSemanticObject>>,
+    missing: bool,
+}
+
+impl OwnedSemanticMapLookupCursor {
+    fn new(
+        map: OwnedSemanticValueLocus<PreparedSemanticObject>,
+        key: OwnedSemanticValueLocus<PreparedSemanticObject>,
+    ) -> Self {
+        Self {
+            map,
+            key,
+            next_pair: 0,
+            pair: OwnedSemanticPairCursor::new(),
+            found: None,
+            missing: false,
+        }
+    }
+
+    fn reserve_capacity(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        self.pair.reserve_capacity(required_tasks, required_seen)
+    }
+
+    fn selected_value(
+        &self,
+    ) -> Result<Option<OwnedSemanticValueLocus<PreparedSemanticObject>>, PersistentMapRejection>
+    {
+        if self.found.is_none() && !self.missing {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map lookup is incomplete",
+            });
+        }
+        Ok(self.found)
+    }
+
+    fn resume(
+        &mut self,
+        map_source: &PreparedSemanticSource<'_>,
+        key_source: &PreparedSemanticSource<'_>,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticMapLookupProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map lookup needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            if self.found.is_some() {
+                return Ok(OwnedSemanticMapLookupProgress::Found {
+                    work_charged: charged,
+                });
+            }
+            if self.missing {
+                return Ok(OwnedSemanticMapLookupProgress::Missing {
+                    work_charged: charged,
+                });
+            }
+            let SemanticValue::Object(map_object) =
+                OwnedSemanticPairCursor::<PreparedSemanticObject>::value_at(map_source, self.map)?
+            else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            let SemanticObjectHeader::Map { pair_count, .. } =
+                map_source.object_header_borrowed(map_object)?
+            else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            if self.next_pair == pair_count {
+                self.missing = true;
+                return Ok(OwnedSemanticMapLookupProgress::Missing {
+                    work_charged: charged,
+                });
+            }
+            let key_index = self
+                .next_pair
+                .checked_mul(2)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let map_key = PreparedSemanticLocusSource {
+                source: map_source,
+                locus: OwnedSemanticValueLocus::Child {
+                    object: map_object,
+                    index: key_index,
+                },
+            };
+            let requested_key = PreparedSemanticLocusSource {
+                source: key_source,
+                locus: self.key,
+            };
+            match self.pair.resume(&map_key, &requested_key, 1)? {
+                OwnedSemanticPairProgress::Pending { work_charged } => {
+                    charged += work_charged;
+                }
+                OwnedSemanticPairProgress::NeedCapacity {
+                    work_charged,
+                    required_tasks,
+                    required_seen,
+                } => {
+                    return Ok(OwnedSemanticMapLookupProgress::NeedCapacity {
+                        work_charged: charged + work_charged,
+                        required_tasks,
+                        required_seen,
+                    });
+                }
+                OwnedSemanticPairProgress::Ready { ordering, .. } => {
+                    if ordering == Ordering::Equal {
+                        let value_index = key_index
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        map_source.object_field_value_borrowed(map_object, value_index)?;
+                        self.found = Some(OwnedSemanticValueLocus::Child {
+                            object: map_object,
+                            index: value_index,
+                        });
+                        return Ok(OwnedSemanticMapLookupProgress::Found {
+                            work_charged: charged + 1,
+                        });
+                    }
+                    self.pair.reset_after_ready()?;
+                    self.next_pair += 1;
+                    charged += 1;
+                }
+            }
+        }
+        Ok(OwnedSemanticMapLookupProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum OwnedSemanticPairTask<Object> {
     Values(OwnedSemanticValueLocus<Object>, OwnedSemanticValueLocus<Object>),
@@ -20826,6 +20980,77 @@ mod tests {
                     _ => panic!("selected map key comparison exceeded its one-step budget"),
                 }
             }
+            let mut lookup = OwnedSemanticMapLookupCursor::new(
+                OwnedSemanticValueLocus::Root,
+                right_key.locus,
+            );
+            loop {
+                match lookup.resume(&left, &right, 1).unwrap() {
+                    OwnedSemanticMapLookupProgress::Pending { work_charged: 1 } => {}
+                    OwnedSemanticMapLookupProgress::NeedCapacity {
+                        required_tasks,
+                        required_seen,
+                        ..
+                    } => lookup
+                        .reserve_capacity(required_tasks, required_seen)
+                        .unwrap(),
+                    OwnedSemanticMapLookupProgress::Found { .. } => break,
+                    _ => panic!("cross-backing map lookup did not find its key"),
+                }
+            }
+            let found = PreparedSemanticLocusSource {
+                source: &left,
+                locus: lookup.selected_value().unwrap().unwrap(),
+            };
+            let mut right_value = OwnedSemanticRoleCursor::new(vec![1].into_boxed_slice());
+            loop {
+                match right_value.resume(&right, 1).unwrap() {
+                    OwnedSemanticRoleProgress::Pending { work_charged: 1 } => {}
+                    OwnedSemanticRoleProgress::Ready { .. } => break,
+                    _ => panic!("right value role exceeded its one-step budget"),
+                }
+            }
+            let right_value = PreparedSemanticLocusSource {
+                source: &right,
+                locus: right_value.selected().unwrap(),
+            };
+            pair.reset_after_ready().unwrap();
+            loop {
+                match pair.resume(&found, &right_value, 1).unwrap() {
+                    OwnedSemanticPairProgress::Pending { work_charged: 1 } => {}
+                    OwnedSemanticPairProgress::NeedCapacity {
+                        required_tasks,
+                        required_seen,
+                        ..
+                    } => pair
+                        .reserve_capacity(required_tasks, required_seen)
+                        .unwrap(),
+                    OwnedSemanticPairProgress::Ready { ordering, .. } => {
+                        assert_eq!(ordering, Ordering::Equal);
+                        break;
+                    }
+                    _ => panic!("selected map value comparison exceeded its one-step budget"),
+                }
+            }
+            let mut missing = OwnedSemanticMapLookupCursor::new(
+                OwnedSemanticValueLocus::Root,
+                right_value.locus,
+            );
+            loop {
+                match missing.resume(&left, &right, 1).unwrap() {
+                    OwnedSemanticMapLookupProgress::Pending { work_charged: 1 } => {}
+                    OwnedSemanticMapLookupProgress::NeedCapacity {
+                        required_tasks,
+                        required_seen,
+                        ..
+                    } => missing
+                        .reserve_capacity(required_tasks, required_seen)
+                        .unwrap(),
+                    OwnedSemanticMapLookupProgress::Missing { .. } => break,
+                    _ => panic!("cross-backing map lookup found an absent key"),
+                }
+            }
+            assert!(missing.selected_value().unwrap().is_none());
         }
         drop(schedule);
         assert!(left_probe.upgrade().is_none());
