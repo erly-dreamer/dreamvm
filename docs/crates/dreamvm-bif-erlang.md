@@ -662,6 +662,9 @@ OTP's file layout exactly:
   the returned owned reason directly into `{error, Reason}`.
   Selected `erlang:is_alive/0` reads this VM's live node name and dynamic-name
   state and builds its boolean atom in the caller's destination.
+  Selected `erlang:get_cookie/0` reads the same per-VM cookie store; before
+  distribution starts it returns `nocookie`, including when boot has seeded
+  a cookie for later use.
   The selected custom distribution-controller entries raise `badarg` for
   every input because this runtime creates no valid controller handle.
 - The selected interpreter owns `erts_internal` port lifecycle, info, command,

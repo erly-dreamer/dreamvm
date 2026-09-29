@@ -2237,6 +2237,7 @@ fn is_local_node(node_str: &str) -> bool {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/0` ->
 /// `lib/kernel/src/auth.erl` `get_cookie/0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "get_cookie", arity = 0, cost = 1)]
 pub fn bif_get_cookie_0() -> Result<Term, Exception> {
     // OTP: `whereis(auth) =:= undefined` -> `nocookie` on a non-distributed node.
@@ -2250,6 +2251,42 @@ pub fn bif_get_cookie_0() -> Result<Term, Exception> {
     let a = erly_symbols::Atom::from_utf8(cookie.as_bytes())
         .map_err(|_| Exception::badarg_no_interner())?;
     Ok(Term::atom(a))
+}
+
+/// Read the VM's default distribution cookie into the selected destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "get_cookie", arity = 0, cost = 1)]
+pub fn bif_get_cookie_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    // OTP's auth process is absent before distribution starts, even when the
+    // daemon has already seeded a cookie for a future distributed node.
+    let cookie = if is_alive_override() {
+        get_default_cookie()
+    } else {
+        String::new()
+    };
+    let atom = if cookie.is_empty() {
+        erly_symbols::Atom::known("nocookie")
+    } else {
+        match erly_symbols::Atom::from_utf8(cookie.as_bytes()) {
+            Ok(atom) => atom,
+            Err(_) => {
+                return call
+                    .raise(ExceptionSpec::Badarg)
+                    .expect("an invalid cookie leaves the exception terminal available");
+            }
+        }
+    };
+    call.return_built(args, &[], move |builder| {
+        let result = builder.atom(atom)?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected cookie result leaves the exception terminal available")
+    })
 }
 
 // ---------------------------------------------------------------------------
