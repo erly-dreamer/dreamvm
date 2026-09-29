@@ -85,6 +85,8 @@ main(_) ->
     %% Unlike list_to_atom/1, an overlong existing-only name is badarg.
     Pr("lte_overlong", Bg(fun() -> list_to_existing_atom(lists:duplicate(256, $a)) end)),
     Pr("btea_absent", Bg(fun() -> binary_to_existing_atom(<<"dream_never_referenced_qqx8">>) end)),
+    Pr("bta_overlong", Bg(fun() -> binary_to_atom(binary:copy(<<"a">>, 256)) end)),
+    Pr("btea_overlong", Bg(fun() -> binary_to_existing_atom(binary:copy(<<"a">>, 256)) end)),
     %% (c) existing ASCII atom resolves under both utf8 and latin1
     Pr("btea_utf8_existing",   Bg(fun() -> binary_to_existing_atom(<<"dream_btea_present_zzq2">>, utf8) end)),
     Pr("btea_latin1_existing", Bg(fun() -> binary_to_existing_atom(<<"dream_btea_present_zzq2">>, latin1) end)),

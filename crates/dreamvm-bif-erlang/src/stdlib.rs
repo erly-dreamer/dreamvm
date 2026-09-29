@@ -5834,30 +5834,8 @@ fn selected_atom_conversion_exception<'call>(
 // These need the node-global atom table (DREAM's `erts_atom_table` analogue)
 // to intern into / read back. Both selected list conversion rows use the
 // lexical process capability; existing-only lookup never inserts a name.
-// The binary conversion stubs still use the inverse interpreter runtime-atom
-// intercept and fail closed if dispatch skips it.
-
-/// The typed error an atom-conversion BIF stub raises when a dispatch path
-/// misroutes the call into the BIF table instead of the interp intercept that
-/// reaches the node atom table. Mirrors `pdict_misroute`: any error here is a
-/// VM dispatch bug, not a user error, so the reason atom is DREAM-specific.
-fn atom_misroute(mfa: &str) -> Exception {
-    static MISROUTE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    tracing::error!(
-        mfa,
-        "atom-conversion BIF body reached through the BIF table -- the \
-         inverse dreamvm-interp `dispatch::runtime_atom` intercept serves \
-         compiled-code call sites, so a dispatch path skipped it; raising \
-         error:dream_atom_misroute"
-    );
-    let a = MISROUTE
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"dream_atom_misroute")
-                .expect("dream_atom_misroute is a valid atom")
-        })
-        .clone();
-    Exception::error(Term::atom(a))
-}
+// All atom conversion rows use the lexical process capability and the same
+// canonical node atom table.
 
 #[cfg(feature = "term-heap-kernel-migration")]
 const SELECTED_ATOM_MAX_CHARS: usize = 255;
@@ -11301,29 +11279,18 @@ pub fn bif_split_binary_2_selected<'call>(
 // erlang:binary_to_atom/{1,2} / erlang:binary_to_existing_atom/{1,2}
 // ---------------------------------------------------------------------------
 
-// The create variants remain misroute stubs while the inverse interpreter
-// intercept owns them. The existing variants use the selected process atom
-// table. OTP `erl_unicode.c::binary_to_atom` maps every existing-only miss,
-// including overlength or malformed input, to badarg.
-
-// #[interp_override_ok]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 2, cost = 1)]
-pub fn bif_binary_to_atom_2(_binary: Term, _encoding: Term) -> Result<Term, Exception> {
-    Err(atom_misroute("erlang:binary_to_atom/2"))
-}
-
-// #[interp_override_ok]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 1, cost = 1)]
-pub fn bif_binary_to_atom_1(_binary: Term) -> Result<Term, Exception> {
-    Err(atom_misroute("erlang:binary_to_atom/1"))
-}
+// OTP `erl_unicode.c::binary_to_atom` maps a name past the scalar cap to
+// system_limit on the create path and badarg on the existing-only path.
+// A binary past the maximum UTF-8 byte extent cannot name an atom, even if
+// its contents are malformed; OTP checks that extent before decoding.
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_binary_to_existing_atom<'call>(
+fn selected_binary_to_atom<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
     encoding_argument: Option<usize>,
+    existing_only: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let latin1 = if let Some(index) = encoding_argument {
         match args.with_term_ref(index, |value| value.as_atom()) {
@@ -11347,7 +11314,10 @@ fn selected_binary_to_existing_atom<'call>(
     };
     let length = match args.with_term_ref(0, |value| value.binary_len()) {
         Ok(Ok(Some(length))) if length <= SELECTED_ATOM_MAX_UTF8_BYTES => length,
-        Ok(Ok(_)) => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
+        Ok(Ok(_)) => return selected_atom_conversion_exception(
+            call,
+            if existing_only { ExceptionSpec::Badarg } else { ExceptionSpec::SystemLimit },
+        ),
         Ok(Err(rejection)) => return selected_atom_conversion_exception(
             call,
             crate::arith::selected_projection_exception(rejection),
@@ -11373,7 +11343,10 @@ fn selected_binary_to_existing_atom<'call>(
     let mut latin1_name = SelectedAtomName::new();
     let name = if latin1 {
         if length > SELECTED_ATOM_MAX_CHARS {
-            return selected_atom_conversion_exception(call, ExceptionSpec::Badarg);
+            return selected_atom_conversion_exception(
+                call,
+                if existing_only { ExceptionSpec::Badarg } else { ExceptionSpec::SystemLimit },
+            );
         }
         for byte in &bytes[..length] {
             if !matches!(latin1_name.push_small(Some(i64::from(*byte))), SelectedAtomNamePush::Accepted) {
@@ -11390,17 +11363,56 @@ fn selected_binary_to_existing_atom<'call>(
             Err(_) => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
         };
         if name.chars().count() > SELECTED_ATOM_MAX_CHARS {
-            return selected_atom_conversion_exception(call, ExceptionSpec::Badarg);
+            return selected_atom_conversion_exception(
+                call,
+                if existing_only { ExceptionSpec::Badarg } else { ExceptionSpec::SystemLimit },
+            );
         }
         name
     };
-    let Some(atom) = process.existing_atom_name(name) else {
-        return selected_atom_conversion_exception(call, ExceptionSpec::Badarg);
+    let atom = if existing_only {
+        match process.existing_atom_name(name) {
+            Some(atom) => atom,
+            None => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
+        }
+    } else {
+        match process.intern_atom_name(name) {
+            Ok(atom) => atom,
+            Err(SelectedAtomInternRejection::SystemLimit) => {
+                return selected_atom_conversion_exception(call, ExceptionSpec::SystemLimit);
+            }
+        }
     };
     match call.return_atom(args, atom) {
         Ok(outcome) => outcome,
         Err(failure) => selected_list_to_atom_install_failure(call, failure),
     }
+}
+
+/// Create an atom from a UTF-8 or Latin-1 resident binary after bounded
+/// decoding. The process capability admits the canonical name only after
+/// validation completes.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 2, cost = 1, wants_process = true)]
+pub fn bif_binary_to_atom_2_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_binary_to_atom(call, args, process, Some(1), false)
+}
+
+/// Create an atom from a UTF-8 resident binary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_atom", arity = 1, cost = 1, wants_process = true)]
+pub fn bif_binary_to_atom_1_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_binary_to_atom(call, args, process, None, false)
 }
 
 /// Resolve a UTF-8 or Latin-1 binary against the process's canonical atom
@@ -11413,7 +11425,7 @@ pub fn bif_binary_to_existing_atom_2_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_binary_to_existing_atom(call, args, process, Some(1))
+    selected_binary_to_atom(call, args, process, Some(1), true)
 }
 
 /// Resolve a UTF-8 binary against the process's canonical atom table without
@@ -11426,7 +11438,7 @@ pub fn bif_binary_to_existing_atom_1_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_binary_to_existing_atom(call, args, process, None)
+    selected_binary_to_atom(call, args, process, None, true)
 }
 
 /// `erlang:atom_to_binary(Atom, Encoding) -> binary()`.

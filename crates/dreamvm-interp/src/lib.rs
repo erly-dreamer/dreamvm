@@ -20594,6 +20594,16 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
             if (func_name, arity) == ("list_to_atom", 1) {
                 return cfg!(not(feature = "term-heap-kernel-migration"));
             }
+            if matches!(
+                (func_name, arity),
+                ("list_to_existing_atom", 1)
+                    | ("binary_to_atom", 1)
+                    | ("binary_to_atom", 2)
+                    | ("binary_to_existing_atom", 1)
+                    | ("binary_to_existing_atom", 2)
+            ) {
+                return cfg!(not(feature = "term-heap-kernel-migration"));
+            }
             if (func_name, arity) == ("system_flag", 2) {
                 return cfg!(feature = "term-heap-kernel-migration");
             }
@@ -21873,28 +21883,33 @@ fn dispatch_erlang_runtime_bif_complete(
         // Default atom create/exists conversions. Routed here instead of the
         // `#[bif]` surface because they must feed and observe the node-global
         // atom table (`ctx.atom_table`, DREAM's `erts_atom_table` analogue).
-        // Selected `list_to_atom/1` instead reaches that authority through its
-        // process provider. The five sibling arms stay unchanged in this cut.
+        // Selected atom conversions reach that authority through their
+        // lexical process providers.
         // See `dispatch::runtime_atom`.
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("list_to_atom", 1) => Some(dispatch::runtime_atom::dispatch_list_to_atom(
             args,
             ctx.atom_table,
         )),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("list_to_existing_atom", 1) => Some(
             dispatch::runtime_atom::dispatch_list_to_existing_atom(args, ctx.atom_table),
         ),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("binary_to_atom", 1) => Some(dispatch::runtime_atom::dispatch_binary_to_atom_1(
             args,
             ctx.atom_table,
         )),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("binary_to_atom", 2) => Some(dispatch::runtime_atom::dispatch_binary_to_atom_2(
             args,
             ctx.atom_table,
         )),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("binary_to_existing_atom", 1) => Some(
             dispatch::runtime_atom::dispatch_binary_to_existing_atom_1(args, ctx.atom_table),
         ),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("binary_to_existing_atom", 2) => Some(
             dispatch::runtime_atom::dispatch_binary_to_existing_atom_2(args, ctx.atom_table),
         ),
@@ -75285,6 +75300,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// BifTable so a non-atom `bif1` dispatches unchanged. Returns the dispatch
     /// result (a possible `badarg`/`system_limit` from the conversion) so the
     /// caller applies the opcode's `fail`-label semantics uniformly.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_atom_bif_1(&mut self, bif: BifRef, arg: &Term) -> Option<Result<Term, Exception>> {
         let entry = self.bif_table.entry_view(bif)?;
         if entry.module != "erlang" {
@@ -75313,6 +75329,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Route a 2-arg atom-conversion BIF (`binary_to_atom/2`,
     /// `binary_to_existing_atom/2`) through the node atom table. The `op_bif2`
     /// sibling of [`Self::try_atom_bif_1`]; same rationale.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_atom_bif_2(
         &mut self,
         bif: BifRef,

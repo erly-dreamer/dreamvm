@@ -277,12 +277,14 @@ while `list_to_atom/1` raises `system_limit`. An absent name also raises
 `badarg` without admitting an atom. The former raw misroute stub is removed.
 The existing real BEAM atom differential
 covers present, absent, and before/after admission cases.
-Selected `erlang:binary_to_existing_atom/{1,2}` uses the same read-only
-process capability. It copies at most the 255-character UTF-8 byte bound from
-the resident binary, decodes `utf8`/`unicode` or `latin1`, and raises `badarg`
-for an invalid encoding, absent name, or overlong name. The former raw
-misroute stubs are removed. The real BEAM atom differential covers both
-encodings and the canonical name shared by their byte representations.
+Selected `erlang:binary_to_atom/{1,2}` and
+`erlang:binary_to_existing_atom/{1,2}` use the process atom-table capability.
+They copy at most the 255-character UTF-8 byte bound from a resident binary
+and decode `utf8`/`unicode` or `latin1`. An invalid encoding or absent name on
+the existing path raises `badarg`. An overlong name raises `system_limit` on
+the create path and `badarg` on the existing path, as in OTP's C BIF. The raw
+misroute stubs are removed. The real BEAM atom differentials cover creation,
+both encodings, and the canonical name shared by their byte representations.
 
 Selected `erlang:is_number/1` classifies one borrowed lexical term without
 copying its value. Integer and float classes return `true`; every other class

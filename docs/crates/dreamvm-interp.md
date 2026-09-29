@@ -415,19 +415,14 @@ Keep these intercepts narrow and route reusable behavior downward rather than
 growing an alternative runtime inside the dispatcher.
 
 The node atom table remains the single authority for atom admission. The
-default interpreter reaches it through the runtime atom intercepts. Selected
-`erlang:list_to_atom/1` instead resolves through the process-BIF table, where
-the process capability performs admission and returns the canonical atom.
-External and dynamic calls use the ordinary selected process route. The fixed
-`GcBif1` form records its compiler-supplied live bound first, then materializes
-the argument in the existing rooted inline holder while retaining its exact
-destination and failure label. The five existing-atom and binary-conversion
-handlers and registrations remain unchanged; this cut neither activates nor
-moves their selected authority. In particular, the retained selected
-`GcBif1` route for `list_to_existing_atom/1` still falls through resident
-stateless argument materialization and raises `badarg` before reaching the
-runtime-atom handler or table lookup. That sibling requires its own complete
-producer and consumer cut.
+default interpreter reaches it through the runtime atom intercepts. All
+selected list and binary atom conversions resolve through the process-BIF
+table, where the lexical process capability reads or admits a canonical atom.
+External, dynamic, and fixed BIF calls use that selected route. The fixed
+`GcBif1` form records its compiler-supplied live bound before materializing
+the argument in the rooted inline holder with its destination and fail label.
+The selected runtime atom intercepts are closed; their raw implementation is
+compiled only in the legacy composition pending the default switch.
 
 `file:copy/2,3` illustrates that boundary. The interpreter decides whether both
 arguments are bare filenames; if they are, `dreamvm-bif-file` owns path
@@ -893,10 +888,11 @@ Runtime-state intercepts follow the implementation they replace, not the
 apparent size of their result. OTP 29's C-backed atom-conversion bodies,
 `system_info/1` direct arms, and `match_spec_test/3` neither bump reductions
 nor yield, so DREAM intentionally leaves them at the ordinary call baseline.
-The Erlang `binary_to_atom/1` and `binary_to_existing_atom/1` wrappers are the
-exception: direct interception skips their `allocate` and nested `/2` call, so
-DREAM restores those two fixed reductions. The synchronous `statistics/1`
-counter and run-queue arms remain baseline-only.
+In the legacy composition, direct interception of the Erlang
+`binary_to_atom/1` and `binary_to_existing_atom/1` wrappers skips their
+`allocate` and nested `/2` call, so DREAM restores those two fixed reductions.
+The selected process-BIF route has no runtime atom intercept. The
+synchronous `statistics/1` counter and run-queue arms remain baseline-only.
 
 `memory/0,1` capture one VM-local snapshot per call. The snapshot visits each
 resident process once for DREAM's heap estimate, derives every requested
