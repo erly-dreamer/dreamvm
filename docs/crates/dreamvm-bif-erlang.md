@@ -881,9 +881,10 @@ OTP's file layout exactly:
   scheduler effect only after the return term is complete. The displaced
   immediate owning-Term callback is removed. Real BEAM trace differentials
   exercise the marker after trace production.
-  `erlang:system_monitor/1,2` and `erts_internal:system_monitor/3` share one
-  body, because in OTP the first two funnel through the third. Its two clearing
-  paths are easy to miss: `undefined` is a legal *receiver*, and so is an empty
+  The pinned `erlang:system_monitor/{0,1,2}` BEAM bodies delegate to the
+  selected `erts_internal:system_monitor/{1,3}` BIFs. Their displaced raw
+  callbacks are removed. The two clearing paths are easy to miss:
+  `undefined` is a legal *receiver*, and so is an empty
   option list whatever the receiver. Because clearing rewrites both
   arguments before the validation loop runs, neither the receiver nor the
   options are checked once clearing is selected. `erlang:system_monitor/1`'s
