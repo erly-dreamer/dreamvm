@@ -1,11 +1,10 @@
-//! Tests for `erlang:error/1`, `erlang:throw/1`, `erlang:exit/1`.
+//! Tests for the raw `erlang:error/1,2`, `erlang:exit/1`, and `raise/3` paths.
 //!
 //! Coverage:
 //! - Each BIF always returns `Err`.
 //! - `error/1`: class is Error, value matches the argument.
-//! - `throw/1`: class is Throw, value matches the argument.
 //! - `exit/1`: class is Exit, value matches the argument.
-//! - Exception flag shapes match OTP's `EXC_ERROR`, `EXC_THROWN`, `EXC_EXIT`.
+//! - Exception flag shapes match OTP's `EXC_ERROR` and `EXC_EXIT`.
 
 mod mock_interner;
 
@@ -176,46 +175,6 @@ fn error_2_has_savetrace_and_log_flags() {
 #[test]
 fn error_2_cost_is_1() {
     assert_eq!(find_bif("error", 2).cost_model.constant(), Some(1));
-}
-
-// ---------------------------------------------------------------------------
-// erlang:throw/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn throw_1_always_raises() {
-    let result = (find_bif("throw", 1).func)(&[int(42)]);
-    assert!(
-        result.into_sync_result().is_err(),
-        "erlang:throw/1 must always return Err"
-    );
-}
-
-#[test]
-fn throw_1_class_is_throw() {
-    let ex = call_err("throw", &[int(7)]);
-    assert_eq!(ex.class, Class::Throw);
-}
-
-#[test]
-fn throw_1_value_is_the_thrown_value() {
-    let ex = call_err("throw", &[int(42)]);
-    assert_eq!(ex.value, int(42));
-}
-
-#[test]
-fn throw_1_has_savetrace_and_thrown_flags() {
-    // Matches OTP's EXC_THROWN: EXF_SAVETRACE | EXF_THROWN.
-    // OTP source: bif.c line 4125: BIF_ERROR(BIF_P, EXC_THROWN).
-    let ex = call_err("throw", &[int(0)]);
-    assert!(ex.flags.is_savetrace(), "throw/1 must have SAVETRACE flag");
-    assert!(ex.flags.is_thrown(), "throw/1 must have THROWN flag");
-    assert!(!ex.flags.is_log(), "throw/1 must NOT have LOG flag");
-}
-
-#[test]
-fn throw_1_cost_is_1() {
-    assert_eq!(find_bif("throw", 1).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------

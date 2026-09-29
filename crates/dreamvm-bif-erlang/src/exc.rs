@@ -162,24 +162,6 @@ fn extract_error_info(options: &Term) -> Option<Term> {
 }
 
 // ---------------------------------------------------------------------------
-// erlang:throw/1
-// ---------------------------------------------------------------------------
-
-/// `erlang:throw/1` -- raises `throw:Value`.
-///
-/// Always returns `Err`. If the throw escapes all catch frames, the
-/// interpreter promotes it to `error:{nocatch, Value}` per
-/// `beam_common.c:512-515`.
-///
-/// OTP source: `bif.c` line 4122 (`throw_1`). Sets `fvalue = BIF_ARG_1`
-/// and raises `EXC_THROWN` (class Throw, flags `EXF_SAVETRACE | EXF_THROWN`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "throw", arity = 1, cost = 1)]
-pub fn bif_throw(value: Term) -> Result<Term, Exception> {
-    Err(Exception::throw(value))
-}
-
-// ---------------------------------------------------------------------------
 // erlang:exit/1
 // ---------------------------------------------------------------------------
 
