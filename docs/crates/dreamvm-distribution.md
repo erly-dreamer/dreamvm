@@ -221,17 +221,13 @@ another owner still keeps it live. Bytes and generic ETF trees are not owners;
 expired, stale-incarnation, foreign, and context-free decodes remain ordinary
 references, and terminal VM identity is rejected.
 
-The identity transport regression uses the real shared distribution codec in
-both of its negotiated wire forms: cache-disabled pass-through and a warmed
-distribution-header atom cache. It carries current, stale, and foreign pid,
-port, and reference values through tuples, improper lists, map keys and
-values, closure init-pid anchors and environments, native records, and deep
-containers. A closure's wire creator numbers are always `(0, 0)`, following
-OTP; only its VM provenance participates in this transport matrix. The same
-matrix also crosses the direct plain and compressed ETF decoder. Separate rows
-prove that known-source cross-VM transfer externalizes before encoding, and
-that stop, same-name restart, collision leases, and final VM teardown do not
-let an old incarnation regain local authority.
+The selected identity transport regression uses the real shared distribution
+codec in both negotiated wire forms: cache-disabled pass-through and a warmed
+distribution-header atom cache. Current, stale, and foreign pid, port, and
+reference identities retain their exact node and creation in the decoded ETF
+payload. The selected router accepts that payload as one immutable destination
+recipe. ETF's deeper container and source-domain classification contracts live
+in `dreamvm-etf` and `dreamvm-term` tests; this crate tests the wire join.
 
 ### Flow control and accounting
 
