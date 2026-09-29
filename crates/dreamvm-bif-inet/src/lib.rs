@@ -92,6 +92,8 @@ mod dispatch;
 // `function_clause`s -- this shadows the Erlang path.
 mod getifaddrs;
 mod http_parser;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod inet_driver_selected;
 #[cfg(feature = "test-observability")]
 mod list_observability;
 mod monitor;
@@ -137,6 +139,8 @@ pub(crate) mod udp;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use inet_driver_selected::{InetDriverPort, InetDriverProtocol};
 #[cfg(feature = "test-observability")]
 pub use list_observability::{
     SocketListConstructionCounts, reset_socket_list_construction_counts,

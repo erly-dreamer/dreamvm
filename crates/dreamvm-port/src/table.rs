@@ -29,6 +29,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_inet::InetDriverPort;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -133,6 +135,7 @@ pub struct PreparedPortOwnerClose<'table> {
     table: &'table mut PortTable,
     os_ports: Vec<u64>,
     ram_ports: Vec<u64>,
+    inet_ports: Vec<u64>,
     tracer_ports: Vec<u64>,
     closed: Vec<SelectedClosedPort>,
 }
@@ -360,6 +363,7 @@ impl PreparedSelectedIpTraceBatch {
 enum PreparedPortOpenSlot {
     Os(Port),
     Ram(RamFilePort),
+    Inet(InetDriverPort),
     Tracer { tracer: IpTracerPort, name: String },
 }
 
@@ -401,6 +405,8 @@ impl PreparedPortConnect<'_> {
         if let Some(port) = table.ports.get_mut(&port_id) {
             port.connect(new_owner);
         } else if let Some((_, _, owner)) = table.ram_files.get_mut(&port_id) {
+            *owner = new_owner;
+        } else if let Some((_, _, owner)) = table.inet_drivers.get_mut(&port_id) {
             *owner = new_owner;
         } else if let Some((_, _, owner, _)) = table.ip_tracers.get_mut(&port_id) {
             *owner = new_owner;
@@ -660,7 +666,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
         self,
         handle: &tokio::runtime::Handle,
     ) -> Result<PreparedPortOpenCommit<'table>, crate::ResidentPortOpenError> {
-        use crate::ResidentPortOpen::{FileDescriptor, IpTracer, RamFile, Spawn};
+        use crate::ResidentPortOpen::{FileDescriptor, InetDriver, IpTracer, RamFile, Spawn};
 
         let Self {
             table,
@@ -711,6 +717,11 @@ impl<'table> PreparedPortOpenIdentity<'table> {
             RamFile { binary_mode, name } => {
                 PreparedPortOpenSlot::Ram(RamFilePort::with_open_name(binary_mode, name))
             }
+            InetDriver {
+                protocol,
+                binary_mode,
+                name,
+            } => PreparedPortOpenSlot::Inet(InetDriverPort::new(protocol, name, binary_mode)),
             IpTracer {
                 listen_port,
                 queue_size,
@@ -764,6 +775,12 @@ impl PreparedPortOpenCommit<'_> {
             }
             PreparedPortOpenSlot::Ram(ram_file) => {
                 let displaced = table.ram_files.insert(key, (ram_file, port.clone(), owner));
+                debug_assert!(displaced.is_none());
+            }
+            PreparedPortOpenSlot::Inet(driver) => {
+                let displaced = table
+                    .inet_drivers
+                    .insert(key, (driver, port.clone(), owner));
                 debug_assert!(displaced.is_none());
             }
             PreparedPortOpenSlot::Tracer { tracer, name } => {
@@ -874,7 +891,10 @@ impl PreparedPortOwnerClose<'_> {
     /// Whether this owner-close transaction contains no live ports.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.os_ports.is_empty() && self.ram_ports.is_empty() && self.tracer_ports.is_empty()
+        self.os_ports.is_empty()
+            && self.ram_ports.is_empty()
+            && self.inet_ports.is_empty()
+            && self.tracer_ports.is_empty()
     }
 
     fn retain_first_incident(
@@ -939,6 +959,22 @@ impl PreparedPortOwnerClose<'_> {
                 port_data,
             });
         }
+        for key in self.inet_ports.drain(..) {
+            let port_data = self.table.port_data.remove(&key);
+            self.table.owner_unlinked.remove(&key);
+            let (_driver, port, owner) = self
+                .table
+                .inet_drivers
+                .remove(&key)
+                .expect("a prepared owner close retains one inet driver");
+            self.table.drain_monitors_to_downs(key, &port, reason);
+            debug_assert!(self.closed.len() < self.closed.capacity());
+            self.closed.push(SelectedClosedPort {
+                port,
+                owner,
+                port_data,
+            });
+        }
         for key in self.tracer_ports.drain(..) {
             let port_data = self.table.port_data.remove(&key);
             self.table.owner_unlinked.remove(&key);
@@ -977,6 +1013,7 @@ enum PortWriteData<'a> {
 enum SelectedPortSlotKind {
     Os,
     Ram,
+    Inet,
     Tracer,
 }
 
@@ -1044,6 +1081,9 @@ pub struct PortTable {
     /// spawn ports; DREAM separates the backing maps but shares the
     /// `PortIdGenerator` so the ID spaces do not collide.
     ram_files: HashMap<u64, (RamFilePort, DreamPort, DreamPid)>,
+    /// Selected linked TCP and UDP driver descriptors keyed by BEAM Port ID.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    inet_drivers: HashMap<u64, (InetDriverPort, DreamPort, DreamPid)>,
     /// Per-port opaque data slot (`erlang:port_set_data/2` /
     /// `erlang:port_get_data/1`).
     ///
@@ -1604,6 +1644,8 @@ impl PortTable {
             ports: HashMap::new(),
             ip_tracers: HashMap::new(),
             ram_files: HashMap::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            inet_drivers: HashMap::new(),
             port_data: HashMap::new(),
             owner_unlinked: HashSet::new(),
             id_gen,
@@ -1776,6 +1818,20 @@ impl PortTable {
             });
         }
 
+        #[cfg(feature = "term-heap-kernel-migration")]
+        for (slot, (driver, id, owner)) in &self.inet_drivers {
+            out.push(PortSnapshot {
+                id: id.to_string(),
+                slot: *slot,
+                connected_pid: owner.to_string(),
+                name: driver.name().to_owned(),
+                binary_mode: driver.binary_mode(),
+                input_bytes: None,
+                output_bytes: None,
+                queue_bytes: None,
+            });
+        }
+
         for (slot, (_tracer, id, owner, name)) in &self.ip_tracers {
             out.push(PortSnapshot {
                 id: id.to_string(),
@@ -1805,7 +1861,10 @@ impl PortTable {
     /// `max_ports`, mirroring OTP's single `erts_port` table that holds spawn
     /// drivers and the IP tracer alike.
     fn occupied_slots(&self) -> usize {
-        self.ports.len() + self.ram_files.len() + self.ip_tracers.len()
+        let occupied = self.ports.len() + self.ram_files.len() + self.ip_tracers.len();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let occupied = occupied + self.inet_drivers.len();
+        occupied
     }
 
     /// `true` when a new port would exceed the configured `+Q` limit.
@@ -1832,6 +1891,7 @@ impl PortTable {
         let reserved = match kind {
             SelectedPortSlotKind::Os => self.ports.try_reserve(1),
             SelectedPortSlotKind::Ram => self.ram_files.try_reserve(1),
+            SelectedPortSlotKind::Inet => self.inet_drivers.try_reserve(1),
             SelectedPortSlotKind::Tracer => self.ip_tracers.try_reserve(1),
         };
         reserved.map_err(|_| PortIdentityError::Storage)
@@ -1861,6 +1921,7 @@ impl PortTable {
                 SelectedPortSlotKind::Os
             }
             crate::ResidentPortOpen::RamFile { .. } => SelectedPortSlotKind::Ram,
+            crate::ResidentPortOpen::InetDriver { .. } => SelectedPortSlotKind::Inet,
             crate::ResidentPortOpen::IpTracer { .. } => SelectedPortSlotKind::Tracer,
         };
         self.reserve_selected_port_slot(kind)
@@ -2474,6 +2535,19 @@ impl PortTable {
                 os_pid: None,
             }));
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some((driver, port, owner)) = self.inet_drivers.get(&id) {
+            return Ok(Some(PortInfoSnapshot {
+                id: port.clone(),
+                owner: owner.clone(),
+                owner_linked: !self.owner_unlinked.contains(&id),
+                name: driver.name().to_owned(),
+                input_bytes: 0,
+                output_bytes: 0,
+                queue_bytes: 0,
+                os_pid: None,
+            }));
+        }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
             Ok(self
@@ -2586,6 +2660,18 @@ impl PortTable {
                 os_pid: None,
             }));
         }
+        if let Some((driver, port, owner)) = self.inet_drivers.get(&id) {
+            return Ok(Some(crate::ResidentPortInfoSnapshot {
+                id: port.clone(),
+                owner: owner.clone(),
+                owner_linked: !self.owner_unlinked.contains(&id),
+                name: try_name(driver.name())?,
+                input_bytes: 0,
+                output_bytes: 0,
+                queue_bytes: 0,
+                os_pid: None,
+            }));
+        }
         if let Some((tracer, port, owner, name)) = self.ip_tracers.get(&id) {
             return Ok(Some(crate::ResidentPortInfoSnapshot {
                 id: port.clone(),
@@ -2627,6 +2713,10 @@ impl PortTable {
         if let Some((_ram, _port, owner)) = self.ram_files.get(&id) {
             return Ok(Some(owner.clone()));
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some((_driver, _port, owner)) = self.inet_drivers.get(&id) {
+            return Ok(Some(owner.clone()));
+        }
         Ok(self
             .ip_tracers
             .get(&id)
@@ -2648,6 +2738,8 @@ impl PortTable {
         let owner = if let Some(port) = self.ports.get(&id) {
             port.owner_pid.clone()
         } else if let Some((_ram, _port, owner)) = self.ram_files.get(&id) {
+            owner.clone()
+        } else if let Some((_driver, _port, owner)) = self.inet_drivers.get(&id) {
             owner.clone()
         } else if let Some((_tracer, _port, owner, _name)) = self.ip_tracers.get(&id) {
             owner.clone()
@@ -3228,9 +3320,12 @@ impl PortTable {
 
     /// Whether any port kind holds this key.
     fn contains_key(&self, id: u64) -> bool {
-        self.ports.contains_key(&id)
+        let present = self.ports.contains_key(&id)
             || self.ram_files.contains_key(&id)
-            || self.ip_tracers.contains_key(&id)
+            || self.ip_tracers.contains_key(&id);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let present = present || self.inet_drivers.contains_key(&id);
+        present
     }
 
     /// Close a specific port by ID.
@@ -3381,6 +3476,15 @@ impl PortTable {
                 port_data,
             };
         }
+        if let Some((_driver, id, owner)) = self.inet_drivers.remove(&port_id) {
+            self.drain_monitors_to_downs(port_id, &id, reason);
+            debug_assert_eq!(owner, prepared_owner);
+            return SelectedClosedPort {
+                port: id,
+                owner,
+                port_data,
+            };
+        }
         if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
             self.drain_monitors_to_downs(port_id, &id, reason);
             debug_assert_eq!(owner, prepared_owner);
@@ -3468,6 +3572,11 @@ impl PortTable {
             .values()
             .filter(|(_, _, port_owner)| port_owner == owner)
             .count();
+        let inet_count = self
+            .inet_drivers
+            .values()
+            .filter(|(_, _, port_owner)| port_owner == owner)
+            .count();
         let tracer_count = self
             .ip_tracers
             .values()
@@ -3493,6 +3602,16 @@ impl PortTable {
                 .filter(|(_, (_, _, port_owner))| port_owner == owner)
                 .map(|(key, _)| *key),
         );
+        let mut inet_ports = Vec::new();
+        inet_ports
+            .try_reserve_exact(inet_count)
+            .map_err(|_| PortIdentityError::Storage)?;
+        inet_ports.extend(
+            self.inet_drivers
+                .iter()
+                .filter(|(_, (_, _, port_owner))| port_owner == owner)
+                .map(|(key, _)| *key),
+        );
         let mut tracer_ports = Vec::new();
         tracer_ports
             .try_reserve_exact(tracer_count)
@@ -3506,11 +3625,13 @@ impl PortTable {
         let close_count = os_ports
             .len()
             .checked_add(ram_ports.len())
+            .and_then(|count| count.checked_add(inet_ports.len()))
             .and_then(|count| count.checked_add(tracer_ports.len()))
             .ok_or(PortIdentityError::Storage)?;
         let down_count = os_ports
             .iter()
             .chain(&ram_ports)
+            .chain(&inet_ports)
             .chain(&tracer_ports)
             .try_fold(0_usize, |count, key| {
                 count.checked_add(self.monitored_by.get(key).map_or(0, Vec::len))
@@ -3525,6 +3646,7 @@ impl PortTable {
             table: self,
             os_ports,
             ram_ports,
+            inet_ports,
             tracer_ports,
             closed,
         })
@@ -3597,6 +3719,27 @@ impl PortTable {
                 .remove(&key)
                 .expect("the shutdown owner scan retains one RAM-file port");
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
+            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                retire(SelectedClosedPort {
+                    port,
+                    owner: port_owner,
+                    port_data,
+                });
+            }));
+            PreparedPortOwnerClose::retain_first_incident(&mut incident, retired);
+        }
+        while let Some(key) = self
+            .inet_drivers
+            .iter()
+            .find_map(|(key, (_, _, port_owner))| (port_owner == owner).then_some(*key))
+        {
+            let port_data = self.port_data.remove(&key);
+            self.owner_unlinked.remove(&key);
+            self.monitored_by.remove(&key);
+            let (_driver, port, port_owner) = self
+                .inet_drivers
+                .remove(&key)
+                .expect("the shutdown owner scan retains one inet driver");
             let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 retire(SelectedClosedPort {
                     port,
@@ -3733,6 +3876,11 @@ impl PortTable {
             return Ok(true);
         }
         if let Some((_, _, owner)) = self.ram_files.get_mut(&port_id) {
+            *owner = new_owner;
+            return Ok(true);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some((_, _, owner)) = self.inet_drivers.get_mut(&port_id) {
             *owner = new_owner;
             return Ok(true);
         }
@@ -3985,6 +4133,9 @@ impl PortTable {
             subtract_pending_messages(&self.pending_messages, ram.pending_len());
             self.drain_monitors_to_downs(port_id, &id, &reason);
             true
+        } else if let Some((_driver, id, _)) = self.inet_drivers.remove(&port_id) {
+            self.drain_monitors_to_downs(port_id, &id, &reason);
+            true
         } else if let Some((_tracer, id, _owner, _name)) = self.ip_tracers.remove(&port_id) {
             self.drain_monitors_to_downs(port_id, &id, &reason);
             true
@@ -4000,9 +4151,12 @@ impl PortTable {
     /// [`Self::get_port_data`] to distinguish "no data set" (return
     /// `undefined`) from "no such port" (`badarg`).
     fn port_exists(&self, port_id: u64) -> bool {
-        self.ports.contains_key(&port_id)
+        let present = self.ports.contains_key(&port_id)
             || self.ram_files.contains_key(&port_id)
-            || self.ip_tracers.contains_key(&port_id)
+            || self.ip_tracers.contains_key(&port_id);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let present = present || self.inet_drivers.contains_key(&port_id);
+        present
     }
 
     /// `true` if the numeric ID names a live port. Public mirror of the
@@ -4559,7 +4713,18 @@ impl PortTable {
             .values()
             .map(|p| p.id.clone())
             .chain(self.ram_files.values().map(|(_, id, _)| id.clone()))
+            .chain(self.inet_port_ids())
             .chain(self.ip_tracers.values().map(|(_, id, _, _)| id.clone()))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn inet_port_ids(&self) -> impl Iterator<Item = DreamPort> + '_ {
+        self.inet_drivers.values().map(|(_, id, _)| id.clone())
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn inet_port_ids(&self) -> impl Iterator<Item = DreamPort> + '_ {
+        std::iter::empty()
     }
 
     /// Number of currently open ports of every supported kind.
@@ -5955,6 +6120,55 @@ mod tests {
             .expect("port-info snapshot")
             .expect("committed RAM-file slot");
         assert_eq!(info.name.as_deref(), Some("ram_file_drv extra"));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_inet_driver_slot_is_private_until_commit_and_closes_with_owner() {
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 1);
+        let identity = table
+            .prepare_selected_port_open(
+                crate::ResidentPortOpen::InetDriver {
+                    protocol: dreamvm_bif_inet::InetDriverProtocol::Tcp,
+                    binary_mode: true,
+                    name: "tcp_inet extra".to_owned(),
+                },
+                owner.clone(),
+            )
+            .expect("reserve linked driver slot");
+        let port = identity.port().clone();
+        assert!(!identity.table.is_port_open(&port).expect("local port"));
+        let prepared = identity
+            .prepare_host(&local_handle())
+            .expect("create unopened driver descriptor");
+        assert!(
+            !prepared
+                .table
+                .is_port_open(&port)
+                .expect("unpublished port")
+        );
+        assert_eq!(prepared.commit(), port);
+        let key = port
+            .local_parts(&table.identity_domain)
+            .expect("selected port belongs to its table");
+        let info = table
+            .selected_info_snapshot(key, Some(crate::ResidentPortInfoItem::Name))
+            .expect("port-info snapshot")
+            .expect("committed linked driver slot");
+        assert_eq!(info.name.as_deref(), Some("tcp_inet extra"));
+        assert!(table.is_port_open(&port).expect("local port"));
+
+        let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+        let prepared = table
+            .prepare_close_ports_for_owner(&owner)
+            .expect("reserve owner close");
+        assert!(!prepared.is_empty());
+        let (closed, incident) = prepared.commit_contained(&reason).into_parts();
+        assert!(incident.is_none());
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].port, port);
+        assert!(!table.is_port_open(&port).expect("local port"));
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

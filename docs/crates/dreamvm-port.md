@@ -41,6 +41,14 @@ Classic and modern network sockets belong to
 [`dreamvm-bif-inet`](dreamvm-bif-inet.md). This crate only owns the generic port
 mechanism and the linked-in drivers described below.
 
+The selected port table also reserves and publishes typed linked `tcp_inet`
+and `udp_inet` descriptors from `dreamvm-bif-inet`. A descriptor has no host
+socket at open time; OTP opens it on the later `INET_REQ_OPEN` control command.
+The table includes these descriptors in `ports/0`, info, connect, monitor,
+close, owner-exit, and shutdown bookkeeping under the same VM-owned Port
+identity. The selected control and command protocol is still a required
+producer before pure BEAM `prim_inet` can use these slots end to end.
+
 The selected lexical boundary represents each live operation with a
 purpose-specific `ResidentPortCall`: listing, open, command, control, close,
 connect, info, opaque data, bang/send, monitor, demonitor, unlink, and exit are

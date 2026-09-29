@@ -30,9 +30,16 @@ matching boundary in BIF traits, errors, GC, resources, and terms.
   enumeration, and the `prim_net` host.
 
 TLS belongs to `dreamvm-bif-ssl`. Erlang distribution belongs to the
-distribution crates. This crate does not implement the C NIF ABI or the old
-inet port-driver protocol; it provides Rust-native replacements at the public
-Erlang entry points instead.
+distribution crates. This crate does not implement the C NIF ABI. The selected
+runtime also owns a typed descriptor for OTP's linked `tcp_inet` and `udp_inet`
+drivers: pure BEAM `prim_inet` calls `open_port({spawn_driver, Drv}, [binary])`
+before sending its byte control protocol. The descriptor starts without a host
+socket, following pinned `inet_drv.c::tcp_inet_start` and `udp_inet_start`;
+`INET_REQ_OPEN` opens the socket later. `dreamvm-port` retains it under the
+BEAM Port identity. The control, command, and reply protocol still needs its
+selected producer and scheduler terminal before that route has public parity.
+Existing Rust-native public socket entry points remain their current owners
+until the linked protocol can replace their complete consumer path.
 
 ## Runtime model
 

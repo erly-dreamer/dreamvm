@@ -205,6 +205,11 @@ pub enum ResidentPortOpen {
         binary_mode: bool,
         name: String,
     },
+    InetDriver {
+        protocol: dreamvm_bif_inet::InetDriverProtocol,
+        binary_mode: bool,
+        name: String,
+    },
 }
 
 /// Typed selected open failure before a process-local exception is built.
@@ -1037,20 +1042,35 @@ pub fn decode_owned_port_open(
                 .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?,
         );
     }
-    if kind == NameKind::SpawnDriver {
-        // OTP searches its linked driver list and never falls back to a shell
-        // for this spelling. The selected port table currently owns this
-        // linked driver; other names are not OS commands.
-        if command.split(' ').next() == Some("ram_file_drv")
-            && !config.exit_status
-            && !busy_limits_port_set
-        {
-            return Ok(ResidentPortOpen::RamFile {
-                binary_mode: config.binary_mode,
-                name: command,
+    let linked_name = command.split(' ').next();
+    if matches!(kind, NameKind::Spawn | NameKind::SpawnDriver) {
+        let linked = match linked_name {
+            Some("ram_file_drv") => Some(None),
+            Some("tcp_inet") => Some(Some(dreamvm_bif_inet::InetDriverProtocol::Tcp)),
+            Some("udp_inet") => Some(Some(dreamvm_bif_inet::InetDriverProtocol::Udp)),
+            _ => None,
+        };
+        if let Some(linked) = linked {
+            if config.exit_status || busy_limits_port_set {
+                return Err(ResidentPortOpenError::Badarg);
+            }
+            return Ok(match linked {
+                None => ResidentPortOpen::RamFile {
+                    binary_mode: config.binary_mode,
+                    name: command,
+                },
+                Some(protocol) => ResidentPortOpen::InetDriver {
+                    protocol,
+                    binary_mode: config.binary_mode,
+                    name: command,
+                },
             });
         }
-        return Err(ResidentPortOpenError::Badarg);
+        // OTP never falls back to the shell for the explicit linked-driver
+        // spelling, even when the named driver is absent.
+        if kind == NameKind::SpawnDriver {
+            return Err(ResidentPortOpenError::Badarg);
+        }
     }
     match kind {
         NameKind::Spawn => {
@@ -1097,15 +1117,6 @@ pub fn decode_owned_port_open(
             listen_port,
             queue_size,
             fill_always,
-            name: command,
-        });
-    }
-    if kind == NameKind::Spawn && command.split(' ').next() == Some("ram_file_drv") {
-        if config.exit_status || busy_limits_port_set {
-            return Err(ResidentPortOpenError::Badarg);
-        }
-        return Ok(ResidentPortOpen::RamFile {
-            binary_mode: config.binary_mode,
             name: command,
         });
     }
