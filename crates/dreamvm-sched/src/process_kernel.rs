@@ -26726,7 +26726,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let vm = self
                     .vm_registries
                     .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                vm.system_flags
+                let mut retirement_incident_report = false;
+                let settled = vm.system_flags
                     .commit_system_logger_after(next, |previous| {
                         let previous = previous.clone();
                         let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
@@ -26754,16 +26755,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             plan,
                             Vec::new(),
                         )?;
+                        retirement_incident_report = retirement_incident;
                         region_published = true;
                         let installed = task
                             .interp
                             .finish_resident_stateless_bif_return_build(target, built);
-                        report_running_resident_stateless_build_retirement(
-                            retirement_incident,
-                            "system-logger-prior-value",
-                        );
                         installed
-                    })?;
+                    });
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident_report,
+                    "system-logger-prior-value",
+                );
+                settled?;
                 return Ok(());
             }
 
