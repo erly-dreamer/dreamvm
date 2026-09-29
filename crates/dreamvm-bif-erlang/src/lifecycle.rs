@@ -1306,10 +1306,10 @@ pub fn node_creation_value() -> u32 {
 // erlang:disconnect_node/1
 // ---------------------------------------------------------------------------
 
-// Pending disconnect requests queued by `bif_disconnect_node`.
+// Pending disconnect requests queued by selected erlang:disconnect_node/1.
 //
 // The BIF layer (layer 6) cannot reach the connection pool at layer 9
-// synchronously. Instead, `bif_disconnect_node` pushes the target node name
+// synchronously. The selected BIF pushes the target node name
 // into the per-VM [`VmRegistries::disconnect_queue`]; the daemon's event loop
 // drains it each iteration and calls `DreamNode::disconnect` for each entry.
 //
@@ -1320,7 +1320,7 @@ pub fn node_creation_value() -> u32 {
 
 /// Push a disconnect request from the BIF layer.
 ///
-/// Used by [`bif_disconnect_node`] to queue a disconnect to be processed
+/// Used by the selected disconnect BIF to queue a request to be processed
 /// by the daemon on its next event-loop iteration. Returns `true` if the
 /// push succeeded (i.e. distribution is running and the queue is live),
 /// `false` otherwise. Routes through [`current_or_fallback`].
@@ -1337,14 +1337,6 @@ fn push_disconnect_request(node_name: &str) -> bool {
     } else {
         false
     }
-}
-
-/// Drain standalone-test disconnect requests without constructing a scheduler.
-/// Runtime distribution loops use [`drain_disconnect_requests_on`] with their
-/// explicit VM handle.
-#[cfg(test)]
-fn drain_disconnect_requests() -> Vec<String> {
-    drain_disconnect_requests_on(&current_or_fallback())
 }
 
 /// Per-VM variant for the daemon's off-slot drain. See
@@ -2120,39 +2112,6 @@ fn local_node_name_str() -> String {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `disconnect_node/1`;
 /// `lib/kernel/src/net_kernel.erl` `handle_call({disconnect, Node}, ...)`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(module = "erlang", name = "disconnect_node", arity = 1, cost = 2)]
-pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
-    match node.view() {
-        ReprView::Atom(a) => {
-            let name = a.atom().as_str();
-            // Distribution not started: ignored for all nodes including self.
-            // OTP: net_kernel:request/1 returns `ignored` when net_kernel is
-            // not registered (erlang.erl doc: "If the local node is not alive,
-            // `ignored` is returned.").
-            if !is_alive_override() {
-                return Ok(atom(b"ignored"));
-            }
-            // Distribution running + self-disconnect: OTP net_kernel returns
-            // `false` (net_kernel.erl handle_call clause for `Node =:= node()`).
-            // The self node is never in the peer pool, so `false` is consistent
-            // with the not-connected path below, but we check explicitly to avoid
-            // relying on a pool invariant about self.
-            if name == local_node_name_str() {
-                return Ok(atom(b"false"));
-            }
-            // Distribution running but node is not in the connection pool.
-            if !is_node_in_pool(name) {
-                return Ok(atom(b"false"));
-            }
-            // Node is connected: queue the disconnect and report true.
-            let _ = push_disconnect_request(name);
-            Ok(atom_true())
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Return the selected disconnect result after the accepted trap queues any
 /// live peer request. The loaded BEAM caller observes the same atom replies.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3043,179 +3002,6 @@ mod tests {
         assert!(!dynamic_distribution_stop_allowed(&vm));
         let peers = connected_peers_snapshot_on(&vm);
         assert!(peers.visible.is_empty() && peers.hidden.is_empty());
-    }
-
-    #[test]
-    fn disconnect_node_returns_ignored_when_not_alive() {
-        with_test_vm(|| {
-            // Ensure distribution is not active.
-            set_is_alive_override(false);
-            let node = atom_term("some_node@host");
-            let result = bif_disconnect_node_inner(node);
-            assert!(result.is_ok());
-            match result.unwrap().view() {
-                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ignored"),
-                other => panic!("expected ignored atom, got {other:?}"),
-            }
-        });
-    }
-
-    #[test]
-    fn disconnect_node_returns_true_and_queues_when_alive() {
-        with_test_vm(|| {
-            // Temporarily set IS_ALIVE_OVERRIDE so the BIF thinks distribution is running.
-            let was_alive = is_alive_override();
-            set_is_alive_override(true);
-            // Seed the node pool snapshot so the BIF sees "peer@host" as connected.
-            update_node_pool(vec![("peer@host".to_owned(), 1, 11)], vec![]);
-            // Drain any pre-existing requests so we get a clean count.
-            let _ = drain_disconnect_requests();
-
-            let node = atom_term("peer@host");
-            let result = bif_disconnect_node_inner(node);
-            assert!(result.is_ok());
-            match result.unwrap().view() {
-                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
-                other => panic!("expected true atom, got {other:?}"),
-            }
-            // Verify the request was queued.
-            let drained = drain_disconnect_requests();
-            assert_eq!(
-                drained,
-                vec!["peer@host"],
-                "disconnect request should be queued"
-            );
-
-            // Restore pool and alive flag.
-            update_node_pool(vec![], vec![]);
-            set_is_alive_override(was_alive);
-        });
-    }
-
-    #[test]
-    fn disconnect_node_returns_false_when_node_not_connected() {
-        with_test_vm(|| {
-            let was_alive = is_alive_override();
-            set_is_alive_override(true);
-            // Pool is empty -- "ghost@host" is not connected.
-            update_node_pool(vec![], vec![]);
-
-            let node = atom_term("ghost@host");
-            let result = bif_disconnect_node_inner(node).expect("no exception expected");
-            match result.view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
-                    "false",
-                    "not-connected node must return false"
-                ),
-                other => panic!("expected false atom, got {other:?}"),
-            }
-            // Nothing should have been queued.
-            assert!(
-                drain_disconnect_requests().is_empty(),
-                "no disconnect request should be queued for an unconnected node"
-            );
-
-            set_is_alive_override(was_alive);
-        });
-    }
-
-    #[test]
-    fn disconnect_node_self_returns_ignored_when_not_alive() {
-        with_test_vm(|| {
-            let was_alive = is_alive_override();
-            // Self-disconnect when distribution is NOT started: ignored.
-            // OTP: net_kernel:request/1 returns `ignored` when net_kernel is not
-            // registered (erlang.erl doc: "If the local node is not alive,
-            // `ignored` is returned.").
-            set_is_alive_override(false);
-            // The local node is "nonode@nohost" when LIVE_NODE_ATOM is unset.
-            let self_node = atom_term("nonode@nohost");
-            let result = bif_disconnect_node_inner(self_node).expect("no exception expected");
-            match result.view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
-                    "ignored",
-                    "self-disconnect when not alive must return ignored"
-                ),
-                other => panic!("expected ignored atom, got {other:?}"),
-            }
-            set_is_alive_override(was_alive);
-        });
-    }
-
-    #[test]
-    fn disconnect_node_self_returns_false_when_alive() {
-        with_test_vm(|| {
-            let was_alive = is_alive_override();
-            // Self-disconnect when distribution IS running: false.
-            // OTP: net_kernel handle_call({disconnect, Node}, ...) when Node =:= node()
-            // replies {reply, false, State} (net_kernel.erl:1184-1185).
-            set_is_alive_override(true);
-            // The local node is "nonode@nohost" when LIVE_NODE_ATOM is unset.
-            let self_node = atom_term("nonode@nohost");
-            let result = bif_disconnect_node_inner(self_node).expect("no exception expected");
-            match result.view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
-                    "false",
-                    "self-disconnect when alive must return false per OTP net_kernel"
-                ),
-                other => panic!("expected false atom, got {other:?}"),
-            }
-            set_is_alive_override(was_alive);
-        });
-    }
-
-    #[test]
-    fn disconnect_node_returns_false_for_hidden_peer_absent_from_pool() {
-        with_test_vm(|| {
-            let was_alive = is_alive_override();
-            set_is_alive_override(true);
-            // Seed only a hidden peer; asking about a different node returns false.
-            update_node_pool(vec![], vec![("hidden@host".to_owned(), 2, 12)]);
-
-            let node = atom_term("other@host");
-            let result = bif_disconnect_node_inner(node).expect("no exception expected");
-            match result.view() {
-                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "false"),
-                other => panic!("expected false atom, got {other:?}"),
-            }
-
-            // Cleanup.
-            update_node_pool(vec![], vec![]);
-            set_is_alive_override(was_alive);
-        });
-    }
-
-    #[test]
-    fn disconnect_node_returns_true_for_hidden_connected_peer() {
-        with_test_vm(|| {
-            let was_alive = is_alive_override();
-            set_is_alive_override(true);
-            // Seed as a hidden peer.
-            update_node_pool(vec![], vec![("hidden@host".to_owned(), 3, 13)]);
-            let _ = drain_disconnect_requests();
-
-            let node = atom_term("hidden@host");
-            let result = bif_disconnect_node_inner(node).expect("no exception expected");
-            match result.view() {
-                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
-                other => panic!("expected true atom, got {other:?}"),
-            }
-            let drained = drain_disconnect_requests();
-            assert_eq!(drained, vec!["hidden@host"]);
-
-            update_node_pool(vec![], vec![]);
-            set_is_alive_override(was_alive);
-        });
-    }
-
-    #[test]
-    fn disconnect_node_rejects_non_atom() {
-        let bad = Term::from(42i64);
-        let result = bif_disconnect_node_inner(bad);
-        assert!(result.is_err());
     }
 
     // ---- parse_halt_status ----
