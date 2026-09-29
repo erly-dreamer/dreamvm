@@ -500,6 +500,15 @@ enum SelectedEtfRuntime {
         bytes: Vec<u8>,
         magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
     },
+    EncodeTerminalCopy {
+        bytes: Vec<u8>,
+        copy: Vec<u8>,
+        copied: usize,
+    },
+    EncodeInstall {
+        bytes: Vec<u8>,
+        copy: Vec<u8>,
+    },
     EncodeMagicSave {
         bytes: Vec<u8>,
         reference: dreamvm_term::Ref,
@@ -2063,16 +2072,44 @@ impl SelectedEtfContinuation {
                                 payload,
                                 remaining,
                             };
-                            return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
                         }
                     }
                 }
                 let mut copy = Vec::new();
                 if copy.try_reserve_exact(bytes.len()).is_err() {
                     self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic };
-                    return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                    return Ok(YieldingBifStep::Yielded { reductions: 1 });
                 }
-                copy.extend_from_slice(&bytes);
+                self.runtime = SelectedEtfRuntime::EncodeTerminalCopy {
+                    bytes,
+                    copy,
+                    copied: 0,
+                };
+                Ok(YieldingBifStep::Yielded { reductions: 1 })
+            }
+            SelectedEtfRuntime::EncodeTerminalCopy {
+                bytes,
+                mut copy,
+                copied,
+            } => {
+                let take = (bytes.len() - copied).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
+                let end = copied + take;
+                copy.extend_from_slice(&bytes[copied..end]);
+                if end == bytes.len() {
+                    self.runtime = SelectedEtfRuntime::EncodeInstall { bytes, copy };
+                } else {
+                    self.runtime = SelectedEtfRuntime::EncodeTerminalCopy {
+                        bytes,
+                        copy,
+                        copied: end,
+                    };
+                }
+                Ok(YieldingBifStep::Yielded {
+                    reductions: self.reductions_for(take, 256, false).max(1),
+                })
+            }
+            SelectedEtfRuntime::EncodeInstall { bytes, copy } => {
                 let iovec = self.iovec;
                 let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
                     debug_assert!(roots.is_empty());
@@ -2084,8 +2121,27 @@ impl SelectedEtfContinuation {
                     } else {
                         builder.select_result(binary)
                     }
-                })
-                .map_err(|_| YieldingResumeFailure::Build)?;
+                });
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                        self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic: None };
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
+                        self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic: None };
+                        return match Self::raise_system_limit(context) {
+                            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+                            Err(
+                                YieldingResumeFailure::Allocation
+                                | YieldingResumeFailure::Build
+                                | YieldingResumeFailure::RootInventory,
+                            ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                            Err(error) => Err(error),
+                        };
+                    }
+                    Err(_) => return Err(YieldingResumeFailure::BackendInvariant),
+                };
                 if let Err(error) = context.return_prepared_term_plan(plan) {
                     if matches!(
                         error,
@@ -2093,12 +2149,12 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::Build
                             | YieldingResumeFailure::RootInventory
                     ) {
-                        self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic };
-                        return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                        self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic: None };
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
                     }
                     return Err(error);
                 }
-                Ok(YieldingBifStep::Complete { reductions: 0 })
+                Ok(YieldingBifStep::Complete { reductions: 1 })
             }
             SelectedEtfRuntime::EncodeMagicSave {
                 bytes,
@@ -2114,8 +2170,21 @@ impl SelectedEtfContinuation {
                     Ok(YieldingBifStep::Yielded { reductions: 1 })
                 }
                 Ok(false) => {
-                    context.raise_badarg()?;
-                    Ok(YieldingBifStep::Complete { reductions: 1 })
+                    self.runtime = SelectedEtfRuntime::EncodeMagicSave {
+                        bytes,
+                        reference,
+                        payload,
+                        remaining,
+                    };
+                    match context.raise_badarg() {
+                        Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+                        Err(
+                            YieldingResumeFailure::Allocation
+                            | YieldingResumeFailure::Build
+                            | YieldingResumeFailure::RootInventory,
+                        ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(error) => {
                     self.runtime = SelectedEtfRuntime::EncodeMagicSave {
@@ -2130,7 +2199,7 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::Build
                             | YieldingResumeFailure::RootInventory
                     ) {
-                        Ok(YieldingBifStep::Yielded { reductions: 0 })
+                        Ok(YieldingBifStep::Yielded { reductions: 1 })
                     } else {
                         Err(error)
                     }
