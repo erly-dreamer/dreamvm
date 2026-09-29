@@ -5585,6 +5585,24 @@ fn selected_build_system_profile<'build>(
     builder.tuple(&[target, options])
 }
 
+/// Clear a profiler whose receiver has exited. PortTable and LiveSet invoke
+/// this after releasing their liveness locks, so a concurrent setter can hold
+/// the profile lock across its exact live-target check and terminal commit.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn retire_selected_system_profile_target_on(
+    vm: &crate::vm_registries::VmRegistries,
+    target: &SelectedSystemProfileTarget,
+) {
+    let mut guard = vm
+        .system_profile
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.as_ref().is_some_and(|config| &config.target == target) {
+        *guard = None;
+        vm.system_profile_active.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Selected `erlang:system_profile/0` reads the one typed VM setting.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_profile", arity = 0, cost = 1)]

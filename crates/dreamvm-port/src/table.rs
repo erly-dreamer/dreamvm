@@ -57,6 +57,8 @@ use dreamvm_term::{
 use crate::ip_tracer::IpTracerPort;
 use crate::port::{Port, PortConfig, PortDeliverySignals, PortMessage, PortWrite};
 use crate::port_id::PortIdGenerator;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::port_id::SelectedPortLiveReservation;
 use crate::ram_file::RamFilePort;
 
 /// A port-table operation received an identity without authority in this VM.
@@ -217,6 +219,7 @@ pub struct PreparedPortOpenIdentity<'table> {
     port: DreamPort,
     owner: DreamPid,
     target: crate::ResidentPortOpen,
+    live_reservation: SelectedPortLiveReservation,
 }
 
 /// Host-complete but unpublished selected port open.
@@ -232,6 +235,7 @@ pub struct PreparedPortOpenCommit<'table> {
     port: DreamPort,
     owner: DreamPid,
     slot: PreparedPortOpenSlot,
+    live_reservation: SelectedPortLiveReservation,
 }
 
 /// One selected encoded trace reserved against a live IP tracer.
@@ -882,6 +886,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
             port,
             owner,
             target,
+            live_reservation,
         } = self;
         let slot = match target {
             Spawn(config) => {
@@ -950,6 +955,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
             port,
             owner,
             slot,
+            live_reservation,
         })
     }
 
@@ -973,6 +979,7 @@ impl PreparedPortOpenCommit<'_> {
             port,
             owner,
             slot,
+            live_reservation,
         } = self;
         let key = port
             .local_parts(&table.identity_domain)
@@ -999,6 +1006,7 @@ impl PreparedPortOpenCommit<'_> {
                 debug_assert!(displaced.is_none());
             }
         }
+        live_reservation.commit(key);
         port
     }
 }
@@ -1436,6 +1444,24 @@ pub struct PortTable {
     /// Selected unit-test fault before a live owner link can be removed.
     #[cfg(all(test, feature = "term-heap-kernel-migration"))]
     fail_next_owner_unlink_reservation: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PortTable {
+    fn drop(&mut self) {
+        for id in self.ports.keys() {
+            self.id_gen.retire_selected_port(*id);
+        }
+        for id in self.ram_files.keys() {
+            self.id_gen.retire_selected_port(*id);
+        }
+        for id in self.inet_drivers.keys() {
+            self.id_gen.retire_selected_port(*id);
+        }
+        for id in self.ip_tracers.keys() {
+            self.id_gen.retire_selected_port(*id);
+        }
+    }
 }
 
 /// The DOWN object of a `port` monitor: what appears in the fourth position of
@@ -2135,6 +2161,10 @@ impl PortTable {
         };
         self.reserve_selected_port_slot(kind)
             .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
+        let live_reservation = self
+            .id_gen
+            .reserve_selected_port_live()
+            .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
         let port = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -2144,6 +2174,7 @@ impl PortTable {
             port,
             owner,
             target,
+            live_reservation,
         })
     }
 
@@ -2203,6 +2234,10 @@ impl PortTable {
                     "port table storage exhausted",
                 )
             })?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let live_reservation = self.id_gen.reserve_selected_port_live().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "port liveness storage exhausted")
+        })?;
         let dream_id = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -2222,6 +2257,8 @@ impl PortTable {
             .local_parts(&self.identity_domain)
             .expect("newly minted port belongs to this table");
         self.ports.insert(key, port);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        live_reservation.commit(key);
         Ok(dream_id)
     }
 
@@ -2269,6 +2306,10 @@ impl PortTable {
                     "port table storage exhausted",
                 )
             })?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let live_reservation = self.id_gen.reserve_selected_port_live().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "port liveness storage exhausted")
+        })?;
         let dream_id = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -2289,6 +2330,8 @@ impl PortTable {
             .local_parts(&self.identity_domain)
             .expect("newly minted port belongs to this table");
         self.ports.insert(key, port);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        live_reservation.commit(key);
         Ok(dream_id)
     }
 
@@ -2621,7 +2664,10 @@ impl PortTable {
             }
         }
         for id in failed {
-            self.ip_tracers.remove(&id);
+            if self.ip_tracers.remove(&id).is_some() {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.id_gen.retire_selected_port(id);
+            }
         }
     }
 
@@ -2658,6 +2704,11 @@ impl PortTable {
         self.require_local_pid(&owner_pid)?;
         #[cfg(feature = "term-heap-kernel-migration")]
         self.reserve_selected_port_slot(SelectedPortSlotKind::Ram)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let live_reservation = self
+            .id_gen
+            .reserve_selected_port_live()
+            .map_err(|_| PortIdentityError::Storage)?;
         let dream_id = self
             .identity_domain
             .mint_port(self.id_gen.next())
@@ -2667,6 +2718,12 @@ impl PortTable {
                 .local_parts(&self.identity_domain)
                 .expect("newly minted port belongs to this table"),
             (RamFilePort::new(binary_mode), dream_id.clone(), owner_pid),
+        );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        live_reservation.commit(
+            dream_id
+                .local_parts(&self.identity_domain)
+                .expect("newly minted port belongs to this table"),
         );
         Ok(dream_id)
     }
@@ -4854,6 +4911,8 @@ impl PortTable {
         port: &DreamPort,
         reason: &RetainedPortMonitorReason,
     ) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.id_gen.retire_selected_port(port_id);
         let Some(monitors) = self.monitored_by.remove(&port_id) else {
             return;
         };
@@ -6528,6 +6587,7 @@ mod tests {
     fn selected_open_identity_and_host_remain_private_until_commit() {
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
+        let live_on_sibling = table.id_generator();
 
         let identity = table
             .prepare_selected_port_open(
@@ -6539,9 +6599,14 @@ mod tests {
             )
             .expect("reserve selected open identity");
         let unpublished = identity.port().clone();
+        let unpublished_key = unpublished
+            .local_parts(&identity.table.identity_domain)
+            .expect("reserved port is local");
         assert_eq!(identity.table.is_port_open(&unpublished), Ok(false));
+        assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
         drop(identity);
         assert_eq!(table.is_port_open(&unpublished), Ok(false));
+        assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
 
         let identity = table
             .prepare_selected_port_open(
@@ -6553,20 +6618,29 @@ mod tests {
             )
             .expect("reserve retry identity");
         let port = identity.port().clone();
+        let key = port
+            .local_parts(&identity.table.identity_domain)
+            .expect("prepared port is local");
         let prepared = identity
             .prepare_host(&local_handle())
             .expect("prepare in-VM host");
         assert_eq!(prepared.table.is_port_open(&port), Ok(false));
+        assert!(!live_on_sibling.selected_port_is_live(key));
         assert_eq!(prepared.commit(), port);
         assert_eq!(table.is_port_open(&port), Ok(true));
-        let key = port
-            .local_parts(&table.identity_domain)
-            .expect("selected port belongs to its table");
+        assert!(live_on_sibling.selected_port_is_live(key));
         let info = table
             .selected_info_snapshot(key, Some(crate::ResidentPortInfoItem::Name))
             .expect("port-info snapshot")
             .expect("committed RAM-file slot");
         assert_eq!(info.name.as_deref(), Some("ram_file_drv extra"));
+        table
+            .close_port(&port, &local_handle())
+            .expect("selected port close")
+            .expect("live selected port")
+            .retire_port_data()
+            .expect("selected close retires opaque data");
+        assert!(!live_on_sibling.selected_port_is_live(key));
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

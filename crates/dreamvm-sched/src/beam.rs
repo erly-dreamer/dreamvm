@@ -1923,6 +1923,33 @@ impl Scheduler {
             Arc::new(move || epoch.bump())
         });
         let slot_context_cache = SlotContextCache::new(&env);
+        // Port IDs are shared by every scheduler-local PortTable. Bind the
+        // table-maintained live index before the first BEAM open can commit.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        env.vm_registries.bind_system_profile_port_liveness({
+            let ports = io.port_table.id_generator();
+            let domain = kernel.state().identity_domain().clone();
+            Arc::new(move |port| {
+                port.local_parts(&domain)
+                    .is_some_and(|id| ports.selected_port_is_live(id))
+            })
+        });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        io.port_table.id_generator().bind_selected_port_close_observer({
+            let vm_registries = Arc::downgrade(&env.vm_registries);
+            let domain = kernel.state().identity_domain().clone();
+            Arc::new(move |id| {
+                if let Some(vm_registries) = vm_registries.upgrade() {
+                    let port = domain
+                        .mint_port(id)
+                        .expect("a retired port ID was minted in this VM");
+                    dreamvm_bif_erlang::trace::retire_selected_system_profile_target_on(
+                        &vm_registries,
+                        &dreamvm_bif_erlang::vm_registries::SelectedSystemProfileTarget::Port(port),
+                    );
+                }
+            })
+        });
         // Finish both sides of the controller transfer/exit handshake before
         // any BEAM process can open or transfer a socket in this VM.
         let live_set = kernel.state().live_set_handle();
@@ -1941,6 +1968,13 @@ impl Scheduler {
                     dreamvm_bif_erlang::trace::retire_system_monitor_receiver_on(
                         &vm_registries,
                         pid,
+                    );
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    dreamvm_bif_erlang::trace::retire_selected_system_profile_target_on(
+                        &vm_registries,
+                        &dreamvm_bif_erlang::vm_registries::SelectedSystemProfileTarget::Process(
+                            pid.clone(),
+                        ),
                     );
                 }
             })

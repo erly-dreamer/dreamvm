@@ -4,8 +4,51 @@
 //! owning [`dreamvm_term::VmIdentityDomain`] turns those numbers into
 //! provenance-bearing port terms; the counter has no node-name authority.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::collections::HashSet;
 use std::sync::Arc;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Default)]
+struct SelectedLivePorts {
+    ids: HashSet<u64>,
+    reserved: usize,
+    close_observer: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+}
+
+/// Capacity for one unpublished port. Only its PortTable can publish it.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedPortLiveReservation {
+    live: Option<Arc<Mutex<SelectedLivePorts>>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedPortLiveReservation {
+    pub(crate) fn commit(mut self, id: u64) {
+        let live = self.live.take().expect("port reservation commits once");
+        let mut state = live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.reserved -= 1;
+        let inserted = state.ids.insert(id);
+        assert!(inserted, "a port ID is published once");
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedPortLiveReservation {
+    fn drop(&mut self) {
+        if let Some(live) = self.live.take() {
+            let mut state = live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.reserved -= 1;
+        }
+    }
+}
 
 /// Generator for local numeric port identifiers.
 ///
@@ -17,6 +60,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone)]
 pub struct PortIdGenerator {
     next_id: Arc<AtomicU64>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    live: Arc<Mutex<SelectedLivePorts>>,
 }
 
 impl PortIdGenerator {
@@ -24,6 +69,8 @@ impl PortIdGenerator {
     pub fn new() -> Self {
         Self {
             next_id: Arc::new(AtomicU64::new(1)),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            live: Arc::new(Mutex::new(SelectedLivePorts::default())),
         }
     }
 
@@ -33,6 +80,64 @@ impl PortIdGenerator {
     /// modification order; allocating an ID does not publish other state.
     pub fn next(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Observe the exact committed local port set across sibling tables.
+    /// PortTable alone changes this index when a port becomes live or dies.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    pub fn selected_port_is_live(&self, id: u64) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ids
+            .contains(&id)
+    }
+
+    /// Attach the VM receiver cleanup before any BEAM port can open.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn bind_selected_port_close_observer(&self, observer: Arc<dyn Fn(u64) + Send + Sync>) {
+        let mut state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            state.close_observer.is_none(),
+            "one VM binds one port close observer"
+        );
+        state.close_observer = Some(observer);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn reserve_selected_port_live(
+        &self,
+    ) -> Result<SelectedPortLiveReservation, std::collections::TryReserveError> {
+        let mut state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let additional = state.reserved + 1;
+        state.ids.try_reserve(additional)?;
+        state.reserved += 1;
+        Ok(SelectedPortLiveReservation {
+            live: Some(Arc::clone(&self.live)),
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn retire_selected_port(&self, id: u64) {
+        let (removed, observer) = {
+            let mut state = self
+                .live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = state.ids.remove(&id);
+            (removed, state.close_observer.clone())
+        };
+        debug_assert!(removed, "only a live port can be retired");
+        if removed && let Some(observer) = observer {
+            observer(id);
+        }
     }
 }
 
