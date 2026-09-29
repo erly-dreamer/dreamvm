@@ -216,6 +216,7 @@ mod zlib_mod;
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
+        binary_mod::bif_binary_compile_pattern_1_selected_shim as *const (),
         arith::bif_abs_selected_shim as *const (),
         arith::bif_add_selected_shim as *const (),
         arith::bif_unary_plus_selected_shim as *const (),
@@ -307,6 +308,9 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         dist_ctrl::bif_dist_ctrl_get_opt_2_selected_shim as *const (),
         dist_ctrl::bif_dist_ctrl_set_opt_3_selected_shim as *const (),
         dist_ctrl::bif_dist_get_stat_1_selected_shim as *const (),
+        exc::bif_error_selected_shim as *const (),
+        exc::bif_throw_selected_shim as *const (),
+        exc::bif_exit_selected_shim as *const (),
         dreamvm_build_info_selected::bif_dreamvm_build_info_0_selected_shim as *const (),
         dreamvm_test::freeze_selected_shim as *const (),
         dreamvm_test::advance_selected_shim as *const (),

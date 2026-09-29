@@ -532,6 +532,35 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare an OTP `erlang:error/1,2,3`, `throw/1`, or `exit/1` terminal.
+    ///
+    /// The first role is the original reason. An Args role is present only
+    /// when its value is a cons or nil, since OTP displays the caller's arity
+    /// for every other value. `has_arglist` still records the original
+    /// `EXF_ARGLIST` flag for both `error/2` and `error/3`. A valid `error/3`
+    /// option adds the map as a separate top-frame extended-info role.
+    #[must_use]
+    pub fn user_raise(
+        class: Class,
+        has_arglist: bool,
+        top_frame_args: bool,
+        error_info: bool,
+    ) -> Self {
+        assert!(has_arglist || !top_frame_args && !error_info);
+        assert!(class == Class::Error || !has_arglist && !error_info);
+        let mut metadata = Self::fresh_reason(class);
+        if has_arglist {
+            metadata.flags = metadata.flags.with_bits(ExceptionFlags::FLAG_ARGLIST);
+        }
+        if error_info {
+            metadata.flags = metadata.flags.with_bits(ExceptionFlags::FLAG_HAS_EXT_INFO);
+        }
+        metadata.layout =
+            OwnedExceptionTermLayout::new(top_frame_args, false, false, false, error_info, false)
+                .expect("a caller-frame exception layout cannot conflict");
+        metadata
+    }
+
     /// Prepare one compiler-internal re-raise with a provided stacktrace.
     ///
     /// The process already owns both the reason and the caught trace. The

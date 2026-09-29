@@ -533,6 +533,13 @@ only place the message survives: `rust_panic` is a bare reason atom, and the
 daemon's panic hook stays silent for a panic the dispatch boundary is about to
 contain.
 
+Selected `erlang:error/1`, `throw/1`, and `exit/1` stage the original resident
+reason as a caller-frame terminal. The scheduler publishes the exception roles
+under one destination plan; the interpreter unwinds from the live caller
+without adding a synthetic BIF frame. The same terminal schema has optional
+top-frame Args and EEP-54 `error_info` roles for `error/2,3`; their selected
+argument and option readers still need to be connected.
+
 ## Surface organization
 
 The source modules are grouped by the state they need rather than mirroring

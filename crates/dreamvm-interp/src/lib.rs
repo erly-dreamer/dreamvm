@@ -8052,6 +8052,19 @@ pub enum ResidentStatelessBifStagedTerminal {
         /// Optional value pin for a case-clause, badmap, or pg-locality error.
         value: Option<RegionSetPinnedTerm>,
     },
+    /// Original user raise with no synthetic BIF frame.
+    UserRaise {
+        /// OTP exception class.
+        class: dreamvm_error::Class,
+        /// Original reason argument ordinal.
+        reason_argument: usize,
+        /// Caller frame Args ordinal, only when its term is cons or nil.
+        top_frame_args_argument: Option<usize>,
+        /// Retained pin ordinal of the last valid EEP-54 map.
+        error_info_pin: Option<usize>,
+        /// Whether OTP set `EXF_ARGLIST` for this call.
+        has_arglist: bool,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -8165,6 +8178,27 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend {
             return false;
         }
         self.terminal = Some(ResidentStatelessBifStagedTerminal::Exception { spec, value });
+        true
+    }
+
+    fn install_user_raise(
+        &mut self,
+        class: dreamvm_error::Class,
+        reason_argument: usize,
+        top_frame_args_argument: Option<usize>,
+        error_info_pin: Option<usize>,
+        has_arglist: bool,
+    ) -> bool {
+        if self.terminal.is_some() {
+            return false;
+        }
+        self.terminal = Some(ResidentStatelessBifStagedTerminal::UserRaise {
+            class,
+            reason_argument,
+            top_frame_args_argument,
+            error_info_pin,
+            has_arglist,
+        });
         true
     }
 }
@@ -38616,7 +38650,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
             | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
-            | ResidentStatelessBifStagedTerminal::Exception { value: Some(_), .. } => {
+            | ResidentStatelessBifStagedTerminal::Exception { value: Some(_), .. }
+            | ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
             }
         };
@@ -38661,7 +38696,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
             | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
-            | ResidentStatelessBifStagedTerminal::Exception { .. } => {
+            | ResidentStatelessBifStagedTerminal::Exception { .. }
+            | ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
             }
         }

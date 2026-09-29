@@ -5,7 +5,7 @@ use core::{any::Any, cmp::Ordering, marker::PhantomData};
 use crate::cost::{
     BifCostMetadata, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, ResolvedBifCostProvenance,
 };
-use dreamvm_error::{TrapFuture, YieldingBifStart};
+use dreamvm_error::{Class, TrapFuture, YieldingBifStart};
 use dreamvm_term::{
     BuiltTerm, LexicalFunctionArityArgument, MagicPayload, OwnedBinaryBytes, Pid, Port,
     PreparedResidentBinaryMatchSource, PreparedResidentBinaryMatchValue, PreparedTermBuildPlan,
@@ -1613,6 +1613,18 @@ pub trait NativeCallBackend {
         exception: ExceptionSpec,
         value: Option<RegionSetPinnedTerm>,
     ) -> bool;
+    /// Stage a caller-frame exception over exact call arguments and one
+    /// optional pinned EEP-54 map. Backends without this BIF family reject it.
+    fn install_user_raise(
+        &mut self,
+        _class: Class,
+        _reason_argument: usize,
+        _top_frame_args_argument: Option<usize>,
+        _error_info_pin: Option<usize>,
+        _has_arglist: bool,
+    ) -> bool {
+        false
+    }
 }
 
 /// One call-scoped stateless native construction and terminal authority.
@@ -1985,6 +1997,56 @@ impl<'call> NativeCall<'call> {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }
         if !self.backend.install_exception(exception, None) {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Except(InstalledException {
+            _brand: PhantomData,
+        }))
+    }
+
+    /// Install one OTP `error`, `throw`, or `exit` terminal over original
+    /// argument roots. The live caller frame remains the raise site.
+    ///
+    /// `has_arglist` records OTP's `EXF_ARGLIST` even when a non-list Args
+    /// value makes the displayed top frame fall back to its arity.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a foreign or out-of-range root, an inconsistent role set, or
+    /// a backend that cannot stage this terminal.
+    pub fn raise_user(
+        &mut self,
+        args: BifArgs<'call>,
+        class: Class,
+        reason_argument: usize,
+        top_frame_args_argument: Option<usize>,
+        error_info_pin: Option<NativePinned<'call>>,
+        has_arglist: bool,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand)
+            || error_info_pin
+                .as_ref()
+                .is_some_and(|pin| !core::ptr::eq(self.brand, pin.brand))
+        {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if reason_argument >= args.len()
+            || top_frame_args_argument.is_some_and(|index| index >= args.len())
+        {
+            return Err(NativeCallInstallRejection::ArgumentOutOfRange);
+        }
+        if !has_arglist && (top_frame_args_argument.is_some() || error_info_pin.is_some()) {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        if !self.backend.install_user_raise(
+            class,
+            reason_argument,
+            top_frame_args_argument,
+            error_info_pin.map(|pin| pin.ordinal),
+            has_arglist,
+        ) {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }
         self.terminal_installed = true;

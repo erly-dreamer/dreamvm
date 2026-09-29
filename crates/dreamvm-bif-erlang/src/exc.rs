@@ -12,7 +12,13 @@
 //! the process before unwinding:
 //!   Sets `fvalue` and raises `EXC_THROWN` (class Throw).
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, NativeCall};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::Class;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -26,6 +32,7 @@ use dreamvm_term::Term;
 ///
 /// OTP source: `bif.c` line 1426 (`error_1`). Sets `fvalue = BIF_ARG_1`
 /// and raises `EXC_ERROR` (class Error, flags `EXF_SAVETRACE | EXF_LOG`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 1, cost = 1)]
 pub fn bif_error(reason: Term) -> Result<Term, Exception> {
     Err(Exception::error(reason))
@@ -61,6 +68,7 @@ pub fn bif_error(reason: Term) -> Result<Term, Exception> {
 /// (`EXC_ERROR | EXF_ARGLIST`, `error.h` line 122). The arglist split happens
 /// in `beam_common.c:477-494` (`save_stacktrace`) and the substitution in
 /// `beam_common.c:1247-1252` (`build_stacktrace`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 2, cost = 1)]
 pub fn bif_error_2(reason: Term, args: Term) -> Result<Term, Exception> {
     Err(Exception::error_2(reason, args))
@@ -94,6 +102,7 @@ pub fn bif_error_2(reason: Term, args: Term) -> Result<Term, Exception> {
 /// `build_stacktrace` (`beam_common.c:1253,1285`) feeds the proplist as the
 /// `loc` argument for the top frame only, producing
 /// `{M, F, Args, [{error_info, Map}]}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 3, cost = 1)]
 pub fn bif_error_3(reason: Term, call_args: Term, options: Term) -> Result<Term, Exception> {
     // Walk the options list looking for `{error_info, Map}`.
@@ -114,6 +123,7 @@ pub fn bif_error_3(reason: Term, call_args: Term, options: Term) -> Result<Term,
 /// contains no `{error_info, Map}` entry with a map-typed value.
 ///
 /// OTP reference: `bif.c:1457-1478` (`error_3`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn extract_error_info(options: &Term) -> Option<Term> {
     use dreamvm_term::ReprView;
     let mut cursor = options;
@@ -158,6 +168,7 @@ fn extract_error_info(options: &Term) -> Option<Term> {
 ///
 /// OTP source: `bif.c` line 4122 (`throw_1`). Sets `fvalue = BIF_ARG_1`
 /// and raises `EXC_THROWN` (class Throw, flags `EXF_SAVETRACE | EXF_THROWN`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "throw", arity = 1, cost = 1)]
 pub fn bif_throw(value: Term) -> Result<Term, Exception> {
     Err(Exception::throw(value))
@@ -174,12 +185,53 @@ pub fn bif_throw(value: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `bif.c` line 1526 (`exit_1`). Sets `fvalue = BIF_ARG_1`
 /// and raises `EXC_EXIT` (class Exit, flags `EXF_SAVETRACE`; no `EXF_LOG`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "exit", arity = 1, cost = 1)]
 pub fn bif_exit(reason: Term) -> Result<Term, Exception> {
     Err(Exception::exit(reason))
 }
 
-#[cfg(test)]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise_value<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    class: Class,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise_user(args, class, 0, None, None, false)
+        .expect("one original reason installs a caller-frame exception")
+}
+
+/// Raise the original resident reason with the live BEAM caller as top frame.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 1, cost = 1)]
+pub fn bif_error_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_raise_value(call, args, Class::Error)
+}
+
+/// Raise the original resident throw value without a synthetic BIF frame.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "throw", arity = 1, cost = 1)]
+pub fn bif_throw_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_raise_value(call, args, Class::Throw)
+}
+
+/// Raise the original resident exit reason without a synthetic BIF frame.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "exit", arity = 1, cost = 1)]
+pub fn bif_exit_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_raise_value(call, args, Class::Exit)
+}
+
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::{SortedMap, Term};

@@ -27153,6 +27153,99 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                         terminal
                     }
+                    ResidentStatelessBifStagedTerminal::UserRaise {
+                        class,
+                        reason_argument,
+                        top_frame_args_argument,
+                        error_info_pin,
+                        has_arglist,
+                    } => {
+                        if request.has_failure_branch() {
+                            return task
+                                .interp
+                                .finish_resident_stateless_bif_guard_failure(target);
+                        }
+                        let has_top_args = top_frame_args_argument.is_some();
+                        let has_error_info = error_info_pin.is_some();
+                        let metadata = ResidentExceptionInstallMetadata::user_raise(
+                            class,
+                            has_arglist,
+                            has_top_args,
+                            has_error_info,
+                        );
+                        let mut selected = Vec::new();
+                        selected
+                            .try_reserve_exact(metadata.term_count())
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        selected.push(task.interp.pin_resident_stateless_bif_argument(
+                            target,
+                            heap_scope,
+                            reason_argument,
+                        )?);
+                        if let Some(index) = top_frame_args_argument {
+                            selected.push(
+                                task.interp.pin_resident_stateless_bif_argument(
+                                    target, heap_scope, index,
+                                )?,
+                            );
+                        }
+                        if let Some(ordinal) = error_info_pin {
+                            selected.push(
+                                retained_pins
+                                    .get_mut(ordinal)
+                                    .and_then(Option::take)
+                                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
+                            );
+                        }
+                        let root_count = selected.len();
+                        let plan =
+                            PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                                let reason = selected_existing_build_root(builder, roots, 0)?;
+                                let args = has_top_args
+                                    .then(|| selected_existing_build_root(builder, roots, 1))
+                                    .transpose()?;
+                                let info_index = 1 + usize::from(has_top_args);
+                                let info = has_error_info
+                                    .then(|| {
+                                        selected_existing_build_root(builder, roots, info_index)
+                                    })
+                                    .transpose()?;
+                                let roles = match (args, info) {
+                                    (None, None) => builder.tuple(&[reason])?,
+                                    (Some(args), None) => builder.tuple(&[reason, args])?,
+                                    (None, Some(info)) => builder.tuple(&[reason, info])?,
+                                    (Some(args), Some(info)) => {
+                                        builder.tuple(&[reason, args, info])?
+                                    }
+                                };
+                                builder.select_result(roles)
+                            })
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let RunningResidentStatelessBuild {
+                            built,
+                            retirement_incident,
+                        } = self.build_running_resident_stateless_term(
+                            task, heap_scope, plan, selected,
+                        )?;
+                        region_published = true;
+                        let owner_nil = heap_scope.nil();
+                        let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+                        heap_scope
+                            .unpack_built_tuple_into_slice(
+                                built,
+                                &mut installed[..metadata.term_count()],
+                            )
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let exception = metadata.finish_installed(installed, owner_nil);
+                        let terminal = task
+                            .interp
+                            .finish_resident_stateless_bif_exception(target, exception);
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "user-raise",
+                        );
+                        terminal
+                    }
                     ResidentStatelessBifStagedTerminal::Exception { spec, value } => {
                         if once_only_resource_bif {
                             if value.is_some() || !retained_pins.is_empty() {
@@ -28573,6 +28666,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task, heap_scope, plan, selected,
                         )?;
                         PreparedDirectTerminal::ReturnBuild(built)
+                    }
+                    ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
                     }
                     ResidentStatelessBifStagedTerminal::Exception { spec, value } => {
                         if call.has_failure_branch() {
