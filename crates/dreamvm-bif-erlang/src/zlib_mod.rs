@@ -80,6 +80,8 @@ use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermProjectionRejection;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::zlib_deflate_ffi::DeflateInitError;
 use crate::zlib_deflate_ffi::{
     DEFAULT_MEM_LEVEL, DEFAULT_WINDOW_BITS, DeflateFlush, LEVEL_DEFAULT, RawDeflate,
     STRATEGY_DEFAULT, STRATEGY_FILTERED, STRATEGY_HUFFMAN_ONLY, STRATEGY_RLE,
@@ -787,6 +789,148 @@ pub fn bif_zlib_close_nif_selected<'call>(
         }
     };
     *state = StreamState::Closed;
+    outcome
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_zlib_resource(args: BifArgs<'_>) -> Result<ResourceRef, ExceptionSpec> {
+    let resource = match args.with_term_ref(0, |term| term.retain_resource()) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return Err(ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => return Err(crate::arith::selected_projection_exception(rejection)),
+        Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
+    };
+    if resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .is_none()
+    {
+        return Err(ExceptionSpec::Badarg);
+    }
+    Ok(resource)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_zlib_check_controller(stream: &ZlibStreamResource) -> Result<(), ExceptionSpec> {
+    let Some(caller) = caller_pid() else {
+        return Err(ExceptionSpec::RustPanic);
+    };
+    if stream
+        .owner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        != Some(&caller)
+    {
+        return Err(ExceptionSpec::ErrorName("not_on_controlling_process"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_zlib_int(args: BifArgs<'_>, index: usize) -> Result<c_int, ExceptionSpec> {
+    match args.with_term_ref(index, |value| value.as_small()) {
+        Ok(Some(value)) => c_int::try_from(value).map_err(|_| ExceptionSpec::Badarg),
+        Ok(None) => Err(ExceptionSpec::Badarg),
+        Err(rejection) => Err(crate::arith::selected_access_exception(rejection)),
+    }
+}
+
+/// Private OTP initializer. Its numeric options have already passed the
+/// public wrapper's `arg_*/1` checks, but this NIF still validates C-int
+/// admission and zlib's own parameter combinations before mutating the stream.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "deflateInit_nif",
+    arity = 6,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_deflate_init_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let options: Result<[c_int; 5], ExceptionSpec> = (|| {
+        Ok([
+            selected_zlib_int(args, 1)?,
+            selected_zlib_int(args, 2)?,
+            selected_zlib_int(args, 3)?,
+            selected_zlib_int(args, 4)?,
+            selected_zlib_int(args, 5)?,
+        ])
+    })();
+    let options = match options {
+        Ok(options) => options,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let [level, method, window_bits, mem_level, strategy] = options;
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+    if !matches!(&*state, StreamState::Uninit) {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("already_initialized"));
+    }
+    if method != 8 {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("stream_error"));
+    }
+    let mode = if window_bits < 0 {
+        ZlibMode::Raw
+    } else if (16..32).contains(&window_bits) {
+        ZlibMode::Gzip
+    } else {
+        ZlibMode::Zlib
+    };
+    let encoder = match RawDeflate::new(level, window_bits, mem_level, strategy) {
+        Ok(encoder) => encoder,
+        Err(DeflateInitError::Stream) => {
+            return selected_zlib_raise(call, ExceptionSpec::ErrorName("stream_error"));
+        }
+        Err(DeflateInitError::Memory) => {
+            return call
+                .return_atom(args, erly_symbols::Atom::known("mem_error"))
+                .unwrap_or_else(|rejection| {
+                    selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+                });
+        }
+        Err(DeflateInitError::Version) => {
+            return call
+                .return_atom(args, erly_symbols::Atom::known("version_error"))
+                .unwrap_or_else(|rejection| {
+                    selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+                });
+        }
+        Err(DeflateInitError::Other) => {
+            return call
+                .return_atom(args, erly_symbols::Atom::known("unknown_error"))
+                .unwrap_or_else(|rejection| {
+                    selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+                });
+        }
+    };
+    let prepared = StreamState::Deflate(Box::new(DeflateStream {
+        mode,
+        enc: encoder,
+        pending: Vec::new(),
+        saved: Vec::new(),
+        fed: false,
+    }));
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            return selected_zlib_raise(call, crate::arith::selected_install_exception(rejection));
+        }
+    };
+    *state = prepared;
     outcome
 }
 

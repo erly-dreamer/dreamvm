@@ -36,7 +36,7 @@
 //! - `next_in`/`next_out` only point at borrowed slices for the duration of a
 //!   single FFI call and are reset to NULL afterwards; no dangling pointer
 //!   survives a call. A bad level, strategy, or windowBits is a clean zlib error
-//!   return (`Err(())` becomes `{error, ...}` at the BIF layer), never memory
+//!   return (a typed init error at the BIF layer), never memory
 //!   unsafety.
 #![allow(unsafe_code)]
 
@@ -45,9 +45,9 @@ use std::os::raw::c_int;
 
 use libz_sys::{
     Bytef, Z_DEFAULT_COMPRESSION, Z_DEFAULT_STRATEGY, Z_DEFLATED, Z_FILTERED, Z_FINISH,
-    Z_FULL_FLUSH, Z_HUFFMAN_ONLY, Z_OK, Z_RLE, Z_STREAM_END, Z_STREAM_ERROR, Z_SYNC_FLUSH, deflate,
-    deflateEnd, deflateInit2_, deflateParams, deflateReset, deflateSetDictionary, uInt, z_stream,
-    zlibVersion,
+    Z_FULL_FLUSH, Z_HUFFMAN_ONLY, Z_MEM_ERROR, Z_OK, Z_RLE, Z_STREAM_END, Z_STREAM_ERROR,
+    Z_SYNC_FLUSH, Z_VERSION_ERROR, deflate, deflateEnd, deflateInit2_, deflateParams, deflateReset,
+    deflateSetDictionary, uInt, z_stream, zlibVersion,
 };
 
 /// zlib `memLevel`. Mirrors OTP's `?DEFAULT_MEMLEVEL`, the value
@@ -106,6 +106,15 @@ pub(crate) struct RawDeflate {
     strm: Box<MaybeUninit<z_stream>>,
 }
 
+/// Exact zlib initialization result needed by OTP's private NIF boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeflateInitError {
+    Stream,
+    Memory,
+    Version,
+    Other,
+}
+
 // SAFETY: `RawDeflate` exclusively owns its `z_stream`; nothing else aliases it.
 // The raw pointers inside the stream are NULL between calls and only ever point
 // at borrowed slices for the duration of a single FFI call (reset to NULL after).
@@ -122,7 +131,7 @@ impl RawDeflate {
         window_bits: c_int,
         mem_level: c_int,
         strategy: c_int,
-    ) -> Result<Self, ()> {
+    ) -> Result<Self, DeflateInitError> {
         let mut strm: Box<MaybeUninit<z_stream>> = Box::new(MaybeUninit::zeroed());
         let p = strm.as_mut_ptr();
         // SAFETY: `p` points at a zeroed, heap-stable z_stream (zalloc/zfree NULL
@@ -145,7 +154,12 @@ impl RawDeflate {
         } else {
             // Init failed: no internal state was allocated, so there is nothing to
             // end; dropping the zeroed Box is sufficient.
-            Err(())
+            Err(match rc {
+                Z_STREAM_ERROR => DeflateInitError::Stream,
+                Z_MEM_ERROR => DeflateInitError::Memory,
+                Z_VERSION_ERROR => DeflateInitError::Version,
+                _ => DeflateInitError::Other,
+            })
         }
     }
 
