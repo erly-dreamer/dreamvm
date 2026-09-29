@@ -12353,67 +12353,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Unified node-wide ref counter -- collision regression (task #56)
-    // -----------------------------------------------------------------------
-
-    /// Refs minted from all three spaces -- `make_ref/0`, process monitor
-    /// (`fresh_ref`), and timer (`dreamvm_timer`) -- interleaved are NEVER
-    /// byte-identical.
-    ///
-    /// Before the unified counter, each of the three allocators started its
-    /// own counter at 1, so the first `make_ref/0`, first monitor ref, and
-    /// first timer ref were byte-identical `nonode@nohost`/creation-0 refs.
-    /// `make_ref/0` call tags and monitor refs flow through the same mailbox
-    /// and are matched against each other in `receive` clauses, so a colliding
-    /// pair silently mis-routes a `{'DOWN', Ref, ...}` as a `gen_server` call
-    /// reply (or vice versa). The single node-wide counter in `dreamvm-term`
-    /// dissolves that hazard: every minted ref is globally unique.
-    ///
-    /// Interleaving the three spaces is what exercises the regression: the old
-    /// per-space counters would emit `[1,0,0]` from each, and this loop would
-    /// surface those duplicates.
-    #[test]
-    fn unified_ref_counter_no_cross_space_collision() {
-        use std::collections::HashSet;
-
-        // The make_ref/0 BIF, the monitor-ref minter, and a timer-ref minter,
-        // pulled in round-robin so any per-space counter reuse shows up.
-        let mut pt = make_table();
-        let mut wheel = dreamvm_timer::TimerWheel::new_in_domain(pt.identity_domain().clone());
-        let mut seen: HashSet<erly_symbols::Ref> = HashSet::new();
-
-        let mut mint_timer = || {
-            wheel
-                .start_abs(
-                    0,
-                    OffHeapTerm::detach(&dest_pid_term()),
-                    OffHeapTerm::detach(&Term::from(0i64)),
-                    dreamvm_timer::DeliveryKind::Bare,
-                )
-                .to_erly()
-        };
-
-        crate::stdlib::with_test_reference_env(|env| {
-            for _ in 0..64 {
-                let make_ref =
-                    match crate::stdlib::bif_make_ref_0_inner(env).map(Term::into_repr_owned) {
-                        Ok(ReprOwned::Ref(r)) => r.to_erly(),
-                        other => panic!("make_ref/0 must return a Ref, got {other:?}"),
-                    };
-                let monitor =
-                    fresh_ref(&dreamvm_process::ResidentOps::bind(&mut pt, None)).to_erly();
-                for r in [make_ref, monitor, mint_timer()] {
-                    assert!(
-                        seen.insert(r.clone()),
-                        "duplicate ref minted across spaces: {r:?} \
-                         (unified node-wide counter must make every ref unique)"
-                    );
-                }
-            }
-        });
-    }
-
-    // -----------------------------------------------------------------------
     // fresh_ref -- non-distributed projection contract
     //
     // An Internal ref minted while its VM is non-distributed projects

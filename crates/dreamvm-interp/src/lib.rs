@@ -56507,12 +56507,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(())
     }
 
-    /// Selected `call_ext` always uses the canonical resident dispatch path.
+    /// Route `call_ext` through the canonical resident dispatch path.
     ///
-    /// The default runtime retains a direct `erlang:++/2` shortcut below, but
-    /// selected arguments are lexical words whose roots must cross the live
-    /// resident stateless-BIF request and settlement boundary.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    /// Lexical arguments cross the live resident stateless-BIF request and
+    /// settlement boundary, including yielding append construction.
     #[inline(always)]
     fn op_call_ext_local<const JIT: bool>(
         &mut self,
@@ -56523,92 +56521,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
         self.with_canonical_dispatch(ip, fcalls, |s| s.op_call_ext::<JIT>(arity, dest, module))
-    }
-
-    /// Default `call_ext` local-state variant for the hottest statically-known
-    /// BIF shape. Everything except an untraced `erlang:++/2` site falls back
-    /// to the canonical handler so debugger, trace, `save_calls`, dynamic BIF,
-    /// process-BIF, user-module, and autoload behavior stays in one place.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[inline(always)]
-    fn op_call_ext_local<const JIT: bool>(
-        &mut self,
-        arity: &u32,
-        dest: &ExtFunc,
-        module: &ExecutionModuleDispatchBorrow,
-        ip: &mut usize,
-        fcalls: &mut i32,
-    ) -> Result<(), DispatchStop> {
-        let Some(_bif_ref) = dest.bif_ref() else {
-            return self.with_canonical_dispatch(ip, fcalls, |s| {
-                s.op_call_ext::<JIT>(arity, dest, module)
-            });
-        };
-
-        if self.process.save_calls_depth.is_some() || self.process.trace_flags != 0 {
-            return self.with_canonical_dispatch(ip, fcalls, |s| {
-                s.op_call_ext::<JIT>(arity, dest, module)
-            });
-        }
-
-        debug_assert_eq!(*arity, dest.arity);
-        let module_name = module.atom(dest.module).atom().as_str();
-        let func_name = module.atom(dest.function).atom().as_str();
-        let dest_arity = dest.arity;
-        if !Self::static_bif_preempts_intercepts_now(module_name, func_name, dest_arity) {
-            return self.with_canonical_dispatch(ip, fcalls, |s| {
-                s.op_call_ext::<JIT>(arity, dest, module)
-            });
-        }
-
-        let _caught = dreamvm_resources::CaughtDispatch::new();
-        let site = DispatchSite::CallExt;
-        let trace_label = site.trace_label();
-        trace_dispatch(
-            trace_label,
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Bif,
-        );
-        dreamvm_bif_erlang::trace::call_profile_enter(
-            &self.process.pid,
-            0,
-            self.process.alloc_words,
-            module_name,
-            func_name,
-            dest_arity,
-        );
-
-        let dispatch_result = dreamvm_bif_erlang::dispatch_append_op_direct(
-            &self.process.x_regs[0],
-            &self.process.x_regs[1],
-        );
-        match dispatch_result {
-            Ok((result, raw_cost)) => {
-                let scaled = Self::scale_bif_cost(raw_cost);
-                *fcalls = (*fcalls).saturating_sub(scaled as i32);
-                match result {
-                    dreamvm_bif_erlang::AppendOpDirectResult::KeepLeft => {}
-                    dreamvm_bif_erlang::AppendOpDirectResult::Value(result) => {
-                        self.process.x_regs[0] = result;
-                    }
-                }
-                *ip += 1;
-                Ok(())
-            }
-            Err((exc, raw_cost)) => {
-                let scaled = Self::scale_bif_cost(raw_cost);
-                *fcalls = (*fcalls).saturating_sub(scaled as i32);
-                let args = [
-                    self.process.x_regs[0].clone(),
-                    self.process.x_regs[1].clone(),
-                ];
-                Err(DispatchStop::Error(InterpError::Exception(
-                    Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
-                )))
-            }
-        }
     }
 
     /// Cold-path instruction dispatch: every opcode the hot dispatcher does not
@@ -72508,16 +72420,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if requires_committed_activation && loaded_resource_call.is_none() {
             return Err(InterpError::Exception(nif_not_loaded_exception()));
         }
-        if module_name == "erlang" && func_name == "++" && dest_arity == 2 && arity == 2 {
-            return self.dispatch_static_append_call(
-                module_name,
-                func_name,
-                dest_arity,
-                trace_label,
-                site,
-                is_tail,
-            );
-        }
+
         #[cfg(feature = "test-observability")]
         record_native_boundary_event(NativeBoundaryEvent::BifDispatch);
         trace_dispatch(
@@ -73215,63 +73118,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 &args,
                 trace_ctx,
             );
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn dispatch_static_append_call(
-        &mut self,
-        module_name: &str,
-        func_name: &str,
-        dest_arity: u32,
-        trace_label: &'static str,
-        site: DispatchSite,
-        is_tail: bool,
-    ) -> Result<DispatchStep, InterpError> {
-        trace_dispatch(
-            trace_label,
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Bif,
-        );
-        // Chain B (f): OTP's single callee-entry breakpoint. `erlang:++/2` is
-        // arity 2 by construction.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.native_call_entry_trace(module_name, func_name, dest_arity, 2, is_tail);
-        let dispatch_result = dreamvm_bif_erlang::dispatch_append_op_direct(
-            &self.process.x_regs[0],
-            &self.process.x_regs[1],
-        );
-        match dispatch_result {
-            Ok((result, raw_cost)) => {
-                self.process
-                    .charge_reductions(Self::scale_bif_cost(raw_cost));
-                match result {
-                    dreamvm_bif_erlang::AppendOpDirectResult::KeepLeft => {}
-                    dreamvm_bif_erlang::AppendOpDirectResult::Value(result) => {
-                        self.process.x_regs[0] = result;
-                    }
-                }
-                self.advance_after_intercept(is_tail)
-            }
-            Err((exc, raw_cost)) => {
-                self.process
-                    .charge_reductions(Self::scale_bif_cost(raw_cost));
-                let args = [
-                    self.process.x_regs[0].clone(),
-                    self.process.x_regs[1].clone(),
-                ];
-                Err(InterpError::Exception(Self::maybe_wrap_apply_top_frame(
-                    site,
-                    exc,
-                    module_name,
-                    func_name,
-                    &args,
-                )))
-            }
         }
     }
 

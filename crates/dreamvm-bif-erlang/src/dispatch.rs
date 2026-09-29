@@ -32,15 +32,6 @@ use erly_symbols::Atom;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use sha2::{Digest, Sha256};
 
-/// Result value for the narrow direct `erlang:++/2` dispatch helper.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub enum AppendOpDirectResult {
-    /// The append result is the left operand already stored in `X[0]`.
-    KeepLeft,
-    /// The append result is a newly-built term that must be written to `X[0]`.
-    Value(Term),
-}
-
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::dirty_rustler_vm::{
     DirtyRustlerVm, RustlerDirtyBifFn, RustlerDirtyDispatch, RustlerDirtyRegistration,
@@ -107,48 +98,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("<non-string panic payload>")
 }
 
-/// Direct isolated entry for the `erlang:++/2` call_ext fast path.
-///
-/// The interpreter owns trace emission and policy scaling around this helper.
-/// The helper returns the raw `len(arg1) / 32` reduction cost computed during
-/// the append walk, so the direct path avoids the generic pre-dispatch
-/// cost-function walk without changing the charge. Keeping the panic catch here
-/// makes the direct path match [`BifTable::dispatch`] without routing through
-/// the generic registry table.
-///
-/// # Errors
-///
-/// Returns `Err` with an `error:rust_panic` [`Exception`] (cost `0`) if the
-/// underlying `stdlib::append_lists_metered_borrowed`
-/// call panics; the panic is caught via `catch_unwind` so it cannot unwind
-/// past this boundary and take the scheduler thread down with it.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn dispatch_append_op_direct(
-    list1: &Term,
-    list2: &Term,
-) -> Result<(AppendOpDirectResult, u32), (Exception, u32)> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::stdlib::append_lists_metered_borrowed(list1, list2)
-    })) {
-        Ok(result) => result.map(|(result, raw_cost)| {
-            let result = match result {
-                crate::stdlib::AppendBorrowedResult::KeepLeft => AppendOpDirectResult::KeepLeft,
-                crate::stdlib::AppendBorrowedResult::Value(term) => {
-                    AppendOpDirectResult::Value(term)
-                }
-            };
-            (result, raw_cost)
-        }),
-        Err(payload) => {
-            tracing::error!(
-                panic = panic_payload_message(&*payload),
-                "BIF body panicked during direct erlang:++/2 dispatch; isolated to \
-                 error:rust_panic so the scheduler thread and VM survive."
-            );
-            Err((rust_panic_exception(), 0))
-        }
-    }
-}
+
 
 // ---------------------------------------------------------------------------
 // BifFn

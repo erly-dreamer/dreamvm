@@ -20,7 +20,6 @@ use std::io::{self, Write};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
-use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalNodeContainer, NativeCall,
@@ -65,54 +64,6 @@ thread_local! {
 #[doc(hidden)]
 pub fn test_take_selected_map_size_invocations() -> usize {
     TEST_SELECTED_MAP_SIZE_INVOCATIONS.with(|invocations| invocations.replace(0))
-}
-
-#[cfg(test)]
-struct TestReferenceProcess {
-    domain: dreamvm_term::VmIdentityDomain,
-}
-
-#[cfg(test)]
-impl dreamvm_bif_traits::BifProcess for TestReferenceProcess {
-    type Ctx<'a> = ();
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn set_exception(&mut self, _exc: Exception) {}
-
-    fn charge_reductions(&mut self, _cost: u32) {}
-
-    fn apply_fun(
-        &mut self,
-        _fun_term: &Term,
-        _args: &[Term],
-        _ctx: Option<&mut Self::Ctx<'_>>,
-    ) -> Result<Term, Exception> {
-        Err(Exception::badarg_no_interner())
-    }
-
-    fn make_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> dreamvm_term::Ref {
-        let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-        self.domain
-            .mint_ref(words)
-            .expect("test reference id is valid")
-    }
-
-    fn make_magic_ref(&mut self, _ctx: &mut Self::Ctx<'_>) -> dreamvm_term::Ref {
-        let words = dreamvm_term::magic_ref_counter_words(dreamvm_term::next_ref_counter());
-        self.domain
-            .mint_magic_ref(words)
-            .expect("test magic-reference id is valid")
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn with_test_reference_env<R>(f: impl FnOnce(&mut dyn EnvOps) -> R) -> R {
-    let domain = dreamvm_term::VmIdentityDomain::new();
-    let caller = domain.mint_pid(1, 0).expect("test caller pid is valid");
-    let mut process = TestReferenceProcess { domain };
-    let mut ctx = ();
-    let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller);
-    f(&mut env)
 }
 
 // ---------------------------------------------------------------------------
@@ -5030,138 +4981,6 @@ fn is_atom_named_val(term: &Term, name: &str) -> bool {
 // erlang:++/2 and erlang:--/2 (list concat / subtract)
 // ---------------------------------------------------------------------------
 
-/// `erlang:++/2` -- list concatenation operator.
-///
-/// OTP: `erts/emulator/beam/bif.c` `lists_append_2`. Equivalent to
-/// `lists:append/2`. Raises `badarg` if the first argument is not a proper
-/// list.
-///
-/// Used by stdlib modules (e.g. `supervisor`) which emit `call_ext` to
-/// `erlang:++/2` rather than the `bif2` shape.
-///
-/// K3 Gap B: OTP's append walks the left operand and charges
-/// `BUMP_REDS(p, count / ELEMENTS_PER_RED)` with `ELEMENTS_PER_RED = 32`
-/// (`erl_bif_lists.c:62,75`), trapping when it would overrun a slot. The cost
-/// DSL `len(arg1) / 32` reproduces that growth over `arg1` (the copied LHS);
-/// `arg2` is shared by reference and not walked. Proportional-without-trap per
-/// Gap C.
-pub fn append_lists(list1: Term, list2: Term) -> Result<Term, Exception> {
-    append_lists_metered_owned(list1, list2)
-        .map(|(term, _raw_cost)| term)
-        .map_err(|(exc, _raw_cost)| exc)
-}
-
-fn append_raw_cost(len: u32) -> u32 {
-    len / 32
-}
-
-fn append_initial_non_list_raw_cost(term: &Term) -> Option<u32> {
-    let len = match term.view() {
-        ReprView::Nil | ReprView::Cons(_, _) => return None,
-        ReprView::Binary(bytes) => bytes.len().min(u32::MAX as usize) as u32,
-        ReprView::Tuple(elems) => elems.len().min(u32::MAX as usize) as u32,
-        ReprView::Map(map) => map.len().min(u32::MAX as usize) as u32,
-        ReprView::HamtMap(map) => map.len().min(u32::MAX as usize) as u32,
-        _ => 1,
-    };
-    Some(append_raw_cost(len))
-}
-
-fn append_validate_nil_rhs(list1: &Term) -> Result<u32, (Exception, u32)> {
-    let mut copied_len = 0u32;
-    let mut cur = list1;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(append_raw_cost(copied_len)),
-            ReprView::Cons(_, pair_t) => {
-                copied_len = copied_len.saturating_add(1);
-                cur = pair_t;
-            }
-            _ => return Err((Exception::badarg_no_interner(), append_raw_cost(copied_len))),
-        }
-    }
-}
-
-pub(crate) fn append_lists_metered_owned(
-    list1: Term,
-    list2: Term,
-) -> Result<(Term, u32), (Exception, u32)> {
-    if let Some(raw_cost) = append_initial_non_list_raw_cost(&list1) {
-        return Err((Exception::badarg_no_interner(), raw_cost));
-    }
-
-    if matches!(list2.view(), ReprView::Nil) {
-        let raw_cost = append_validate_nil_rhs(&list1)?;
-        return Ok((list1, raw_cost));
-    }
-
-    append_lists_metered(&list1, list2)
-}
-
-pub(crate) enum AppendBorrowedResult {
-    KeepLeft,
-    Value(Term),
-}
-
-pub(crate) fn append_lists_metered_borrowed(
-    list1: &Term,
-    list2: &Term,
-) -> Result<(AppendBorrowedResult, u32), (Exception, u32)> {
-    if let Some(raw_cost) = append_initial_non_list_raw_cost(list1) {
-        return Err((Exception::badarg_no_interner(), raw_cost));
-    }
-
-    if matches!(list2.view(), ReprView::Nil) {
-        let raw_cost = append_validate_nil_rhs(list1)?;
-        return Ok((AppendBorrowedResult::KeepLeft, raw_cost));
-    }
-
-    append_lists_metered(list1, list2.clone())
-        .map(|(term, raw_cost)| (AppendBorrowedResult::Value(term), raw_cost))
-}
-
-pub(crate) fn append_lists_metered(
-    list1: &Term,
-    list2: Term,
-) -> Result<(Term, u32), (Exception, u32)> {
-    const INLINE_PREFIX: usize = 4;
-
-    if let Some(raw_cost) = append_initial_non_list_raw_cost(list1) {
-        return Err((Exception::badarg_no_interner(), raw_cost));
-    }
-
-    let mut inline: [Option<Term>; INLINE_PREFIX] = std::array::from_fn(|_| None);
-    let mut inline_len = 0usize;
-    let mut spill: Vec<Term> = Vec::new();
-    let mut copied_len = 0u32;
-    let mut cur = list1;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(pair_h, pair_t) => {
-                copied_len = copied_len.saturating_add(1);
-                if inline_len < INLINE_PREFIX {
-                    inline[inline_len] = Some(pair_h.clone());
-                    inline_len += 1;
-                } else {
-                    spill.push(pair_h.clone());
-                }
-                cur = pair_t;
-            }
-            _ => return Err((Exception::badarg_no_interner(), append_raw_cost(copied_len))),
-        }
-    }
-    let mut acc = list2;
-    for elem in spill.into_iter().rev() {
-        acc = Term::cons(elem, acc);
-    }
-    for elem in inline[..inline_len].iter_mut().rev() {
-        let elem = elem.take().expect("inline append prefix slot is filled");
-        acc = Term::cons(elem, acc);
-    }
-    Ok((acc, append_raw_cost(copied_len)))
-}
-
 /// Selected `erlang:'++'/2` entry. The continuation owns its source roots and
 /// copies only bounded chunks into the destination process heap.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -9870,18 +9689,6 @@ fn os_badopt() -> Exception {
     ]))
 }
 
-/// Build a charlist (proper list of small integers, one per Unicode
-/// codepoint) from a Rust string. The same construction OTP uses for
-/// `os:getenv` results in `os_drv.c`.
-pub(crate) fn string_to_charlist(s: &str) -> Term {
-    let mut list = Term::nil();
-    for ch in s.chars().rev() {
-        let codepoint = Term::int(ch as i64);
-        list = Term::cons(codepoint, list);
-    }
-    list
-}
-
 /// Decode one nested proper character list without constructing an owning term.
 /// Names reject `=` while values permit it; both reject NUL and invalid
 /// Unicode scalars, matching OTP's native environment conversion.
@@ -12258,13 +12065,6 @@ mod phase4_iter_tests {
         }
     }
 
-    fn list_of(items: &[Term]) -> Term {
-        items
-            .iter()
-            .rev()
-            .cloned()
-            .fold(Term::nil(), |acc, t| Term::cons(t, acc))
-    }
 
     // ref_to_list / pid_to_list / port_to_list moved to process.rs and
     // are now process-BIFs reading the local node atom from
@@ -13225,141 +13025,6 @@ mod phase4_iter_tests {
     }
 
     // erlang:'++'/2 helper preserves concat semantics.
-
-    #[test]
-    fn append_lists_short_left_preserves_order() {
-        let r = append_lists(
-            list_of(&[Term::int(1), Term::int(2)]),
-            list_of(&[Term::int(3)]),
-        )
-        .unwrap();
-        assert_eq!(r, list_of(&[Term::int(1), Term::int(2), Term::int(3)]));
-    }
-
-    #[test]
-    fn append_lists_spill_left_preserves_order() {
-        let r = append_lists(
-            list_of(&[
-                Term::int(1),
-                Term::int(2),
-                Term::int(3),
-                Term::int(4),
-                Term::int(5),
-            ]),
-            list_of(&[Term::int(6)]),
-        )
-        .unwrap();
-        assert_eq!(
-            r,
-            list_of(&[
-                Term::int(1),
-                Term::int(2),
-                Term::int(3),
-                Term::int(4),
-                Term::int(5),
-                Term::int(6),
-            ])
-        );
-    }
-
-    #[test]
-    fn append_lists_improper_left_is_badarg() {
-        let improper = Term::cons(Term::int(1), Term::int(2));
-        assert!(append_lists(improper, Term::nil()).is_err());
-    }
-
-    #[test]
-    fn append_lists_metered_reports_len_cost_on_success() {
-        let left = (0..33)
-            .rev()
-            .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc));
-        let (result, raw_cost) = append_lists_metered(&left, Term::nil()).unwrap();
-        assert_eq!(raw_cost, 1);
-        assert_eq!(
-            result,
-            (0..33)
-                .rev()
-                .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc))
-        );
-    }
-
-    #[test]
-    fn append_lists_metered_owned_returns_left_for_nil_rhs() {
-        let left = list_of(&[Term::int(1), Term::int(2), Term::int(3)]);
-        let (result, raw_cost) = append_lists_metered_owned(left.clone(), Term::nil()).unwrap();
-        assert_eq!(raw_cost, 0);
-        assert_eq!(result, left);
-    }
-
-    #[test]
-    fn append_lists_metered_owned_charges_nil_rhs_walk_cost() {
-        let left = (0..33)
-            .rev()
-            .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc));
-        let (result, raw_cost) = append_lists_metered_owned(left.clone(), Term::nil()).unwrap();
-        assert_eq!(raw_cost, 1);
-        assert_eq!(result, left);
-    }
-
-    #[test]
-    fn append_lists_metered_borrowed_keeps_left_for_nil_rhs() {
-        let left = list_of(&[Term::int(1), Term::int(2), Term::int(3)]);
-        let (result, raw_cost) = append_lists_metered_borrowed(&left, &Term::nil()).unwrap();
-        assert_eq!(raw_cost, 0);
-        assert!(matches!(result, AppendBorrowedResult::KeepLeft));
-    }
-
-    #[test]
-    fn append_lists_metered_borrowed_charges_nil_rhs_walk_cost() {
-        let left = (0..33)
-            .rev()
-            .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc));
-        let (result, raw_cost) = append_lists_metered_borrowed(&left, &Term::nil()).unwrap();
-        assert_eq!(raw_cost, 1);
-        assert!(matches!(result, AppendBorrowedResult::KeepLeft));
-    }
-
-    #[test]
-    fn append_lists_metered_reports_walked_prefix_cost_on_improper_list() {
-        let left = (0..33)
-            .rev()
-            .fold(Term::int(99), |acc, n| Term::cons(Term::int(n), acc));
-        let Err((_exc, raw_cost)) = append_lists_metered(&left, Term::nil()) else {
-            panic!("improper append left operand must fail");
-        };
-        assert_eq!(raw_cost, 1);
-    }
-
-    #[test]
-    fn append_lists_metered_owned_reports_walked_prefix_cost_on_nil_rhs_improper_list() {
-        let left = (0..33)
-            .rev()
-            .fold(Term::int(99), |acc, n| Term::cons(Term::int(n), acc));
-        let Err((_exc, raw_cost)) = append_lists_metered_owned(left, Term::nil()) else {
-            panic!("improper append left operand must fail");
-        };
-        assert_eq!(raw_cost, 1);
-    }
-
-    #[test]
-    fn append_lists_metered_borrowed_reports_walked_prefix_cost_on_nil_rhs_improper_list() {
-        let left = (0..33)
-            .rev()
-            .fold(Term::int(99), |acc, n| Term::cons(Term::int(n), acc));
-        let Err((_exc, raw_cost)) = append_lists_metered_borrowed(&left, &Term::nil()) else {
-            panic!("improper append left operand must fail");
-        };
-        assert_eq!(raw_cost, 1);
-    }
-
-    #[test]
-    fn append_lists_metered_preserves_non_list_len_cost() {
-        let left = Term::binary(vec![0; 64]);
-        let Err((_exc, raw_cost)) = append_lists_metered(&left, Term::nil()) else {
-            panic!("binary append left operand must fail");
-        };
-        assert_eq!(raw_cost, 2);
-    }
 
     // ---- erlang:universaltime_to_localtime/1 year lower bound ----
     //

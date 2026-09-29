@@ -602,8 +602,6 @@ pub use stdlib::{SelectedRaise3Decision, selected_raise_3_decision};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dispatch::StatelessDispatchFault;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{AppendOpDirectResult, dispatch_append_op_direct};
 pub use dispatch::{
     BIF_REGISTRY, BifAbiFingerprint, BifAbiFingerprintError, BifEntry, BifEntryView, BifFn,
     BifTable,
