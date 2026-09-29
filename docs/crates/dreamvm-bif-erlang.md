@@ -567,6 +567,11 @@ OTP's file layout exactly:
   partial-byte bitstring are `badarg`. Its SSL/TLS packet type follows
   `packet_parser.c` for TLS records and rewritten SSLv2 client hellos. HTTP
   header casing and bracketed IPv6 absolute URI hosts follow the same parser.
+  The selected provider projects packet bytes and options under the caller's
+  lexical owner, retains parsed results as source-free packet roles, and
+  builds one destination terminal. Binary fields originating in the input
+  retain source ranges through the selected binary-part builder, including
+  byte-length bitstrings at unaligned backing offsets.
   `is_integer/1` is true for bignums, so
   an argument guarded that way is *entered* rather than rejected, and what the
   boxed case then meets is the argument's own bound: a `rand:bytes/1` count no
