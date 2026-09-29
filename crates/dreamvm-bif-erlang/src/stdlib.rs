@@ -2267,27 +2267,6 @@ fn bool_val(t: &Term) -> Result<bool, Exception> {
     }
 }
 
-/// `erlang:raise/3` -- re-raise an exception with an explicit stacktrace.
-///
-/// Public API: `erlang:raise(Class, Reason, Stacktrace)`. Re-raises the
-/// exception with the given class and reason.
-///
-/// Returns `error:badarg` if Class is not one of `error`, `exit`, or `throw`,
-/// or if the stacktrace argument is structurally invalid (per OTP's
-/// validation). Per OTP, `erlang:raise/3` itself never returns normally -- it
-/// always either raises the given exception or raises `badarg`.
-///
-/// The validated stacktrace argument is preserved *verbatim* on the
-/// re-raised exception (`Exception::provided_stacktrace`). OTP's `raise_3`
-/// stores the supplied trace as `c_p->ftrace` unchanged when it fits within
-/// `erts_backtrace_depth` (`bif.c:1634`), so a later `try ... catch C:R:S`
-/// (or `build_stacktrace`) returns exactly the term the caller passed --
-/// the behaviour wrappers rely on when catching and re-raising with a
-/// doctored trace. The interpreter caps it at `backtrace_depth` at raise
-/// time (matching OTP's truncation), so this BIF carries the full supplied
-/// term and the depth cap is applied centrally.
-///
-/// OTP source: `erts/emulator/beam/bif.c:1543-1614` (`raise_3`).
 /// Lexical decision for one selected `erlang:raise/3` call.
 ///
 /// OTP's C BIF returns the atom `badarg` for an invalid class or stacktrace;
@@ -6130,22 +6109,6 @@ fn selected_bit_size_exception<'call>(
 /// OTP source: `erts/emulator/beam/bif.c:3176` (`atom_to_list_1`): reads the
 /// UTF-8 atom name via `erts_atom_get_name` and converts via
 /// `erts_utf8_to_list`, producing one integer per Unicode codepoint.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_list", arity = 1, cost = 1)]
-pub fn bif_atom_to_list(atom: Term) -> Result<Term, Exception> {
-    let name = match atom.view() {
-        ReprView::Atom(idx) => idx.atom().as_str().to_owned(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    // Build the list tail-first (same order as OTP's backwards CONS loop).
-    let mut list = Term::nil();
-    for cp in name.chars().rev() {
-        let codepoint = Term::int(cp as i64);
-        list = Term::cons(codepoint, list);
-    }
-    Ok(list)
-}
-
 /// Selected `erlang:atom_to_list/1` projects canonical atom identity under
 /// the lexical argument loan and constructs Unicode codepoints in the caller's
 /// destination. OTP's `bif.c::atom_to_list_1` uses the same UTF-8 decoding.
@@ -6201,14 +6164,10 @@ fn selected_atom_conversion_exception<'call>(
 // ---------------------------------------------------------------------------
 //
 // These need the node-global atom table (DREAM's `erts_atom_table` analogue)
-// to intern into / read back. Default dispatch reaches that table through the
-// interpreter runtime-atom intercept. Selected `list_to_atom/1` instead uses
-// the lexical process table and its closed canonical-atom capability; no raw
-// table or packed atom index crosses into this crate. The remaining default
-// and existing-atom registrations stay as misroute stubs for lowering and
-// builtin-query compatibility. Reaching one is a dispatch bug, so it raises
-// `error:dream_atom_misroute`, loud and greppable, rather than minting through
-// a throwaway table.
+// to intern into / read back. Selected `list_to_atom/1` uses the lexical
+// process table and its closed canonical-atom capability. Other atom
+// conversion rows still use the interpreter runtime-atom intercept; their
+// misroute stubs raise `error:dream_atom_misroute` if dispatch skips it.
 
 /// The typed error an atom-conversion BIF stub raises when a dispatch path
 /// misroutes the call into the BIF table instead of the interp intercept that
@@ -6231,15 +6190,6 @@ fn atom_misroute(mfa: &str) -> Exception {
         })
         .clone();
     Exception::error(Term::atom(a))
-}
-
-/// `erlang:list_to_atom/1` -- misroute stub; served by
-/// `dreamvm-interp::dispatch::runtime_atom`. See the section comment.
-// #[interp_override_ok]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_atom", arity = 1, cost = 1)]
-pub fn bif_list_to_atom(_list: Term) -> Result<Term, Exception> {
-    Err(atom_misroute("erlang:list_to_atom/1"))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
