@@ -3423,9 +3423,16 @@ impl<'resume> YieldingResumeContext<'resume> {
     pub fn return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
-        self.destination.install_return_root(root)?;
-        self.terminal = YieldingResumeTerminal::Returned;
-        Ok(())
+        match self.destination.install_return_root(root) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
     }
 
     /// Atomically raise the canonical `badarg` exception.
@@ -3437,27 +3444,48 @@ impl<'resume> YieldingResumeContext<'resume> {
     pub fn raise_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
-        self.destination.install_badarg()?;
-        self.terminal = YieldingResumeTerminal::Raised;
-        Ok(())
+        match self.destination.install_badarg() {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
     }
 
     /// Atomically raise `badarg` with the canonical EEP-54 `badopt` cause.
     pub fn raise_badopt(&mut self) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
-        self.destination.install_badopt()?;
-        self.terminal = YieldingResumeTerminal::Raised;
-        Ok(())
+        match self.destination.install_badopt() {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
     }
 
     /// Atomically raise `system_limit` from the current yielding BIF.
     pub fn raise_system_limit(&mut self) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
-        self.destination.install_system_limit()?;
-        self.terminal = YieldingResumeTerminal::Raised;
-        Ok(())
+        match self.destination.install_system_limit() {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
     }
 
     /// Atomically raise one generic `error:Reason` built from retained roots.
@@ -3525,9 +3553,16 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
-        self.destination.install_length_badarg(original)?;
-        self.terminal = YieldingResumeTerminal::Raised;
-        Ok(())
+        match self.destination.install_length_badarg(original) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -4210,7 +4245,7 @@ mod selected_yielding_resume_tests {
     }
 
     #[test]
-    fn length_badarg_is_terminal_and_destination_failure_is_atomic() {
+    fn length_badarg_is_terminal_and_destination_failure_remains_retryable() {
         let original = root(1, 0, 1);
         let mut destination = ProjectionDestination {
             valid: original,
@@ -4240,7 +4275,7 @@ mod selected_yielding_resume_tests {
             context.raise_length_badarg(original),
             Err(YieldingResumeFailure::Build)
         );
-        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Failed);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         assert_eq!(rejecting.length_badarg, None);
     }
 
