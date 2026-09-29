@@ -372,6 +372,12 @@ memory advisory; without `+t`, the advisory may choose a smaller checked
 default. The scheduler and every worker then share that exact table. Atom
 capacity cannot be corrected after boot by mutating another runtime setting.
 
+`+zdntgc SECONDS|infinity` sets the VM's node-entry retirement delay before
+startup work runs. The default is 60 seconds, and finite values range from zero
+to 100 000 000. `erlang:system_info(delayed_node_table_gc)` reads that same
+setting. Retained external identities, pending setup, and connected peers keep
+their entries live regardless of the configured retirement delay.
+
 Before installing the native `file_server_2`, `code_server`,
 `global_name_server`, or `net_kernel` host, the CLI checks the rooted
 `ProcessServices` name registry. Occupancy alone decides the no-collide rule;

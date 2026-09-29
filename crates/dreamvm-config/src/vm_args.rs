@@ -20,8 +20,8 @@
 use erly_config::VmArgs;
 
 use crate::{
-    BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, NodeNameMode, PrintableRange,
-    SchedulerBindType, TimeWarpMode, VmFlags, WarningMap, substitute_env_vars,
+    BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, NodeNameMode, NodeTableGcDelay,
+    PrintableRange, SchedulerBindType, TimeWarpMode, VmFlags, WarningMap, substitute_env_vars,
 };
 
 const MIN_PROCESS_OR_PORT_LIMIT: u64 = 1_024;
@@ -56,6 +56,7 @@ pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
     "+A",     // async_threads
     "+e",     // max_tables
     "+zdbbl", // dist_buf_busy_limit (KB)
+    "+zdntgc", // delayed node-table garbage collection
     "+Bd",    // break_mode = Default
     "+Bi",    // break_mode = Ignore
     "+Bc",    // break_mode = Cooperative
@@ -215,6 +216,7 @@ impl CliOverrides {
 /// | `+A`    | `async_threads`        | single integer           |
 /// | `+e`    | `max_tables`           | single integer           |
 /// | `+zdbbl`| `dist_buf_busy_limit`  | single integer (KB)      |
+/// | `+zdntgc` / `+zdntgcVALUE` | `node_table_gc_delay` | `0..100000000` or `infinity` |
 /// | `+Bd`   | `break_mode`           | (none)                   |
 /// | `+Bi`   | `break_mode`           | (none)                   |
 /// | `+Bc`   | `break_mode`           | (none)                   |
@@ -245,14 +247,14 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
 /// Parse VM flags for node startup.
 ///
 /// Unlike [`parse_vm_flags`], this rejects malformed or out-of-range `+P`,
-/// `+Q`, and `+zdbbl` values. OTP exits through its usage path for these
+/// `+Q`, `+zdbbl`, and `+zdntgc` values. OTP exits through its usage path for these
 /// recognized invalid settings; silently selecting a default could start a
 /// node with materially different resource limits.
 ///
 /// # Errors
 ///
 /// Returns [`ConfigError::BadVmFlag`] for the first recognized capacity flag
-/// (`+P`, `+Q`, `+zdbbl`) whose value is missing, non-numeric, or outside
+/// (`+P`, `+Q`, `+zdbbl`, `+zdntgc`) whose value is missing, non-numeric, or outside
 /// OTP's accepted range. Unrecognised flags remain in the returned list, not
 /// the error.
 pub fn parse_vm_flags_checked(args: &VmArgs) -> Result<(VmFlags, Vec<String>), ConfigError> {
@@ -283,6 +285,23 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
         // Only `+`-prefixed flags are VM-capacity flags; `-` flags are
         // init-args (node name, code paths, user flags, etc.).
         if !flag.name.starts_with('+') {
+            continue;
+        }
+
+        if let Some(suffix) = flag.name.strip_prefix("+zdntgc") {
+            let value = if suffix.is_empty() {
+                flag.args.first().map(String::as_str).unwrap_or("")
+            } else {
+                suffix
+            };
+            flags.node_table_gc_delay = parse_node_table_gc_delay(value);
+            if flags.node_table_gc_delay.is_none() {
+                invalid.push(InvalidVmFlag {
+                    flag: "+zdntgc",
+                    value: value.to_owned(),
+                    expected: "an integer from 0 to 100000000, or infinity",
+                });
+            }
             continue;
         }
 
@@ -513,6 +532,17 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
     }
 
     (flags, unknown, invalid)
+}
+
+fn parse_node_table_gc_delay(value: &str) -> Option<NodeTableGcDelay> {
+    if value == "infinity" {
+        return Some(NodeTableGcDelay::Infinity);
+    }
+    // erl_init.c uses strtol: leading ASCII whitespace and a sign are valid,
+    // while trailing input and values outside the explicit range are not.
+    let value = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let seconds = u32::try_from(value.parse::<i64>().ok()?).ok()?;
+    (seconds <= 100_000_000).then_some(NodeTableGcDelay::Seconds(seconds))
 }
 
 fn parse_warning_map(value: &str) -> Option<WarningMap> {
@@ -1084,6 +1114,56 @@ mod tests {
             let (flags, unknown) = parse_vm_flags(&parse(source));
             assert_eq!(flags.dist_buf_busy_limit, None, "source: {source:?}");
             assert_eq!(unknown.len(), 1, "source: {source:?}");
+        }
+    }
+
+    #[test]
+    fn node_table_gc_delay_accepts_glued_separate_and_infinite_values() {
+        for (source, expected) in [
+            ("+zdntgc 0\n", NodeTableGcDelay::Seconds(0)),
+            ("+zdntgc60\n", NodeTableGcDelay::Seconds(60)),
+            ("+zdntgc100000000\n", NodeTableGcDelay::Seconds(100_000_000)),
+            ("+zdntgc infinity\n", NodeTableGcDelay::Infinity),
+            ("+zdntgcinfinity\n", NodeTableGcDelay::Infinity),
+        ] {
+            let (flags, unknown) = parse_vm_flags_checked(&parse(source)).unwrap();
+            assert_eq!(flags.node_table_gc_delay, Some(expected), "{source:?}");
+            assert!(unknown.is_empty());
+        }
+        for value in ["-0", "+0", " \t+60", "\x0b60"] {
+            assert!(parse_node_table_gc_delay(value).is_some(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn node_table_gc_delay_refuses_missing_invalid_and_out_of_range_values() {
+        for source in [
+            "+zdntgc\n",
+            "+zdntgc-1\n",
+            "+zdntgc100000001\n",
+            "+zdntgcInfinite\n",
+            "+zdntgc60x\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_vm_flags_checked(&parse(source)),
+                    Err(ConfigError::BadVmFlag {
+                        flag: "+zdntgc",
+                        ..
+                    })
+                ),
+                "{source:?}"
+            );
+        }
+        for value in [
+            "60 ",
+            "",
+            " ",
+            "999999999999999999999999999",
+            "-1",
+            "infinity ",
+        ] {
+            assert!(parse_node_table_gc_delay(value).is_none(), "{value:?}");
         }
     }
 

@@ -184,6 +184,7 @@ Common runtime controls:
   +t LIMIT                     Set the atom-table limit
   +e LIMIT                     Set the ETS-table limit
   +zdbbl KILOBYTES             Set the distribution buffer busy limit
+  +zdntgc SECONDS|infinity      Set unused node-entry retirement delay
   +C MODE                      Select no, single, or multi time warp
   +pc latin1|unicode           Select the printable-character range
   +fnl | +fnu[wie] | +fna[wie]

@@ -120,11 +120,14 @@ system, mirroring OTP's own split between `net_kernel` and `inet_db`.
 
 `parse_vm_flags` recognizes DREAM's supported `+` flags, including split and
 glued numeric forms. It retains signed `+S` values so the daemon can resolve
-zero and negative counts against host parallelism. `+P`, `+Q`, and `+zdbbl`
+zero and negative counts against host parallelism. `+P`, `+Q`, `+zdbbl`, and `+zdntgc`
 are range-checked against the pinned OTP implementation rather than clamped to
 another value. Startup uses `parse_vm_flags_checked`, so malformed or
 out-of-range values for those recognized capacity flags are usage errors,
-matching OTP; they do not fall through to a default limit.
+matching OTP; they do not fall through to a default limit. `+zdntgc` selects
+zero through 100 000 000 seconds or `infinity` for node-entry retirement. Its
+finite/infinity enum remains a scalar configuration value; runtime composition
+applies it to the VM's owning directory without adding a term dependency.
 The exact `+D` flag carries an enabled debugger mode to VM startup; absent
 `+D` leaves the debugger disabled, as in OTP.
 

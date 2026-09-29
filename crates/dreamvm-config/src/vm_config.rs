@@ -999,6 +999,18 @@ pub struct HealthConfig {
 // VmFlags -- parsed `+`-prefixed VM-capacity flags from vm.args / erl flags
 // ---------------------------------------------------------------------------
 
+/// How long disconnected, unreferenced node entries remain available.
+///
+/// The `+zdntgc` startup flag accepts seconds or `infinity`. Active identities,
+/// connection setup, and connected peers retain their entries independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeTableGcDelay {
+    /// Retire an unreferenced entry after this many seconds.
+    Seconds(u32),
+    /// Keep published entries for the VM's lifetime.
+    Infinity,
+}
+
 /// VM-capacity flags parsed from `+`-prefixed `erl`/`vm.args` entries.
 ///
 /// OTP's `erl` launcher passes these through to the ERTS emulator as
@@ -1070,6 +1082,12 @@ pub struct VmFlags {
     /// (multiplied by 1 024 at parse time). Not yet wired into the dist
     /// layer; surfaced via `erlang:system_info(dist_buf_busy_limit)`.
     pub dist_buf_busy_limit: Option<u64>,
+
+    /// `+zdntgc <SECONDS|infinity>`, unused node-entry retirement delay.
+    ///
+    /// OTP accepts zero through 100 000 000 seconds or `infinity`.
+    /// The default is 60 seconds.
+    pub node_table_gc_delay: Option<NodeTableGcDelay>,
 
     /// `+Bd` / `+Bi` / `+Bc`, Ctrl-C / break-handler mode.
     ///

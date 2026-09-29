@@ -1848,15 +1848,12 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
                 .unwrap_or_else(|_| atom("unknown")),
         ),
 
-        // `delayed_node_table_gc` -- the delay (in seconds) before an unused
-        // entry is removed from the node/dist tables, or the atom `infinity`.
-        // OTP reads `erts_delayed_node_table_gc()` and returns `am_infinity`
-        // when it equals `ERTS_NODE_TAB_DELAY_GC_INFINITY`, else the integer
-        // (`erl_bif_info.c::system_info_1`). The default is
-        // `ERTS_NODE_TAB_DELAY_GC_DEFAULT = 60` (`erl_node_tables.h`); it is set
-        // only by the `+zdntgc` boot flag, which DREAM does not wire, so the
-        // constant default `60` is faithful. OTP 29.0.5 probe: `60`.
-        "delayed_node_table_gc" => Some(Term::from(60_i64)),
+        // OTP reads the configured node-table deletion delay, in seconds, or
+        // infinity. This is the same VM domain that owns retained identities.
+        "delayed_node_table_gc" => Some(match ctx.services.identity_domain().node_table_gc_delay() {
+            Some(seconds) => Term::from(i64::from(seconds)),
+            None => atom("infinity"),
+        }),
 
         // `halt_flush_timeout` -- the timeout (in ms) the emulator waits for
         // async output to flush during `erlang:halt/1,2` with `flush`, or the
@@ -2204,11 +2201,25 @@ mod tests {
     }
 
     #[test]
-    fn delayed_node_table_gc_is_sixty() {
-        // OTP default `ERTS_NODE_TAB_DELAY_GC_DEFAULT = 60` (seconds); set only
-        // by `+zdntgc`, which DREAM does not wire. Verified vs OTP 29.0.5.
-        let t = si("delayed_node_table_gc").expect("delayed_node_table_gc must be Some");
-        assert_eq!(t, Term::from(60_i64));
+    fn delayed_node_table_gc_reads_the_owning_vm_setting() {
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let process_bif_table = ProcessBifTable::new();
+        let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        assert_eq!(
+            super::system_info_value("delayed_node_table_gc", &ctx),
+            Some(Term::from(60_i64))
+        );
+        for seconds in [0, 100_000_000] {
+            ctx.services.identity_domain().set_node_table_gc_delay(Some(seconds));
+            assert_eq!(
+                super::system_info_value("delayed_node_table_gc", &ctx),
+                Some(Term::from(i64::from(seconds)))
+            );
+        }
+        ctx.services.identity_domain().set_node_table_gc_delay(None);
+        let value = super::system_info_value("delayed_node_table_gc", &ctx).unwrap();
+        assert_eq!(atom_str(&value), "infinity");
     }
 
     #[test]
