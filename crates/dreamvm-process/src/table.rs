@@ -3711,16 +3711,6 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
-    /// Bind one destination-built selected ordinary receive trace to this route.
-    #[doc(hidden)]
-    pub fn prepare_receive_trace(
-        self,
-        recipe: crate::ResidentReceiveTraceRecipe,
-    ) -> Result<PreparedResidentSignalDelivery, crate::ResidentReceiveTraceRecipe> {
-        self.prepare_send_trace(recipe.into_message_trace())
-            .map_err(|failure| crate::ResidentReceiveTraceRecipe::from_message_trace(failure.into_recipe()))
-    }
-
     /// Bind one destination-built selected sequential SEND to this route.
     #[doc(hidden)]
     pub fn prepare_seq_trace_send(

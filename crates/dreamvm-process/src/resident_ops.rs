@@ -5491,11 +5491,9 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         candidate: &crate::ResidentReceiveCandidate,
         identity_domain: &VmIdentityDomain,
-        ordinary_trace_needed: bool,
     ) -> Result<
         (
             PreparedResidentReceiveRemoval,
-            Option<OwnedTerm>,
             Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
         ),
         ResidentReceiveRemovalPreparationFailure,
@@ -5533,29 +5531,12 @@ impl ProcessTermContext<'_> {
                         Some((message, crate::OwnedSeqTraceToken::new(label, metadata)))
                     }
                 };
-                let ordinary_message = if ordinary_trace_needed {
-                    match &trace {
-                        Some((message, _)) => Some(message.clone()),
-                        None => {
-                            let cohort = self
-                                .detach_owned_term_cohort(lease, &[payload])
-                                .map_err(ResidentReceiveRemovalPreparationFailure::Detach)?;
-                            let mut roles = cohort.into_terms();
-                            let message = roles.next().expect("one ordinary receive trace owns its message");
-                            assert!(roles.next().is_none());
-                            Some(message)
-                        }
-                    }
-                } else {
-                    None
-                };
                 Ok((
                     PreparedResidentReceiveRemoval {
                         generation,
                         prepared_rare,
                         live_token: trace.is_some(),
                     },
-                    ordinary_message,
                     trace,
                 ))
             })
@@ -10127,8 +10108,7 @@ mod native_mailbox_tests {
                 lease,
                 candidate,
                 identity_domain,
-                false,
-            ).map(|(removal, _ordinary, sequential)| (removal, sequential))
+            )
         })
     }
 

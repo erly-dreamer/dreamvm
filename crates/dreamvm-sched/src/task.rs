@@ -2087,7 +2087,6 @@ impl PendingSelectedPortTrace {
         match (&self.parts, index) {
             (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
             (ResidentTracePortParts::Send { message, .. }, 0) => Some(message),
-            (ResidentTracePortParts::Receive { message, .. }, 0) => Some(message),
             (
                 ResidentTracePortParts::Send {
                     target: ResidentTracePortTarget::Owned(target),
@@ -2275,7 +2274,6 @@ impl PendingSelectedPortTrace {
                     }
                 },
             ),
-            Parts::Receive { tracee, timestamp, .. } => (tracee, *timestamp, 4, "receive"),
         };
         let has_timestamp = !matches!(timestamp, TraceTimestampSnapshot::None);
         push_port_trace_header(&mut segments, &[131])?;
@@ -2311,7 +2309,7 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
             }
-            Parts::Send { .. } | Parts::Receive { .. } => {}
+            Parts::Send { .. } => {}
         }
         match &self.parts {
             Parts::Call { .. } => {}
@@ -2355,9 +2353,6 @@ impl PendingSelectedPortTrace {
                         }
                     },
                 }
-            }
-            Parts::Receive { .. } => {
-                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
             }
         }
         match timestamp {
@@ -2547,8 +2542,6 @@ pub(crate) enum PendingResidentReceiveRemoval {
         request: ResidentReceiveRemovalRequest,
         removal: dreamvm_process::PreparedResidentReceiveRemoval,
         trace: Option<PendingResidentReceiveTrace>,
-        provider_generation: u64,
-        ordinary: Vec<PendingResidentOrdinarySendTrace>,
     },
 }
 
