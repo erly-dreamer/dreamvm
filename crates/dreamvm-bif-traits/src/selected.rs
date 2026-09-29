@@ -1262,6 +1262,29 @@ pub enum NativeCallBackendRejection {
     Invariant,
 }
 
+/// OTP's `register/2` extended error-info cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterCause {
+    /// Invalid arguments, a dead port, or an occupied name.
+    None,
+    /// The process or port already holds a registered name.
+    RegisteredName,
+    /// The local process is no longer alive.
+    NotAlive,
+}
+
+impl RegisterCause {
+    /// The exact atom stored in OTP's `error_info.cause`.
+    #[must_use]
+    pub const fn atom_name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::RegisteredName => "registered_name",
+            Self::NotAlive => "notalive",
+        }
+    }
+}
+
 /// Named exception terminal available to stateless selected BIFs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExceptionSpec {
@@ -1271,6 +1294,8 @@ pub enum ExceptionSpec {
     BadOption,
     /// `badarg` with the timer arming BIFs' time error-info cause.
     TimerTime,
+    /// `badarg` with the name registration BIF's exact error-info cause.
+    RegisterCause(RegisterCause),
     /// `badarg` with the trace-session error-info cause from OTP's
     /// `erts_internal:trace/4` session validation.
     Session,

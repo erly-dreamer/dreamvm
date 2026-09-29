@@ -72713,9 +72713,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let local_fun_name_lookup = |metadata: &RegionSetFunMetadata| {
                 selected_local_fun_info_name(metadata, code_server)
             };
+            let vm_registries = ctx.vm_registries;
+            let port_liveness = |port: &dreamvm_term::Port| {
+                vm_registries.and_then(|vm| vm.system_profile_port_is_alive(port))
+            };
             let mut process =
                 dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops)
-                    .with_local_fun_name_lookup(&local_fun_name_lookup);
+                    .with_local_fun_name_lookup(&local_fun_name_lookup)
+                    .with_port_liveness(&port_liveness);
             if let Some(source) = loader_file_source {
                 process = process.with_loader_file_source(source);
             }

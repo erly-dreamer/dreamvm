@@ -639,6 +639,17 @@ trait SelectedProcessBifResidents {
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
     fn group_leader(&self, pid: &Pid) -> Option<Pid>;
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName>;
+    fn selected_name_registry(
+        &mut self,
+        operation: crate::name_registry::SelectedNameRegistryOperation,
+        port_alive: &dyn Fn(&dreamvm_term::Port) -> Option<bool>,
+        terminal: &mut dyn FnMut(
+            Result<crate::RegName, crate::name_registry::SelectedNameRegistryRejection>,
+        ) -> bool,
+    ) -> bool;
+    fn selected_registered_atoms(
+        &self,
+    ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection>;
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool;
     fn abandon_dist_spawn_request(&mut self, requester: &Pid, reference: &dreamvm_term::Ref)
         -> bool;
@@ -698,6 +709,23 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
 
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName> {
         ResidentOps::whereis_name(self, &dreamvm_term::AtomIndex::pack(name.clone(), 0, 0))
+    }
+
+    fn selected_name_registry(
+        &mut self,
+        operation: crate::name_registry::SelectedNameRegistryOperation,
+        port_alive: &dyn Fn(&dreamvm_term::Port) -> Option<bool>,
+        terminal: &mut dyn FnMut(
+            Result<crate::RegName, crate::name_registry::SelectedNameRegistryRejection>,
+        ) -> bool,
+    ) -> bool {
+        ResidentOps::selected_name_registry(self, operation, port_alive, terminal)
+    }
+
+    fn selected_registered_atoms(
+        &self,
+    ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection> {
+        ResidentOps::selected_registered_atoms(self)
     }
 
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool {
@@ -822,6 +850,7 @@ pub struct ProcessBifContext<'resident> {
     residents: &'resident mut dyn SelectedProcessBifResidents,
     local_fun_name_lookup:
         Option<&'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>>,
+    port_liveness: Option<&'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>>,
     effect: Option<SelectedProcessBifEffect>,
     #[cfg(feature = "term-heap-kernel-migration")]
     loader_file_source: Option<SelectedLoaderFileSource>,
@@ -855,6 +884,7 @@ impl<'resident> ProcessBifContext<'resident> {
         Self {
             residents,
             local_fun_name_lookup: None,
+            port_liveness: None,
             effect: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             loader_file_source: None,
@@ -873,6 +903,42 @@ impl<'resident> ProcessBifContext<'resident> {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn take_loader_file_source(&mut self) -> Option<SelectedLoaderFileSource> {
         self.loader_file_source.take()
+    }
+
+    /// Bind the exact VM's sole port table liveness observation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_port_liveness(
+        mut self,
+        observe: &'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>,
+    ) -> Self {
+        self.port_liveness = Some(observe);
+        self
+    }
+
+    /// Prepare one terminal under the sole name registry write lock.
+    #[doc(hidden)]
+    pub fn selected_name_registry(
+        &mut self,
+        operation: crate::name_registry::SelectedNameRegistryOperation,
+        terminal: &mut dyn FnMut(
+            Result<crate::RegName, crate::name_registry::SelectedNameRegistryRejection>,
+        ) -> bool,
+    ) -> bool {
+        let unavailable = |_: &dreamvm_term::Port| None;
+        self.residents.selected_name_registry(
+            operation,
+            self.port_liveness.unwrap_or(&unavailable),
+            terminal,
+        )
+    }
+
+    /// Snapshot canonical atoms for the selected `registered/0` list builder.
+    #[doc(hidden)]
+    pub fn selected_registered_atoms(
+        &self,
+    ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection> {
+        self.residents.selected_registered_atoms()
     }
 
     /// Return the current VM's wire-visible node atom.
@@ -1607,6 +1673,24 @@ mod selected_atom_intern_tests {
 
         fn whereis_name(&self, _name: &erly_symbols::Atom) -> Option<crate::RegName> {
             None
+        }
+
+        fn selected_name_registry(
+            &mut self,
+            _operation: crate::name_registry::SelectedNameRegistryOperation,
+            _port_alive: &dyn Fn(&dreamvm_term::Port) -> Option<bool>,
+            _terminal: &mut dyn FnMut(
+                Result<crate::RegName, crate::name_registry::SelectedNameRegistryRejection>,
+            ) -> bool,
+        ) -> bool {
+            panic!("atom-intern tests do not mutate registrations")
+        }
+
+        fn selected_registered_atoms(
+            &self,
+        ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection>
+        {
+            Ok(Vec::new())
         }
 
         fn monitor_active(&self, _reference: &dreamvm_term::Ref) -> bool {

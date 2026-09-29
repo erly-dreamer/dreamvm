@@ -3323,6 +3323,8 @@ impl ResidentCallbackContext<'_, '_> {
                 whereis_name: Self::whereis_name,
                 name_of_pid: Self::name_of_pid,
                 registered_names: Self::registered_names,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                selected_registered_atoms: Self::selected_registered_atoms,
                 resolve_alias: Self::resolve_alias,
                 is_priority_alias: Self::is_priority_alias,
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -3357,6 +3359,8 @@ impl ResidentCallbackContext<'_, '_> {
                 has_pending_resident_actions: Self::has_pending_resident_actions,
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 route_or_deliver_introspect_reply: Self::route_or_deliver_introspect_reply,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                selected_name_registry: Self::selected_name_registry,
                 register_name: Self::register_name,
                 set_process_fullsweep_after: Self::set_process_fullsweep_after,
                 set_process_min_bin_vheap_size: Self::set_process_min_bin_vheap_size,
@@ -4531,6 +4535,60 @@ impl ResidentCallbackContext<'_, '_> {
         if !self.route_cross_sched(signal) {
             reply.deliver(result);
         }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_name_registry(
+        &mut self,
+        operation: dreamvm_process::name_registry::SelectedNameRegistryOperation,
+        port_alive: &dyn Fn(&dreamvm_term::Port) -> Option<bool>,
+        terminal: &mut dyn FnMut(
+            Result<
+                dreamvm_process::RegName,
+                dreamvm_process::name_registry::SelectedNameRegistryRejection,
+            >,
+        ) -> bool,
+    ) -> bool {
+        use dreamvm_process::RegName;
+        use dreamvm_process::name_registry::{
+            SelectedNameRegistryOperation, SelectedNameRegistryRejection,
+        };
+        let registry = self.state.name_registry_handle();
+        let mut registry = registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match operation {
+            SelectedNameRegistryOperation::Register { name, target } => {
+                let alive = match &target {
+                    RegName::Pid(pid) => self.is_alive_observed(pid),
+                    RegName::Port(port) => match port_alive(port) {
+                        Some(alive) => alive,
+                        None => {
+                            terminal(Err(SelectedNameRegistryRejection::PortAuthorityUnavailable));
+                            return false;
+                        }
+                    },
+                };
+                registry.selected_register(name, target, alive, terminal)
+            }
+            SelectedNameRegistryOperation::Unregister { name } => {
+                registry.selected_unregister(&name, terminal)
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_registered_atoms(
+        &self,
+    ) -> Result<
+        Vec<erly_symbols::Atom>,
+        dreamvm_process::name_registry::SelectedNameRegistryRejection,
+    > {
+        self.state
+            .name_registry_handle()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected_atoms()
     }
 
     fn register_name(&mut self, name: AtomIndex, pid: DreamPid) -> Result<(), NameRegError> {
@@ -28512,6 +28570,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                             dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
                             dreamvm_bif_traits::ExceptionSpec::TimerTime => ("badarg", 3, true),
+                            dreamvm_bif_traits::ExceptionSpec::RegisterCause(_) => {
+                                ("badarg", 3, true)
+                            }
                             dreamvm_bif_traits::ExceptionSpec::Session => ("badarg", 3, true),
                             dreamvm_bif_traits::ExceptionSpec::Badarith => ("badarith", 4, false),
                             dreamvm_bif_traits::ExceptionSpec::FunctionClause => {
@@ -28644,7 +28705,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         builder.atom(erly_symbols::Atom::known(error_info_module))?;
                                     let error_info = if reason.2 {
                                         let cause = builder.atom(erly_symbols::Atom::known(
-                                            if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
+                                            if let dreamvm_bif_traits::ExceptionSpec::RegisterCause(cause) = spec {
+                                                cause.atom_name()
+                                            } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
                                                 "session"
                                             } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::TimerTime) {
                                                 "time"
@@ -29975,6 +30038,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                                 dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
                                 dreamvm_bif_traits::ExceptionSpec::TimerTime => ("badarg", 3, true),
+                                dreamvm_bif_traits::ExceptionSpec::RegisterCause(_) => {
+                                    ("badarg", 3, true)
+                                }
                                 dreamvm_bif_traits::ExceptionSpec::Session => ("badarg", 3, true),
                                 dreamvm_bif_traits::ExceptionSpec::Badarith => {
                                     ("badarith", 4, false)
@@ -30103,7 +30169,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                             .atom(erly_symbols::Atom::known(error_info_module))?;
                                         let error_info = if reason.2 {
                                             let cause = builder.atom(erly_symbols::Atom::known(
-                                                if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
+                                                if let dreamvm_bif_traits::ExceptionSpec::RegisterCause(cause) = spec {
+                                                    cause.atom_name()
+                                                } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
                                                     "session"
                                                 } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::TimerTime) {
                                                     "time"

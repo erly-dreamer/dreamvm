@@ -40,7 +40,7 @@ pub use nif_load_term::{
 pub use nif_resource_callback::{NifResourceAtomAdmissionFailure, NifResourceCallbackEnv};
 pub use selected::{
     BifArgAccessRejection, BifArgs, BifCostFn, BifCostModel, BifFn, BifRegistration, ExceptionSpec,
-    LexicalBoundedMapField, LexicalMagicRef, LexicalNodeContainer, NativeBuild, NativeBuilt, NativeCall, NativeCallBackend,
+    RegisterCause, LexicalBoundedMapField, LexicalMagicRef, LexicalNodeContainer, NativeBuild, NativeBuilt, NativeCall, NativeCallBackend,
     NativeCallBackendRejection, NativeCallBrand, NativeCallInstallRejection, NativeExitBuild,
     NativeOutcome, NativePinned, RegionSetBoundedMapProjection, RegionTermRefPairVisitor, RegionTermRefVisitor, ResolvedBifCost,
     TermIntegerSignMagnitude, TermNumber, TermRef, TermRefListItem, TermRefListVisit,

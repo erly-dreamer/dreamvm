@@ -69,6 +69,30 @@ pub fn new_shared() -> SharedNameRegistry {
     Arc::new(RwLock::new(NameRegistry::default()))
 }
 
+/// One selected name operation, carrying only canonical identity metadata.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedNameRegistryOperation {
+    Register {
+        name: AtomIndex,
+        target: crate::RegName,
+    },
+    Unregister {
+        name: AtomIndex,
+    },
+}
+
+/// A selected registration adjudication before any visible mutation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedNameRegistryRejection {
+    Cause(dreamvm_bif_traits::RegisterCause),
+    MissingName,
+    Resource,
+    PortAuthorityUnavailable,
+}
+
 /// The node-global registered-name table.
 #[derive(Debug, Default)]
 pub struct NameRegistry {
@@ -93,6 +117,89 @@ impl NameRegistry {
     #[doc(hidden)]
     pub fn register_process(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
         self.register(name, RegisteredId::Pid(pid))
+    }
+
+    /// Prepare the terminal under the sole registry write lock, then publish.
+    ///
+    /// `alive` is observed under that same lock by the resident backend. The
+    /// callback receives no registry borrow and cannot retain the guard. Both
+    /// map allocations precede the callback; refusal or unwind leaves the
+    /// visible registration unchanged.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_register(
+        &mut self,
+        name: AtomIndex,
+        target: crate::RegName,
+        alive: bool,
+        terminal: &mut dyn FnMut(Result<crate::RegName, SelectedNameRegistryRejection>) -> bool,
+    ) -> bool {
+        use dreamvm_bif_traits::RegisterCause;
+        let id = match &target {
+            crate::RegName::Pid(pid) => RegisteredId::Pid(pid.clone()),
+            crate::RegName::Port(port) => RegisteredId::Port(port.clone()),
+        };
+        let rejection = if !alive {
+            Some(SelectedNameRegistryRejection::Cause(match &target {
+                crate::RegName::Pid(_) => RegisterCause::NotAlive,
+                crate::RegName::Port(_) => RegisterCause::None,
+            }))
+        } else if self.id_to_name.contains_key(&id) {
+            Some(SelectedNameRegistryRejection::Cause(
+                RegisterCause::RegisteredName,
+            ))
+        } else if self.name_to_id.contains_key(&name) {
+            Some(SelectedNameRegistryRejection::Cause(RegisterCause::None))
+        } else if self.name_to_id.try_reserve(1).is_err() || self.id_to_name.try_reserve(1).is_err()
+        {
+            Some(SelectedNameRegistryRejection::Resource)
+        } else {
+            None
+        };
+        if let Some(rejection) = rejection {
+            terminal(Err(rejection));
+            return false;
+        }
+        if !terminal(Ok(target)) {
+            return false;
+        }
+        self.name_to_id.insert(name.clone(), id.clone());
+        self.id_to_name.insert(id, name);
+        true
+    }
+
+    /// Remove exactly the owner adjudicated under the sole write lock.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_unregister(
+        &mut self,
+        name: &AtomIndex,
+        terminal: &mut dyn FnMut(Result<crate::RegName, SelectedNameRegistryRejection>) -> bool,
+    ) -> bool {
+        let Some(id) = self.name_to_id.get(name) else {
+            terminal(Err(SelectedNameRegistryRejection::MissingName));
+            return false;
+        };
+        let target = match id {
+            RegisteredId::Pid(pid) => crate::RegName::Pid(pid.clone()),
+            RegisteredId::Port(port) => crate::RegName::Port(port.clone()),
+        };
+        if !terminal(Ok(target)) {
+            return false;
+        }
+        self.unregister(name)
+    }
+
+    /// Snapshot canonical atoms without exposing registry storage.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_atoms(&self) -> Result<Vec<erly_symbols::Atom>, SelectedNameRegistryRejection> {
+        let mut names = Vec::new();
+        names
+            .try_reserve_exact(self.name_to_id.len())
+            .map_err(|_| SelectedNameRegistryRejection::Resource)?;
+        names.extend(self.name_to_id.keys().map(|name| name.atom().clone()));
+        Ok(names)
     }
 
     /// Compile-time ownership contract for registered-name storage.
