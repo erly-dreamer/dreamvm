@@ -479,17 +479,56 @@ struct RunningSelectedPortControlBuild<'table> {
     inet_control: Option<dreamvm_port::PreparedInetPortControl<'table>>,
 }
 
-/// One private inet bind reply retained after the host socket has bound.
+/// One private inet control reply retained after a host socket effect.
 ///
-/// The pending trap and this recipe are allocated before `bind(2)`. A refused
-/// destination rebuilds from the same bytes and never repeats that syscall.
+/// Both effect paths keep their exact private bytes in a fixed value. A
+/// refused destination rebuilds from those bytes without repeating a syscall.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-struct SelectedInetBindResumeRecipe {
-    reply: Arc<std::sync::Mutex<dreamvm_port::SelectedInetBindReply>>,
+#[derive(Clone, Copy)]
+enum SelectedInetControlReply {
+    Bind(dreamvm_port::SelectedInetBindReply),
+    ListenOk,
+    ListenError(dreamvm_port::SelectedInetBindReply),
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-impl dreamvm_error::ResumeRecipe for SelectedInetBindResumeRecipe {
+impl SelectedInetControlReply {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Bind(reply) | Self::ListenError(reply) => reply.as_bytes(),
+            Self::ListenOk => &[1],
+        }
+    }
+
+    fn listen_result(result: Result<(), dreamvm_bif_inet::InetDriverListenError>) -> Self {
+        match result {
+            Ok(()) => Self::ListenOk,
+            Err(error) => {
+                let error = match error {
+                    dreamvm_bif_inet::InetDriverListenError::BadPort => {
+                        dreamvm_bif_inet::InetDriverBindError::BadPort
+                    }
+                    dreamvm_bif_inet::InetDriverListenError::Invalid => {
+                        dreamvm_bif_inet::InetDriverBindError::Invalid
+                    }
+                    dreamvm_bif_inet::InetDriverListenError::Host(error) => {
+                        dreamvm_bif_inet::InetDriverBindError::Host(error)
+                    }
+                };
+                Self::ListenError(dreamvm_port::SelectedInetBindReply::from_result(Err(error)))
+            }
+        }
+    }
+}
+
+/// A process-independent completion recipe allocated before the host effect.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct SelectedInetControlResumeRecipe {
+    reply: Arc<std::sync::Mutex<SelectedInetControlReply>>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_error::ResumeRecipe for SelectedInetControlResumeRecipe {
     fn resume(
         self: Box<Self>,
         context: &mut dreamvm_error::ResumeContext<'_>,
@@ -497,7 +536,7 @@ impl dreamvm_error::ResumeRecipe for SelectedInetBindResumeRecipe {
         let reply = self
             .reply
             .lock()
-            .expect("inet bind reply lock remains unpoisoned");
+            .expect("inet control reply lock remains unpoisoned");
         let reply = *reply;
         context.return_term_or_retry(self, move |builder, roots| {
             if !roots.is_empty() {
@@ -27315,11 +27354,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Build a private inet control reply that requires no host effect.
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn build_running_selected_inet_bind_reply(
+    fn build_running_selected_inet_control_reply(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        reply: dreamvm_port::SelectedInetBindReply,
+        reply: SelectedInetControlReply,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
@@ -30361,6 +30400,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 data_argument,
             } => {
                 const INET_REQ_BIND_CONTROL: u32 = 0x03f1_a306;
+                const INET_REQ_LISTEN_CONTROL: u32 = 0x03f1_a31b;
                 let port = match target {
                     dreamvm_interp::ResidentPortTarget::Port(port) => port,
                     dreamvm_interp::ResidentPortTarget::Registered(name) => {
@@ -30393,12 +30433,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     if let Some(bind) = bind {
                         match bind {
                             Err(error) => {
-                                let reply =
-                                    dreamvm_port::SelectedInetBindReply::from_result(Err(error));
+                                let reply = SelectedInetControlReply::Bind(
+                                    dreamvm_port::SelectedInetBindReply::from_result(Err(error)),
+                                );
                                 let RunningResidentStatelessBuild {
                                     built,
                                     retirement_incident,
-                                } = self.build_running_selected_inet_bind_reply(
+                                } = self.build_running_selected_inet_control_reply(
                                     task, heap_scope, reply,
                                 )?;
                                 let request = pending_request.take();
@@ -30428,12 +30469,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 // The reply slot and recipe are already owned by that trap;
                                 // a destination refusal retries their saved bytes only.
                                 let reply_slot = Arc::new(std::sync::Mutex::new(
-                                    dreamvm_port::SelectedInetBindReply::from_result(Err(
-                                        dreamvm_bif_inet::InetDriverBindError::BadPort,
-                                    )),
+                                    SelectedInetControlReply::Bind(
+                                        dreamvm_port::SelectedInetBindReply::from_result(Err(
+                                            dreamvm_bif_inet::InetDriverBindError::BadPort,
+                                        )),
+                                    ),
                                 ));
                                 let recipe: Box<dyn dreamvm_error::ResumeRecipe + Send> =
-                                    Box::new(SelectedInetBindResumeRecipe {
+                                    Box::new(SelectedInetControlResumeRecipe {
                                         reply: Arc::clone(&reply_slot),
                                     });
                                 let (reply_ready, ready) = tokio::sync::oneshot::channel::<()>();
@@ -30467,18 +30510,130 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         dreamvm_bif_inet::InetDriverBindEffectResult::Finished(
                                             result,
                                         ),
-                                    )) => dreamvm_port::SelectedInetBindReply::from_result(result),
+                                    )) => SelectedInetControlReply::Bind(
+                                        dreamvm_port::SelectedInetBindReply::from_result(result),
+                                    ),
                                     Ok(Some(
                                         dreamvm_bif_inet::InetDriverBindEffectResult::Stale,
                                     ))
                                     | Ok(None)
-                                    | Err(_) => dreamvm_port::SelectedInetBindReply::from_result(
-                                        Err(dreamvm_bif_inet::InetDriverBindError::BadPort),
+                                    | Err(_) => SelectedInetControlReply::Bind(
+                                        dreamvm_port::SelectedInetBindReply::from_result(Err(
+                                            dreamvm_bif_inet::InetDriverBindError::BadPort,
+                                        )),
                                     ),
                                 };
                                 *reply_slot
                                     .lock()
-                                    .expect("inet bind reply lock remains unpoisoned") = reply;
+                                    .expect("inet control reply lock remains unpoisoned") = reply;
+                                let _ = reply_ready.send(());
+                                return Ok(RunningSelectedPortSettlement::TrapInstalled);
+                            }
+                        }
+                    }
+                }
+                if operation == INET_REQ_LISTEN_CONTROL {
+                    let (data, _) = self.decode_running_selected_port_command(
+                        task,
+                        heap_scope,
+                        pending_request.as_ref(),
+                        data_argument,
+                        None,
+                    )?;
+                    let listen = port_table
+                        .prepare_inet_listen_request(&port, &data)
+                        .map_err(|failure| match failure {
+                            dreamvm_port::ResidentPortControlError::Badarg => {
+                                ResidentStatelessBifFailure::Dispatch
+                            }
+                            dreamvm_port::ResidentPortControlError::SystemLimit => {
+                                ResidentStatelessBifFailure::TerminalInstall
+                            }
+                        })?;
+                    if let Some(listen) = listen {
+                        match listen {
+                            Err(error) => {
+                                let reply = SelectedInetControlReply::listen_result(Err(error));
+                                let RunningResidentStatelessBuild {
+                                    built,
+                                    retirement_incident,
+                                } = self.build_running_selected_inet_control_reply(
+                                    task, heap_scope, reply,
+                                )?;
+                                let request = pending_request.take();
+                                let armed = match task.interp.arm_direct_port_call(request) {
+                                    Ok(armed) => armed,
+                                    Err((failure, request)) => {
+                                        if let Err(payload) = request.retire() {
+                                            crate::host_attachment::retire_panic_contained(payload);
+                                        }
+                                        report_running_resident_stateless_build_retirement(
+                                            retirement_incident,
+                                            "direct-port-listen-parse-failure",
+                                        );
+                                        return Err(failure);
+                                    }
+                                };
+                                task.interp.finish_direct_port_return_build(armed, built);
+                                report_running_resident_stateless_build_retirement(
+                                    retirement_incident,
+                                    "direct-port-listen-parse",
+                                );
+                                return Ok(RunningSelectedPortSettlement::Continue);
+                            }
+                            Ok(listen_request) => {
+                                let reply_slot = Arc::new(std::sync::Mutex::new(
+                                    SelectedInetControlReply::listen_result(Err(
+                                        dreamvm_bif_inet::InetDriverListenError::BadPort,
+                                    )),
+                                ));
+                                let recipe: Box<dyn dreamvm_error::ResumeRecipe + Send> =
+                                    Box::new(SelectedInetControlResumeRecipe {
+                                        reply: Arc::clone(&reply_slot),
+                                    });
+                                let (reply_ready, ready) = tokio::sync::oneshot::channel::<()>();
+                                let future: dreamvm_error::TrapFuture = Box::pin(async move {
+                                    let _ = ready.await;
+                                    dreamvm_error::TrapCompletion::Resume(recipe)
+                                });
+                                let request = pending_request.take();
+                                let armed = match task.interp.arm_direct_port_call(request) {
+                                    Ok(armed) => armed,
+                                    Err((failure, request)) => {
+                                        if let Err(payload) = request.retire() {
+                                            crate::host_attachment::retire_panic_contained(payload);
+                                        }
+                                        return Err(failure);
+                                    }
+                                };
+                                let caller = self.process().pid.clone();
+                                if !self.install_pending_trap(&caller, future) {
+                                    if let Err(payload) = task.interp.abort_direct_port_call(armed)
+                                    {
+                                        crate::host_attachment::retire_panic_contained(payload);
+                                    }
+                                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                                }
+                                task.interp.finish_direct_port_trap(armed);
+                                let outcome = port_table
+                                    .listen_inet_driver_after_admission(&port, &listen_request);
+                                let reply = match outcome {
+                                    Ok(Some(
+                                        dreamvm_bif_inet::InetDriverListenEffectResult::Finished(
+                                            result,
+                                        ),
+                                    )) => SelectedInetControlReply::listen_result(result),
+                                    Ok(Some(
+                                        dreamvm_bif_inet::InetDriverListenEffectResult::Stale,
+                                    ))
+                                    | Ok(None)
+                                    | Err(_) => SelectedInetControlReply::listen_result(Err(
+                                        dreamvm_bif_inet::InetDriverListenError::BadPort,
+                                    )),
+                                };
+                                *reply_slot
+                                    .lock()
+                                    .expect("inet control reply lock remains unpoisoned") = reply;
                                 let _ = reply_ready.send(());
                                 return Ok(RunningSelectedPortSettlement::TrapInstalled);
                             }
