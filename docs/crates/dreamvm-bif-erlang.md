@@ -627,6 +627,17 @@ OTP's file layout exactly:
   rejecting an atom containing a codepoint above 255 in the latter case.
   OTP's `atom_to_binary/1` BEAM wrapper continues to supply its default
   encoding and error reraising.
+  `unicode:characters_to_binary/2` and `characters_to_list/2` are the two
+  selected native conversion leaves. They walk UTF-8 or Latin-1 chardata in
+  bounded slices and build output in the caller's destination. Invalid
+  codepoints and byte sequences return `{error, Converted, Rest}` with the
+  original source tail; a valid truncated UTF-8 prefix returns
+  `{incomplete, Converted, Rest}`. Wrong-typed chardata raises `badarg`.
+  A valid binary passed directly or as `[Binary]` retains its original
+  backing when binary output needs no conversion. Pinned `unicode.beam` owns
+  the `/1` and `/3` wrappers, and its `*_int/2` bodies handle UTF-16 and
+  UTF-32 after the interpreter's NIF-trap redirect. The old owning-term
+  conversion callbacks and tests are removed.
   `binary:copy/2` reads its count with OTP's `term_to_Uint` bound (up to
   `2^64 - 1`; wider is `badarg`) and raises `system_limit` when the result's
   bit length would reach `ERTS_UINT_MAX`, never a wrapped length or an
