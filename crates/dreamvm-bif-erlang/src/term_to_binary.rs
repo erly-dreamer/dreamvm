@@ -416,6 +416,7 @@ enum SelectedEtfPurpose {
 struct SelectedEtfSeed {
     purpose: SelectedEtfPurpose,
     has_options: bool,
+    iovec: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -443,6 +444,7 @@ impl YieldingBifSeed for SelectedEtfSeed {
         };
         Ok(Box::new(SelectedEtfContinuation {
             purpose: self.purpose,
+            iovec: self.iovec,
             source,
             options,
             option: None,
@@ -461,6 +463,7 @@ impl YieldingBifSeed for SelectedEtfSeed {
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedEtfContinuation {
     purpose: SelectedEtfPurpose,
+    iovec: bool,
     source: YieldingRootId,
     options: Option<YieldingRootId>,
     option: Option<YieldingRootId>,
@@ -1589,6 +1592,7 @@ impl SelectedEtfContinuation {
                 "compressed" => self.encode.compression = Some(6),
                 "deterministic" => self.encode.deterministic = true,
                 "local" => self.encode.local = true,
+                "iovec" if self.iovec => {}
                 _ => return Ok(SelectedEtfOptionStep::Badarg),
             }
             return Ok(SelectedEtfOptionStep::Ready);
@@ -1973,10 +1977,17 @@ impl SelectedEtfContinuation {
                     return Ok(YieldingBifStep::Yielded { reductions: 0 });
                 }
                 copy.extend_from_slice(&bytes);
+                let iovec = self.iovec;
                 let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
                     debug_assert!(roots.is_empty());
                     let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(copy))?;
-                    builder.select_result(binary)
+                    if iovec {
+                        let nil = builder.nil()?;
+                        let list = builder.cons(binary, nil)?;
+                        builder.select_result(list)
+                    } else {
+                        builder.select_result(binary)
+                    }
                 })
                 .map_err(|_| YieldingResumeFailure::Build)?;
                 if let Err(error) = context.return_prepared_term_plan(plan) {
@@ -2241,6 +2252,16 @@ fn start_selected_etf(purpose: SelectedEtfPurpose, has_options: bool) -> Yieldin
     YieldingBifStart::new(SelectedEtfSeed {
         purpose,
         has_options,
+        iovec: false,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_selected_iovec(has_options: bool) -> YieldingBifStart {
+    YieldingBifStart::new(SelectedEtfSeed {
+        purpose: SelectedEtfPurpose::Encode,
+        has_options,
+        iovec: true,
     })
 }
 
@@ -2395,6 +2416,7 @@ pub fn bif_term_to_binary_2_process(
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/1` (NIF stub);
 /// `erts/emulator/beam/erl_bif_binary.c` `binary_term_to_iovec_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_iovec", arity = 1, cost = 1)]
 pub fn bif_term_to_iovec_1(term: Term) -> Result<Term, Exception> {
     let opts = T2bOptions::default();
@@ -2402,6 +2424,40 @@ pub fn bif_term_to_iovec_1(term: Term) -> Result<Term, Exception> {
     let bin = Term::binary(bytes);
     // Single-element proper list: [bin].
     Ok(Term::cons(bin, Term::nil()))
+}
+
+/// Encode the exact source through the selected ETF continuation, then return
+/// its bytes in a one-binary iovec rooted in the caller destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "term_to_iovec",
+    arity = 1,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_term_to_iovec_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_iovec(false))
+}
+
+/// The options variant also accepts OTP's `iovec` atom while retaining the
+/// selected encoder's bounded traversal and exact output bytes.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "term_to_iovec",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_term_to_iovec_2_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_iovec(true))
 }
 
 /// `erlang:term_to_iovec/2` -- serialise with options, returning an iovec.
