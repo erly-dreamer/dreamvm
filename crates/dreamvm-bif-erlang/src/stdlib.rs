@@ -3739,42 +3739,12 @@ pub fn bif_make_ref_0_selected<'call>(
 //    dispatch is built from these registrations. A `gc_bif` carrying one is
 //    rejected because OTP classifies no process-dictionary row as `gcbif`.
 //
-// These bodies are unreached in practice: every default process intercept
-// and every selected holder route reaches the live process dictionary first.
-// Thus `apply(erlang, get, [K])`, including calls typed into the shell through
-// `erl_eval`, reaches process state rather than these stubs. If a body is
-// reached, it is a dispatch bug. The default body raises the loud, greppable,
-// catchable `error:dream_pdict_misroute`. The selected body installs the
-// typed `RustPanic` exception terminal because its lexical terminal vocabulary
-// intentionally has no arbitrary reason atom. Neither body panics: a panic in
-// a registry shim could take down the scheduler thread instead of remaining a
-// process exception. That was a live crash before the stubs became
-// fail-closed: `put(foo, bar).` in the dreamvm erl REPL produced a crashdump.
+// These bodies are unreached in practice: every selected holder route reaches
+// the live process dictionary first. Thus `apply(erlang, get, [K])`, including
+// calls typed into the shell through `erl_eval`, reaches process state rather
+// than these stubs. A reached body signals a dispatch bug with a typed
+// `RustPanic` terminal. It does not unwind through the scheduler thread.
 // ---------------------------------------------------------------------------
-
-/// The typed error a pdict BIF body raises when a dispatch path misroutes
-/// a pdict call into the BIF table (see the section comment above). The
-/// reason atom is deliberately DREAM-specific: any error here is a VM
-/// dispatch bug, not a user error, and `dream_pdict_misroute` points the
-/// reader at this comment instead of masquerading as `undef` or `badarg`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn pdict_misroute(mfa: &str) -> Exception {
-    static MISROUTE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    tracing::error!(
-        mfa,
-        "pdict BIF body reached through the BIF table; dreamvm-interp process \
-         authority serves every compiled-code call site, so a dispatch \
-         path (most likely a dynamic-apply site) skipped it; raising \
-         error:dream_pdict_misroute"
-    );
-    let a = MISROUTE
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"dream_pdict_misroute")
-                .expect("dream_pdict_misroute is a valid atom")
-        })
-        .clone();
-    Exception::error(Term::atom(a))
-}
 
 /// Install the selected fail-closed terminal for an impossible pdict body.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3796,12 +3766,6 @@ fn selected_pdict_misroute<'call>(
 /// Served by `dreamvm-interp` process authority; registered for BEAM-compat
 /// bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `get_0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 0, cost = 1)]
-pub fn bif_get_0() -> Result<Term, Exception> {
-    Err(pdict_misroute("erlang:get/0"))
-}
-
 /// Selected lexical registration for `erlang:get/0`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 0, cost = 1)]
@@ -3816,12 +3780,6 @@ pub fn bif_get_0_selected<'call>(
 /// Served by `dreamvm-interp` process authority; registered for the `Bif1`
 /// IR-lowering `BifRef` and BEAM-compat bookkeeping (see the section comment).
 /// OTP source: `erts/emulator/beam/erl_process_dict.c` `get_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 1, cost = 1)]
-pub fn bif_get_1(_key: Term) -> Result<Term, Exception> {
-    Err(pdict_misroute("erlang:get/1"))
-}
-
 /// Selected lexical registration for `erlang:get/1`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 1, cost = 1)]
@@ -3836,12 +3794,6 @@ pub fn bif_get_1_selected<'call>(
 /// Served by `dreamvm-interp` process authority; registered for BEAM-compat
 /// bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `put_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "put", arity = 2, cost = 1)]
-pub fn bif_put_2(_key: Term, _val: Term) -> Result<Term, Exception> {
-    Err(pdict_misroute("erlang:put/2"))
-}
-
 /// Selected lexical registration for `erlang:put/2`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "put", arity = 2, cost = 1)]
@@ -3856,12 +3808,6 @@ pub fn bif_put_2_selected<'call>(
 /// `[{Key, Val}]`. Served by `dreamvm-interp` process authority and registered
 /// for BEAM-compat bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `erase_0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 0, cost = 1)]
-pub fn bif_erase_0() -> Result<Term, Exception> {
-    Err(pdict_misroute("erlang:erase/0"))
-}
-
 /// Selected lexical registration for `erlang:erase/0`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 0, cost = 1)]
@@ -3876,12 +3822,6 @@ pub fn bif_erase_0_selected<'call>(
 /// its value (or `undefined`). Served by `dreamvm-interp` process authority
 /// and registered for BEAM-compat bookkeeping only (see the section comment).
 /// OTP source: `erts/emulator/beam/erl_process_dict.c` `erase_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 1, cost = 1)]
-pub fn bif_erase_1(_key: Term) -> Result<Term, Exception> {
-    Err(pdict_misroute("erlang:erase/1"))
-}
-
 /// Selected lexical registration for `erlang:erase/1`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 1, cost = 1)]
@@ -3896,12 +3836,6 @@ pub fn bif_erase_1_selected<'call>(
 /// Served by `dreamvm-interp` process authority; registered for BEAM-compat
 /// bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `get_keys_0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 0, cost = 1)]
-pub fn bif_get_keys_0() -> Result<Term, Exception> {
-    Err(pdict_misroute("erlang:get_keys/0"))
-}
-
 /// Selected lexical registration for `erlang:get_keys/0`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 0, cost = 1)]
@@ -3916,12 +3850,6 @@ pub fn bif_get_keys_0_selected<'call>(
 /// Served by `dreamvm-interp` process authority; registered for BEAM-compat
 /// bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `get_keys_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 1, cost = 1)]
-pub fn bif_get_keys_1(_value: Term) -> Result<Term, Exception> {
-    Err(pdict_misroute("erlang:get_keys/1"))
-}
-
 /// Selected lexical registration for `erlang:get_keys/1`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 1, cost = 1)]
@@ -15545,47 +15473,6 @@ mod phase4_iter_tests {
             table.lookup("os", "set_signal", 2).is_some(),
             "os:set_signal/2 must be registered in the BIF dispatch table"
         );
-    }
-
-    // ---- pdict registration stubs ----
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn pdict_bif_bodies_raise_typed_misroute_error_not_panic() {
-        // The pdict bodies are registration stubs; the interp intercept
-        // serves the real calls. A dispatch path that misroutes a pdict
-        // call into the BIF table must get a catchable typed error.
-        // BifTable::dispatch runs the shim
-        // WITHOUT catch_unwind, so a panicking body kills the scheduler
-        // thread and the VM. `put(foo, bar).` in the dreamvm erl REPL was
-        // exactly that crash before these bodies stopped panicking.
-        let k = atom("k");
-        let v = atom("v");
-        let results = [
-            bif_get_0_inner(),
-            bif_get_1_inner(k.clone()),
-            bif_put_2_inner(k.clone(), v.clone()),
-            bif_erase_0_inner(),
-            bif_erase_1_inner(k),
-            bif_get_keys_0_inner(),
-            bif_get_keys_1_inner(v),
-        ];
-        for (i, r) in results.iter().enumerate() {
-            let exc = r.as_ref().expect_err("pdict stub body must raise");
-            assert_eq!(
-                exc.class,
-                dreamvm_error::Class::Error,
-                "pdict stub #{i} must raise class error"
-            );
-            match exc.value.view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
-                    "dream_pdict_misroute",
-                    "pdict stub #{i} must raise error:dream_pdict_misroute"
-                ),
-                other => panic!("pdict stub #{i} reason must be an atom, got {other:?}"),
-            }
-        }
     }
 
     // ---- string:list_to_float/1 ----
