@@ -19,6 +19,10 @@ borrow a process heap after its destination scope ends.
 - `SelectedEtfEncodeStream` incrementally encodes a scoped resident value.
   Its bounded state can yield without retaining a heap coordinate.
 - `SelectedOwnedEtfEncodeSession` encodes detached immutable ownership.
+- `SelectedEtfEncodeStream::push_preencoded_owned_body` joins one completed
+  version-free owned body to an enclosing semantic stream. Capacity and arity
+  checks precede mutation; the caller retains the source and deferred MagicRef
+  saves until the full destination frame is admitted.
 - `SelectedEtfDecodeSession` parses one version-prefixed ETF term and
   produces `SelectedEtfTermBuildRecipe`. The receiving scheduler admits
   atoms and identities and builds the result under its root inventory.
