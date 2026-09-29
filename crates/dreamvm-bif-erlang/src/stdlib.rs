@@ -24,8 +24,9 @@ use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalNodeContainer, NativeCall,
-    NativeCallInstallRejection, NativePinned, TermIntegerSignMagnitude, TermRef, TermRefListItem,
-    TermRefListVisit, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+    NativeCallInstallRejection, NativePinned, TermIntegerSignMagnitude, TermNumber, TermRef,
+    TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent,
+    TermRefWalkVisit,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -6043,6 +6044,85 @@ pub fn bif_list_to_existing_atom(_list: Term) -> Result<Term, Exception> {
 // erlang:integer_to_list/1
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_integer_text(
+    args: BifArgs<'_>,
+    radix_argument: Option<usize>,
+) -> Result<String, ExceptionSpec> {
+    let radix = if let Some(index) = radix_argument {
+        match args.with_term_ref(index, |value| value.integer_sign_magnitude()) {
+            Ok(Ok(TermIntegerSignMagnitude::Nonnegative(radix @ 2..=36))) => radix as u32,
+            Ok(Ok(_)) => return Err(ExceptionSpec::Badarg),
+            Ok(Err(rejection)) => {
+                return Err(crate::arith::selected_projection_exception(rejection));
+            }
+            Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
+        }
+    } else {
+        10
+    };
+    let integer = match args.with_term_ref(0, |value| value.as_number()) {
+        Ok(Ok(Some(TermNumber::Integer(integer)))) => integer,
+        Ok(Ok(_)) => return Err(ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => return Err(crate::arith::selected_projection_exception(rejection)),
+        Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
+    };
+    Ok(integer.to_str_radix(radix).to_uppercase())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_integer_text_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("rejected integer conversion leaves the exception terminal available")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_integer_list<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    radix_argument: Option<usize>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let text = match selected_integer_text(args, radix_argument) {
+        Ok(text) => text,
+        Err(exception) => return selected_integer_text_exception(call, exception),
+    };
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for byte in text.bytes().rev() {
+            let digit = builder.small(i64::from(byte))?;
+            list = builder.cons(digit, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_integer_text_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_list", arity = 1, cost = 1)]
+pub fn bif_integer_to_list_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_integer_list(call, args, None)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_list", arity = 2, cost = 1)]
+pub fn bif_integer_to_list_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_integer_list(call, args, Some(1))
+}
+
 /// `erlang:integer_to_list/1` -- convert an integer to its decimal charlist.
 ///
 /// Returns the decimal representation as a proper list of character codepoints.
@@ -6052,6 +6132,7 @@ pub fn bif_list_to_existing_atom(_list: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/bif.c:3303` (`integer_to_list_1`) /
 /// `bif.c:3256` (`integer_to_list`): routes to `Sint_to_buf` for smalls and
 /// `erts_big_to_list` for bignums, both in base 10.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_list", arity = 1, cost = 1)]
 pub fn bif_integer_to_list(integer: Term) -> Result<Term, Exception> {
     let s = match integer.view() {
@@ -6080,6 +6161,7 @@ pub fn bif_integer_to_list(integer: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/bif.tab` (`bif erlang:integer_to_list/2`) /
 /// `bif.c` (`integer_to_list_2` -> `integer_to_string`); base outside 2..=36 or
 /// a non-integer argument raises `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_list", arity = 2, cost = 1)]
 pub fn bif_integer_to_list_2(integer: Term, base: Term) -> Result<Term, Exception> {
     let b = match base.view() {
@@ -6135,11 +6217,49 @@ pub fn bif_integer_to_list_2(integer: Term, base: Term) -> Result<Term, Exceptio
 // erlang:integer_to_binary/{1,2}
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_integer_binary<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    radix_argument: Option<usize>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let text = match selected_integer_text(args, radix_argument) {
+        Ok(text) => text,
+        Err(exception) => return selected_integer_text_exception(call, exception),
+    };
+    match call.return_binary(args, text.into_bytes()) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_integer_text_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 1, cost = 1)]
+pub fn bif_integer_to_binary_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_integer_binary(call, args, None)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 2, cost = 1)]
+pub fn bif_integer_to_binary_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_integer_binary(call, args, Some(1))
+}
+
 /// `erlang:integer_to_binary/1` -- convert an integer to its decimal
 /// representation as a binary.
 ///
 /// Negative integers include a leading `-` byte. Equivalent to
 /// `list_to_binary(integer_to_list(N))` but without the intermediate list.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 1, cost = 1)]
 pub fn bif_integer_to_binary_1(integer: Term) -> Result<Term, Exception> {
     let s = match integer.view() {
@@ -6153,6 +6273,7 @@ pub fn bif_integer_to_binary_1(integer: Term) -> Result<Term, Exception> {
 /// `erlang:integer_to_binary/2` -- convert an integer to a binary in the given
 /// base (2..=36). Digits >9 use uppercase A..Z, matching OTP's
 /// `Sint_to_buf` / `erts_big_to_string` for the radix variant.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 2, cost = 1)]
 pub fn bif_integer_to_binary_2(integer: Term, base: Term) -> Result<Term, Exception> {
     let b = match base.view() {
