@@ -7808,6 +7808,7 @@ fn selected_receive_trace_after_install(
                 bookmark,
                 from,
                 routes,
+                message_source: None,
             },
         )
 }
@@ -13503,11 +13504,125 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// task-owning BEAM holder. Permanent source failure retires the sealed
     /// suffix and asks the caller to replace the terminal with `system_limit`.
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn service_current_selected_receive_trace(
+        &mut self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> std::thread::Result<bool> {
+        use dreamvm_trace::registry::SelectedTraceDestination;
+
+        let ResidentAccess::Current(resident) = &mut self.context.residents else {
+            unreachable!("the active receive trace owns its current resident")
+        };
+        let Some(holder) = resident.process().selected_receive_trace_holder() else {
+            return Ok(true);
+        };
+        // A later unsupported route must not observe a published prefix.
+        // The interpreter's Program evaluator and port/module destinations
+        // join this same transaction before those routes may advance.
+        if holder.routes.iter().any(|route| {
+            route.program.is_some()
+                || !matches!(route.destination, SelectedTraceDestination::Process(_))
+        }) {
+            return Ok(false);
+        }
+        if holder.message_source.is_none() {
+            let source = match resident.process().detach_selected_receive_trace_message(
+                heap_scope,
+                self.context.state.term_domain_lease(),
+            ) {
+                Ok(Some(source)) => source,
+                Ok(None) => unreachable!("one observed holder remains installed"),
+                Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Fragment(
+                    dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure,
+                )) => return Ok(false),
+                Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Fragment(
+                    dreamvm_term::RegionSetFragmentDetachRejection::Fragment(
+                        dreamvm_term::FragmentBuildRejection::ManifestStorage,
+                    ),
+                )) => return Ok(false),
+                Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Publication(
+                    dreamvm_term::OwnedTermPublicationRejection::Roots(
+                        dreamvm_term::SharedRootPublicationRejection::Storage,
+                    ),
+                )) => return Ok(false),
+                Err(failure) => return Err(Box::new(failure)),
+            };
+            let mut holder = resident
+                .process_mut()
+                .take_selected_receive_trace_holder()
+                .expect("one observed receive trace remains installed");
+            holder.message_source = Some(source);
+            resident.process_mut().restore_selected_receive_trace_holder(holder);
+        }
+        let mut holder = resident
+            .process_mut()
+            .take_selected_receive_trace_holder()
+            .expect("one observed receive trace remains installed");
+        let tracee = resident.process().pid.clone();
+        let mut deliveries = Vec::new();
+        if deliveries.try_reserve_exact(holder.routes.len()).is_err() {
+            resident.process_mut().restore_selected_receive_trace_holder(holder);
+            return Ok(false);
+        }
+        for index in 0..holder.routes.len() {
+            let (tracer, flags) = match &holder.routes[index].destination {
+                SelectedTraceDestination::Process(tracer) => {
+                    (tracer.clone(), holder.routes[index].flags)
+                }
+                _ => unreachable!("every route was checked before source detachment"),
+            };
+            let delivery_route = match self.context.state.prepare_resident_delivery_route(&tracer) {
+                Ok(Some(delivery_route)) => delivery_route,
+                Ok(None) => continue,
+                Err(()) => {
+                    resident.process_mut().restore_selected_receive_trace_holder(holder);
+                    return Ok(false);
+                }
+            };
+            let timestamp = dreamvm_trace::message::snapshot_timestamp(
+                dreamvm_trace::flags::ts_type(flags),
+            );
+            let message = holder
+                .message_source
+                .as_ref()
+                .expect("a receive trace owns its copied message")
+                .clone();
+            match delivery_route.prepare_receive_trace(message, tracee.clone(), timestamp) {
+                Ok(delivery) => deliveries.push(delivery),
+                Err(failure) => {
+                    drop(failure.into_recipe());
+                    resident.process_mut().restore_selected_receive_trace_holder(holder);
+                    return Ok(false);
+                }
+            }
+        }
+        drop(holder);
+        for delivery in deliveries {
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)?;
+        }
+        Ok(true)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn drain_current_selected_staging(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> ActiveSelectedStagingDrain {
+        match self.service_current_selected_receive_trace(heap_scope) {
+            Ok(true) => {}
+            Ok(false) => {
+                return ActiveSelectedStagingDrain::Parked {
+                    preclose_panic: None,
+                };
+            }
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                return ActiveSelectedStagingDrain::Fatal(
+                    contain_failed_resident_staged_front(Vec::new(), None),
+                );
+            }
+        }
         let Self {
             context,
             store_roots,
@@ -13525,11 +13640,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let pid = resident.process().pid.clone();
         assert!(!hosts.contains(&pid));
         assert!(!fibers.contains(&pid));
-        if resident.process().has_selected_receive_trace_holder() {
-            return ActiveSelectedStagingDrain::Parked {
-                preclose_panic: None,
-            };
-        }
         let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
             if resident.has_current_pending_action() {
                 resident.complete_current_pending_action();
@@ -41244,6 +41354,7 @@ impl ProcessKernel {
                         bookmark: reservation.selected_message_bookmark(),
                         from,
                         routes,
+                        message_source: None,
                     })
                 });
                 #[cfg(feature = "test-observability")]
@@ -41407,6 +41518,7 @@ impl ProcessKernel {
                                     bookmark: reservation.selected_message_bookmark(),
                                     from,
                                     routes,
+                                    message_source: None,
                                 }
                             })
                         });
@@ -41552,6 +41664,7 @@ impl ProcessKernel {
                                     bookmark: reservation.selected_message_bookmark(),
                                     from,
                                     routes,
+                                    message_source: None,
                                 }
                             })
                         });

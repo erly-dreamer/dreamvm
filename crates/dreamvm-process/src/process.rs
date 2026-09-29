@@ -4184,6 +4184,9 @@ pub struct SelectedPendingReceiveTrace {
     pub bookmark: SelectedInboxMessageBookmark,
     pub from: dreamvm_resources::SelectedMessageFrom,
     pub routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+    /// Read-only copy of the still-visible mailbox message, retained after a
+    /// successful detach so destination retries never copy the source twice.
+    pub message_source: Option<OwnedTerm>,
 }
 
 impl ProcessRareState {
@@ -6938,6 +6941,13 @@ impl Process {
     pub fn has_selected_receive_trace_holder(&self) -> bool {
         self.rare_opt()
             .is_some_and(|rare| rare.selected_receive_trace.is_some())
+    }
+
+    /// Borrow the source-free route and progress state of the visible event.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_receive_trace_holder(&self) -> Option<&SelectedPendingReceiveTrace> {
+        self.rare_opt()?.selected_receive_trace.as_ref()
     }
 
     /// Lend the holder's exact resident message through the receiver owner.
