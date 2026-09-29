@@ -29,6 +29,7 @@ use aho_corasick::Anchored;
 use aho_corasick::{MatchKind, automaton::Automaton, nfa::noncontiguous::NFA};
 use num_bigint::{BigInt as NumBigInt, Sign};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
@@ -37,14 +38,19 @@ use dreamvm_bif_traits::{
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::extra_reductions::charge_extra_reductions;
-use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_term::{MagicPayload, ReprOwned, ReprView, Term};
+use dreamvm_term::MagicPayload;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_named(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }
@@ -444,6 +450,7 @@ impl CompiledPattern {
 ///
 /// The `Arc` clone (a refcount bump) keeps the compiled automaton alive for the
 /// duration of the BIF call, independent of the magic-ref term it came from.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum PatternArg {
     Raw(Vec<Vec<u8>>),
     Compiled(Arc<CompiledPattern>),
@@ -460,6 +467,7 @@ enum PatternArg {
 /// Returns `None` on any shape mismatch (callers raise `badarg`).
 ///
 /// OTP source: `erl_bif_binary.c` inline unwrap at ~line 1253.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_pattern(pattern: &Term) -> Option<PatternArg> {
     match pattern.view() {
         ReprView::Binary(b) => Some(PatternArg::Raw(vec![b.to_vec()])),
@@ -492,6 +500,7 @@ fn parse_pattern(pattern: &Term) -> Option<PatternArg> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn extract_raw_pattern_list(list: &Term) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     let mut cur = list.clone();
@@ -516,6 +525,7 @@ fn extract_raw_pattern_list(list: &Term) -> Option<Vec<Vec<u8>>> {
 ///
 /// OTP: `do_binary_match_compile` returns -1 when `characters == 0`.
 /// `erl_bif_binary.c` ~line 1049.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn validate_non_empty(arg: &PatternArg) -> Result<(), Exception> {
     if let PatternArg::Raw(pats) = arg {
         if pats.is_empty() {
@@ -536,6 +546,7 @@ fn validate_non_empty(arg: &PatternArg) -> Result<(), Exception> {
 
 /// Find matches, dispatching to the pre-compiled automaton or building a
 /// throw-away AC for raw patterns.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn find_matches(haystack: &[u8], arg: &PatternArg, global: bool) -> Vec<(usize, usize)> {
     match arg {
         PatternArg::Raw(pats) => {
@@ -559,6 +570,7 @@ fn find_matches(haystack: &[u8], arg: &PatternArg, global: bool) -> Vec<(usize, 
 // Helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_list(parts: Vec<Term>) -> Term {
     parts
         .into_iter()
@@ -1915,6 +1927,7 @@ fn matches_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term,
 /// Parse the option list for `binary:match`/`matches`: only `{scope, {Pos,
 /// Len}}` is accepted (any other option is `badarg`). Returns the raw
 /// `{Pos, Len}` for [`resolve_scope`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_match_scope(options: &Term) -> Result<Option<(i64, i64)>, Exception> {
     let mut scope = None;
     let mut cur = options.clone();
@@ -2889,6 +2902,7 @@ pub fn bif_binary_part_mod_3_selected<'call>(
 // OTP binary.erl owns replace/3,4; its BEAM body calls match/matches/part.
 
 /// Build the raw split option error information for an invalid option shape.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn badopt() -> Exception {
     let atom =
         |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
@@ -2901,6 +2915,7 @@ fn badopt() -> Exception {
 /// Resolve a `{scope, {Pos, Len}}` against the subject `size` to a byte range
 /// `[lo, hi)`, mirroring OTP `binary:part` semantics: a NEGATIVE `Len` counts
 /// backwards (the part is `[Pos+Len, Pos)`). Out-of-range -> `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn resolve_scope(pos: i64, len: i64, size: usize) -> Result<(usize, usize), Exception> {
     let (start, length) = if len < 0 {
         (
