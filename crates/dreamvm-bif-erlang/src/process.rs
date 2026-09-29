@@ -2409,40 +2409,22 @@ fn term_to_exit_reason(reason: &Term) -> ExitReason {
 /// OTP source: `erts/emulator/beam/bif.c` `monitor_2`.
 /// `erl_proc_sig_queue.h:179` -- `ERTS_SIG_Q_OP_MONITOR (3)`.
 ///
-/// Immediate terminal results are delivered into the caller's mailbox before
-/// this function returns, preserving monitor-reference and target identity.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "monitor",
-    arity = 2,
-    cost = 3,
-    wants_process = true
-)]
-fn bif_monitor_2(
-    caller: &Pid,
-    monitor_type: Term,
-    target: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // `monitor/2` is `monitor/3` with no options -> no custom DOWN tag.
-    monitor_setup(caller, monitor_type, target, None, table)
-}
-
+/// Immediate failures enter the caller's ordered signal queue with the exact
+/// monitor reference and target identity.
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_monitor_target(
     target: TermRef<'_>,
     local_node: &Atom,
 ) -> Result<SelectedMonitorTarget, ExceptionSpec> {
-    match target.class().map_err(|_| ExceptionSpec::RustPanic)? {
+    match target.class().map_err(crate::arith::selected_projection_exception)? {
         LexicalTermClass::Pid => target
             .with_pid(Clone::clone)
-            .map_err(|_| ExceptionSpec::RustPanic)?
+            .map_err(crate::arith::selected_projection_exception)?
             .map(SelectedMonitorTarget::Pid)
             .ok_or(ExceptionSpec::RustPanic),
         LexicalTermClass::Atom => target
             .as_atom()
-            .map_err(|_| ExceptionSpec::RustPanic)?
+            .map_err(crate::arith::selected_projection_exception)?
             .map(|name| SelectedMonitorTarget::Name {
                 name,
                 node: local_node.clone(),
@@ -2451,15 +2433,15 @@ fn selected_monitor_target(
         LexicalTermClass::Tuple { arity: 2 } => {
             let name = target
                 .with_tuple_element(0, |value| value.as_atom())
-                .map_err(|_| ExceptionSpec::RustPanic)?
+                .map_err(crate::arith::selected_projection_exception)?
                 .ok_or(ExceptionSpec::RustPanic)?
-                .map_err(|_| ExceptionSpec::RustPanic)?
+                .map_err(crate::arith::selected_projection_exception)?
                 .ok_or(ExceptionSpec::Badarg)?;
             let node = target
                 .with_tuple_element(1, |value| value.as_atom())
-                .map_err(|_| ExceptionSpec::RustPanic)?
+                .map_err(crate::arith::selected_projection_exception)?
                 .ok_or(ExceptionSpec::RustPanic)?
-                .map_err(|_| ExceptionSpec::RustPanic)?
+                .map_err(crate::arith::selected_projection_exception)?
                 .ok_or(ExceptionSpec::Badarg)?;
             Ok(SelectedMonitorTarget::Name { name, node })
         }
@@ -2506,6 +2488,13 @@ fn bif_monitor_2_selected<'call>(
     } else {
         return selected_process_observation_raise(call, ExceptionSpec::Badarg);
     };
+    if let SelectedMonitorTarget::Name { node, .. } = &target
+        && node.as_str() != "nonode@nohost"
+        && process.local_node().as_str() == "nonode@nohost"
+    {
+        // OTP bif.c::monitor rejects the remote tuple on an unnamed node.
+        return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+    }
     let reference = process.mint_monitor_reference();
     let result = call.return_built(args, &[], {
         let reference = reference.clone();
@@ -10869,490 +10858,14 @@ mod tests {
     // erlang:monitor/2
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn monitor_2_returns_ref() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(target_erl.clone());
 
-        let result = bif_monitor_2_inner(
-            &caller,
-            process_atom,
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            matches!(result.view(), ReprView::Ref(_)),
-            "monitor/2 must return a Ref"
-        );
-    }
 
-    #[test]
-    fn monitor_2_records_monitor_in_tables() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(target_erl.clone());
 
-        bif_monitor_2_inner(
-            &caller,
-            process_atom,
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
 
-        let caller_proc = pt.get(&caller_erl).unwrap();
-        assert_eq!(
-            caller_proc.rare_opt().map_or(0, |r| r.monitors_out.len()),
-            1,
-            "caller must have one monitors_out entry"
-        );
-    }
 
-    #[test]
-    fn monitor_2_uses_exact_route_when_pure_home_is_stale() {
-        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
 
-        let atoms = Arc::new(AtomTable::default());
-        let mut watcher_table = make_table_with_atoms(Arc::clone(&atoms));
-        let mut target_table = ProcessTable::with_pid_directory_in_domain(
-            watcher_table.pid_directory_handle(),
-            Arc::clone(&atoms),
-            watcher_table.identity_domain().clone(),
-        );
-        let watcher = watcher_table.spawn(SpawnOpts::default());
-        let target = target_table.spawn(SpawnOpts::default());
-        let producer = target_table
-            .get(&target)
-            .expect("target is resident on its owner")
-            .inbox
-            .producer();
-        let pid_directory = watcher_table.pid_directory_handle();
-        let inbox_directory = pid_directory.enable_inbox_routes();
-        let generation = pid_directory
-            .directory_generation(&target)
-            .expect("target has one live directory generation");
-        pid_directory
-            .seed_initial_route(&target, generation, 1, producer)
-            .expect("target receives one exact route");
 
-        let (raw_zero_tx, raw_zero_rx) = Channel::<CrossSchedSignal>::new();
-        let (raw_one_tx, raw_one_rx) = Channel::<CrossSchedSignal>::new();
-        watcher_table.install_cross_sched_outbox(0, vec![raw_zero_tx, raw_one_tx], Box::new(|_| 0));
-        let (exact_zero_tx, exact_zero_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
-        let (exact_one_tx, exact_one_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
-        watcher_table.install_routed_cross_sched_outbox(
-            vec![exact_zero_tx, exact_one_tx],
-            Box::new(|_| None),
-        );
-        watcher_table.install_inbox_directory(inbox_directory);
 
-        let result = bif_monitor_2_inner(
-            &watcher,
-            Term::atom_indexed(atoms.intern("process").unwrap()),
-            Term::pid(target.clone()),
-            &mut dreamvm_process::ResidentOps::bind(&mut watcher_table, None),
-        )
-        .expect("monitoring a live sibling target returns a reference");
-        let ReprView::Ref(monitor_ref) = result.view() else {
-            panic!("monitor/2 must return a reference, got {result:?}");
-        };
-
-        assert!(raw_zero_rx.drain().is_empty());
-        assert!(raw_one_rx.drain().is_empty());
-        assert!(exact_zero_rx.drain().is_empty());
-        assert!(matches!(
-            exact_one_rx.drain().as_slice(),
-            [routed]
-                if matches!(routed.signal(), CrossSchedSignal::Wake { target: wake } if wake == &target)
-        ));
-        assert!(
-            watcher_table
-                .get(&watcher)
-                .and_then(|process| process.rare_opt())
-                .is_some_and(|rare| rare.monitors_out.contains_key(monitor_ref)),
-            "the watcher records the outgoing monitor before owner drain"
-        );
-        assert_eq!(
-            target_table
-                .get(&target)
-                .expect("target remains resident")
-                .inbox
-                .signal_len(),
-            0,
-            "the monitor remains staged until the exact owner ingests"
-        );
-        target_table.ingest(&target);
-        assert_eq!(
-            target_table
-                .get(&target)
-                .expect("target remains resident after ingest")
-                .inbox
-                .signal_len(),
-            1,
-            "the exact producer receives one monitor signal"
-        );
-    }
-
-    #[test]
-    fn monitor_2_retains_registered_name_across_exact_sibling_route() {
-        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
-
-        let atoms = Arc::new(AtomTable::new(0));
-        let mut watcher_table = make_table_with_atoms(Arc::clone(&atoms));
-        let mut target_table = ProcessTable::with_pid_directory_in_domain(
-            watcher_table.pid_directory_handle(),
-            Arc::clone(&atoms),
-            watcher_table.identity_domain().clone(),
-        );
-        target_table.set_name_registry(watcher_table.name_registry_handle());
-        let watcher = watcher_table.spawn(SpawnOpts::default());
-        let target = target_table.spawn(SpawnOpts::default());
-        let name = AtomIndex::pack(erly_symbols::Atom::known("sibling_named_target"), 0, 0);
-        target_table
-            .register_name(name.clone(), target.clone())
-            .expect("register the sibling target");
-
-        let producer = target_table
-            .get(&target)
-            .expect("target is resident on its owner")
-            .inbox
-            .producer();
-        let pid_directory = watcher_table.pid_directory_handle();
-        let inbox_directory = pid_directory.enable_inbox_routes();
-        let generation = pid_directory
-            .directory_generation(&target)
-            .expect("target has one live directory generation");
-        pid_directory
-            .seed_initial_route(&target, generation, 1, producer)
-            .expect("target receives one exact route");
-
-        let (raw_zero_tx, _raw_zero_rx) = Channel::<CrossSchedSignal>::new();
-        let (raw_one_tx, _raw_one_rx) = Channel::<CrossSchedSignal>::new();
-        watcher_table.install_cross_sched_outbox(0, vec![raw_zero_tx, raw_one_tx], Box::new(|_| 0));
-        let (exact_zero_tx, _exact_zero_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
-        let (exact_one_tx, _exact_one_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
-        watcher_table.install_routed_cross_sched_outbox(
-            vec![exact_zero_tx, exact_one_tx],
-            Box::new(|_| None),
-        );
-        watcher_table.install_inbox_directory(inbox_directory);
-
-        let result = bif_monitor_2_inner(
-            &watcher,
-            Term::atom_indexed(AtomIndex::pack(erly_symbols::Atom::known("process"), 0, 0)),
-            Term::atom_indexed(name.clone()),
-            &mut dreamvm_process::ResidentOps::bind(&mut watcher_table, None),
-        )
-        .expect("monitoring a registered sibling target returns a reference");
-        let ReprView::Ref(monitor_ref) = result.view() else {
-            panic!("monitor/2 must return a reference, got {result:?}");
-        };
-
-        let local_node = AtomIndex::pack(watcher_table.local_node(), 0, 0);
-        assert_eq!(
-            watcher_table
-                .get(&watcher)
-                .and_then(|process| process.rare_opt())
-                .and_then(|rare| rare.monitors_out.get(monitor_ref)),
-            Some(&OutgoingMonitorTarget::Name {
-                name: name.clone(),
-                node: local_node,
-                resolved_local_pid: Some(target.clone()),
-            }),
-            "the sibling watcher must retain the creation-time name object"
-        );
-
-        target_table.ingest(&target);
-        assert!(matches!(
-            target_table
-                .get(&target)
-                .expect("target remains resident")
-                .inbox
-                .signal_iter()
-                .next(),
-            Some(Signal::Monitor {
-                ref_id,
-                by,
-                registered_name: Some(carried_name),
-            }) if ref_id == monitor_ref && by == &watcher && carried_name == &name
-        ));
-        assert!(
-            atoms.is_empty(),
-            "sibling name monitoring cannot admit VM-owned node identity"
-        );
-    }
-
-    /// `monitor(process, {RegName, RemoteNode})` must NOT raise badarg.
-    ///
-    /// OTP `bif.c` `monitor_2`: the `{Name, Node}` form with a remote `Node`
-    /// sets up a dist-proc origin monitor, sends a name-target `DOP_MONITOR_P`,
-    /// and (auto-connecting first if needed) lets the dist machinery deliver the
-    /// DOWN -- `{'DOWN', Ref, process, {Name, Node}, noconnection}` on a
-    /// connection failure, or the remote exit reason on a real exit. The DOWN
-    /// object is ALWAYS `{Name, Node}` (`ERTS_ML_FLG_NAME`). DREAM previously
-    /// raised `badarg` for this whole form, which broke the canonical
-    /// "monitor a named server on another node" clustering pattern (and
-    /// `gen_server:call({Name, Node}, ...)`'s monitor-based timeout safety).
-    ///
-    /// Verified against OTP 29.0.5 via escript: `monitor(process, {n, Node})`
-    /// on an unconnected node returns a ref and delivers
-    /// `{'DOWN', Ref, process, {n, Node}, noconnection}`.
-    #[test]
-    fn monitor_2_remote_name_tuple_queues_name_target_dist_monitor() {
-        // Distributed + the peer connected: the BIF only queues the wire monitor
-        // when distribution is alive (OTP's `erts_dsig_prepare` NOT_ALIVE -> BADARG
-        // gate); a non-distributed node raises `badarg` instead.
-        let _peer = ConnectedPeerGuard::new("n2@127.0.0.1");
-        let mut pt = make_named_table("n1@127.0.0.1");
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        let process_atom = Term::atom_indexed(pt.atom_table().intern("process").unwrap());
-        let name_idx = pt.atom_table().intern("some_server").unwrap();
-        let node_idx = pt.atom_table().intern("n2@127.0.0.1").unwrap();
-        let target_term = Term::tuple(vec![
-            Term::atom_indexed(name_idx.clone()),
-            Term::atom_indexed(node_idx.clone()),
-        ]);
-
-        // Must return a Ref, NOT raise badarg.
-        let result = bif_monitor_2_inner(
-            &caller,
-            process_atom,
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("monitor(process, {Name, RemoteNode}) must return a ref, not raise badarg");
-        let ref_id = match result.view() {
-            ReprView::Ref(r) => r.clone(),
-            other => panic!("monitor/2 must return a ref, got {other:?}"),
-        };
-
-        // A name-target pending dist monitor must be queued for the daemon to
-        // flush as a name-target DOP_MONITOR_P.
-        let pending = pt.take_pending_dist_monitors();
-        assert_eq!(
-            pending.len(),
-            1,
-            "a remote {{Name, Node}} monitor must queue exactly one PendingDistMonitor"
-        );
-        assert!(matches!(
-            &pending[0].target,
-            dreamvm_process::DistMonitorTarget::Name { node, name }
-                if node.as_str() == "n2@127.0.0.1" && name.as_str() == "some_server"
-        ));
-
-        // The watcher-side bookkeeping retains the typed registered-name
-        // target for both demonitor routing and the {Name, Node} DOWN object.
-        let caller_proc = pt.get(&caller_erl).unwrap();
-        assert!(
-            caller_proc
-                .rare_opt()
-                .is_some_and(|r| r.monitors_out.contains_key(&ref_id)),
-            "monitors_out must hold the ref so demonitor/1,2 can find it"
-        );
-        let target = caller_proc
-            .rare_opt()
-            .and_then(|r| r.monitors_out.get(&ref_id))
-            .expect("monitors_out must record the typed {Name, Node} target");
-        assert!(matches!(
-            target,
-            OutgoingMonitorTarget::Name {
-                name,
-                node,
-                resolved_local_pid: None,
-            } if name.atom().as_str() == "some_server"
-                && node.atom().as_str() == "n2@127.0.0.1"
-        ));
-
-        // No immediate DOWN is delivered: OTP sets up the monitor and lets the
-        // dist machinery deliver the DOWN asynchronously (connect, then exit /
-        // noconnection). An immediate DOWN here would be a divergence.
-        assert_eq!(
-            caller_proc.inbox.message_len(),
-            0,
-            "a remote name monitor must not deliver an immediate DOWN"
-        );
-        let _ = caller_proc;
-    }
-
-    #[test]
-    fn monitor_2_self_is_live_monitor_not_immediate_down() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(caller_erl.clone());
-
-        let result = bif_monitor_2_inner(
-            &caller,
-            process_atom,
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let ref_id = match result.view() {
-            ReprView::Ref(r) => r.clone(),
-            other => panic!("monitor/2 must return a ref, got {other:?}"),
-        };
-
-        let caller_proc = pt.get(&caller_erl).unwrap();
-        assert_eq!(
-            caller_proc.inbox.message_len(),
-            0,
-            "monitor(process, self()) must not deliver an immediate DOWN"
-        );
-        assert_eq!(
-            caller_proc
-                .rare_opt()
-                .and_then(|r| r.monitors_out.get(&ref_id)),
-            Some(&OutgoingMonitorTarget::Pid(caller_erl.clone())),
-            "self-monitor must record the outgoing half"
-        );
-        assert_eq!(
-            caller_proc
-                .rare_opt()
-                .and_then(|r| r.monitors_in.get(&ref_id)),
-            Some(&caller_erl),
-            "self-monitor must record the incoming half"
-        );
-    }
-
-    #[test]
-    fn monitor_2_dead_target_delivers_immediate_down() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        // Dead PID: same local node, but with an id never registered in the table.
-        let dead_erl = ErlPid::new(
-            caller_erl.node_atom(),
-            caller_erl.id() + 10_000,
-            caller_erl.serial(),
-            caller_erl.creation(),
-        );
-        let dead_term = Term::pid(internal_pid(dead_erl));
-
-        bif_monitor_2_inner(
-            &caller,
-            process_atom,
-            dead_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        // Caller must have a DOWN in its mailbox.
-        let caller_proc = pt.get(&caller_erl).unwrap();
-        assert_eq!(
-            caller_proc.inbox.message_len(),
-            1,
-            "dead-target monitor must deliver immediate DOWN to caller"
-        );
-    }
-
-    /// An external pid is a valid monitor target even before distribution is
-    /// started. OTP inserts the origin monitor, observes that no distribution
-    /// carrier exists, and immediately resolves it with `noconnection`.
-    ///
-    /// This deliberately differs from `{Name, RemoteNode}`, whose unnamed-node
-    /// gate remains `badarg` in both OTP and DREAM.
-    #[test]
-    fn monitor_2_external_pid_on_unnamed_node_returns_ref_and_noconnection_down() {
-        let _guard = CurrentVmGuard::unnamed();
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = pt.spawn(SpawnOpts::default());
-        let remote = external_pid(ErlPid::new(
-            erly_symbols::Atom::known("remote@host"),
-            0,
-            0,
-            0,
-        ));
-        let result = bif_monitor_2_inner(
-            &caller,
-            Term::atom_indexed(at.intern("process").unwrap()),
-            Term::pid(remote.clone()),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("an external pid remains a valid monitor target on an unnamed node");
-        let ReprView::Ref(monitor_ref) = result.view() else {
-            panic!("monitor/2 must return a reference, got {result:?}");
-        };
-
-        let messages = pt.get(&caller).unwrap().inbox.peek_all();
-        assert_eq!(messages.len(), 1, "monitor must resolve immediately");
-        let ReprView::Tuple(elements) = messages[0].view() else {
-            panic!("DOWN must be a tuple, got {:?}", messages[0]);
-        };
-        assert_eq!(elements.len(), 5);
-        assert!(is_atom_named(&elements[0], "DOWN"));
-        assert_eq!(elements[1], Term::reference(monitor_ref.clone()));
-        assert!(is_atom_named(&elements[2], "process"));
-        assert_eq!(elements[3], Term::pid(remote));
-        assert!(is_atom_named(&elements[4], "noconnection"));
-        assert!(
-            pt.get(&caller)
-                .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| !rare.monitors_out.contains_key(monitor_ref)),
-            "the immediately resolved monitor must not leave outgoing bookkeeping"
-        );
-    }
-
-    /// While the VM is unnamed, `nonode@nohost` is the current wire node, not
-    /// a remote distribution entry. A source-erased pid with that atom and a
-    /// different creation is therefore a stale local incarnation and resolves
-    /// as `noproc` before the unnamed-node `noconnection` arm.
-    #[test]
-    fn monitor_external_nonode_pid_on_unnamed_node_is_stale_local() {
-        let _guard = CurrentVmGuard::unnamed();
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = pt.spawn(SpawnOpts::default());
-        let stale = external_pid(ErlPid::new(
-            pt.local_node(),
-            caller.id(),
-            caller.serial(),
-            caller.creation().wrapping_add(1),
-        ));
-
-        let result = bif_monitor_2_inner(
-            &caller,
-            Term::atom_indexed(at.intern("process").unwrap()),
-            Term::pid(stale.clone()),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("a stale nonode pid remains a valid monitor target");
-        let ReprView::Ref(monitor_ref) = result.view() else {
-            panic!("monitor/2 must return a reference, got {result:?}");
-        };
-
-        let messages = pt.get(&caller).expect("caller exists").inbox.peek_all();
-        assert_eq!(messages.len(), 1, "monitor must resolve immediately");
-        let ReprView::Tuple(elements) = messages[0].view() else {
-            panic!("DOWN must be a tuple, got {:?}", messages[0]);
-        };
-        assert_eq!(elements.len(), 5);
-        assert!(is_atom_named(&elements[0], "DOWN"));
-        assert_eq!(elements[1], Term::reference(monitor_ref.clone()));
-        assert!(is_atom_named(&elements[2], "process"));
-        assert_eq!(elements[3], Term::pid(stale));
-        assert!(is_atom_named(&elements[4], "noproc"));
-        assert!(pt.take_pending_dist_monitors().is_empty());
-        let vm = crate::vm_registries::current_vm().expect("test VM is installed");
-        assert_eq!(vm.connect_state.depth(), 0);
-    }
 
     /// A source-erased pid with this node's atom but a different creation is a
     /// stale local incarnation. OTP's `dep == erts_this_dist_entry` monitor arm
@@ -11432,106 +10945,8 @@ mod tests {
         elems[3].clone()
     }
 
-    /// Monitoring an UNREGISTERED name delivers an immediate `noproc` DOWN
-    /// whose object is `{Name, node()}` -- NOT the bare atom name.
-    ///
-    /// OTP `make_down_message` (`erl_proc_sig_queue.c:4946-4959`): a monitor
-    /// created with `ERTS_ML_FLG_NAME` always reports `{Name, node()}` as the
-    /// DOWN object.
-    #[test]
-    fn monitor_2_unregistered_name_down_object_is_name_node_tuple() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let no_such = Term::atom_indexed(at.intern("no_such_name").unwrap());
 
-        bif_monitor_2_inner(
-            &caller,
-            process_atom,
-            no_such,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
 
-        let object = sole_down_object(&pt, &caller_erl);
-        let ReprView::Tuple(parts) = object.view() else {
-            panic!("name-monitor DOWN object must be a tuple, got {object:?}");
-        };
-        assert_eq!(parts.len(), 2, "object must be a {{Name, Node}} 2-tuple");
-        assert!(
-            is_atom_named(&parts[0], "no_such_name"),
-            "first element must be the name atom"
-        );
-        // Second element is the local node atom; isolated tables use the
-        // `nonode@nohost` sentinel.
-        assert!(
-            matches!(parts[1].view(), ReprView::Atom(_)),
-            "second element must be the node atom"
-        );
-    }
-
-    /// Monitoring a LIVE registered name records the `name_monitors_in`
-    /// override so the DOWN fired on the target's exit reports `{Name, node()}`,
-    /// not the resolved pid.
-    #[test]
-    fn monitor_2_live_name_records_name_override() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let name_idx = at.intern("live_name").unwrap();
-        pt.register_name(name_idx.clone(), target_erl.clone())
-            .unwrap();
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let name_term = Term::atom_indexed(name_idx.clone());
-
-        bif_monitor_2_inner(
-            &caller,
-            process_atom,
-            name_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        // The target carries the name override keyed by the monitor ref, so its
-        // exit-walk delivers `{Name, node()}` (verified end-to-end by the
-        // escript differential battery).
-        let target_proc = pt.get(&target_erl).unwrap();
-        assert_eq!(
-            target_proc
-                .rare_opt()
-                .map_or(0, |r| r.name_monitors_in.len()),
-            1,
-            "live-name monitor must record a name override on the target"
-        );
-        let recorded = target_proc
-            .rare_opt()
-            .and_then(|r| r.name_monitors_in.values().next())
-            .unwrap();
-        assert_eq!(*recorded, name_idx, "recorded name must be `live_name`");
-    }
-
-    #[test]
-    fn monitor_2_non_process_type_raises_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let port_atom = Term::atom_indexed(at.intern("port").unwrap());
-        let target = Term::pid(make_pid());
-
-        let err = bif_monitor_2_inner(
-            &caller,
-            port_atom,
-            target,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
 
     // -----------------------------------------------------------------------
     // erts_internal:is_process_alive/2
@@ -11647,31 +11062,6 @@ mod tests {
         assert!(is_atom_named(&err.value, "noproc"));
     }
 
-    #[test]
-    fn monitor_2_on_exiting_pid_delivers_immediate_down() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let target_erl = make_exiting_pid(&mut pt);
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(target_erl);
-
-        bif_monitor_2_inner(
-            &caller,
-            process_atom,
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let caller_proc = pt.get(&caller_erl).unwrap();
-        assert_eq!(
-            caller_proc.inbox.message_len(),
-            1,
-            "Exiting-target monitor must deliver immediate DOWN to caller"
-        );
-    }
 
     #[test]
     fn unlink_to_exiting_pid_is_silent_noop() {

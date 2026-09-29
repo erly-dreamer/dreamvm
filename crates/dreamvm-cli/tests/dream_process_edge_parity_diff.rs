@@ -166,6 +166,55 @@ main(_) ->
               [{node(Stale) =:= node(), Alive(Stale),
                 node(Remote) =/= node(), Alive(Remote)}]),
 
+    MonitorDown = fun(Target, ExpectedObject) ->
+        MonitorRef = monitor(process, Target),
+        receive
+            {'DOWN', MonitorRef, process, Object, Reason} ->
+                {Object =:= ExpectedObject, Reason}
+        after 2000 -> timeout
+        end
+    end,
+    RemoteName = try monitor(process, {edge_missing_monitor, 'unconnected@nowhere'}) of
+        _ -> unexpected_success
+    catch error:badarg -> badarg end,
+    io:format("monitor_immediate_objects|~0p~n", [{
+        MonitorDown(Target2, Target2), MonitorDown(Stale, Stale),
+        MonitorDown(Remote, Remote),
+        MonitorDown(edge_missing_monitor, {edge_missing_monitor, node()}),
+        MonitorDown({edge_missing_monitor, node()}, {edge_missing_monitor, node()}),
+        RemoteName}]),
+
+    SelfMonitor = monitor(process, self()),
+    true = register(edge_self_monitor, self()),
+    SelfNameMonitor = monitor(process, edge_self_monitor),
+    {monitors, SelfMonitors} = process_info(self(), monitors),
+    io:format("monitor_self_no_relation|~0p~n", [{
+        is_reference(SelfMonitor), is_reference(SelfNameMonitor),
+        lists:member({process, self()}, SelfMonitors),
+        lists:member({process, {edge_self_monitor, node()}}, SelfMonitors),
+        demonitor(SelfMonitor, [info]), demonitor(SelfNameMonitor, [info])}]),
+    true = unregister(edge_self_monitor),
+
+    OldNameOwner = spawn(fun() -> receive after infinity -> ok end end),
+    NewNameOwner = spawn(fun() -> receive stop_rebound_name -> ok end end),
+    true = register(edge_rebound_monitor, OldNameOwner),
+    StableNameMonitor = monitor(process, edge_rebound_monitor),
+    {monitors, StableOrigin} = process_info(self(), monitors),
+    true = unregister(edge_rebound_monitor),
+    true = register(edge_rebound_monitor, NewNameOwner),
+    exit(OldNameOwner, kill),
+    StableDown = receive
+        {'DOWN', StableNameMonitor, process, ObjectName, killed} ->
+            ObjectName =:= {edge_rebound_monitor, node()}
+    after 2000 -> timeout
+    end,
+    io:format("monitor_registered_name_rebind|~0p~n", [{
+        lists:member({process, {edge_rebound_monitor, node()}}, StableOrigin),
+        StableDown, whereis(edge_rebound_monitor) =:= NewNameOwner,
+        is_process_alive(NewNameOwner)}]),
+    true = unregister(edge_rebound_monitor),
+    NewNameOwner ! stop_rebound_name,
+
     IdentityBadarg = fun(Function, Text) ->
         try apply(erlang, Function, [Text]) of _ -> unexpected_success
         catch error:badarg -> badarg end
@@ -530,6 +579,9 @@ fn process_edge_semantics_match_otp() {
             "demonitor_continuations_options|{flushed,flushed,badarg,true,false}",
             "register_observed_dead|badarg",
             "pid_locality|{true,false,true,badarg}",
+            "monitor_immediate_objects|{{true,noproc},{true,noproc},{true,noconnection},{true,noproc},{true,noproc},badarg}",
+            "monitor_self_no_relation|{true,true,false,false,false,false}",
+            "monitor_registered_name_rebind|{true,true,true,true}",
             "identity_text_boundaries|{\"<0.0.0>\",\"#Port<0.0>\",\"#Ref<0.0.0.1>\",true,true,true,badarg,badarg,badarg}",
             "system_process_query|{true,true,false,false,false,badarg,badarg}",
             "spawn_request_abandon_unknown|{false,badarg}",
@@ -576,5 +628,60 @@ adarg,none,erl_erts_errors},{badarg,none,erl_erts_errors}]]}",
         &otp,
         &dream_out,
         "DREAM process-edge behavior diverged from pinned OTP",
+    );
+}
+
+const MONITOR_DISTRIBUTION_PROBE: &str = r##"#!/usr/bin/env escript
+%%! -noshell
+
+main([NodeName]) ->
+    {ok, _} = net_kernel:start([list_to_atom(NodeName), shortnames]),
+    MonitorDown = fun(Target) ->
+        Ref = monitor(process, Target),
+        receive
+            {'DOWN', Ref, process, Object, Reason} ->
+                {Object =:= Target, Reason}
+        after 5000 -> timeout
+        end
+    end,
+    <<131, 88, 119, NodeLen:8, _:NodeLen/binary,
+      Id:32, Serial:32, Creation:32>> = term_to_binary(self()),
+    InvalidNode = <<"arbitrary_node_atom">>,
+    InvalidPeerPid = binary_to_term(<<131, 88, 119, (byte_size(InvalidNode)):8,
+        InvalidNode/binary, Id:32, Serial:32, Creation:32>>),
+    io:format("monitor_distributed_atoms|~0p~n", [{
+        MonitorDown({missing_monitor_name, arbitrary_node_atom}),
+        MonitorDown({missing_monitor_name, 'nonode@nohost'}),
+        MonitorDown(InvalidPeerPid)}]),
+    io:format("monitor_distributed_connect_failure|~0p~n", [
+        MonitorDown({missing_monitor_name, 'missing_monitor_peer@localhost'})]),
+    ok = net_kernel:stop().
+"##;
+
+#[test]
+fn monitor_distribution_targets_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile(
+        "monitor-distribution-parity",
+        ".escript",
+        MONITOR_DISTRIBUTION_PROBE,
+    );
+    let node_name = format!("dream_monitor_edge_{}", std::process::id());
+    let otp_out = run_otp_escript(&otp_root, &script, &[&node_name]);
+    let dream_out = run_dream_escript(&otp_root, &script, &[&node_name]);
+    let otp = result_lines(&otp_out);
+    let dream = result_lines(&dream_out);
+    assert_eq!(
+        otp,
+        vec![
+            "monitor_distributed_atoms|{{true,noconnection},{true,noconnection},{true,noconnection}}",
+            "monitor_distributed_connect_failure|{true,noconnection}",
+        ],
+        "the pinned oracle must exercise arbitrary atom endpoints and connect failure",
+    );
+    assert_result_lines_match(
+        &dream, &otp, &dream_out, "distributed monitor target semantics",
     );
 }

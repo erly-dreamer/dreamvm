@@ -2076,7 +2076,7 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
 enum PreparedSelectedProcessBifRelationship {
     Monitor {
         reference: DreamRef,
-        target: DreamPid,
+        setup: PreparedSelectedProcessMonitor,
     },
     Demonitor {
         reference: Option<DreamRef>,
@@ -2095,6 +2095,27 @@ enum PreparedSelectedProcessBifRelationship {
         reference: DreamRef,
         cancel: bool,
         ack: dreamvm_resources::SelectedTimerAccessAck,
+    },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum PreparedSelectedProcessMonitor {
+    SelfTarget,
+    Immediate {
+        origin: OutgoingMonitorTarget,
+        down: dreamvm_process::PreparedResidentSignalDelivery,
+    },
+    Local {
+        origin: OutgoingMonitorTarget,
+        target: DreamPid,
+        registered_name: Option<AtomIndex>,
+        monitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+        noproc: dreamvm_process::PreparedResidentSignalDelivery,
+    },
+    Remote {
+        origin: OutgoingMonitorTarget,
+        admission: dreamvm_process::PreparedSelectedDistMonitorAdmission,
+        connect: Option<dreamvm_resources::connect_queue::PreparedAutoConnect>,
     },
 }
 
@@ -32860,6 +32881,161 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(PreparedRunningProcessBifContainment { retry, terminal })
     }
 
+    /// Freeze one name resolution and reserve every monitor publication before
+    /// the lexical reference terminal or either relationship half is visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_running_selected_process_monitor(
+        &mut self,
+        reference: &DreamRef,
+        target: dreamvm_process::process_bif::SelectedMonitorTarget,
+    ) -> Result<PreparedSelectedProcessMonitor, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_process::process_bif::SelectedMonitorTarget as Target;
+        use dreamvm_process::signal_queue::MonitorObject;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let observer = self.process().pid.clone();
+        let local_node = self.context.state.local_node();
+        let (resolved, object, origin, remote_node, registered_name) = match target {
+            Target::Pid(pid) => {
+                let local = pid.local_parts(self.identity_domain()).is_some();
+                let peer = (!local && pid.node_atom() != local_node).then(|| pid.node_atom());
+                (local.then(|| pid.clone()), MonitorObject::Pid(pid.clone()), OutgoingMonitorTarget::Pid(pid), peer, None)
+            }
+            Target::Name { name, node } => {
+                let name = AtomIndex::pack(name, 0, 0);
+                let node_index = AtomIndex::pack(node.clone(), 0, 0);
+                let resolved = if node == local_node {
+                    match self.context.state.whereis_name(&name) {
+                        Some(RegName::Pid(pid)) => Some(pid),
+                        _ => None,
+                    }
+                } else { None };
+                let object = MonitorObject::Name { name: name.clone(), node: node_index.clone() };
+                let origin = OutgoingMonitorTarget::Name { name: name.clone(), node: node_index, resolved_local_pid: resolved.clone() };
+                (resolved, object, origin, (node != local_node).then_some(node), Some(name))
+            }
+        };
+        if resolved.as_ref() == Some(&observer) {
+            // OTP bif.c::monitor takes its done arm for the caller itself.
+            return Ok(PreparedSelectedProcessMonitor::SelfTarget);
+        }
+        self.process_mut().try_reserve_selected_process_monitor_origin()
+            .map_err(|_| Failure::TerminalInstall)?;
+        if let Some(node) = remote_node {
+            let connectable = self.context.state.has_distribution_identity()
+                && node.as_str() != "nonode@nohost"
+                && erly_symbols::NodeName::parse(node.as_str()).is_ok();
+            if !connectable {
+                let down = self.prepare_running_selected_process_monitor_down(&observer, reference, object, erly_symbols::Atom::known("noconnection"))?;
+                return Ok(PreparedSelectedProcessMonitor::Immediate { origin, down });
+            }
+            let vm = self.vm_registries.as_deref().ok_or(Failure::Dispatch)?;
+            let connect = if vm.connected_node_entry(&node).is_none() {
+                Some(vm.connect_state.prepare_auto_connect(
+                    erly_symbols::NodeName::parse(node.as_str()).expect("connectable node parsed before any publication")
+                ).map_err(|_| Failure::TerminalInstall)?)
+            } else { None };
+            let dist_target = match &origin {
+                OutgoingMonitorTarget::Pid(pid) => dreamvm_process::DistMonitorTarget::Pid(pid.clone()),
+                OutgoingMonitorTarget::Name { name, node, .. } => dreamvm_process::DistMonitorTarget::Name { name: name.atom().clone(), node: node.atom().clone() },
+            };
+            let admission = self.context.state.prepare_selected_dist_monitor(dreamvm_process::PendingDistMonitor {
+                watcher: observer, target: dist_target, ref_: reference.clone(),
+            }).map_err(|_| Failure::TerminalInstall)?;
+            return Ok(PreparedSelectedProcessMonitor::Remote { origin, admission, connect });
+        }
+        let noproc = self.prepare_running_selected_process_monitor_down(&observer, reference, object, erly_symbols::Atom::known("noproc"))?;
+        let Some(target) = resolved else {
+            return Ok(PreparedSelectedProcessMonitor::Immediate { origin, down: noproc });
+        };
+        let reserved = self.context.write_process(&target, |process| {
+            process.filter(|process| !matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited))
+                .map(|process| process.try_reserve_selected_process_monitor_target(registered_name.is_some()))
+        });
+        let monitor = match reserved {
+            Some(Ok(())) => None,
+            Some(Err(_)) => return Err(Failure::TerminalInstall),
+            None => {
+                let Some(route) = self.context.state.prepare_resident_delivery_route(&target)
+                    .map_err(|_| Failure::TerminalInstall)? else {
+                    return Ok(PreparedSelectedProcessMonitor::Immediate { origin, down: noproc });
+                };
+                Some(route.prepare_process_monitor_with_name(reference.clone(), observer, registered_name.clone())
+                    .map_err(|_| Failure::TerminalInstall)?)
+            }
+        };
+        Ok(PreparedSelectedProcessMonitor::Local { origin, target, registered_name, monitor, noproc })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_running_selected_process_monitor_down(
+        &mut self,
+        observer: &DreamPid,
+        reference: &DreamRef,
+        object: dreamvm_process::signal_queue::MonitorObject,
+        reason: erly_symbols::Atom,
+    ) -> Result<dreamvm_process::PreparedResidentSignalDelivery, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let route = self.context.state.prepare_resident_delivery_route(observer)
+            .map_err(|_| Failure::TerminalInstall)?.ok_or(Failure::Dispatch)?;
+        let mut roles = dreamvm_term::OwnedTermCohort::reserve_exact_storage(1)
+            .map_err(|_| Failure::TerminalInstall)?;
+        roles.push(OwnedTerm::portable_atom(reason));
+        let roles = dreamvm_term::OwnedTermCohort::from_preallocated(roles)
+            .expect("one preallocated monitor reason forms an exact cohort");
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(reference.clone(), object, roles)
+            .expect("one monitor DOWN retains its exact reason role");
+        route.prepare_signal_recipe_recover(recipe).map_err(|_| Failure::TerminalInstall)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_running_selected_process_monitor_origin(&mut self, reference: DreamRef, origin: OutgoingMonitorTarget) {
+        match origin {
+            OutgoingMonitorTarget::Pid(target) => self.process_mut().commit_selected_process_monitor_origin(reference, target),
+            OutgoingMonitorTarget::Name { name, node, resolved_local_pid: Some(target) } => self.process_mut().commit_selected_local_name_monitor_origin(reference, name, node, target),
+            OutgoingMonitorTarget::Name { name, node, resolved_local_pid: None } => self.process_mut().commit_selected_process_name_monitor_origin(reference, name, node),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_running_selected_process_monitor(&mut self, reference: DreamRef, setup: PreparedSelectedProcessMonitor) -> Result<(), ()> {
+        match setup {
+            PreparedSelectedProcessMonitor::SelfTarget => Ok(()),
+            PreparedSelectedProcessMonitor::Immediate { origin, down } => {
+                self.commit_running_selected_process_monitor_origin(reference, origin);
+                dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, down).map_err(|_| ())?;
+                Ok(())
+            }
+            PreparedSelectedProcessMonitor::Remote { origin, admission, connect } => {
+                self.commit_running_selected_process_monitor_origin(reference, origin);
+                if let Some(connect) = connect { connect.commit(); }
+                self.context.state.commit_selected_dist_monitor(admission);
+                Ok(())
+            }
+            PreparedSelectedProcessMonitor::Local { origin, target, registered_name, monitor, noproc } => {
+                self.commit_running_selected_process_monitor_origin(reference.clone(), origin);
+                let attached = match monitor {
+                    Some(delivery) => dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery).map_err(|_| ())?,
+                    None => {
+                        let observer = self.process().pid.clone();
+                        self.context.write_process(&target, |process| {
+                            process.filter(|process| !matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited))
+                                .map(|process| process.record_incoming_monitor(reference, observer, registered_name))
+                        }).is_some()
+                    }
+                };
+                if attached {
+                    if let Some(incident) = retire_selected_send_values(noproc) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        return Err(());
+                    }
+                } else {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, noproc).map_err(|_| ())?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_running_selected_process_bif_effect(
         &mut self,
@@ -32933,46 +33109,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::Monitor { reference, target } => {
-                let dreamvm_process::process_bif::SelectedMonitorTarget::Pid(target) = target
-                else {
-                    return Err(ResidentStatelessBifFailure::Dispatch);
-                };
-                if target
-                    .local_parts(self.context.state.identity_domain())
-                    .is_none()
-                {
-                    return Err(ResidentStatelessBifFailure::Dispatch);
-                }
-                let observer = self.process().pid.clone();
-                self.process_mut()
-                    .try_reserve_selected_process_monitor_origin()
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                let reserved = if target == observer {
-                    Some(
-                        self.process_mut()
-                            .try_reserve_selected_process_monitor_target(false),
-                    )
-                } else {
-                    self.context.write_process(&target, |process| {
-                        process.map(|process| {
-                            process.try_reserve_selected_process_monitor_target(false)
-                        })
-                    })
-                };
-                match reserved {
-                    Some(Ok(())) => Ok(PreparedSelectedProcessBifEffect {
-                        request: None,
-                        failure_reply: None,
-                        pg_request: None,
-                        trace_delivered: None,
-                        relationship: Some(PreparedSelectedProcessBifRelationship::Monitor {
-                            reference,
-                            target,
-                        }),
-                    }),
-                    Some(Err(_)) => Err(ResidentStatelessBifFailure::TerminalInstall),
-                    None => Err(ResidentStatelessBifFailure::Dispatch),
-                }
+                let setup = self.prepare_running_selected_process_monitor(&reference, target)?;
+                Ok(PreparedSelectedProcessBifEffect {
+                    request: None,
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: Some(PreparedSelectedProcessBifRelationship::Monitor { reference, setup }),
+                })
             }
             dreamvm_process::SelectedProcessBifEffect::Demonitor {
                 reference,
@@ -33451,23 +33595,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } = effect;
         if let Some(relationship) = relationship {
             match relationship {
-                PreparedSelectedProcessBifRelationship::Monitor { reference, target } => {
-                    let observer = self.process().pid.clone();
-                    self.process_mut()
-                        .commit_selected_process_monitor_origin(reference.clone(), target.clone());
-                    if observer == target {
-                        self.process_mut()
-                            .record_incoming_monitor(reference, observer, None);
-                    } else {
-                        let recorded = self.context.write_process(&target, |process| {
-                            process.map(|process| {
-                                process.record_incoming_monitor(reference, observer, None)
-                            })
-                        });
-                        if recorded != Some(()) {
-                            return Err(());
-                        }
-                    }
+                PreparedSelectedProcessBifRelationship::Monitor { reference, setup } => {
+                    self.commit_running_selected_process_monitor(reference, setup)?;
                 }
                 PreparedSelectedProcessBifRelationship::Demonitor {
                     reference,

@@ -346,6 +346,7 @@ pub enum SelectedProcessBifEffect {
     /// fresh reference has become visible to the caller.
     TraceDelivered(SelectedTraceDeliveredRequest),
     /// Establish one process monitor after its reference terminal is prepared.
+    /// Names retain their original node and resolve once during preparation.
     Monitor {
         reference: dreamvm_term::Ref,
         target: SelectedMonitorTarget,

@@ -297,11 +297,27 @@ The inverse raw callback and its owning-term list builder are deleted.
 Snapshot allocation failure selects `system_limit` before a return becomes
 visible; list order remains unspecified.
 
-The selected `monitor/2` row currently settles live local-PID relationships
-through the process-owned monitor maps. Named, remote, dead-target, and
-time-offset monitor setup still fail closed until their selected signal or
-distribution publication is integrated; a reference is never returned without
-its corresponding relationship authority.
+The selected process `monitor/2` row resolves each local registered name
+once and retains both its creation-time PID and the stable `{Name, Node}`
+object. Live local targets use the process-owned monitor maps or the exact
+sibling monitor signal. A prevalidated `noproc` receipt covers target exit
+between preparation and attachment. Dead and stale local PIDs, missing names,
+and names bound to ports produce ordered `noproc` DOWN signals with their
+original object. Monitoring the caller itself returns a fresh reference
+without creating a relationship, as in OTP's local-process done arm.
+
+Remote process monitors reserve the exact VM's distributed-monitor carrier
+and, where needed, its connect intent before publication. Connection state
+comes from the VM identity directory. Arbitrary atom node names are accepted;
+a nonconnectable name resolves with `noconnection`, rather than becoming a
+`NodeName` validation error. On an unnamed node, the remote named tuple raises
+`badarg`, while `{Name, nonode@nohost}` remains local and an external PID may
+resolve with `noconnection`. The lexical reference terminal and every required
+origin, target, DOWN, distribution, and connect seat precede visible setup.
+The inverse raw `monitor/2` callback and its direct unit tests are deleted.
+This cut covers process targets; `monitor/3`, port monitors, and time-offset
+monitors retain their own existing boundaries. OTP authority is
+`erts/emulator/beam/bif.c::monitor`.
 
 Selected `demonitor/{1,2}` validates ordinary reference provenance and accepts
 magic and resource references as inactive, matching OTP `bif.c::demonitor`.
