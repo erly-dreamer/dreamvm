@@ -631,33 +631,6 @@ pub fn bif_atomics_sub_get(ref_term: Term, index: Term, decr: Term) -> Result<Te
 // erts_internal:binary_to_integer/2
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:binary_to_integer(Binary, Base) -> integer() | big | badarg`.
-///
-/// Called from `erlang.erl` `binary_to_integer/2` (and /1 via `Base = 10`).
-/// The OTP BEAM wrapper owns the big-integer fallback and public exception.
-///
-/// OTP source: `erts/emulator/beam/big.c::chars_to_integer`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "binary_to_integer",
-    arity = 2,
-    cost = 1
-)]
-pub fn bif_erts_internal_binary_to_integer(binary: Term, base: Term) -> Result<Term, Exception> {
-    // Delegate to the shared body in stdlib.rs via the re-exported inner fn.
-    crate::stdlib::binary_to_integer_chars(&binary, extract_base(&base)?)
-}
-
-/// Extract an integer base in 2..=36 from a term, or return `badarg`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn extract_base(base: &Term) -> Result<u32, Exception> {
-    match base.view() {
-        ReprView::Int(b) if (2..=36).contains(&b) => Ok(b as u32),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// OTP 29 `big.c::digits_per_small_lookup` for this target word size.
 #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 const BINARY_DIGITS_PER_SMALL: [u8; 35] = [
@@ -2899,24 +2872,6 @@ mod tests {
         // -(2^63)-1 is below signed min.
         let below_min = -(num_bigint::BigInt::from(1u8) << 63u32) - num_bigint::BigInt::from(1u8);
         assert!(bif_atomics_put_inner(r, int(1), Term::bigint_or_int(below_min)).is_err());
-    }
-
-    // ---- binary_to_integer ----
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_integer_decimal() {
-        let b = Term::binary(b"255".to_vec());
-        let r = bif_erts_internal_binary_to_integer_inner(b, int(10)).unwrap();
-        assert_eq!(r, int(255));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_integer_hex() {
-        let b = Term::binary(b"FF".to_vec());
-        let r = bif_erts_internal_binary_to_integer_inner(b, int(16)).unwrap();
-        assert_eq!(r, int(255));
     }
 
     // ---- term_to_string ----
