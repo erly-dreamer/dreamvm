@@ -123,14 +123,12 @@ mod selected_timestamp_tests {
     }
 }
 
-/// A parsed snapshot of the active `erlang:system_monitor/2` settings.
+/// Rootless monitor settings for one OTP trace session.
 ///
 /// Read by `dreamvm-sched` at GC trigger time (for `long_gc` / `large_heap`)
 /// and after each dispatch slot (for `long_schedule`). The thresholds are
-/// parsed once from the selected option source, avoiding per-event list
-/// traversal. The parser (`get_system_monitor_snapshot`) lives in
-/// `dreamvm-bif-erlang` next to the `monitor_store()` static it reads; this is
-/// the shared value type both sides reference.
+/// stored in each session's `TraceRegistry`. Scheduler event hooks copy the
+/// applicable session snapshots before publishing messages to their receivers.
 ///
 /// OTP: `erts_system_monitor_long_gc`, `erts_system_monitor_large_heap`,
 /// `erts_system_monitor_long_schedule` are the global scalars read by the

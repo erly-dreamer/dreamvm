@@ -4603,12 +4603,37 @@ pub fn set_system_monitor(pid: Option<DreamPid>, opts: Term) -> Term {
 /// monitor target never fails.
 ///
 pub fn read_system_monitor() -> Result<Term, Exception> {
+    read_system_monitor_session(SESSION_DEFAULT)
+}
+
+/// Read one live trace session's monitor settings from its typed owner.
+pub fn read_system_monitor_session(session_id: u64) -> Result<Term, Exception> {
     let vm = trace_vm();
     let sessions = vm.trace.read().unwrap();
-    Ok(sessions
-        .get(SESSION_DEFAULT)
-        .map(|session| render_system_monitor(&session.system_monitor))
-        .unwrap_or_else(atom_undefined))
+    if session_id == SESSION_DEFAULT {
+        return Ok(sessions
+            .get(SESSION_DEFAULT)
+            .map(|session| render_system_monitor(&session.system_monitor))
+            .unwrap_or_else(atom_undefined));
+    }
+    let session = sessions.get(session_id).ok_or_else(Exception::badarg_no_interner)?;
+    Ok(render_system_monitor(&session.system_monitor))
+}
+
+/// Copy every configured session under one lock for a scheduler event. The
+/// caller releases the trace owner before publishing to destination mailboxes.
+pub fn system_monitor_sessions_on(
+    vm: &crate::vm_registries::VmRegistries,
+) -> Vec<(u64, SystemMonitorSnapshot)> {
+    let sessions = vm.trace.read().unwrap();
+    let mut active: Vec<_> = sessions
+        .0
+        .iter()
+        .filter(|(_, session)| session.system_monitor.pid.is_some())
+        .map(|(id, session)| (*id, session.system_monitor.clone()))
+        .collect();
+    active.sort_unstable_by_key(|(id, _)| *id);
+    active
 }
 
 /// Read and parse the active system monitor settings into a typed snapshot.
@@ -4987,6 +5012,85 @@ pub fn canonicalize_system_monitor_opts(opts: &Term) -> Result<Term, Exception> 
     Ok(elems
         .into_iter()
         .fold(term_nil(), |acc, t| Term::cons(t, acc)))
+}
+
+/// Apply one custom-session option diff to a private scalar copy. A rejected
+/// list leaves the live session untouched.
+fn apply_system_monitor_option_diff(
+    opts: &Term,
+    want: &mut SystemMonitorSnapshot,
+) -> Result<(), Exception> {
+    let mut cur = opts.clone();
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Cons(head, tail) => {
+                let (tag, value) = match head.view() {
+                    ReprView::Atom(atom) => (atom.atom().as_str().to_string(), atom_named("true")),
+                    ReprView::Tuple(pair) if pair.len() == 2 => match pair[0].view() {
+                        ReprView::Atom(atom) => (atom.atom().as_str().to_string(), pair[1].clone()),
+                        _ => return Err(Exception::badarg_no_interner()),
+                    },
+                    _ => return Err(Exception::badarg_no_interner()),
+                };
+                match tag.as_str() {
+                    "long_gc" => want.long_gc_ms = sysmon_term_to_limit(&value, 1)?,
+                    "long_schedule" => want.long_schedule_ms = sysmon_term_to_limit(&value, 1)?,
+                    "large_heap" => want.large_heap = sysmon_term_to_limit(&value, 16384)? as usize,
+                    "busy_port" => want.busy_port = sysmon_term_to_boolean(&value)?,
+                    "busy_dist_port" => want.busy_dist_port = sysmon_term_to_boolean(&value)?,
+                    "long_message_queue" => match value.view() {
+                        ReprView::Atom(atom) if atom.atom().as_str() == "false" => {
+                            want.long_msgq_on = 0;
+                            want.long_msgq_off = 0;
+                        }
+                        ReprView::Tuple(pair) if pair.len() == 2 => {
+                            match (term_as_u64(&pair[0]), term_as_u64(&pair[1])) {
+                                (Some(off), Some(on)) if on > 0 && off < on => {
+                                    want.long_msgq_off = off as usize;
+                                    want.long_msgq_on = on as usize;
+                                }
+                                _ => return Err(Exception::badarg_no_interner()),
+                            }
+                        }
+                        _ => return Err(Exception::badarg_no_interner()),
+                    },
+                    _ => return Err(Exception::badarg_no_interner()),
+                }
+                cur = tail.clone();
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+}
+
+/// OTP's custom-session `/3` applies a diff and returns `ok`; its session
+/// tracer, rather than the `session` marker, receives monitor events.
+pub(crate) fn apply_session_system_monitor(
+    session_id: u64,
+    receiver: &Term,
+    options: &Term,
+) -> Result<Term, Exception> {
+    if !matches!(options.view(), ReprView::Nil | ReprView::Cons(_, _)) {
+        return Err(Exception::badarg_no_interner());
+    }
+    if !matches!(receiver.view(), ReprView::Atom(atom) if atom.atom().as_str() == "session") {
+        return Err(Exception::badarg_no_interner());
+    }
+    let vm = trace_vm();
+    let mut sessions = vm.trace.write().unwrap();
+    let session = sessions.get(session_id).ok_or_else(Exception::badarg_no_interner)?;
+    let tracer = session.session_tracer.clone().ok_or_else(Exception::badarg_no_interner)?;
+    let mut next = session.system_monitor.clone();
+    next.pid = Some(tracer);
+    apply_system_monitor_option_diff(options, &mut next)?;
+    sessions.get_or_default_mut(session_id).system_monitor = next;
+    let feature_mask = sessions
+        .0
+        .values()
+        .fold(0, |mask, session| mask | system_monitor_snapshot_mask(&session.system_monitor));
+    vm.system_monitor_features.store(feature_mask, Ordering::Relaxed);
+    Ok(atom_named("ok"))
 }
 
 /// `erlang:system_monitor() -> undefined | {MonitorPid, Options}`.

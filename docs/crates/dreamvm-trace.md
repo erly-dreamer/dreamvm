@@ -82,12 +82,11 @@ Three modules, all pure (no per-VM container, no I/O):
     monotonic integer, or strict-monotonic `{Time, Unique}` form without
     constructing a process term. The tracee freezes it while resident and
     the tracer destination builds the final event under its root inventory.
-  - `SystemMonitorSnapshot`: the parsed `erlang:system_monitor/2` thresholds
-    (`long_gc` / `large_heap` / `long_schedule` / `long_message_queue` /
-    `busy_port` / `busy_dist_port`). The scheduler reads this at GC + slot
-    boundaries; this is the shared value type, the *reader*
-    (`get_system_monitor_snapshot`) stays in `dreamvm-bif-erlang` next to the
-    `monitor_store()` static it parses.
+  - `SystemMonitorSnapshot`: rootless thresholds and flags retained in each
+    trace session, including the legacy session. The scheduler copies
+    configured sessions at an event boundary and routes each matching event
+    to that session's receiver. The VM-coupled reader stays in
+    `dreamvm-bif-erlang`.
 
 ## What it does NOT own (the layer-5 boundary)
 
@@ -101,7 +100,8 @@ The per-VM-container-coupled glue stays in `dreamvm-bif-erlang` (L6):
   ...): they walk the per-VM `SessionMap` via `current_or_fallback()`, so they
   are bound to the L6 container;
 - `maybe_increment_call_count` (reads the per-VM fast-path counters);
-- `get_system_monitor_snapshot()` (reads the `monitor_store()` static);
+- `get_system_monitor_snapshot()` and the session fanout reader (read the VM's
+  `SessionMap`);
 - the `erlang:trace*` / `erlang:trace_pattern*` / `erlang:system_monitor*` BIF
   surface itself: it is the BIF layer (ADR 0003).
 

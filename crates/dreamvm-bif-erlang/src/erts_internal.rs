@@ -1453,8 +1453,8 @@ pub fn bif_erts_internal_trace_info_3(
 /// OTP source: `erlang.erl::system_monitor/0` -> `erts_internal:system_monitor(legacy)`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_monitor", arity = 1, cost = 1)]
 pub fn bif_erts_internal_system_monitor_1(session: Term) -> Result<Term, Exception> {
-    validate_monitor_session(&session)?;
-    crate::trace::read_system_monitor()
+    let session_id = validate_monitor_session(&session)?;
+    crate::trace::read_system_monitor_session(session_id)
 }
 
 /// `erts_internal:system_monitor(Session, MonitorPid, Options) -> PrevSettings`.
@@ -1488,15 +1488,19 @@ pub fn bif_erts_internal_system_monitor_3(
     opts: Term,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<Term, Exception> {
-    validate_monitor_session(&session)?;
-    crate::trace::apply_system_monitor(&pid, &opts, table)
+    let session_id = validate_monitor_session(&session)?;
+    if session_id == dreamvm_trace::registry::SESSION_DEFAULT {
+        crate::trace::apply_system_monitor(&pid, &opts, table)
+    } else {
+        crate::trace::apply_session_system_monitor(session_id, &pid, &opts)
+    }
 }
 
-fn validate_monitor_session(session: &Term) -> Result<(), Exception> {
+fn validate_monitor_session(session: &Term) -> Result<u64, Exception> {
     if matches!(session.view(), ReprView::Atom(a) if a.atom().as_str() == "legacy") {
-        Ok(())
+        Ok(dreamvm_trace::registry::SESSION_DEFAULT)
     } else {
-        crate::trace::live_session_id_from_term(session).map(|_| ())
+        crate::trace::live_session_id_from_term(session)
     }
 }
 
