@@ -1184,20 +1184,21 @@ pub fn bif_erts_internal_prepare_loading(
 /// `false` (the no-reference answer). It is NOT the relup path. OTP source:
 /// `erts/preloaded/src/erts_internal.erl:311` (`check_process_code/3`);
 /// `erts/emulator/beam/beam_bif_load.c::erts_check_process_code`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "check_process_code",
     arity = 3,
     cost = 1
 )]
-pub fn bif_erts_internal_check_process_code(
-    _pid: Term,
-    _module: Term,
-    _options: Term,
-) -> Result<Term, Exception> {
-    // Fallback only (no process handle here). The real per-process old-frame
-    // scan runs in the interpreter intercept; see the doc comment.
-    Ok(atom_false())
+pub fn bif_erts_internal_check_process_code_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_atom(args, Atom::known("false")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 /// `erts_internal:check_process_code/1(Module)` -- the self-check form
@@ -1210,14 +1211,21 @@ pub fn bif_erts_internal_check_process_code(
 /// bypasses the intercept.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl::check_process_code/1`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "check_process_code",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_check_process_code_self(_module: Term) -> Result<Term, Exception> {
-    Ok(atom_false())
+pub fn bif_erts_internal_check_process_code_self_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_atom(args, Atom::known("false")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
