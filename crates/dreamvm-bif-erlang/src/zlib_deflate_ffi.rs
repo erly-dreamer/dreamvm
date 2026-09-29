@@ -333,12 +333,11 @@ impl RawDeflate {
         Ok(out)
     }
 
-    /// Change the live compression level + strategy, mirroring OTP's NIF: hand
-    /// `deflateParams` a 1-byte dummy buffer and treat a full dummy (pending data
-    /// that did not fit) as an error. Returns any bytes `deflateParams` flushed
-    /// (0 bytes when the stream was already flushed to a byte boundary, which the
-    /// caller guarantees by sync-flushing first).
-    pub(crate) fn params(&mut self, level: c_int, strategy: c_int) -> Result<Vec<u8>, ()> {
+    /// Change the live compression level and strategy with OTP's one-byte
+    /// dummy buffer. A full dummy is Z_STREAM_ERROR even when libz returned
+    /// another code. The wrapper sync-flushes first, so a successful call
+    /// produces no bytes and only the exact status needs to survive.
+    pub(crate) fn params(&mut self, level: c_int, strategy: c_int) -> DeflateStepStatus {
         let p = self.strm.as_mut_ptr();
         let mut dummy = [0u8; 1];
         // SAFETY: no input pending; point next_out at the 1-byte dummy.
@@ -363,13 +362,9 @@ impl RawDeflate {
         if avail_out == 0 {
             // The dummy buffer filled: pending data did not fit, which only happens
             // if the caller failed to flush first. OTP returns Z_STREAM_ERROR here.
-            return Err(());
+            return DeflateStepStatus::StreamError;
         }
-        if rc != Z_OK {
-            return Err(());
-        }
-        let produced = 1 - avail_out as usize;
-        Ok(dummy[..produced].to_vec())
+        DeflateStepStatus::from_zlib(rc)
     }
 
     /// Reset the stream to its post-`deflateInit` state, preserving level,
@@ -477,5 +472,26 @@ mod tests {
             .expect("bounded windows fit zlib extents");
         assert_eq!(step.consumed, b"unfinished".len());
         assert_eq!(encoder.end(), DeflateStepStatus::DataError);
+    }
+
+    #[test]
+    fn params_preserves_status_and_clears_dummy_pointer() {
+        let mut encoder =
+            RawDeflate::new(6, DEFAULT_WINDOW_BITS, DEFAULT_MEM_LEVEL, STRATEGY_DEFAULT)
+                .expect("valid zlib stream");
+        assert_eq!(encoder.params(1, STRATEGY_DEFAULT), DeflateStepStatus::Ok);
+        assert_eq!(
+            encoder.params(99, STRATEGY_DEFAULT),
+            DeflateStepStatus::StreamError
+        );
+        // SAFETY: this audited test reads only pointer and extent fields after
+        // the FFI call returned and released its stack-owned dummy buffer.
+        unsafe {
+            let stream = encoder.strm.as_ptr();
+            assert!((*stream).next_in.is_null());
+            assert_eq!((*stream).avail_in, 0);
+            assert!((*stream).next_out.is_null());
+            assert_eq!((*stream).avail_out, 0);
+        }
     }
 }

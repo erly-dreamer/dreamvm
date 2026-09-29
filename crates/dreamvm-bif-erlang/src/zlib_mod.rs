@@ -3548,10 +3548,12 @@ pub fn bif_zlib_deflate_params(z: Term, level: Term, strategy: Term) -> Result<T
                     .run(&pend, DeflateFlush::Sync)
                     .map_err(|_| badarg())?;
                 // Step 2: the param change on the live stream (1-byte dummy buffer).
-                let extra = ds.enc.params(level, strategy).map_err(|_| badarg())?;
+                if ds.enc.params(level, strategy) != crate::zlib_deflate_ffi::DeflateStepStatus::Ok
+                {
+                    return Err(badarg());
+                }
                 // Step 3: defer the Progress for the next deflate call.
                 ds.saved.extend_from_slice(&progress);
-                ds.saved.extend_from_slice(&extra);
                 Ok(atom_ok())
             }
             StreamState::Uninit => Err(not_initialized()),
