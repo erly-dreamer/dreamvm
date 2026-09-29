@@ -19175,7 +19175,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &mut ordinary[index],
                 PendingResidentOrdinarySendTrace::Dropped,
             );
-            match Self::advance_selected_ordinary_send_trace(&mut self.context, state) {
+            match Self::advance_selected_ordinary_send_trace(
+                &mut self.context,
+                Some(port_table),
+                state,
+            ) {
                 RunningOrdinarySendTraceAdvance::Ready(next, work_charged) => {
                     task.interp
                         .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
