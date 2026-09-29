@@ -830,6 +830,9 @@ OTP's file layout exactly:
   accumulator. `peek_head/1` returns a shared window over the first segment,
   so larger `read/2` calls preserve `binary:referenced_byte_size/1` for
   off-heap heads as OTP does.
+  Selected `find_byte_index/2` scans those segments in bounded slices and
+  flushes the small-write accumulator only after its result or `badarg`
+  terminal is installed, matching OTP's observable segment boundaries.
   `io_format` converts DREAM terms through the generic erly formatter with an
   explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
   environments, and native-record fields do not consume native stack before

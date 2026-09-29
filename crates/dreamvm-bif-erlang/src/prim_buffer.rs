@@ -1233,6 +1233,7 @@ impl PrimBufferSkipContinuation {
 ///
 /// OTP source: `prim_buffer_nif.c` `find_nif` --
 /// `memchr` across the iovec segments.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "find_byte_index", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, Exception> {
     let byte = match needle.view() {
@@ -1252,6 +1253,206 @@ pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, 
         ])),
         None => Ok(atom_not_found()),
     })
+}
+
+/// Scan the source iovec in bounded slices. OTP runs the same memchr search
+/// on a dirty CPU scheduler for buffers at least one MiB long.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "find_byte_index", arity = 2, cost = 1)]
+pub fn bif_prim_buffer_find_byte_index_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferFindSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferFindSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for PrimBufferFindSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < 2).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [buffer, needle] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(PrimBufferFindContinuation {
+            buffer: *buffer,
+            needle: *needle,
+            resource: None,
+            source_generation: None,
+            segment_index: 0,
+            segment_offset: 0,
+            byte_offset: 0,
+            pending: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferFindContinuation {
+    buffer: YieldingRootId,
+    needle: YieldingRootId,
+    resource: Option<ResourceRef>,
+    source_generation: Option<u64>,
+    segment_index: usize,
+    segment_offset: usize,
+    byte_offset: usize,
+    /// Outer None means scanning; inner None is the installed not_found value.
+    pending: Option<Option<usize>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrimBufferFindContinuation {
+    fn reset_scan(&mut self, generation: u64) {
+        self.source_generation = Some(generation);
+        self.segment_index = 0;
+        self.segment_offset = 0;
+        self.byte_offset = 0;
+        self.pending = None;
+    }
+
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.resource.is_none() {
+            let Some(resource) = context.resource_ref(self.buffer)? else {
+                context.raise_badarg()?;
+                return Ok(YieldingBifStep::Complete { reductions: 0 });
+            };
+            if resource.type_name() != std::any::type_name::<PrimBufferResource>() {
+                context.raise_badarg()?;
+                return Ok(YieldingBifStep::Complete { reductions: 0 });
+            }
+            self.resource = Some(resource);
+        }
+        let needle = match context.integer_sign_magnitude(self.needle)? {
+            dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(value)
+                if value <= i32::MAX as u64 =>
+            {
+                Some(value)
+            }
+            dreamvm_term::RegionSetIntegerSignMagnitude::Negative(value)
+                if value <= (i32::MAX as u64) + 1 =>
+            {
+                None
+            }
+            _ => {
+                context.raise_badarg()?;
+                return Ok(YieldingBifStep::Complete { reductions: 0 });
+            }
+        };
+        let resource_ref = self
+            .resource
+            .as_ref()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let resource = resource_ref
+            .as_erased_any()
+            .downcast_ref::<PrimBufferResource>()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let mut state = resource
+            .selected
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if needle.is_none_or(|value| value > 255) {
+            let flush_backing = state.prepare_flush()?;
+            context.raise_badarg()?;
+            state.commit_flush(flush_backing);
+            return Ok(YieldingBifStep::Complete { reductions: 1 });
+        }
+        let needle = needle.expect("byte range checked") as u8;
+        if self.source_generation != Some(state.generation) {
+            self.reset_scan(state.generation);
+        }
+        let mut work = 0usize;
+        while self.pending.is_none() && work < PRIM_BUFFER_WRITE_WORK_PER_SLICE {
+            let Some(segment) = state.segment(self.segment_index) else {
+                self.pending = Some(None);
+                break;
+            };
+            if self.segment_offset == segment.len() {
+                self.segment_index += 1;
+                self.segment_offset = 0;
+                work += 1;
+                continue;
+            }
+            let take =
+                (segment.len() - self.segment_offset).min(PRIM_BUFFER_WRITE_WORK_PER_SLICE - work);
+            let window = &segment[self.segment_offset..self.segment_offset + take];
+            if let Some(relative) = window.iter().position(|byte| *byte == needle) {
+                self.pending = Some(Some(
+                    self.byte_offset
+                        .checked_add(relative)
+                        .ok_or(YieldingResumeFailure::Build)?,
+                ));
+                work += relative + 1;
+            } else {
+                self.segment_offset += take;
+                self.byte_offset = self
+                    .byte_offset
+                    .checked_add(take)
+                    .ok_or(YieldingResumeFailure::Build)?;
+                work += take;
+            }
+        }
+        let Some(found) = self.pending else {
+            return Ok(YieldingBifStep::Yielded {
+                reductions: u32::try_from(work.div_ceil(32))
+                    .expect("one buffer find slice has bounded work"),
+            });
+        };
+        let flush_backing = state.prepare_flush()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = if let Some(index) = found {
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let index = builder.unsigned_integer(index as u64)?;
+                builder.tuple(&[ok, index])?
+            } else {
+                builder.atom(erly_symbols::Atom::known("not_found"))?
+            };
+            builder.select_result(result)
+        })
+        .map_err(|_| YieldingResumeFailure::Build)?;
+        context.return_prepared_term_plan(plan)?;
+        state.commit_flush(flush_backing);
+        Ok(YieldingBifStep::Complete {
+            reductions: u32::try_from(work.div_ceil(32))
+                .expect("one buffer find slice has bounded work"),
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for PrimBufferFindContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

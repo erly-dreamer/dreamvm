@@ -59,6 +59,19 @@ main(_) ->
     ok = prim_buffer:write(BadSkip, [binary:copy(<<2>>, 900)]),
     BadSkipRead = prim_buffer:read_iovec(BadSkip, 1000),
     io:format("skip_flush_segments|~p~n", [[{byte_size(B), binary:referenced_byte_size(B)} || B <- BadSkipRead]]),
+    Find = prim_buffer:new(),
+    ok = prim_buffer:write(Find, [binary:copy(<<7>>, 70000), <<8>>]),
+    io:format("find_first|~p~n", [guard(fun() -> prim_buffer:find_byte_index(Find, 7) end)]),
+    io:format("find_late|~p~n", [guard(fun() -> prim_buffer:find_byte_index(Find, 8) end)]),
+    io:format("find_missing|~p~n", [guard(fun() -> prim_buffer:find_byte_index(Find, 9) end)]),
+    io:format("find_negative|~p~n", [guard(fun() -> prim_buffer:find_byte_index(Find, -1) end)]),
+    io:format("find_overflow|~p~n", [guard(fun() -> prim_buffer:find_byte_index(Find, 2147483648) end)]),
+    FindFlush = prim_buffer:new(),
+    ok = prim_buffer:write(FindFlush, [binary:copy(<<1>>, 900)]),
+    io:format("find_flush_badarg|~p~n", [guard(fun() -> prim_buffer:find_byte_index(FindFlush, 256) end)]),
+    ok = prim_buffer:write(FindFlush, [binary:copy(<<2>>, 900)]),
+    FindFlushRead = prim_buffer:read_iovec(FindFlush, 1000),
+    io:format("find_flush_segments|~p~n", [[{byte_size(B), binary:referenced_byte_size(B)} || B <- FindFlushRead]]),
     halt(0).
 
 guard(Fun) ->
@@ -114,6 +127,13 @@ fn prim_buffer_new_size_skip_write_read_and_wrong_resource_match_otp() {
             "segment_read|{[{1100,1100},{400,400}],700}",
             "skip_flush_badarg|{exception,error,badarg}",
             "skip_flush_segments|[{900,900},{100,100}]",
+            "find_first|{return,{ok,0}}",
+            "find_late|{return,{ok,70000}}",
+            "find_missing|{return,not_found}",
+            "find_negative|{exception,error,badarg}",
+            "find_overflow|{exception,error,badarg}",
+            "find_flush_badarg|{exception,error,badarg}",
+            "find_flush_segments|[{900,900},{100,100}]",
         ],
         "OTP prim_buffer oracle changed: {otp}"
     );
