@@ -51,8 +51,8 @@ use dreamvm_trace::registry::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_trace::registry::{
     SelectedCallTraceRoute, SelectedMessageTraceClass, SelectedMessageTraceRoute,
-    SelectedSessionTracer, SelectedTraceMatchProgramRef, SelectedTraceSessionHandle,
-    SelectedTraceSessionIdentity,
+    SelectedSessionTracer, SelectedTraceDestination, SelectedTraceMatchProgramRef,
+    SelectedTraceSessionHandle, SelectedTraceSessionIdentity,
 };
 use erly_symbols::Atom;
 
@@ -326,6 +326,15 @@ fn retire_selected_trace_session_locked(
     id: u64,
 ) -> Option<TraceRegistry> {
     let registry = sessions.destroy(id)?;
+    // Retiring a session invalidates every route that may have snapshotted its
+    // tracer or pattern before the code-barrier-equivalent publication cut.
+    let generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
+    vm.selected_trace_pattern_generation.store(
+        generation
+            .checked_add(1)
+            .expect("selected trace-pattern generation exhausted"),
+        Ordering::Release,
+    );
     if registry
         .patterns
         .values()
@@ -429,6 +438,31 @@ fn selected_live_monitor_session(
             Some((id, Some(sessions.selected_session_handle(id)?)))
         }
     }
+}
+
+/// Resolve the exact live custom session named by either OTP handle form.
+///
+/// The returned strong owner freezes its lifetime until the selected caller
+/// has reserved and published the operation, while the registry retains only
+/// a weak association after the call releases it.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn resolve_selected_trace_session(
+    vm: &crate::vm_registries::VmRegistries,
+    term: TermRef<'_>,
+) -> Result<Option<Arc<SelectedTraceSessionHandle>>, dreamvm_term::RegionSetTermProjectionRejection>
+{
+    let Some(argument) = selected_session_argument(term)? else {
+        return Ok(None);
+    };
+    let sessions = vm
+        .trace
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(
+        selected_live_monitor_session(&sessions, SelectedMonitorSessionSpecifier::Custom(argument))
+            .and_then(|(_, handle)| handle),
+    )
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1285,32 +1319,6 @@ pub fn publish_selected_message_pattern(
     true
 }
 
-/// Register one selected tracee in an explicit session.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub fn publish_selected_tracee(
-    vm: &crate::vm_registries::VmRegistries,
-    session_id: u64,
-    tracee: DreamPid,
-    flags: u32,
-    tracer: DreamPid,
-) -> bool {
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if session_id != SESSION_DEFAULT && sessions.get(session_id).is_none() {
-        return false;
-    }
-    let tracees = &mut sessions.get_or_default_mut(session_id).tracees;
-    if flags == 0 {
-        tracees.remove(&tracee);
-    } else {
-        tracees.insert(tracee, (flags, tracer));
-    }
-    true
-}
-
 /// Snapshot selected call routes without retaining the VM registry lock.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -1371,14 +1379,16 @@ pub fn prepare_unconditional_selected_send_event(
     tracee: &DreamPid,
     target: ResidentSendTraceTarget,
     operation: ResidentSendTraceOperation,
-) -> Result<(DreamPid, ResidentSendTraceRecipe), (SelectedMessageTraceRoute, dreamvm_term::OwnedTerm)>
-{
+) -> Result<
+    (SelectedTraceDestination, ResidentSendTraceRecipe),
+    (SelectedMessageTraceRoute, dreamvm_term::OwnedTerm),
+> {
     if route.program.is_some() {
         return Err((route, message));
     }
     let timestamp = dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(route.flags));
     Ok((
-        route.tracer,
+        route.destination,
         ResidentSendTraceRecipe::new(message, tracee.clone(), target, operation, timestamp),
     ))
 }
@@ -1394,7 +1404,7 @@ pub fn prepare_unconditional_selected_send_event_with_owned_target(
     target: dreamvm_term::OwnedTerm,
     operation: ResidentSendTraceOperation,
 ) -> Result<
-    (DreamPid, ResidentSendTraceRecipe),
+    (SelectedTraceDestination, ResidentSendTraceRecipe),
     (
         SelectedMessageTraceRoute,
         dreamvm_term::OwnedTerm,
@@ -1406,7 +1416,7 @@ pub fn prepare_unconditional_selected_send_event_with_owned_target(
     }
     let timestamp = dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(route.flags));
     Ok((
-        route.tracer,
+        route.destination,
         ResidentSendTraceRecipe::with_owned_target(
             message,
             tracee.clone(),
@@ -1427,7 +1437,7 @@ pub fn prepare_unconditional_selected_send_event_with_owned_target(
 #[doc(hidden)]
 pub struct SelectedExceptionFromTraceMark {
     expected_generation: u64,
-    tracer: DreamPid,
+    destination: SelectedTraceDestination,
     module: Atom,
     function: Atom,
     arity: u32,
@@ -1440,7 +1450,7 @@ impl std::fmt::Debug for SelectedExceptionFromTraceMark {
         formatter
             .debug_struct("SelectedExceptionFromTraceMark")
             .field("expected_generation", &self.expected_generation)
-            .field("tracer", &self.tracer)
+            .field("destination", &self.destination)
             .field("module", &self.module)
             .field("function", &self.function)
             .field("arity", &self.arity)
@@ -1455,7 +1465,7 @@ impl SelectedExceptionFromTraceMark {
     #[doc(hidden)]
     pub fn new(
         expected_generation: u64,
-        tracer: DreamPid,
+        destination: SelectedTraceDestination,
         module: Atom,
         function: Atom,
         arity: u32,
@@ -1463,7 +1473,7 @@ impl SelectedExceptionFromTraceMark {
     ) -> Self {
         Self {
             expected_generation,
-            tracer,
+            destination,
             module,
             function,
             arity,
@@ -1478,7 +1488,7 @@ impl SelectedExceptionFromTraceMark {
 #[must_use = "an exception-from event must publish, retry, or retire"]
 pub struct SelectedExceptionFromEvent {
     expected_generation: u64,
-    tracer: DreamPid,
+    destination: SelectedTraceDestination,
     recipe: ResidentExceptionFromTraceRecipe,
 }
 
@@ -1487,8 +1497,14 @@ impl SelectedExceptionFromEvent {
     /// Split the generation guard, tracer route, and destination recipe.
     #[doc(hidden)]
     #[must_use]
-    pub fn into_parts(self) -> (u64, DreamPid, ResidentExceptionFromTraceRecipe) {
-        (self.expected_generation, self.tracer, self.recipe)
+    pub fn into_parts(
+        self,
+    ) -> (
+        u64,
+        SelectedTraceDestination,
+        ResidentExceptionFromTraceRecipe,
+    ) {
+        (self.expected_generation, self.destination, self.recipe)
     }
 }
 
@@ -1511,7 +1527,7 @@ pub fn prepare_selected_exception_from_event(
     }
     let SelectedExceptionFromTraceMark {
         expected_generation,
-        tracer,
+        destination,
         module,
         function,
         arity,
@@ -1522,7 +1538,7 @@ pub fn prepare_selected_exception_from_event(
     );
     Ok(SelectedExceptionFromEvent {
         expected_generation,
-        tracer,
+        destination,
         recipe,
     })
 }

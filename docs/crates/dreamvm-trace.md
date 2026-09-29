@@ -84,6 +84,15 @@ Three modules, all pure (no per-VM container, no I/O):
     VM-supplied nonblocking cleanup callback after publication; that callback
     queues teardown rather than taking the registry lock in a destructor.
     An unarmed handle from a refused return never queues cleanup.
+  - `SelectedTraceeAssociation` and `SelectedTraceDestination`: selected
+    tracee membership retains a direct process, port, or module destination,
+    or a weak edge to a custom session's tracer. Event snapshots upgrade the
+    weak edge only while the session remains live and carry the detached module
+    state through a source-free owner. The selected membership map is the only
+    selected route source; the old PID-only map serves inverse callbacks.
+    Admission reserves all target slots before flag and result publication.
+    Call and message routes follow OTP's default-first, newest-custom-first
+    session order.
 
 - `message`: the shared scalar snapshot values:
   - `snapshot_timestamp(ts_type)` samples OTP's NOW `{MS,S,US}`,

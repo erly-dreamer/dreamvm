@@ -78,14 +78,67 @@ pub enum SelectedCallTracePattern {
     Program(SelectedTraceMatchProgramRef),
 }
 
+/// Source-free destination retained by one selected trace event.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum SelectedTraceDestination {
+    /// Process mailbox delivery.
+    Process(ErlPid),
+    /// Port output through the selected driver terminal.
+    Port(ErlPort),
+    /// Tracer-module callback with its exact detached state owner.
+    Module { module: Atom, state: OwnedTerm },
+}
+
+/// One tracee's selected tracer association.
+///
+/// A session association stays weak so registry membership cannot keep a
+/// session alive after its final strong magic reference is collected.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum SelectedTraceeAssociation {
+    /// An explicit tracer or the caller fallback of a tracer-less session.
+    Direct(SelectedTraceDestination),
+    /// The tracer owned by a live custom session handle.
+    Session(Weak<SelectedTraceSessionHandle>),
+}
+
+impl SelectedTraceeAssociation {
+    /// Resolve a snapshot destination without extending session lifetime in
+    /// the registry itself. A retired session or undefined tracer has no route.
+    #[must_use]
+    pub fn destination(&self) -> Option<SelectedTraceDestination> {
+        match self {
+            Self::Direct(destination) => Some(destination.clone()),
+            Self::Session(handle) => match handle.upgrade()?.tracer() {
+                SelectedSessionTracer::Undefined => None,
+                SelectedSessionTracer::Pid(pid) => {
+                    Some(SelectedTraceDestination::Process(pid.clone()))
+                }
+                SelectedSessionTracer::Port(port) => {
+                    Some(SelectedTraceDestination::Port(port.clone()))
+                }
+                SelectedSessionTracer::Module { module, state } => {
+                    Some(SelectedTraceDestination::Module {
+                        module: module.clone(),
+                        state: state.clone(),
+                    })
+                }
+            },
+        }
+    }
+}
+
 /// One process-mailbox call route frozen for a selected call site.
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct SelectedCallTraceRoute {
+    /// Session whose tracee membership and pattern selected this event.
+    pub session_id: u64,
     /// Exact provider generation observed with this route.
     pub generation: u64,
-    /// Destination process for this session's event.
-    pub tracer: ErlPid,
+    /// Exact process, port, or module destination for this session's event.
+    pub destination: SelectedTraceDestination,
     /// Exact session flags observed with the route.
     ///
     /// A call event must use this session-local snapshot for arity and
@@ -112,10 +165,12 @@ pub enum SelectedMessageTraceClass {
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct SelectedMessageTraceRoute {
+    /// Session whose tracee membership and event pattern selected this event.
+    pub session_id: u64,
     /// Exact provider generation observed with this route.
     pub generation: u64,
-    /// Destination process for this session's event.
-    pub tracer: ErlPid,
+    /// Exact process, port, or module destination for this session's event.
+    pub destination: SelectedTraceDestination,
     /// Exact session-local flags which shape this event.
     pub flags: u32,
     /// Optional program for the session's event class.
@@ -590,6 +645,10 @@ pub struct TraceRegistry {
     /// OTP analog: the `ErtsTracerRef` linked-list on `ErtsPTabElementCommon`,
     /// which chains one ref per session for each traced process.
     pub tracees: HashMap<ErlPid, (u32, ErlPid)>,
+    /// Sole selected per-session tracee authority. The inverse `tracees`
+    /// field above remains for the old profile and is never read by selected
+    /// event snapshots or selected session publication.
+    pub selected_tracees: HashMap<ErlPid, (u32, SelectedTraceeAssociation)>,
     /// The session's deferred `trace_pattern(on_load, ...)` pattern, replayed
     /// at module scope every time a module's code becomes current.
     pub on_load: OnLoadPattern,
@@ -830,7 +889,79 @@ impl ErasedResource for TraceSessionHandle {
 #[derive(Debug, Default)]
 pub struct SessionMap(pub HashMap<u64, TraceRegistry>);
 
+/// Selected tracee admission rejected before any trace flag publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedTraceePublicationRejection {
+    /// A custom session was destroyed or its last strong handle retired.
+    MissingSession,
+    /// Host-only registry capacity could not be reserved.
+    Allocation,
+}
+
 impl SessionMap {
+    /// Reserve the complete selected tracee transaction before any process
+    /// flags or return terminal are published. The caller holds the trace
+    /// write guard across this preparation and the later publication.
+    pub fn reserve_selected_tracee(
+        &mut self,
+        session_id: u64,
+        additional: usize,
+    ) -> Result<(), SelectedTraceePublicationRejection> {
+        if session_id == SESSION_DEFAULT && !self.0.contains_key(&session_id) {
+            self.0
+                .try_reserve(1)
+                .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+            self.0.insert(session_id, TraceRegistry::default());
+        }
+        let row = self
+            .0
+            .get_mut(&session_id)
+            .ok_or(SelectedTraceePublicationRejection::MissingSession)?;
+        if session_id != SESSION_DEFAULT
+            && row
+                .selected_session_handle
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_none()
+        {
+            return Err(SelectedTraceePublicationRejection::MissingSession);
+        }
+        row.selected_tracees
+            .try_reserve(additional)
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)
+    }
+
+    /// Publish one selected tracee after its count terminal and process flags
+    /// are accepted. `reserve_selected_tracee` must have admitted capacity
+    /// under the same write guard before this call.
+    #[must_use]
+    pub fn publish_selected_tracee(
+        &mut self,
+        session_id: u64,
+        tracee: ErlPid,
+        flags: u32,
+        association: SelectedTraceeAssociation,
+    ) -> bool {
+        let Some(row) = self.0.get_mut(&session_id) else {
+            return false;
+        };
+        if session_id != SESSION_DEFAULT
+            && row
+                .selected_session_handle
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_none()
+        {
+            return false;
+        }
+        if flags == 0 {
+            row.selected_tracees.remove(&tracee);
+        } else {
+            row.selected_tracees.insert(tracee, (flags, association));
+        }
+        true
+    }
     /// Borrow the registry for `session_id`, inserting a default entry
     /// if absent (lazy init for the default session and for newly-created
     /// sessions whose first write arrives before any explicit initialisation).
@@ -1054,9 +1185,12 @@ impl SessionMap {
         };
         let mut routes = Vec::new();
         for (session_id, registry) in &self.0 {
-            let (flags, tracer) = match registry.tracees.get(tracee) {
-                Some((flags, tracer)) if flags & crate::flags::TRACE_CALLS != 0 => {
-                    (*flags, tracer.clone())
+            let (flags, destination) = match registry.selected_tracees.get(tracee) {
+                Some((flags, association)) if flags & crate::flags::TRACE_CALLS != 0 => {
+                    let Some(destination) = association.destination() else {
+                        continue;
+                    };
+                    (*flags, destination)
                 }
                 Some(_) => continue,
                 None if *session_id == SESSION_DEFAULT => {
@@ -1066,11 +1200,12 @@ impl SessionMap {
                     if pcb_flags & crate::flags::TRACE_CALLS == 0 {
                         continue;
                     }
-                    (pcb_flags, tracer.clone())
+                    (pcb_flags, SelectedTraceDestination::Process(tracer.clone()))
                 }
                 None => continue,
             };
-            if &tracer == tracee {
+            if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == tracee)
+            {
                 continue;
             }
             let Some((value, local)) = selected_covering_call_pattern(registry, &key) else {
@@ -1084,13 +1219,22 @@ impl SessionMap {
                 MatchSpecValue::Disable => continue,
             };
             routes.push(SelectedCallTraceRoute {
+                session_id: *session_id,
                 generation: 0,
-                tracer,
+                destination,
                 flags,
                 pattern,
                 local,
             });
         }
+        // OTP walks the implicit default session first, then the custom
+        // session list whose head is the newest created session.
+        routes.sort_unstable_by_key(|route| {
+            (
+                route.session_id != SESSION_DEFAULT,
+                std::cmp::Reverse(route.session_id),
+            )
+        });
         routes
     }
 
@@ -1109,30 +1253,46 @@ impl SessionMap {
         };
         let mut routes = Vec::new();
         for (session_id, registry) in &self.0 {
-            let (flags, tracer) = match registry.tracees.get(tracee) {
-                Some((flags, tracer)) if flags & flag != 0 => (*flags, tracer.clone()),
+            let (flags, destination) = match registry.selected_tracees.get(tracee) {
+                Some((flags, association)) if flags & flag != 0 => {
+                    let Some(destination) = association.destination() else {
+                        continue;
+                    };
+                    (*flags, destination)
+                }
                 Some(_) => continue,
                 None if *session_id == SESSION_DEFAULT && pcb_flags & flag != 0 => {
                     let Some(tracer) = pcb_tracer else {
                         continue;
                     };
-                    (pcb_flags, tracer.clone())
+                    (pcb_flags, SelectedTraceDestination::Process(tracer.clone()))
                 }
                 None => continue,
             };
+            if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == tracee)
+            {
+                continue;
+            }
             let event = match class {
                 SelectedMessageTraceClass::Send => &registry.send_tracing,
                 SelectedMessageTraceClass::Receive => &registry.recv_tracing,
             };
             if event.on {
                 routes.push(SelectedMessageTraceRoute {
+                    session_id: *session_id,
                     generation: 0,
-                    tracer,
+                    destination,
                     flags,
                     program: event.match_spec.clone(),
                 });
             }
         }
+        routes.sort_unstable_by_key(|route| {
+            (
+                route.session_id != SESSION_DEFAULT,
+                std::cmp::Reverse(route.session_id),
+            )
+        });
         routes
     }
 }
