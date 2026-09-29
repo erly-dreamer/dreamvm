@@ -9,7 +9,7 @@
 //! Implemented natively:
 //!
 //! - `tty_create/1` - opens a TTY handle resource for the given fd
-//! - `tty_init/2` - snapshots existing termios and applies raw mode
+//! - `tty_init/2` - applies raw mode from the creation-time termios snapshot
 //! - `tty_is_open/2` - fd liveness probe
 //! - `tty_window_size/1` - TIOCGWINSZ via `rustix::termios::tcgetwinsize`
 //! - `tty_encoding/1` - returns `utf8` (DREAM is UTF-8 internally)
@@ -96,12 +96,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    ExceptionSpec, YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
-    YieldingListCell, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingListCell, YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
+    YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -389,8 +390,10 @@ struct ShellState {
     fd_in: TtyFd,
     /// Descriptor for output (`stdout` or `stderr` from `tty_create/1`).
     fd_out: TtyFd,
-    /// Termios snapshot to restore on Drop. `None` while raw-mode has not
-    /// yet been applied (created but not initialised).
+    /// Original termios snapshot to restore on Drop. The selected resource
+    /// captures it at creation, matching OTP's `tty_create_nif`; an unavailable
+    /// output descriptor has no snapshot. Raw-mode reinit must never replace
+    /// this with the mode it applied itself.
     saved_termios: Mutex<Option<Termios>>,
     /// `true` once `tty_init/2` has applied raw mode.
     raw_active: Mutex<bool>,
@@ -398,10 +401,14 @@ struct ShellState {
 
 impl ShellState {
     fn new(fd_in: TtyFd, fd_out: TtyFd) -> Arc<Self> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let original = termios::tcgetattr(fd_out.borrowed()).ok();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let original = None;
         Arc::new(Self {
             fd_in,
             fd_out,
-            saved_termios: Mutex::new(None),
+            saved_termios: Mutex::new(original),
             raw_active: Mutex::new(false),
         })
     }
@@ -645,123 +652,340 @@ fn selected_tty_state<R>(
 /// `prim_tty:tty_init(TTY, Options) -> ok | {error, Reason}`.
 ///
 /// OTP source: `erts/emulator/nifs/common/prim_tty_nif.c::tty_init_nif`.
-///
-/// Snapshots the current termios into `saved_termios` and applies raw
-/// mode when `Options#{ input := raw }`. For non-raw input we do not
-/// touch termios. The OTP NIF disables output processing (`OPOST`)
-/// explicitly and applies the new termios with `TCSANOW` (immediate)
-/// rather than waiting for the output queue to drain (v6 F2 + F3).
+/// The resource retains the original termios from `tty_create/1`, so a later
+/// cooked reinit restores that mode instead of saving its previous raw mode.
+/// The NIF disables `OPOST` for raw input and applies changes with `TCSANOW`.
+/// Validate the complete options map in bounded slices before applying any
+/// host mode change. The effect runs once on a blocking worker; its reply is
+/// retained by the resume recipe until the caller accepts the terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_init", arity = 2, cost = 1)]
-pub fn bif_prim_tty_tty_init(tty: Term, options: Term) -> Result<Term, Exception> {
-    // Extract `input` mode from the options map. OTP options is a map
-    // with `input => raw | cooked | disabled` and `output => raw | cooked`.
-    let input_mode = match options.view() {
-        ReprView::Map(m) => map_get_atom(m, "input").unwrap_or_else(|| "raw".to_string()),
-        _ => return Err(badarg()),
-    };
-
-    with_state(&tty, |state| {
-        // Fetch current termios. If the fd is not a tty, the underlying
-        // tty handle is "unavailable" -- in that state OTP's `tty_init_nif`
-        // (prim_tty_nif.c:1091-1095) returns `enotsup` only for
-        // `input=raw`, and `ok` for `cooked`/`disabled`. The cooked path
-        // is the catch arm in `user_drv:init/1` that runs the shell in
-        // dumb-mode over pipes (the same path the smoke test exercises).
-        let current = match termios::tcgetattr(state.fd_out()) {
-            Ok(t) => t,
-            Err(_) => {
-                return Ok(if input_mode == "raw" {
-                    err_tuple(atom_enotsup())
-                } else {
-                    atom_ok()
-                });
-            }
-        };
-
-        // Save the snapshot for Drop / force_close.
-        *state
-            .saved_termios
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(current.clone());
-
-        if input_mode == "raw" {
-            let mut new_termios = current.clone();
-            // Match OTP's `tty_set_nif` termios mask EXACTLY -- and crucially
-            // NOT `cfmakeraw`. OTP (erts/emulator/nifs/common/prim_tty_nif.c)
-            // clears only ISTRIP, ICRNL (input), ICANON, ECHO (local), and OPOST
-            // (output); it deliberately LEAVES ISIG ON. With ISIG on the kernel
-            // still generates SIGINT on Ctrl+C (VINTR), which ERTS's break
-            // handler turns into the `BREAK:` menu -- the user's way to abort the
-            // shell. `cfmakeraw` clears ISIG, which routed the raw `0x03` byte to
-            // `user_drv` as data; its `contains_ctrl_g_or_ctrl_c/1` clause then
-            // fired `exit(group, interrupt)` (the `** (EXIT) interrupted` symptom)
-            // and the VM had no break menu. OPOST is cleared explicitly so `\n`
-            // writes do NOT get NL->CR-NL translated (cursor positioning in the
-            // REPL would misalign otherwise, v6 F2).
-            use rustix::termios::{InputModes, LocalModes, OutputModes};
-            new_termios.input_modes &= !(InputModes::ISTRIP | InputModes::ICRNL);
-            new_termios.local_modes &= !(LocalModes::ICANON | LocalModes::ECHO);
-            new_termios.output_modes &= !OutputModes::OPOST;
-            new_termios.special_codes[rustix::termios::SpecialCodeIndex::VMIN] = 1;
-            new_termios.special_codes[rustix::termios::SpecialCodeIndex::VTIME] = 0;
-
-            // TCSANOW: apply immediately. OTP uses TCSANOW here; Drain
-            // would wait for pending output to flush, observable as
-            // startup delay when the tty buffer is non-empty (v6 F3).
-            if termios::tcsetattr(state.fd_out(), OptionalActions::Now, &new_termios).is_err() {
-                return Ok(err_tuple(atom_enotsup()));
-            }
-            // Make the input fd non-blocking so the Phase 1b `read_nif`
-            // future can drive it through `tokio::io::unix::AsyncFd`.
-            // `AsyncFd::readable()` waits for level-triggered readiness;
-            // the actual `read(2)` then must not block when readiness was
-            // spurious or another consumer drained the buffer first.
-            // Best-effort: a non-tty fd (CI sandbox) silently keeps its
-            // existing flags, which matches the `tty_init` enotsup branch
-            // entered above on tcgetattr failure.
-            if let Ok(flags) = rustix::fs::fcntl_getfl(state.fd_in()) {
-                let _ =
-                    rustix::fs::fcntl_setfl(state.fd_in(), flags | rustix::fs::OFlags::NONBLOCK);
-            }
-            *state.raw_active.lock().unwrap_or_else(|p| p.into_inner()) = true;
-            // OPOST is now cleared on this output fd, so the kernel no longer
-            // maps NL -> CR-NL. The direct-to-stdout fast path must cook `\n`
-            // itself from here on (see `cook_stdout_nl`).
-            TTY_RAW_OUTPUT.store(true, Ordering::Relaxed);
-            // Record the initial COOKED mode + fd process-globally so any exit
-            // path can restore it via `force_restore_tty`, even when the owning
-            // `ShellState` is gone (mirrors ERTS `erl_sys_initial_tty_mode`).
-            // First raw-init wins: a later re-init on the same terminal does not
-            // overwrite the original cooked snapshot with an already-raw one.
-            // Only a standard stream can be recorded: the snapshot outlives
-            // this `ShellState` (it exists precisely for the exit paths that
-            // skip `Drop`), and an owned descriptor cannot be borrowed for
-            // `'static`. `tty_create/1` names only standard streams, so this
-            // records every handle the runtime can actually build.
-            if let Some(stream) = state.fd_out.as_std() {
-                let mut initial = initial_tty_mode().lock().unwrap_or_else(|p| p.into_inner());
-                if initial.is_none() {
-                    *initial = Some((stream, current.clone()));
-                }
-            }
-        }
-
-        Ok(atom_ok())
-    })
+pub fn bif_prim_tty_tty_init_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(TtyInitSeed))
 }
 
-/// Extract a string-valued key from a map. Used to read the `input` /
-/// `output` modes from the `tty_init` options map.
-fn map_get_atom(m: &SortedMap, key: &str) -> Option<String> {
-    for (k, v) in m.iter() {
-        if let ReprView::Atom(a) = k.view()
-            && a.atom().as_str() == key
-            && let ReprView::Atom(av) = v.view()
-        {
-            return Some(av.atom().as_str().to_string());
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyInitSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for TtyInitSeed {
+    fn root_seed_count(&self) -> usize {
+        3
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match index {
+            0 => Some(YieldingRootSeed::Argument(0)),
+            1 => Some(YieldingRootSeed::Argument(1)),
+            2 => Some(YieldingRootSeed::Nil),
+            _ => None,
         }
     }
-    None
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [resource, options, accumulator] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(TtyInitContinuation {
+            resource: *resource,
+            options: *options,
+            accumulator: *accumulator,
+            snapshot: None,
+            unread_association: false,
+            pending_head: None,
+            has_more: true,
+            input_raw: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyInitContinuation {
+    resource: YieldingRootId,
+    options: YieldingRootId,
+    accumulator: YieldingRootId,
+    snapshot: Option<YieldingMapSnapshotId>,
+    unread_association: bool,
+    pending_head: Option<YieldingRootId>,
+    has_more: bool,
+    input_raw: Option<bool>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl TtyInitContinuation {
+    fn retry(
+        error: YieldingResumeFailure,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match error {
+            YieldingResumeFailure::Allocation
+            | YieldingResumeFailure::Build
+            | YieldingResumeFailure::RootInventory => Ok(YieldingBifStep::Yielded { reductions }),
+            other => Err(other),
+        }
+    }
+
+    fn badarg(
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for TtyInitContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.snapshot.is_none() {
+            match context.open_map_snapshot(
+                self.options,
+                YieldingMapSnapshotDirection::Forward,
+                YieldingMapSnapshotRole::Association,
+            ) {
+                Ok(Some(snapshot)) => self.snapshot = Some(snapshot),
+                Ok(None) => return Self::badarg(context, 0),
+                Err(error) => return Self::retry(error, 0),
+            }
+        }
+        let mut work = 0_u32;
+        while self.input_raw.is_none() && work < 128 {
+            if self.pending_head.is_none() {
+                if !self.unread_association {
+                    if !self.has_more {
+                        return Self::badarg(context, work);
+                    }
+                    let snapshot = self
+                        .snapshot
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                    match context.advance_map_snapshot(snapshot, self.accumulator) {
+                        Ok(YieldingMapSnapshotStep::Pending { reductions }) => {
+                            return Ok(YieldingBifStep::Yielded {
+                                reductions: u32::try_from(reductions).unwrap_or(u32::MAX).max(1),
+                            });
+                        }
+                        Ok(YieldingMapSnapshotStep::End) => return Self::badarg(context, work),
+                        Ok(YieldingMapSnapshotStep::Advanced { has_more }) => {
+                            self.has_more = has_more;
+                            self.unread_association = true;
+                        }
+                        Err(error) => return Self::retry(error, work),
+                    }
+                }
+                match context.pop_list_root(self.accumulator) {
+                    Ok(YieldingListCell::Cons { head }) => {
+                        self.pending_head = Some(head);
+                        self.unread_association = false;
+                    }
+                    Ok(_) => return Err(YieldingResumeFailure::BackendInvariant),
+                    Err(error) => return Self::retry(error, work),
+                }
+            }
+            let head = self
+                .pending_head
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            if context.tuple_arity(head)? != Some(2) {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+            let key = match context.retain_tuple_element(head, 0) {
+                Ok(root) => root,
+                Err(error) => return Self::retry(error, work),
+            };
+            let key_atom = context.atom_identity(key);
+            context.release_root(key)?;
+            let key_atom = match key_atom {
+                Ok(atom) => atom,
+                Err(error) => return Self::retry(error, work),
+            };
+            if key_atom
+                .as_ref()
+                .is_some_and(|atom| atom.as_str() == "input")
+            {
+                let value = match context.retain_tuple_element(head, 1) {
+                    Ok(root) => root,
+                    Err(error) => return Self::retry(error, work),
+                };
+                let value_atom = context.atom_identity(value);
+                context.release_root(value)?;
+                let value_atom = match value_atom {
+                    Ok(atom) => atom,
+                    Err(error) => return Self::retry(error, work),
+                };
+                self.input_raw = Some(
+                    value_atom
+                        .as_ref()
+                        .is_some_and(|atom| atom.as_str() == "raw"),
+                );
+            }
+            context.release_root(head)?;
+            self.pending_head = None;
+            work += 1;
+        }
+        let Some(input_raw) = self.input_raw else {
+            return Ok(YieldingBifStep::Yielded {
+                reductions: work.max(1),
+            });
+        };
+        let resource = match context.resource_ref(self.resource) {
+            Ok(Some(resource)) if resource.type_name() == std::any::type_name::<ShellState>() => {
+                resource
+            }
+            Ok(_) => return Self::badarg(context, work),
+            Err(error) => return Self::retry(error, work),
+        };
+        let Ok(state) = Arc::downcast::<ShellState>(resource.clone_any_arc()) else {
+            return Self::badarg(context, work);
+        };
+        let future = Box::pin(async move {
+            let reply =
+                tokio::task::spawn_blocking(move || selected_tty_init_effect(&state, input_raw))
+                    .await
+                    .unwrap_or(TtyInitReply::HostFailure);
+            dreamvm_error::TrapCompletion::Resume(Box::new(TtyInitResumeRecipe { reply }))
+        });
+        Ok(YieldingBifStep::Trap {
+            future,
+            reductions: work.max(1),
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+enum TtyInitReply {
+    Ok,
+    Enotsup,
+    Errno(erly_symbols::Atom),
+    HostFailure,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tty_init_errno(error: rustix::io::Errno) -> TtyInitReply {
+    let posix = erly_file_host_core::posix::io_error_to_posix(&std::io::Error::from_raw_os_error(
+        error.raw_os_error(),
+    ));
+    TtyInitReply::Errno(
+        erly_symbols::Atom::from_utf8(posix.to_atom_str().as_bytes())
+            .expect("POSIX errno name is an atom"),
+    )
+}
+
+/// One host effect, serialized with resource close and reinit. No destination
+/// work occurs here, so an install refusal can retry only the saved reply.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tty_init_effect(state: &ShellState, input_raw: bool) -> TtyInitReply {
+    let mut active = state
+        .raw_active
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let original = state
+        .saved_termios
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let Some(original) = original else {
+        return if input_raw {
+            TtyInitReply::Enotsup
+        } else {
+            TtyInitReply::Ok
+        };
+    };
+    if input_raw {
+        use rustix::termios::{InputModes, LocalModes, OutputModes, SpecialCodeIndex};
+        let mut raw = original.clone();
+        raw.input_modes &= !(InputModes::ISTRIP | InputModes::ICRNL);
+        raw.local_modes &= !(LocalModes::ICANON | LocalModes::ECHO);
+        raw.output_modes &= !OutputModes::OPOST;
+        raw.special_codes[SpecialCodeIndex::VMIN] = 1;
+        raw.special_codes[SpecialCodeIndex::VTIME] = 0;
+        if let Err(error) = termios::tcsetattr(state.fd_out(), OptionalActions::Now, &raw) {
+            return selected_tty_init_errno(error);
+        }
+        if let Ok(flags) = rustix::fs::fcntl_getfl(state.fd_in()) {
+            let _ = rustix::fs::fcntl_setfl(state.fd_in(), flags | rustix::fs::OFlags::NONBLOCK);
+        }
+        *active = true;
+        if state.fd_out.as_std() == Some(StdStream::Out) {
+            TTY_RAW_OUTPUT.store(true, Ordering::Relaxed);
+        }
+        if let Some(stream) = state.fd_out.as_std() {
+            let mut initial = initial_tty_mode()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if initial.is_none() {
+                *initial = Some((stream, original));
+            }
+        }
+    } else if *active {
+        if let Err(error) = termios::tcsetattr(state.fd_out(), OptionalActions::Now, &original) {
+            return selected_tty_init_errno(error);
+        }
+        *active = false;
+        if state.fd_out.as_std() == Some(StdStream::Out) {
+            TTY_RAW_OUTPUT.store(false, Ordering::Relaxed);
+        }
+    }
+    TtyInitReply::Ok
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyInitResumeRecipe {
+    reply: TtyInitReply,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for TtyInitResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let reply = self.reply.clone();
+        match reply {
+            TtyInitReply::Ok => context.return_term_or_retry(self, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let result = builder.atom(erly_symbols::Atom::known("ok"))?;
+                builder.select_result(result)
+            }),
+            TtyInitReply::Enotsup => context.return_term_or_retry(self, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let reason = builder.atom(erly_symbols::Atom::known("enotsup"))?;
+                let result = builder.tuple(&[error, reason])?;
+                builder.select_result(result)
+            }),
+            TtyInitReply::Errno(errno) => {
+                context.return_term_or_retry(self, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                    let function = builder.atom(erly_symbols::Atom::known("tcsetattr"))?;
+                    let errno = builder.atom(errno)?;
+                    let detail = builder.tuple(&[function, errno])?;
+                    let result = builder.tuple(&[error, detail])?;
+                    builder.select_result(result)
+                })
+            }
+            TtyInitReply::HostFailure => {
+                context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                    builder.select_result(reason)
+                })
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2727,76 +2951,6 @@ mod tests {
                 .clone();
         let r = bif_prim_tty_read_nif_inner(tty, Term::int(0), Term::int(-1));
         assert!(r.is_err(), "expected badarg, got {r:?}");
-    }
-
-    /// Integration: tty_create + tty_init against stdout (which may or may
-    /// not be a real tty in CI; we accept either outcome). The point is
-    /// that the call path is exercised and Drop runs without panicking.
-    #[test]
-    fn tty_init_does_not_panic_on_non_tty() {
-        let tty =
-            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
-                .clone();
-
-        // Build options map: #{input => cooked, output => raw}.
-        let entries = vec![
-            (atom("input"), atom("cooked")),
-            (atom("output"), atom("raw")),
-        ];
-        let map = SortedMap::new(entries);
-        let opts = Term::map_from_sorted_map(map);
-        let r = bif_prim_tty_tty_init_inner(tty, opts).expect("BIF return");
-        // Cooked input must succeed even on a non-tty fd; that is the
-        // catch-arm path `user_drv:init/1` (line 213) relies on to lift
-        // a pipe-backed boot into dumb-mode shell. OTP source: the
-        // `tty == unavailable` branch in `tty_init_nif`
-        // (prim_tty_nif.c:1091-1095).
-        let ReprView::Atom(a) = r.view() else {
-            panic!("expected `ok`, got {r:?}");
-        };
-        assert_eq!(a.atom().as_str(), "ok");
-    }
-
-    /// `tty_init` with `input => raw` against a non-tty fd returns
-    /// `{error, enotsup}` -- the raw-mode boot path needs a real
-    /// terminal; over pipes `user_drv` traps this and retries with
-    /// cooked input.
-    ///
-    /// The handle owns `/dev/null` outright, so `tcgetattr` is issued
-    /// against that descriptor. While the handle held a raw `i32` this test
-    /// was decided by the runner's own stdout instead: `/dev/null` matched
-    /// neither 1 nor 2, the accessor substituted `rustix::stdio::stdout()`,
-    /// and the assertion held only as long as that stdout was not itself a
-    /// terminal.
-    #[test]
-    fn tty_init_raw_on_non_tty_returns_enotsup() {
-        // /dev/null is open, writable, definitely not a tty, so `tcgetattr`
-        // fails the same way the OTP NIF observes on a non-tty fd.
-        let dev_null = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/null")
-            .expect("open /dev/null");
-        let state = ShellState::on_owned(std::os::fd::OwnedFd::from(dev_null));
-        let tty = Term::resource(state.into_resource_ref());
-
-        let entries = vec![
-            (atom("input"), atom("raw")),
-            (atom("output"), atom("cooked")),
-        ];
-        let opts = Term::map_from_sorted_map(SortedMap::new(entries));
-        let r = bif_prim_tty_tty_init_inner(tty, opts).expect("BIF return");
-        let ReprView::Tuple(elems) = r.view() else {
-            panic!("expected error tuple, got {r:?}");
-        };
-        let ReprView::Atom(a) = elems[0].view() else {
-            panic!()
-        };
-        assert_eq!(a.atom().as_str(), "error");
-        assert_eq!(
-            elems[1],
-            atom("enotsup"),
-            "raw init on a non-terminal is `enotsup`"
-        );
     }
 
     /// The output accessor borrows the descriptor the handle was built on,

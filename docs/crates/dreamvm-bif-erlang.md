@@ -1212,7 +1212,8 @@ state behind `VmRegistries` is not a substitute for classifying its real
 ownership.
 
 A `prim_tty` handle names the descriptor it was built on as a value, not as a
-raw descriptor number. `tty_create/1` produces only the three standard streams,
+raw descriptor number. `tty_create/1` accepts stdout or stderr as output and
+uses stdin as input,
 which is what lets the exit-path cooked-termios snapshot outlive the handle
 that recorded it. The accessors are total: nothing substitutes a standard
 stream for a descriptor it cannot otherwise name, so every `tcgetattr`,
@@ -1227,9 +1228,12 @@ value. Selected `tty_is_open/2` validates that handle, then polls the named
 standard descriptor for hangup, independent of the handle's output choice.
 Selected `tty_window_size/1` queries input then output and discards zero
 dimensions as the NIF does. On Unix, `tty_encoding/1` returns `utf8` without
-inspecting its argument.
-The raw-mode `tty_init/2` effect and `tty_select`/read/write host actions
-remain separate producer and terminal boundaries.
+inspecting its argument. Selected `tty_init/2` retains the termios captured at
+resource creation and reads the complete options map in bounded slices. It
+applies the pinned raw-mode mask or restores that original mode on a blocking
+worker, then retries only destination installation of the saved reply. A
+nonterminal raw init returns `{error,enotsup}`; a cooked init succeeds. The
+`tty_select`/read/write host actions remain separate terminal boundaries.
 Selected `prim_tty:sizeof_wchar/0` installs the host C `wchar_t` width as a
 scalar.
 Selected `prim_tty:isprint/1` reads the host libc byte classification in the
