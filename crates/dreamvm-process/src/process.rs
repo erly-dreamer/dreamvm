@@ -4187,6 +4187,9 @@ pub struct SelectedPendingReceiveTrace {
     /// Read-only copy of the still-visible mailbox message, retained after a
     /// successful detach so destination retries never copy the source twice.
     pub message_source: Option<OwnedTerm>,
+    /// The scheduler owns the complete prepared destination cohort. The
+    /// resident holder remains as the arrival gate until that cohort commits.
+    pub batch_prepared: bool,
 }
 
 impl ProcessRareState {

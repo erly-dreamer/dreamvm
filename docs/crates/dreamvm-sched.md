@@ -2450,9 +2450,17 @@ detached-term ABI.
 Selected local sends now attach the exact sending PID to staged messages.
 Distribution envelopes carry the peer node atom, and processless NIF sends
 carry `undefined`, matching OTP's message-origin field. The enqueue-side
-ordinary receive trace terminal is still pending: it must consume this
-origin after mailbox visibility and before the next arrival, with all session
-match specs and destinations admitted before publication.
+ordinary receive trace terminal consumes this
+origin after mailbox visibility and before the next arrival. The selected BEAM
+receiver now retains an exact inbox bookmark, typed origin, and frozen session
+routes while the next arrival waits. A read-only copied message source survives
+allocation retries. Process destinations preflight as one cohort; IP tracer
+frames encode in bounded windows under a per-PID scheduler batch, then reserve
+the full port fanout before route-order commit. The batch retires on normal,
+contained, or halted process close, and the bookmark blocks a second arrival
+until its event completes. Nonempty receive match specs and module tracer
+callbacks remain pending without publishing a route prefix. Taskless and
+Rust-host receiver service still needs the same owner-side terminal.
 
 Selected BEAM sends use one destination transaction for the `Send` opcode and
 `erlang:send/2,3`. It retains the authored target for ordinary tracing while

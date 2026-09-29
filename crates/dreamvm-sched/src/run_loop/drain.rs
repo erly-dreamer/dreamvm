@@ -1021,7 +1021,7 @@ impl Scheduler {
                 continue;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            match self.kernel.drain_selected_resident_staging(&pid) {
+            match self.kernel.drain_selected_resident_staging(&pid, Some(&mut self.io.port_table)) {
                 crate::process_kernel::ResidentStagedDrainOutcome::Missing => continue,
                 crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
                 | crate::process_kernel::ResidentStagedDrainOutcome::Parked => {
@@ -1085,7 +1085,7 @@ impl Scheduler {
             {
                 break;
             }
-            let outcome = self.kernel.drain_selected_resident_staging(&pid);
+            let outcome = self.kernel.drain_selected_resident_staging(&pid, Some(&mut self.io.port_table));
             match outcome {
                 crate::process_kernel::ResidentStagedDrainOutcome::Missing => {}
                 crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
@@ -1795,7 +1795,7 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
                 continue;
             }
-            let completed = match self.kernel.drain_selected_resident_staging(&pid) {
+            let completed = match self.kernel.drain_selected_resident_staging(&pid, Some(&mut self.io.port_table)) {
                 crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
                 crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
                 | crate::process_kernel::ResidentStagedDrainOutcome::Parked => false,

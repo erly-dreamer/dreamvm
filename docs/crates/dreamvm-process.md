@@ -1666,6 +1666,17 @@ projection exposes canonical scalar and identity fields while retaining the
 message, authored target, or exception value as exact detached `OwnedTerm`
 roles. The process crate does not serialize or publish a port frame.
 
+Ordinary selected receive tracing retains the exact inbox publication epoch,
+priority lane, typed `ERL_MESSAGE_FROM` origin, and frozen session routes in
+the receiver's rare state. The bookmarked mailbox root stays visible across a
+read-only, retryable owned copy and all destination refusals. A scheduler batch
+marks the holder as prepared before any route publishes, so an active slot
+cannot prepare the same event again. The selected message-trace recipe builds
+`{trace, Tracee, 'receive', Message}` and its timestamped form in a process
+tracer's heap, or lends the same owned message to the IP port ETF encoder. The
+holder retires only after the complete route cohort commits or the receiver
+closes.
+
 `SelectedProcessBifRegistration` is the process-aware lexical BIF inventory.
 Its higher-ranked body
 receives the caller, one lexical `NativeCall` and `BifArgs` cohort, and a
