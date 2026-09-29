@@ -8645,22 +8645,6 @@ fn term_to_display_string(t: &Term) -> String {
 /// OTP source: `erts/emulator/beam/erl_bif_code.c:prepare_loading_2` (also
 /// mirrored in `erts/emulator/beam/beam_load.c`): calls `erts_alloc_loader_state`,
 /// validates the BEAM binary, then returns the loader state as an opaque term.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "prepare_loading",
-    arity = 2,
-    cost = 10,
-    wants_env = true
-)]
-pub fn bif_prepare_loading(
-    env: &mut dyn EnvOps,
-    module: Term,
-    beam_binary: Term,
-) -> Result<Term, Exception> {
-    prepare_loading_impl(env, &module, &beam_binary)
-}
-
 /// The shared body of `erlang:prepare_loading/2` and
 /// `erts_internal:prepare_loading/2` (OTP's `erlang.erl` delegates the former to
 /// the latter; DREAM registers both natively, so they share one implementation
