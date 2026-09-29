@@ -12966,6 +12966,195 @@ impl OwnedSemanticForeignFragmentDiscovery {
     }
 }
 
+pub(super) enum OwnedSemanticCrossBackingProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedStoreCapacity {
+        work_charged: usize,
+        required: OwnedSemanticNestedStoreCapacity,
+    },
+    NeedForeignCapacity {
+        work_charged: usize,
+        required_sources: usize,
+        required_indices: usize,
+    },
+    NeedMapCapacity {
+        work_charged: usize,
+        source: usize,
+        required: OwnedSemanticMapDiscoveryCapacity,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum OwnedSemanticCrossBackingPhase {
+    Stores,
+    Fragments,
+    OpaqueFeed,
+    Complete,
+}
+
+/// Fixed-point census across a detached Fragment's opaque Store maps and
+/// every Fragment or nested Store reached from their immutable entries. It
+/// retains the original detached source and never exposes a partial semantic
+/// plan. Each call charges at most its requested number of source edges.
+pub(super) struct OwnedSemanticCrossBackingDiscovery {
+    initial: OwnedSemanticMapDiscovery,
+    nested: OwnedSemanticNestedStoreDiscovery,
+    foreign: Option<OwnedSemanticForeignFragmentDiscovery>,
+    phase: OwnedSemanticCrossBackingPhase,
+}
+
+impl OwnedSemanticCrossBackingDiscovery {
+    pub(super) fn new(
+        initial: OwnedSemanticMapDiscovery,
+    ) -> Result<Self, PersistentMapRejection> {
+        let nested = OwnedSemanticNestedStoreDiscovery::new(&initial)?;
+        Ok(Self {
+            initial,
+            nested,
+            foreign: None,
+            phase: OwnedSemanticCrossBackingPhase::Stores,
+        })
+    }
+
+    pub(super) fn reserve_store_capacity(
+        &mut self,
+        required: OwnedSemanticNestedStoreCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        self.nested.reserve_capacity(required)
+    }
+
+    pub(super) fn reserve_foreign_capacity(
+        &mut self,
+        required_sources: usize,
+        required_indices: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        self.foreign
+            .as_mut()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .reserve_capacity(required_sources, required_indices)
+    }
+
+    pub(super) fn reserve_map_capacity(
+        &mut self,
+        source: usize,
+        required: OwnedSemanticMapDiscoveryCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        self.foreign
+            .as_mut()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .reserve_map_capacity(source, required)
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticCrossBackingProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic cross-backing census needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            match self.phase {
+                OwnedSemanticCrossBackingPhase::Stores => {
+                    match self.nested.resume(&self.initial, 1)? {
+                        OwnedSemanticNestedStoreProgress::Pending { work_charged } => {
+                            charged += work_charged;
+                        }
+                        OwnedSemanticNestedStoreProgress::NeedCapacity {
+                            work_charged,
+                            required,
+                        } => {
+                            return Ok(OwnedSemanticCrossBackingProgress::NeedStoreCapacity {
+                                work_charged: charged + work_charged,
+                                required,
+                            });
+                        }
+                        OwnedSemanticNestedStoreProgress::Ready { work_charged } => {
+                            charged += work_charged;
+                            if self.foreign.is_none() {
+                                self.foreign =
+                                    Some(OwnedSemanticForeignFragmentDiscovery::new(&self.nested)?);
+                            }
+                            self.phase = OwnedSemanticCrossBackingPhase::Fragments;
+                        }
+                    }
+                }
+                OwnedSemanticCrossBackingPhase::Fragments => {
+                    let foreign = self
+                        .foreign
+                        .as_mut()
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    match foreign.resume(&self.nested, 1)? {
+                        OwnedSemanticForeignFragmentProgress::Pending { work_charged } => {
+                            charged += work_charged;
+                        }
+                        OwnedSemanticForeignFragmentProgress::NeedCapacity {
+                            work_charged,
+                            required_sources,
+                            required_indices,
+                        } => {
+                            return Ok(OwnedSemanticCrossBackingProgress::NeedForeignCapacity {
+                                work_charged: charged + work_charged,
+                                required_sources,
+                                required_indices,
+                            });
+                        }
+                        OwnedSemanticForeignFragmentProgress::NeedMapCapacity {
+                            work_charged,
+                            source,
+                            required,
+                        } => {
+                            return Ok(OwnedSemanticCrossBackingProgress::NeedMapCapacity {
+                                work_charged: charged + work_charged,
+                                source,
+                                required,
+                            });
+                        }
+                        OwnedSemanticForeignFragmentProgress::Ready { work_charged } => {
+                            charged += work_charged;
+                            self.phase = OwnedSemanticCrossBackingPhase::OpaqueFeed;
+                        }
+                    }
+                }
+                OwnedSemanticCrossBackingPhase::OpaqueFeed => {
+                    let foreign = self
+                        .foreign
+                        .as_mut()
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    match foreign.feed_opaque_stores(&mut self.nested, 1)? {
+                        OwnedSemanticForeignOpaqueProgress::Pending { work_charged } => {
+                            charged += work_charged;
+                        }
+                        OwnedSemanticForeignOpaqueProgress::Ready { work_charged } => {
+                            charged += work_charged;
+                            self.phase = if self.nested.complete {
+                                OwnedSemanticCrossBackingPhase::Complete
+                            } else {
+                                OwnedSemanticCrossBackingPhase::Stores
+                            };
+                        }
+                    }
+                }
+                OwnedSemanticCrossBackingPhase::Complete => {
+                    return Ok(OwnedSemanticCrossBackingProgress::Ready {
+                        work_charged: charged,
+                    });
+                }
+            }
+        }
+        Ok(OwnedSemanticCrossBackingProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct OwnedSemanticNestedStoreOrderCapacity {
     orders: usize,
@@ -18267,6 +18456,75 @@ mod tests {
         }
         assert_eq!(discovery.maps.len(), 2);
         assert_eq!(discovery.postorder.len(), 2);
+    }
+
+    #[test]
+    fn owned_semantic_cross_backing_census_reaches_store_and_foreign_fragment() {
+        let domains = TestDomains::new();
+        let (initial_root, initial_probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
+        let PersistentMapPairRoot::Fragment(initial_root) = initial_root.into_map_pair_root()
+        else {
+            panic!("fixture lost its Fragment root");
+        };
+        let mut initial = OwnedSemanticMapDiscovery::new(
+            OwnedTerm::from_persistent_map_pair_fragment(initial_root),
+        );
+        loop {
+            match initial.resume(1).unwrap() {
+                OwnedSemanticMapDiscoveryProgress::Pending { .. } => {}
+                OwnedSemanticMapDiscoveryProgress::NeedCapacity { required, .. } => {
+                    initial.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticMapDiscoveryProgress::Ready { .. } => break,
+            }
+        }
+        let (foreign_root, foreign_probe) = domains.flat_map_of_small_pairs(&[(2, 20)]);
+        let leaf = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(7), small(70))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let outer = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(small(1), foreign_root), (small(3), leaf)],
+            )
+            .unwrap(),
+        );
+        initial.opaque_maps.push(OwnedSemanticOpaqueMap {
+            locus: initial.maps[0],
+            store: outer,
+        });
+        let mut cross = OwnedSemanticCrossBackingDiscovery::new(initial).unwrap();
+        loop {
+            match cross.resume(1).unwrap() {
+                OwnedSemanticCrossBackingProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticCrossBackingProgress::NeedStoreCapacity { required, .. } => {
+                    cross.reserve_store_capacity(required).unwrap();
+                }
+                OwnedSemanticCrossBackingProgress::NeedForeignCapacity {
+                    required_sources,
+                    required_indices,
+                    ..
+                } => cross
+                    .reserve_foreign_capacity(required_sources, required_indices)
+                    .unwrap(),
+                OwnedSemanticCrossBackingProgress::NeedMapCapacity {
+                    source, required, ..
+                } => cross.reserve_map_capacity(source, required).unwrap(),
+                OwnedSemanticCrossBackingProgress::Ready { .. } => break,
+                _ => panic!("cross-backing census exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(cross.nested.stores.len(), 2);
+        assert_eq!(cross.nested.fragment_roots.len(), 1);
+        assert_eq!(cross.foreign.as_ref().unwrap().sources.len(), 1);
+        assert_eq!(cross.foreign.as_ref().unwrap().sources[0].maps.len(), 1);
+        drop(cross);
+        assert!(initial_probe.upgrade().is_none());
+        assert!(foreign_probe.upgrade().is_none());
     }
 
     #[test]
