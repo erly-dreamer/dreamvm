@@ -1006,6 +1006,12 @@ impl<'resident> ProcessBifContext<'resident> {
         self.residents.mint_ref()
     }
 
+    /// Mint one canonical `erlang:make_ref/0` identity in this VM domain.
+    #[doc(hidden)]
+    pub fn mint_reference(&self) -> dreamvm_term::Ref {
+        self.residents.mint_ref()
+    }
+
     /// Mint one canonical process-monitor identity before its lexical return.
     #[doc(hidden)]
     pub fn mint_monitor_reference(&self) -> dreamvm_term::Ref {

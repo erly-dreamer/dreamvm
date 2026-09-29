@@ -3374,6 +3374,36 @@ pub fn bif_make_ref_0(env: &mut dyn EnvOps) -> Result<Term, Exception> {
     Ok(Term::reference(env.make_ref()))
 }
 
+/// Selected `erlang:make_ref/0` mints from the process owner's canonical VM
+/// identity domain and installs the reference in the caller's destination.
+/// A rejected destination build leaves the minted value unobservable; the
+/// shared counter may skip that value without violating reference uniqueness.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "make_ref",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_make_ref_0_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let reference = process.mint_reference();
+    match call.return_built(args, &[], move |builder| {
+        let reference = builder.reference(reference)?;
+        builder.select(reference)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("a rejected reference build leaves the exception terminal available"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Process-dictionary BIFs (interpreter process authority)
 //
