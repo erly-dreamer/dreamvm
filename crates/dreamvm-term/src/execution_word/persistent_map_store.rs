@@ -14634,6 +14634,7 @@ pub(super) enum OwnedSemanticCrossBackingScheduleProgress {
         work_charged: usize,
         required: OwnedSemanticNestedStoreOrderCapacity,
     },
+    NeedOverrideCapacity { work_charged: usize, required: usize },
     NeedDependencyCapacity { work_charged: usize, required: usize },
     NeedScratch {
         work_charged: usize,
@@ -14732,11 +14733,16 @@ impl OwnedSemanticCrossBackingSchedule {
                 message: "owned semantic opaque map routing needs work budget",
             });
         }
-        let Some(OwnedSemanticCrossBackingStoreState::Ready(store_sorter)) = self.store.as_ref()
-        else {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "owned semantic Store order is incomplete",
-            });
+        let store_indices = match self.store.as_ref() {
+            Some(OwnedSemanticCrossBackingStoreState::Sort { sorter, .. })
+            | Some(OwnedSemanticCrossBackingStoreState::Ready(sorter)) => {
+                &sorter.builder.discovery.indices
+            }
+            _ => {
+                return Err(PersistentMapRejection::SemanticContract {
+                    message: "owned semantic Store order is incomplete",
+                });
+            }
         };
         if self.overrides_complete {
             return Ok(OwnedSemanticOverrideProgress::Ready { work_charged: 0 });
@@ -14755,10 +14761,7 @@ impl OwnedSemanticCrossBackingSchedule {
                 .opaque_maps
                 .get(self.override_map)
             {
-                let store = store_sorter
-                    .builder
-                    .discovery
-                    .indices
+                let store = store_indices
                     .get(&PersistentNestedStoreIdentity::from_store(&opaque.store))
                     .copied()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
@@ -14970,6 +14973,28 @@ impl OwnedSemanticCrossBackingSchedule {
         }
         let mut charged = 0;
         while charged < work_budget {
+            if matches!(self.store, Some(OwnedSemanticCrossBackingStoreState::Sort { .. }))
+                && !self.overrides_complete
+            {
+                match self.resume_overrides(1)? {
+                    OwnedSemanticOverrideProgress::Pending { work_charged } => {
+                        charged += work_charged;
+                        continue;
+                    }
+                    OwnedSemanticOverrideProgress::NeedCapacity { required, .. } => {
+                        return Ok(
+                            OwnedSemanticCrossBackingScheduleProgress::NeedOverrideCapacity {
+                                work_charged: charged,
+                                required,
+                            },
+                        );
+                    }
+                    OwnedSemanticOverrideProgress::Ready { work_charged } => {
+                        charged += work_charged.max(1);
+                        continue;
+                    }
+                }
+            }
             match self.store.as_mut() {
                 Some(OwnedSemanticCrossBackingStoreState::Order(builder)) => {
                     match builder.resume(1)? {
@@ -19983,6 +20008,9 @@ mod tests {
                 OwnedSemanticCrossBackingScheduleProgress::NeedOrderCapacity {
                     required, ..
                 } => schedule.reserve_order_capacity(required).unwrap(),
+                OwnedSemanticCrossBackingScheduleProgress::NeedOverrideCapacity {
+                    required, ..
+                } => schedule.reserve_override_capacity(required).unwrap(),
                 OwnedSemanticCrossBackingScheduleProgress::NeedDependencyCapacity {
                     required, ..
                 } => schedule.reserve_dependency_capacity(required).unwrap(),
@@ -20007,6 +20035,8 @@ mod tests {
         assert_eq!(sorter.builder.orders.len(), 2);
         assert_eq!(sorter.builder.order_indices.len(), 3);
         assert_eq!(sorter.postorder, [1, 0]);
+        assert!(schedule.overrides_complete);
+        assert_eq!(schedule.fragment_map_store_overrides.len(), 1);
         let store_root = PersistentRoot::from_nested_store_edge(
             PersistentNestedStoreEdge::from_shared(Arc::clone(
                 &sorter.builder.discovery.stores[0],
