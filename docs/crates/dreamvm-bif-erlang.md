@@ -1673,6 +1673,15 @@ levels.
 
 ## Regular expressions
 
+Each VM binds a weak compiled-regex recovery service to its canonical identity
+domain. A typed payload owns the program and its exact reference identity;
+serialized bytes retain neither. Recovery validates the complete canonical
+reference, and consumers must also validate payload type, shell identity, and
+the owning VM registry. Final retirement removes the weak association before
+destroying the program outside the registry lock. The selected registry is a
+prerequisite for replacing the remaining raw regex producers and consumers;
+it does not register their existing programs or provide an alternate lookup.
+
 The default backend uses safe Rust. The `c-pcre2` feature selects PCRE2 for
 constructs the default backend cannot represent faithfully, including
 recursive patterns, subroutine calls, duplicate names, grapheme clusters, and

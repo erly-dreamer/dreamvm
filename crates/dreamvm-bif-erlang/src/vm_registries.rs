@@ -365,6 +365,9 @@ pub struct VmRegistries {
     /// Validated module images awaiting `finish_loading/1`. Sibling schedulers
     /// share this owner; independent and recreated VMs do not.
     pub prepared_code: Arc<crate::prepared_code::PreparedCodeRegistry>,
+    /// Weak same-VM recovery of compiled regex programs. Typed payloads retain
+    /// programs; serialized identities and this registry do not.
+    pub(crate) regex_programs: Arc<crate::regex_registry::RegexRegistry>,
     /// Completed collection count and reclaimed-cell words for this VM.
     /// Sibling schedulers share the owner; independent VMs do not.
     pub gc_accounting: Arc<dreamvm_gc::GcAccounting>,
@@ -1267,6 +1270,7 @@ impl VmRegistries {
                 dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
             ),
             prepared_code: crate::prepared_code::PreparedCodeRegistry::with_identity(&identity_domain),
+            regex_programs: crate::regex_registry::RegexRegistry::with_identity(&identity_domain),
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
             system_flags: Arc::new(SystemFlagState::new(identity_domain.clone())),

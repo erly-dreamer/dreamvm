@@ -278,7 +278,7 @@ type VariantProgram = Result<Arc<Engine>, ()>;
 
 /// Compiled-regex program carried by the MAGIC reference at `element(5, MP)` of
 /// `re:compile/2`'s `{re_pattern, ...}` output.
-struct CompiledRegex {
+pub(crate) struct CompiledRegex {
     engine: Engine,
     /// The pattern source and the options it was compiled under.
     ///
@@ -4179,6 +4179,80 @@ pub fn bif_re_inspect_2(mp: Term, key: Term) -> Result<Term, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn selected_registry_program() -> Arc<CompiledRegex> {
+        let flags = CompileFlags::default();
+        let source = "(?<letter>a)".to_owned();
+        let engine = compile_engine(&source, &flags).expect("fixture pattern compiles");
+        CompiledRegex::new(engine, source, flags)
+    }
+
+    fn selected_registry_reference(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Ref {
+        domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(
+                dreamvm_term::next_ref_counter(),
+            ))
+            .expect("fixture magic words are valid")
+    }
+
+    #[test]
+    fn selected_regex_recovery_retains_only_live_payloads() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let registry = crate::regex_registry::RegexRegistry::with_identity(&domain);
+        let reference = selected_registry_reference(&domain);
+        let program = selected_registry_program();
+        let observed = Arc::downgrade(&program);
+        let payload = registry
+            .prepare_selected(reference.clone(), program)
+            .expect("fixture registry has capacity");
+        let recovered = domain
+            .recover_magic_reference(&reference)
+            .expect("live payload recovers");
+        drop(payload);
+        assert!(observed.upgrade().is_some());
+        assert!(domain.recover_magic_reference(&reference).is_some());
+        drop(recovered);
+        assert!(observed.upgrade().is_none());
+        assert!(domain.recover_magic_reference(&reference).is_none());
+    }
+
+    #[test]
+    fn selected_regex_payload_requires_its_own_vm_registry() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let other_domain = dreamvm_term::VmIdentityDomain::new();
+        let registry = crate::regex_registry::RegexRegistry::with_identity(&domain);
+        let other = crate::regex_registry::RegexRegistry::with_identity(&other_domain);
+        let reference = selected_registry_reference(&domain);
+        let payload = registry
+            .prepare_selected(reference.clone(), selected_registry_program())
+            .expect("fixture registry has capacity");
+        let handle = payload
+            .downcast_ref::<crate::regex_registry::SelectedRegexHandle>()
+            .expect("producer installs the exact typed handle");
+        assert_eq!(handle.reference(), &reference);
+        assert!(handle.program_in(&registry).is_some());
+        assert!(handle.program_in(&other).is_none());
+        assert!(other_domain.recover_magic_reference(&reference).is_none());
+    }
+
+    #[test]
+    fn rejected_selected_regex_build_retires_unpublished_payload() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let registry = crate::regex_registry::RegexRegistry::with_identity(&domain);
+        let reference = selected_registry_reference(&domain);
+        let program = selected_registry_program();
+        let observed = Arc::downgrade(&program);
+        let payload = registry
+            .prepare_selected(reference.clone(), program)
+            .expect("fixture registry has capacity");
+        let rejected = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            builder.magic_reference(reference.clone(), payload)?;
+            Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)
+        });
+        assert!(rejected.is_err());
+        assert!(observed.upgrade().is_none());
+        assert!(domain.recover_magic_reference(&reference).is_none());
+    }
 
     fn test_magic_ref(program: MagicPayload) -> Term {
         let domain = dreamvm_term::VmIdentityDomain::new();

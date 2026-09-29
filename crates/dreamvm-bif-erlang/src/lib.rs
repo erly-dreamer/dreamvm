@@ -181,6 +181,7 @@ mod prim_buffer;
 pub mod prim_tty;
 pub mod process;
 mod re;
+mod regex_registry;
 pub mod scheduler_wall_time;
 pub mod seq_trace;
 pub(crate) mod stdlib;
