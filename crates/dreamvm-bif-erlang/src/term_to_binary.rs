@@ -474,12 +474,18 @@ enum SelectedEtfRuntime {
         bytes: Vec<u8>,
         magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
     },
-    EncodeIovecBuild {
+    EncodeIovecCopiedBuffer {
         bytes: Vec<u8>,
         parts: YieldingRootId,
+        copied: Vec<u8>,
         next_segment: usize,
-        copied_run: Vec<u8>,
-        copied: usize,
+        segment_offset: usize,
+    },
+    EncodeIovecBuild {
+        parts: YieldingRootId,
+        next_segment: usize,
+        copied_source: dreamvm_term::PreparedResidentBinaryMatchSource,
+        remaining_copied: usize,
     },
     EncodeTerminalCopy {
         bytes: Vec<u8>,
@@ -2124,12 +2130,12 @@ impl SelectedEtfContinuation {
                         }
                         Err(error) => return Err(error),
                     };
-                    self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
+                    self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                         bytes,
                         parts,
-                        next_segment: self.iovec_segments.len(),
-                        copied_run: Vec::new(),
-                        copied: 0,
+                        copied: Vec::new(),
+                        next_segment: 0,
+                        segment_offset: 0,
                     };
                     return Ok(YieldingBifStep::Yielded { reductions: 1 });
                 }
@@ -2145,14 +2151,117 @@ impl SelectedEtfContinuation {
                 };
                 Ok(YieldingBifStep::Yielded { reductions: 1 })
             }
-            SelectedEtfRuntime::EncodeIovecBuild {
+            SelectedEtfRuntime::EncodeIovecCopiedBuffer {
                 bytes,
                 parts,
+                mut copied,
+                mut next_segment,
+                mut segment_offset,
+            } => {
+                if next_segment == self.iovec_segments.len() {
+                    let remaining_copied = copied.len();
+                    return match dreamvm_term::PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes(copied) {
+                        Ok(copied_source) => {
+                            self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
+                                parts,
+                                next_segment,
+                                copied_source,
+                                remaining_copied,
+                            };
+                            Ok(YieldingBifStep::Yielded { reductions: 1 })
+                        }
+                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                            self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
+                                bytes,
+                                parts,
+                                copied: Vec::new(),
+                                next_segment: 0,
+                                segment_offset: 0,
+                            };
+                            Ok(YieldingBifStep::Yielded { reductions: 1 })
+                        }
+                        Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
+                            self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
+                                bytes,
+                                parts,
+                                copied: Vec::new(),
+                                next_segment: 0,
+                                segment_offset: 0,
+                            };
+                            match Self::raise_system_limit(context) {
+                                Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+                                Err(
+                                    YieldingResumeFailure::Allocation
+                                    | YieldingResumeFailure::Build
+                                    | YieldingResumeFailure::RootInventory,
+                                ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(_) => Err(YieldingResumeFailure::BackendInvariant),
+                    };
+                }
+                let segment = *self
+                    .iovec_segments
+                    .get(next_segment)
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                let work = match segment {
+                    dreamvm_etf::SelectedEtfIovecSegment::Copied { start, len } => {
+                        let end = start
+                            .checked_add(len)
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        let source = bytes
+                            .get(start..end)
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        if segment_offset > len {
+                            return Err(YieldingResumeFailure::BackendInvariant);
+                        }
+                        let take =
+                            (len - segment_offset).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
+                        if copied.try_reserve_exact(take).is_err() {
+                            self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
+                                bytes,
+                                parts,
+                                copied,
+                                next_segment,
+                                segment_offset,
+                            };
+                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                        }
+                        copied.extend_from_slice(&source[segment_offset..segment_offset + take]);
+                        segment_offset += take;
+                        if segment_offset == len {
+                            next_segment += 1;
+                            segment_offset = 0;
+                        }
+                        take
+                    }
+                    dreamvm_etf::SelectedEtfIovecSegment::Scattered { .. } => {
+                        next_segment += 1;
+                        1
+                    }
+                };
+                self.runtime = SelectedEtfRuntime::EncodeIovecCopiedBuffer {
+                    bytes,
+                    parts,
+                    copied,
+                    next_segment,
+                    segment_offset,
+                };
+                Ok(YieldingBifStep::Yielded {
+                    reductions: self.reductions_for(work, 256, false).max(1),
+                })
+            }
+            SelectedEtfRuntime::EncodeIovecBuild {
+                parts,
                 next_segment,
-                mut copied_run,
-                copied,
+                copied_source,
+                remaining_copied,
             } => {
                 if next_segment == 0 {
+                    if remaining_copied != 0 {
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    }
                     return match context.return_root(parts) {
                         Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
                         Err(
@@ -2161,11 +2270,10 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::RootInventory,
                         ) => {
                             self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                bytes,
                                 parts,
                                 next_segment,
-                                copied_run,
-                                copied,
+                                copied_source,
+                                remaining_copied,
                             };
                             Ok(YieldingBifStep::Yielded { reductions: 1 })
                         }
@@ -2177,78 +2285,39 @@ impl SelectedEtfContinuation {
                     .get(next_segment - 1)
                     .ok_or(YieldingResumeFailure::BackendInvariant)?;
                 match segment {
-                    dreamvm_etf::SelectedEtfIovecSegment::Copied { start, len } => {
-                        let end = start
-                            .checked_add(len)
+                    dreamvm_etf::SelectedEtfIovecSegment::Copied { len, .. } => {
+                        let offset = remaining_copied
+                            .checked_sub(len)
                             .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                        let source = bytes
-                            .get(start..end)
-                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                        if copied > len || copied_run.len() != copied {
-                            return Err(YieldingResumeFailure::BackendInvariant);
-                        }
-                        let take = (len - copied).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
-                        if copied_run.try_reserve_exact(take).is_err() {
-                            self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                bytes,
-                                parts,
-                                next_segment,
-                                copied_run,
-                                copied,
-                            };
-                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
-                        }
-                        copied_run.extend_from_slice(&source[copied..copied + take]);
-                        let copied = copied + take;
-                        if copied < len {
-                            self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                bytes,
-                                parts,
-                                next_segment,
-                                copied_run,
-                                copied,
-                            };
-                            return Ok(YieldingBifStep::Yielded {
-                                reductions: self.reductions_for(take, 256, false).max(1),
-                            });
-                        }
-                        let complete = core::mem::take(&mut copied_run);
-                        let result =
-                            context.replace_root(parts, &[parts], move |builder, roots| {
-                                let tail = builder.existing(roots.first().ok_or(
-                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                                )?)?;
-                                let head = builder
-                                    .binary(dreamvm_term::OwnedBinaryBytes::from_vec(complete))?;
-                                let list = builder.cons(head, tail)?;
-                                builder.select_result(list)
-                            });
+                        let result = context.replace_root(parts, &[parts], |builder, roots| {
+                            let tail = builder.existing(roots.first().ok_or(
+                                dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                            )?)?;
+                            let head =
+                                builder.etf_iovec_copied_window(&copied_source, offset, len)?;
+                            let list = builder.cons(head, tail)?;
+                            builder.select_result(list)
+                        });
                         match result {
                             Ok(()) => {
                                 self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                    bytes,
                                     parts,
                                     next_segment: next_segment - 1,
-                                    copied_run,
-                                    copied: 0,
+                                    copied_source,
+                                    remaining_copied: offset,
                                 };
-                                Ok(YieldingBifStep::Yielded {
-                                    reductions: self.reductions_for(take, 256, false).max(1),
-                                })
+                                Ok(YieldingBifStep::Yielded { reductions: 1 })
                             }
                             Err(
                                 YieldingResumeFailure::Allocation
                                 | YieldingResumeFailure::Build
                                 | YieldingResumeFailure::RootInventory,
                             ) => {
-                                // The flattened source survives the rejected
-                                // build. Refill only this copied run on retry.
                                 self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                    bytes,
                                     parts,
                                     next_segment,
-                                    copied_run,
-                                    copied: 0,
+                                    copied_source,
+                                    remaining_copied,
                                 };
                                 Ok(YieldingBifStep::Yielded { reductions: 1 })
                             }
@@ -2256,13 +2325,8 @@ impl SelectedEtfContinuation {
                         }
                     }
                     dreamvm_etf::SelectedEtfIovecSegment::Scattered {
-                        start,
-                        len,
-                        source_index,
+                        len, source_index, ..
                     } => {
-                        if start.checked_add(len).is_none_or(|end| end > bytes.len()) {
-                            return Err(YieldingResumeFailure::BackendInvariant);
-                        }
                         let source = self
                             .iovec_sources
                             .get(source_index)
@@ -2286,11 +2350,10 @@ impl SelectedEtfContinuation {
                         match result {
                             Ok(()) => {
                                 self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                    bytes,
                                     parts,
                                     next_segment: next_segment - 1,
-                                    copied_run,
-                                    copied: 0,
+                                    copied_source,
+                                    remaining_copied,
                                 };
                                 Ok(YieldingBifStep::Yielded { reductions: 1 })
                             }
@@ -2300,11 +2363,10 @@ impl SelectedEtfContinuation {
                                 | YieldingResumeFailure::RootInventory,
                             ) => {
                                 self.runtime = SelectedEtfRuntime::EncodeIovecBuild {
-                                    bytes,
                                     parts,
                                     next_segment,
-                                    copied_run,
-                                    copied,
+                                    copied_source,
+                                    remaining_copied,
                                 };
                                 Ok(YieldingBifStep::Yielded { reductions: 1 })
                             }

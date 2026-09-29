@@ -449,6 +449,8 @@ pub(crate) enum ActiveWritableSeedCapacity {
 enum BinaryOwnerLeaseStorage {
     Existing(BinaryStorage),
     Prepared(ThinArc<Vec<u8>, u8>),
+    /// OTP term_to_iovec result_bin. Its small subwindows must stay leased.
+    IovecCopied(ThinArc<Vec<u8>, u8>),
     Repacked(ThinArc<RetainedBinaryRoot, u8>),
 }
 
@@ -641,6 +643,12 @@ impl BinaryOwnerLease {
                     retained_byte_charge: self.retained_byte_charge,
                 });
             }
+            BinaryOwnerLeaseStorage::IovecCopied(bytes) => {
+                return Ok(Self {
+                    storage: BinaryOwnerLeaseStorage::IovecCopied(bytes.clone()),
+                    retained_byte_charge: self.retained_byte_charge,
+                });
+            }
             BinaryOwnerLeaseStorage::Repacked(bytes) => {
                 return Ok(Self {
                     storage: BinaryOwnerLeaseStorage::Repacked(bytes.clone()),
@@ -783,6 +791,20 @@ impl BinaryOwnerLease {
         })
     }
 
+    /// Move the common copied iovec buffer into one shared retained owner.
+    pub(crate) fn try_from_iovec_copied_bytes(
+        bytes: Vec<u8>,
+    ) -> Result<Self, triomphe::AllocError> {
+        let owner = Self::try_from_prepared_bytes(bytes)?;
+        let BinaryOwnerLeaseStorage::Prepared(root) = owner.storage else {
+            unreachable!("a prepared byte owner has the prepared storage kind")
+        };
+        Ok(Self {
+            storage: BinaryOwnerLeaseStorage::IovecCopied(root),
+            retained_byte_charge: owner.retained_byte_charge,
+        })
+    }
+
     /// Fallibly repack canonical bytes while retaining the source's original root.
     ///
     /// A source that is already repacked contributes its root directly, so a
@@ -808,6 +830,9 @@ impl BinaryOwnerLease {
         let root = match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage.retained_root(),
             BinaryOwnerLeaseStorage::Prepared(root) => RetainedBinaryRoot::Prepared(root.clone()),
+            BinaryOwnerLeaseStorage::IovecCopied(root) => {
+                RetainedBinaryRoot::Prepared(root.clone())
+            }
             BinaryOwnerLeaseStorage::Repacked(repacked) => repacked.header.header.clone(),
         };
         if root.retained_byte_size() != self.retained_byte_charge {
@@ -832,7 +857,8 @@ impl BinaryOwnerLease {
             BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage)) => {
                 storage.accessible_bytes()
             }
-            BinaryOwnerLeaseStorage::Prepared(bytes) => &bytes.header.header,
+            BinaryOwnerLeaseStorage::Prepared(bytes)
+            | BinaryOwnerLeaseStorage::IovecCopied(bytes) => &bytes.header.header,
             BinaryOwnerLeaseStorage::Repacked(bytes) => &bytes.slice,
         }
     }
@@ -846,7 +872,8 @@ impl BinaryOwnerLease {
     pub(crate) fn refc_info(&self) -> BinaryRefcInfo {
         match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage.refc_info(),
-            BinaryOwnerLeaseStorage::Prepared(bytes) => BinaryRefcInfo {
+            BinaryOwnerLeaseStorage::Prepared(bytes)
+            | BinaryOwnerLeaseStorage::IovecCopied(bytes) => BinaryRefcInfo {
                 id: bytes.header.header.as_ptr() as usize,
                 size: bytes.header.header.len(),
                 refcount: ThinArc::strong_count(bytes),
@@ -866,8 +893,11 @@ impl BinaryOwnerLease {
             BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage)) => {
                 storage.accessible_bit_len()
             }
-            BinaryOwnerLeaseStorage::Prepared(bytes) => {
-                u64::try_from(bytes.header.header.len()).ok()?.checked_mul(8)
+            BinaryOwnerLeaseStorage::Prepared(bytes)
+            | BinaryOwnerLeaseStorage::IovecCopied(bytes) => {
+                u64::try_from(bytes.header.header.len())
+                    .ok()?
+                    .checked_mul(8)
             }
             BinaryOwnerLeaseStorage::Repacked(bytes) => {
                 u64::try_from(bytes.slice.len()).ok()?.checked_mul(8)
@@ -879,22 +909,30 @@ impl BinaryOwnerLease {
     /// its exact whole value fits the ordinary on-heap threshold.
     #[inline]
     pub(crate) fn is_forced_retained(&self) -> bool {
-        matches!(
-            &self.storage,
-            BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage))
+        matches!(&self.storage, BinaryOwnerLeaseStorage::IovecCopied(_))
+            || matches!(
+                &self.storage,
+                BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage))
                 if matches!(
                     &**storage,
                     RetainedBinaryStorage::NativeResource(_)
                         | RetainedBinaryStorage::Writable(_)
                 )
-        )
+            )
+    }
+
+    /// Whether a small subwindow is an OTP iovec view over result_bin.
+    #[inline]
+    pub(crate) fn is_iovec_copied(&self) -> bool {
+        matches!(&self.storage, BinaryOwnerLeaseStorage::IovecCopied(_))
     }
 
     #[inline]
     pub(crate) fn validate(&self) -> Result<(), BinaryOwnerLeaseRejection> {
         let retained_byte_charge = match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => Self::profile(storage)?.2,
-            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.header.header.len(),
+            BinaryOwnerLeaseStorage::Prepared(bytes)
+            | BinaryOwnerLeaseStorage::IovecCopied(bytes) => bytes.header.header.len(),
             BinaryOwnerLeaseStorage::Repacked(bytes) => {
                 let accessible_bits = u64::try_from(bytes.slice.len())
                     .ok()
@@ -930,6 +968,9 @@ impl BinaryOwnerLease {
                 BinaryOwnerLeaseStorage::Prepared(bytes) => {
                     BinaryOwnerLeaseStorage::Prepared(bytes.clone())
                 }
+                BinaryOwnerLeaseStorage::IovecCopied(bytes) => {
+                    BinaryOwnerLeaseStorage::IovecCopied(bytes.clone())
+                }
                 BinaryOwnerLeaseStorage::Repacked(bytes) => {
                     BinaryOwnerLeaseStorage::Repacked(bytes.clone())
                 }
@@ -942,7 +983,9 @@ impl BinaryOwnerLease {
     pub(crate) fn into_fragment_source_storage(self) -> BinaryStorage {
         match self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage,
-            BinaryOwnerLeaseStorage::Prepared(_) | BinaryOwnerLeaseStorage::Repacked(_) => {
+            BinaryOwnerLeaseStorage::Prepared(_)
+            | BinaryOwnerLeaseStorage::IovecCopied(_)
+            | BinaryOwnerLeaseStorage::Repacked(_) => {
                 panic!("a prepared or repacked lease has no BinaryStorage projection")
             }
         }
@@ -953,7 +996,9 @@ impl BinaryOwnerLease {
     pub(crate) fn storage(&self) -> &BinaryStorage {
         match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage,
-            BinaryOwnerLeaseStorage::Prepared(_) | BinaryOwnerLeaseStorage::Repacked(_) => {
+            BinaryOwnerLeaseStorage::Prepared(_)
+            | BinaryOwnerLeaseStorage::IovecCopied(_)
+            | BinaryOwnerLeaseStorage::Repacked(_) => {
                 panic!("a prepared or repacked lease has no BinaryStorage projection")
             }
         }
@@ -964,7 +1009,8 @@ impl BinaryOwnerLease {
     pub(crate) fn root_identity(&self) -> usize {
         match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage.refc_info().id,
-            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.header.header.as_ptr() as usize,
+            BinaryOwnerLeaseStorage::Prepared(bytes)
+            | BinaryOwnerLeaseStorage::IovecCopied(bytes) => bytes.header.header.as_ptr() as usize,
             BinaryOwnerLeaseStorage::Repacked(bytes) => bytes.header.header.refc_info(1).id,
         }
     }

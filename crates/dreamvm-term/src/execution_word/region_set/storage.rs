@@ -2408,6 +2408,38 @@ pub struct PreparedResidentBinaryMatchSource {
 }
 
 impl PreparedResidentBinaryMatchSource {
+    /// Retain OTP's common `term_to_iovec` copied buffer without another copy.
+    ///
+    /// Every copied result element is a leased window over this one owner,
+    /// including elements small enough to be inline in an ordinary binary.
+    /// The caller keeps its encoded byte stream if allocation rejects this
+    /// move and can reconstruct the copied buffer in bounded steps.
+    pub fn try_from_iovec_copied_bytes(
+        bytes: Vec<u8>,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let bit_len = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if bit_len > BINARY_SYSTEM_LIMIT_BITS {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        let owner = BinaryOwnerLease::try_from_iovec_copied_bytes(bytes)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        Ok(Self {
+            backing: PreparedResidentBinaryMatchBacking::Leased {
+                descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
+                    BinaryLeaseGeneration::Young,
+                    owner,
+                ),
+                bit_start: 0,
+            },
+            bit_len,
+            bit_position: 0,
+            bit_end: bit_len,
+        })
+    }
+
     fn bytes(&self) -> &[u8] {
         match &self.backing {
             PreparedResidentBinaryMatchBacking::Inline(bytes) => &bytes.bytes,
@@ -14315,6 +14347,60 @@ impl<'build> TermBuilder<'build> {
         }
     }
 
+    /// Stage one exact copied iovec element over its common result buffer.
+    ///
+    /// OTP's `external.c` returns subbinaries of `result_bin`, including
+    /// small windows. This path retains that owner and never substitutes an
+    /// inline binary for a copied iovec element.
+    #[doc(hidden)]
+    pub fn etf_iovec_copied_window(
+        &mut self,
+        source: &PreparedResidentBinaryMatchSource,
+        byte_start: usize,
+        byte_len: usize,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let bit_start = u64::try_from(byte_start)
+            .ok()
+            .and_then(|start| start.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let bit_len = u64::try_from(byte_len)
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let end = bit_start
+            .checked_add(bit_len)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > source.bit_len {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let PreparedResidentBinaryMatchBacking::Leased {
+            descriptor,
+            bit_start: backing_start,
+        } = &source.backing
+        else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        if !descriptor.owner.is_iovec_copied() || *backing_start != 0 {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::Binary {
+            kind: ObjectKind::Binary,
+            bit_start,
+            bit_len,
+            payload: Some(TermBuildBinaryPayload::Leased(
+                ResidentBinaryLeaseDescriptor::from_validated_owner(
+                    BinaryLeaseGeneration::Young,
+                    descriptor.owner.clone_exact(),
+                ),
+            )),
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
     fn stage_bigint(
         &mut self,
         value: &NumBigInt,
@@ -19606,6 +19692,7 @@ impl<'owner> LiveB5Source<'owner> {
                 )?;
                 if lease.writable_epoch == 0
                     && bit_len <= BINARY_INLINE_BITS_LIMIT
+                    && !lease.owner.is_iovec_copied()
                     && (!lease.owner.is_forced_retained()
                         || bit_start != 0
                         || bit_len != lease_bits)
@@ -70197,6 +70284,52 @@ mod tests {
             .with_owner_term_ref(commit.exported_root, |binary| {
                 assert_eq!(binary.as_binary_bytes().unwrap(), Some(vec![7; 4]));
                 assert_eq!(binary.bitstring_referenced_byte_size().unwrap(), Some(4));
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn etf_iovec_copied_windows_keep_one_small_result_owner() {
+        let domain = Domain::new();
+        let source =
+            PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes((0_u8..10).collect())
+                .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+            let first = builder.etf_iovec_copied_window(&source, 0, 8)?;
+            let last = builder.etf_iovec_copied_window(&source, 8, 2)?;
+            let pair = builder.tuple(&[first, last])?;
+            builder.select_result(pair)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        owner
+            .with_owner_term_ref(commit.exported_root, |pair| {
+                pair.with_tuple_element(0, |first| {
+                    assert_eq!(first.as_binary_bytes().unwrap(), Some((0_u8..8).collect()));
+                    assert_eq!(first.bitstring_referenced_byte_size().unwrap(), Some(10));
+                })
+                .unwrap()
+                .unwrap();
+                pair.with_tuple_element(1, |last| {
+                    assert_eq!(last.as_binary_bytes().unwrap(), Some(vec![8, 9]));
+                    assert_eq!(last.bitstring_referenced_byte_size().unwrap(), Some(10));
+                })
+                .unwrap()
+                .unwrap();
             })
             .unwrap();
         owner.close();

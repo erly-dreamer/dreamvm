@@ -1342,6 +1342,24 @@ impl SelectedEtfEncodeStream {
         self.iovec_layout
     }
 
+    fn ensure_local_iovec_prefix(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
+        if self.iovec_layout
+            && self.options.local_domain.is_some()
+            && self.next_iovec_copied_start == 0
+        {
+            // OTP keeps the six-byte LOCAL_EXT prefix in a separate iov
+            // entry even when the body has no scattered binary. Reserve the
+            // final copied body entry before publishing this prefix.
+            self.iovec_segments
+                .try_reserve(2)
+                .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+            self.iovec_segments
+                .push(SelectedEtfIovecSegment::Copied { start: 0, len: 6 });
+            self.next_iovec_copied_start = 6;
+        }
+        Ok(())
+    }
+
     /// Splice one complete version-free owned-term body as one semantic child.
     ///
     /// The caller retains the exact source and its deferred MagicRef saves
@@ -1398,6 +1416,9 @@ impl SelectedEtfEncodeStream {
         }
         if self.visitor.chunks.try_reserve(chunks.len()).is_err() {
             return Err((SelectedEtfEncodeFailure::Capacity, chunks));
+        }
+        if let Err(error) = self.ensure_local_iovec_prefix() {
+            return Err((error, chunks));
         }
         self.complete_shape_value()
             .expect("a preflighted ETF child has one available shape slot");
@@ -1459,6 +1480,7 @@ impl SelectedEtfEncodeStream {
     /// Returns a typed capacity, wire, identity, or malformed-stream failure
     /// before a complete output or MagicRef publication becomes visible.
     pub fn push(&mut self, event: SelectedEtfEncodeEvent) -> Result<(), SelectedEtfEncodeFailure> {
+        self.ensure_local_iovec_prefix()?;
         match &event {
             SelectedEtfEncodeEvent::Small(_)
             | SelectedEtfEncodeEvent::Atom(_)
@@ -2621,6 +2643,38 @@ mod tests {
         assert_eq!(&flat[6..], &scattered[6..]);
         assert_ne!(&flat[2..6], &scattered[2..6]);
         assert_eq!(flat, copied);
+    }
+
+    #[test]
+    fn selected_local_iovec_manifest_keeps_prefix_without_scatter() {
+        let options = SelectedEtfEncodeOptions::new(
+            SelectedEtfMinorVersion::V2,
+            false,
+            Some(dreamvm_term::VmIdentityDomain::new()),
+            SelectedEtfCompression::Disabled,
+        )
+        .unwrap();
+        let mut stream = SelectedEtfEncodeStream::new_iovec(options, usize::MAX);
+        stream.push(SelectedEtfEncodeEvent::Small(7)).unwrap();
+        let mut finish = stream.finish().unwrap();
+        let segments = loop {
+            match finish.resume(2) {
+                SelectedEtfEncodeFinishProgress::Pending { session, .. } => finish = session,
+                SelectedEtfEncodeFinishProgress::Ready { encoded, .. } => {
+                    break encoded.into_iovec_parts().2;
+                }
+                SelectedEtfEncodeFinishProgress::Failed { error, .. } => {
+                    panic!("selected local iovec encode failed: {error:?}")
+                }
+            }
+        };
+        assert_eq!(
+            segments,
+            vec![
+                SelectedEtfIovecSegment::Copied { start: 0, len: 6 },
+                SelectedEtfIovecSegment::Copied { start: 6, len: 2 },
+            ]
+        );
     }
 
     #[test]
