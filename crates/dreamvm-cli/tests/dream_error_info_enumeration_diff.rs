@@ -93,9 +93,14 @@ os_cases() ->
      {set_signal, [{bad, signal}, bad_handling]},
      {set_signal, [{bad, signal}, ignore]},
      {set_signal, [bad_signal, ignore]},
+     {set_signal, [sigint, ignore]},
      {system_time, [bad_time_unit]},
      {unsetenv, [{bad, key}]},
-     {unsetenv, [<<"bad_key">>]}].
+     {unsetenv, [<<"bad_key">>]}] ++
+    case os:type() of
+        {unix, linux} -> [{set_signal, [siginfo, ignore]}];
+        _ -> []
+    end.
 
 %% re_SUITE:error_info/1, minus the compile-diagnostic and `import/1` entries.
 re_cases() ->

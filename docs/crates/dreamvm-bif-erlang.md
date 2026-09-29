@@ -1503,6 +1503,14 @@ previous callback.
 Selected `os:timestamp/0` builds the VM clock in the caller-owned tuple;
 `os:getpid/0` builds the host process identifier as a decimal charlist.
 
+Selected `os:set_signal/2` validates the handler before the signal and
+installs its destination terminal before changing VM-owned delivery. Invalid
+handlers retain OTP's `badopt` error-info cause. Unix signal availability
+follows the platform, including BSD-only `siginfo`; Windows raises `badarg`
+after handler validation. The raw owning-term callbacks are deleted. The
+existing real BEAM error-info and interactive job-control differentials cover
+validation and the live watcher-to-scheduler delivery path.
+
 Port-spawned children begin with the VM snapshot and then apply per-port
 overrides. This keeps child behavior consistent with BEAM environment changes
 without using process-global `set_var` in a multi-VM host.

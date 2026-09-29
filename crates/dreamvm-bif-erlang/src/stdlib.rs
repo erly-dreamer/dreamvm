@@ -9173,18 +9173,6 @@ fn os_badopt() -> Exception {
     ]))
 }
 
-/// Whether `handler` is one of `os:set_signal/2`'s three handling options.
-///
-/// OTP checks the OPTION before the signal name (`os_set_signal_2` reads
-/// `BIF_ARG_2` into `type` first and jumps to the `badopt` error path), which
-/// is why an all-wrong call explains argument 2 rather than argument 1.
-fn is_signal_handling_option(handler: &Term) -> bool {
-    matches!(
-        handler.view(),
-        ReprView::Atom(idx) if matches!(idx.atom().as_str(), "ignore" | "default" | "handle")
-    )
-}
-
 /// Build a charlist (proper list of small integers, one per Unicode
 /// codepoint) from a Rust string. The same construction OTP uses for
 /// `os:getenv` results in `os_drv.c`.
@@ -9611,101 +9599,122 @@ pub fn bif_os_getpid_0_selected<'call>(
 // os:set_signal/2 -- register an OS signal handler
 // ---------------------------------------------------------------------------
 
-/// `os:set_signal(Signal, Handler)` -- configure how the VM handles an OS signal.
+/// `os:set_signal(Signal, Handler)` configures this VM's signal delivery.
 ///
-/// `Signal` is one of:
-/// `sighup | sigquit | sigabrt | sigalrm | sigterm | sigusr1 | sigusr2 |
-///  sigchld | sigstop | sigtstp | sigcont | sigwinch | siginfo`.
+/// The handler is validated before the signal name, including OTP's `badopt`
+/// error-info cause. A successful destination terminal is installed before
+/// changing the VM-owned watcher or server-delivery setting. `handle` delivers
+/// `{notify, Signal}` to `erl_signal_server`; `ignore` and `default` disable
+/// that VM delivery without disturbing another embedded VM's subscribers.
 ///
-/// `Handler` is one of:
-/// - `ignore`  -- suppress delivery (no message sent).
-/// - `default` -- restore the OS default handler.
-/// - `handle`  -- wire a watcher task that delivers `{notify, Signal}` to
-///               the `erl_signal_server` named process via [`dreamvm_resources::os_signal_inbox`].
-///
-/// Returns `ok` on success; raises `badarg` if `Signal` or `Handler` is not a
-/// recognised atom.
-///
-/// # BEAM-compat
-///
-/// OTP's BIF (`erts/emulator/beam/erl_bif_os.c::os_set_signal_2`) calls
-/// `erts_set_signal(signal, type)` (`erts/emulator/sys/unix/sys.c`), which
-/// for `handle` installs `generic_signal_handler`. When the OS signal fires,
-/// `signal_notify_requested` sends `{notify, SignalAtom}` to the
-/// `erl_signal_server` process. DREAM replicates that message shape via
-/// a persistent tokio watcher task feeding [`dreamvm_resources::os_signal_inbox`].
-///
-/// `prim_tty_sighandler:init/1` calls `os:set_signal(sigcont, handle)` and
-/// `os:set_signal(sigwinch, handle)` to receive resize / continue notifications.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_os.c::os_set_signal_2`;
-/// `erts/emulator/sys/unix/sys.c::erts_set_signal` + `signal_notify_requested`.
-///
-/// # Signal watcher lifetime
-///
-/// For `handle`, the VM owns one watcher task for the signal. Tokio's Unix
-/// signal registry broadcasts a process occurrence to every registered stream,
-/// so independent VMs each receive the event in their own inbox.
-#[cfg(unix)]
+/// OTP sources: `erl_bif_os.c::os_set_signal_2` and platform
+/// `sys.c::erts_set_signal`. Windows rejects signal configuration, and Unix
+/// accepts only signals available on its platform.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "os", name = "set_signal", arity = 2, cost = 5)]
-pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exception> {
-    // The handling option is checked FIRST, and its failure carries `badopt`.
-    // See [`is_signal_handling_option`] and [`os_badopt`].
-    if !is_signal_handling_option(&handler) {
-        return Err(os_badopt());
-    }
-    // Validate and extract the signal name atom.
-    let sig_name = match signal.view() {
-        ReprView::Atom(idx) => {
-            let name = idx.atom().as_str();
-            // OTP validates against a fixed list; DREAM does the same.
-            // OTP source: `erts/emulator/sys/unix/sys.c::signalterm_to_signum`.
-            match name {
-                "sighup" | "sigquit" | "sigabrt" | "sigalrm" | "sigterm" | "sigusr1"
-                | "sigusr2" | "sigchld" | "sigstop" | "sigtstp" | "sigcont" | "sigwinch"
-                | "siginfo" => name.to_string(),
-                _ => return Err(Exception::badarg_no_interner()),
-            }
+pub fn bif_os_set_signal_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let handler = match args.with_term_ref(1, |term| term.as_atom()) {
+        Ok(Ok(Some(handler))) if matches!(handler.as_str(), "ignore" | "default" | "handle") => {
+            handler
         }
-        _ => return Err(Exception::badarg_no_interner()),
+        Ok(Ok(_)) => return selected_os_getenv_exception(call, ExceptionSpec::BadOption),
+        Ok(Err(error)) => {
+            return selected_os_getenv_exception(
+                call,
+                crate::arith::selected_projection_exception(error),
+            );
+        }
+        Err(error) => {
+            return selected_os_getenv_exception(
+                call,
+                crate::arith::selected_access_exception(error),
+            );
+        }
     };
-
-    // Validate the handler atom.
-    let handler_name = match handler.view() {
-        ReprView::Atom(idx) => {
-            let name = idx.atom().as_str();
-            match name {
-                "ignore" | "default" | "handle" => name.to_string(),
-                _ => return Err(Exception::badarg_no_interner()),
-            }
+    let signal = match args.with_term_ref(0, |term| term.as_atom()) {
+        Ok(Ok(Some(signal))) if selected_os_signal_supported(signal.as_str()) => signal,
+        Ok(Ok(_)) => return selected_os_getenv_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => {
+            return selected_os_getenv_exception(
+                call,
+                crate::arith::selected_projection_exception(error),
+            );
         }
-        _ => return Err(Exception::badarg_no_interner()),
+        Err(error) => {
+            return selected_os_getenv_exception(
+                call,
+                crate::arith::selected_access_exception(error),
+            );
+        }
     };
-
-    let vm = crate::vm_registries::current_or_fallback();
-    let inbox = Arc::clone(&vm.os_signal_inbox);
-    if handler_name == "handle" {
-        inbox.set_server_delivery(&sig_name, true);
-        vm.os_signal_watchers.arm(&sig_name, inbox);
-    } else {
-        inbox.set_server_delivery(&sig_name, false);
-        if !inbox.has_native_subscribers(&sig_name) {
-            vm.os_signal_watchers.disarm(&sig_name);
+    match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => {
+            #[cfg(unix)]
+            {
+                let vm = crate::vm_registries::current_or_fallback();
+                let inbox = Arc::clone(&vm.os_signal_inbox);
+                let signal = signal.as_str();
+                if handler.as_str() == "handle" {
+                    inbox.set_server_delivery(signal, true);
+                    vm.os_signal_watchers.arm(signal, inbox);
+                } else {
+                    inbox.set_server_delivery(signal, false);
+                    if !inbox.has_native_subscribers(signal) {
+                        vm.os_signal_watchers.disarm(signal);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = (signal, handler);
+            outcome
         }
+        Err(error) => selected_os_getenv_install_failure(call, error),
     }
-    // OTP changes the process disposition here. Multiple in-process VMs cannot
-    // do that independently, so DREAM changes this VM's watcher and
-    // BEAM delivery mode without disturbing another VM. The process watcher may
-    // remain installed while another VM or native subscriber still needs it.
+}
 
-    Ok(atom_ok())
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_os_signal_supported(signal: &str) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            signal,
+            "sighup"
+                | "sigquit"
+                | "sigabrt"
+                | "sigalrm"
+                | "sigterm"
+                | "sigusr1"
+                | "sigusr2"
+                | "sigchld"
+                | "sigstop"
+                | "sigtstp"
+                | "sigcont"
+                | "sigwinch"
+        ) || (signal == "siginfo"
+            && cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            )))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = signal;
+        false
+    }
 }
 
 /// Spawn a persistent tokio watcher task for the named OS signal (Unix only).
 ///
 /// `sigstop` is not watchable (the kernel never delivers it to a handler);
-/// `siginfo` is Linux-only (not available on all Unix targets). Both are
-/// accepted by the BIF but silently produce no watcher.
+/// `siginfo` is available on BSD-family targets. `sigstop` is accepted by
+/// OTP but cannot produce a watcher.
 ///
 /// Arm the OS-signal watcher for `sig_name` from the scheduler
 /// (`Env::trap_signal`): the same producer machinery `os:set_signal(Sig, handle)`
@@ -9845,9 +9854,16 @@ impl OsSignalWatchers {
             "sigabrt" => SignalKind::from_raw(SIGABRT_NUM),
             "sigalrm" => SignalKind::alarm(),
             "sigtstp" => SignalKind::from_raw(SIGTSTP_NUM),
-            // sigstop cannot be caught (kernel never delivers to a handler).
-            // siginfo is SIGINFO (BSD) / not universally available; OTP accepts but
-            // may be a no-op on Linux too.
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly"
+            ))]
+            "siginfo" => SignalKind::from_raw(libc::SIGINFO),
+            // SIGSTOP cannot be caught; the kernel never invokes a handler.
             _ => return,
         };
 
@@ -9935,31 +9951,6 @@ mod os_signal_watcher_tests {
         drive(&runtime_b);
         assert!(!inbox_b.drain().is_empty());
     }
-}
-
-// Non-Unix stub: os:set_signal/2 returns ok without wiring an OS handler.
-// This covers Windows targets where Unix signals do not exist; OTP's Windows
-// `erts_set_signal` is also a no-op for most signals.
-#[cfg(not(unix))]
-#[dreamvm_bif_macro::bif(module = "os", name = "set_signal", arity = 2, cost = 5)]
-pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exception> {
-    let valid_signal = matches!(
-        signal.view(),
-        ReprView::Atom(idx)
-            if matches!(
-                idx.atom().as_str(),
-                "sighup" | "sigquit" | "sigabrt" | "sigalrm" | "sigterm"
-                | "sigusr1" | "sigusr2" | "sigchld" | "sigstop" | "sigtstp"
-                | "sigcont" | "sigwinch" | "siginfo"
-            )
-    );
-    if !is_signal_handling_option(&handler) {
-        return Err(os_badopt());
-    }
-    if !valid_signal {
-        return Err(Exception::badarg_no_interner());
-    }
-    Ok(atom_ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -12960,94 +12951,6 @@ mod phase4_iter_tests {
         assert!(
             table.get(&pid).unwrap().flags.seq_trace_token.is_none(),
             "every process's seq_trace token must be cleared"
-        );
-    }
-
-    // ---- os:set_signal/2 ----
-    //
-    // Unit tests for the BIF body (the _inner path). Tests exercise argument
-    // validation and the return value; they do not exercise OS-level wiring
-    // (the tokio watcher task requires a live tokio runtime and is integration-
-    // tested via the dream_erl_smoke acceptance test).
-
-    fn is_ok_atom(t: &Term) -> bool {
-        matches!(t.view(), ReprView::Atom(idx) if idx.atom().as_str() == "ok")
-    }
-
-    #[tokio::test]
-    async fn os_set_signal_returns_ok_for_sigwinch_handle() {
-        // The principal caller is `prim_tty_sighandler:init/1`. Requires a
-        // tokio runtime because the `handle` path spawns a watcher task.
-        let result = bif_os_set_signal_2_inner(atom("sigwinch"), atom("handle"))
-            .expect("os:set_signal(sigwinch, handle) must not raise");
-        assert!(
-            is_ok_atom(&result),
-            "os:set_signal(sigwinch, handle) must return ok, got {:?}",
-            result
-        );
-    }
-
-    #[tokio::test]
-    async fn os_set_signal_returns_ok_for_sigcont_handle() {
-        // `prim_tty_sighandler:init/1` also registers sigcont.
-        let result = bif_os_set_signal_2_inner(atom("sigcont"), atom("handle"))
-            .expect("os:set_signal(sigcont, handle) must not raise");
-        assert!(is_ok_atom(&result), "expected ok, got {:?}", result);
-    }
-
-    #[test]
-    fn os_set_signal_returns_ok_for_ignore() {
-        let result = bif_os_set_signal_2_inner(atom("sigterm"), atom("ignore"))
-            .expect("os:set_signal(sigterm, ignore) must not raise");
-        assert!(is_ok_atom(&result), "expected ok, got {:?}", result);
-    }
-
-    #[test]
-    fn os_set_signal_returns_ok_for_default() {
-        let result = bif_os_set_signal_2_inner(atom("sighup"), atom("default"))
-            .expect("os:set_signal(sighup, default) must not raise");
-        assert!(is_ok_atom(&result), "expected ok, got {:?}", result);
-    }
-
-    #[test]
-    fn os_set_signal_rejects_unknown_signal() {
-        // OTP raises badarg for any atom not in the recognised signal list.
-        let err = bif_os_set_signal_2_inner(atom("sigfoo"), atom("handle"));
-        assert!(
-            err.is_err(),
-            "os:set_signal(sigfoo, handle) must raise, got {:?}",
-            err
-        );
-    }
-
-    #[test]
-    fn os_set_signal_rejects_unknown_handler() {
-        let err = bif_os_set_signal_2_inner(atom("sigwinch"), atom("forward"));
-        assert!(
-            err.is_err(),
-            "os:set_signal(sigwinch, forward) must raise, got {:?}",
-            err
-        );
-    }
-
-    #[test]
-    fn os_set_signal_rejects_non_atom_signal() {
-        let err = bif_os_set_signal_2_inner(Term::int(9), atom("handle"));
-        assert!(
-            err.is_err(),
-            "os:set_signal(9, handle) with integer signal must raise"
-        );
-    }
-
-    #[test]
-    fn os_set_signal_registered_in_bif_table() {
-        use crate::dispatch::BifTable;
-        // Verify the BIF is reachable through the standard registry so the
-        // interpreter's call_ext intercept can resolve it.
-        let table = BifTable::new();
-        assert!(
-            table.lookup("os", "set_signal", 2).is_some(),
-            "os:set_signal/2 must be registered in the BIF dispatch table"
         );
     }
 
