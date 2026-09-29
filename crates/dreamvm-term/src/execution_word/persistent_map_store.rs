@@ -4187,28 +4187,62 @@ pub(super) struct PreparedSemanticSource<'source> {
     root: PreparedSemanticRoot<'source>,
     owners: PreparedSemanticOwners<'source>,
     fragment_edge_indices: &'source SemanticTable<UniqueFragmentIdentity, usize>,
-    fragment_owner_schedule_indices: &'source [Option<usize>],
+    fragment_owner_schedule_indices: PreparedFragmentScheduleIndices<'source>,
     fragment_schedules: PreparedFragmentSchedules<'source>,
     fragment_map_store_overrides:
         Option<&'source SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>>,
     nested_store_indices: &'source SemanticTable<PersistentNestedStoreIdentity, usize>,
-    nested_orders: &'source [Option<NestedMapOrder>],
+    nested_orders: PreparedNestedOrders<'source>,
     nested_entry_checkpoints: &'source [OtpHamtCursorCheckpoint],
     nested_order_indices: &'source [usize],
 }
 
 enum PreparedFragmentSchedules<'source> {
     Canonical(&'source [CanonicalFragmentMapSchedule]),
-    Borrowed(&'source [FragmentMapScheduleView<'source>]),
+    Borrowed(&'source [OwnedSemanticMapSorter]),
 }
 
 impl<'source> PreparedFragmentSchedules<'source> {
-    fn get(&self, index: usize) -> Option<FragmentMapScheduleView<'source>> {
+    fn get(
+        &self,
+        index: usize,
+    ) -> Result<Option<FragmentMapScheduleView<'source>>, PersistentMapRejection> {
         match self {
-            Self::Canonical(schedules) => {
-                schedules.get(index).map(FragmentMapScheduleView::from_canonical)
-            }
-            Self::Borrowed(views) => views.get(index).copied(),
+            Self::Canonical(schedules) => Ok(schedules
+                .get(index)
+                .map(FragmentMapScheduleView::from_canonical)),
+            Self::Borrowed(sorters) => sorters
+                .get(index)
+                .map(|sorter| sorter.builder.plan_view())
+                .transpose(),
+        }
+    }
+}
+
+enum PreparedFragmentScheduleIndices<'source> {
+    Canonical(&'source [Option<usize>]),
+    Direct,
+}
+
+enum PreparedNestedOrders<'source> {
+    Canonical(&'source [Option<NestedMapOrder>]),
+    Borrowed(&'source [NestedMapOrder]),
+}
+
+impl PreparedNestedOrders<'_> {
+    fn get(&self, store: usize) -> Option<NestedMapOrder> {
+        match self {
+            Self::Canonical(orders) => orders.get(store).copied().flatten(),
+            Self::Borrowed(orders) => orders.get(store).copied(),
+        }
+    }
+}
+
+impl PreparedFragmentScheduleIndices<'_> {
+    fn get(&self, owner: usize) -> Option<usize> {
+        match self {
+            Self::Canonical(indices) => indices.get(owner).copied().flatten(),
+            Self::Direct => Some(owner),
         }
     }
 }
@@ -4309,12 +4343,10 @@ impl<'source> PreparedSemanticSource<'source> {
         let schedule = self
             .fragment_owner_schedule_indices
             .get(owner.0)
-            .copied()
-            .flatten()
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         let plan = self
             .fragment_schedules
-            .get(schedule)
+            .get(schedule)?
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         if self.fragment_edge(owner)?.identity() != plan.identity {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -4428,7 +4460,6 @@ impl<'source> PreparedSemanticSource<'source> {
     fn nested_order(&self, store: usize) -> Result<NestedMapOrder, PersistentMapRejection> {
         self.nested_orders
             .get(store)
-            .and_then(|order| *order)
             .ok_or(PersistentMapRejection::InvalidHamtInvariant {
                 message: "prepared semantic Store map order is absent",
             })
@@ -7579,11 +7610,13 @@ impl PersistentSemanticPlanBindingSession {
                 nested_indices: &self.nested_indices,
             },
             fragment_edge_indices: &plan.fragment_edge_indices,
-            fragment_owner_schedule_indices: &plan.fragment_owner_schedule_indices,
+            fragment_owner_schedule_indices: PreparedFragmentScheduleIndices::Canonical(
+                &plan.fragment_owner_schedule_indices,
+            ),
             fragment_schedules: PreparedFragmentSchedules::Canonical(&plan.fragment_schedules),
             fragment_map_store_overrides: None,
             nested_store_indices: &plan.nested_store_indices,
-            nested_orders: &plan.nested_orders,
+            nested_orders: PreparedNestedOrders::Canonical(&plan.nested_orders),
             nested_entry_checkpoints: &plan.nested_entry_checkpoints,
             nested_order_indices: &plan.nested_order_indices,
         })
@@ -8052,11 +8085,13 @@ impl PersistentSemanticPlan {
                 nested_stores,
             },
             fragment_edge_indices: &self.fragment_edge_indices,
-            fragment_owner_schedule_indices: &self.fragment_owner_schedule_indices,
+            fragment_owner_schedule_indices: PreparedFragmentScheduleIndices::Canonical(
+                &self.fragment_owner_schedule_indices,
+            ),
             fragment_schedules: PreparedFragmentSchedules::Canonical(&self.fragment_schedules),
             fragment_map_store_overrides,
             nested_store_indices,
-            nested_orders,
+            nested_orders: PreparedNestedOrders::Canonical(nested_orders),
             nested_entry_checkpoints,
             nested_order_indices,
         })
@@ -8897,11 +8932,13 @@ impl PersistentSemanticWorkspace {
                 nested_stores: &self.nested_stores,
             },
             fragment_edge_indices: &self.fragment_edge_indices,
-            fragment_owner_schedule_indices: &self.fragment_owner_schedule_indices,
+            fragment_owner_schedule_indices: PreparedFragmentScheduleIndices::Canonical(
+                &self.fragment_owner_schedule_indices,
+            ),
             fragment_schedules: PreparedFragmentSchedules::Canonical(&self.fragment_schedules),
             fragment_map_store_overrides: Some(&self.fragment_map_store_overrides),
             nested_store_indices: &self.nested_store_indices,
-            nested_orders: &self.nested_orders,
+            nested_orders: PreparedNestedOrders::Canonical(&self.nested_orders),
             nested_entry_checkpoints: &self.nested_entry_checkpoints,
             nested_order_indices: &self.nested_order_indices,
         })
