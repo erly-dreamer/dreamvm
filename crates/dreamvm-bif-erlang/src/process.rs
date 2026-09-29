@@ -1112,432 +1112,6 @@ fn maybe_emit_proc_event(
 }
 
 // ---------------------------------------------------------------------------
-// erlang:spawn/1
-// ---------------------------------------------------------------------------
-
-/// `erlang:spawn/1` -- spawn a process running `Fun()`.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl::spawn/1`:
-///
-/// ```erlang
-/// spawn(F) when erlang:is_function(F) ->
-///     erlang:spawn(erlang, apply, [F, []]);
-/// spawn({M,F}=MF) when erlang:is_atom(M), erlang:is_atom(F) ->
-///     erlang:spawn(erlang, apply, [MF, []]);
-/// spawn(F) ->
-///     badarg_with_info([F]).
-/// ```
-///
-/// DREAM implements this natively by translating to `spawn(erlang, apply,
-/// [F, []])`. When the spawned process starts, `erlang:apply/2` (DREAM's
-/// fun-aware intercept in dreamvm-interp) extracts the Fun and runs it.
-///
-/// Accepted shapes:
-/// - `Fun :: function()` -- closure or external fun.
-/// - `{M, F} :: {atom(), atom()}` -- legacy two-tuple form.
-///
-/// Anything else raises `badarg`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "spawn",
-    arity = 1,
-    cost = 5,
-    wants_process = true
-)]
-fn bif_spawn_1(
-    caller: &Pid,
-    fun_or_mf: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Decompose F into the spawn intent. A fun closure dispatches into its
-    // defining function; the legacy `{M, F}` two-tuple form crashes the child
-    // `{badfun, {M, F}}` (OTP `apply({M,F}, [])` lowering). Anything else is a
-    // `badarg` in the PARENT.
-    let intent = match decompose_spawn_target(&fun_or_mf) {
-        Some(i) => i,
-        None => return Err(Exception::badarg_no_interner()),
-    };
-
-    // Admit the child with its execution payload already installed. Recording
-    // the caller also gives the child OTP's group-leader inheritance.
-    let child_erl = match table.try_spawn_beam_from(caller, SpawnOpts::default(), intent) {
-        Ok(pid) => pid,
-        Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-    };
-    let child_pid = child_erl.clone();
-    let child_pid_term = Term::pid(child_pid.clone());
-    // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
-    seed_fun_initial_call(table, &child_erl);
-
-    // set_on_spawn / set_on_first_spawn: propagate parent trace flags + tracer.
-    // No link here, so set_on_link does not apply (`link = false`).
-    {
-        inherit_spawn_trace(table, caller, &child_pid, false);
-    }
-
-    // Chain B: emit spawn trace event if the parent has TRACE_PROCS set.
-    //
-    // The fun-form spawn reports `{erlang, apply, [Fun, []]}` -- the ORIGINAL
-    // fun (or `{M, F}`) term, mirroring `spawn(F)`'s `erlang:apply(F, [])`
-    // lowering -- NOT the closure's lowered `{Mod, '-fun-name-', []}`.
-    // OTP: `erts/preloaded/src/erlang.erl` spawn/1.
-    {
-        let (mfa_mod, mfa_fun, mfa_args) = fun_apply_mfa(&fun_or_mf);
-        maybe_emit_spawn_trace(
-            table,
-            caller,
-            &child_pid,
-            &mfa_mod,
-            &mfa_fun,
-            mfa_args.clone(),
-            false,
-        );
-        // Child-side `spawned` event when the child inherited TRACE_PROCS.
-        maybe_emit_spawned_trace(
-            table, caller, &child_pid, &mfa_mod, &mfa_fun, mfa_args, false,
-        );
-    }
-
-    Ok(child_pid_term)
-}
-
-/// Decompose a `spawn/1` or `spawn_link/1` first argument into the
-/// [`SpawnIntent`] the child runs under. The accepted shapes match OTP's
-/// preloaded `erlang.erl` fun-form spawn wrappers:
-///
-/// - **Arity-0 fun closure** -> [`SpawnIntent::Mfa`]: the child dispatches
-///   directly into the closure's defining function with its captured
-///   environment as the initial registers.
-/// - **Arity-N (N != 0) fun closure** -> [`SpawnIntent::BadArityFun`]: the
-///   spawn succeeds (parent gets a pid) and the child crashes
-///   `{badarity, {Fun, []}}` on its first slot (OTP `apply(Fun, [])`).
-/// - **`{M, F}` two-tuple of atoms** -> [`SpawnIntent::BadFunTuple`]: OTP
-///   lowers this to `erlang:spawn(erlang, apply, [{M,F}, []])`; the child runs
-///   `apply({M,F}, [])`, and a 2-tuple is not a fun, so it crashes
-///   `{{badfun, {M,F}}, [{erlang, apply, 2, []}]}` (verified live, OTP 29.0.5).
-///   Routing `{M, F}` here -- instead of as a direct `M:F/0` dispatch -- is the
-///   resilience fix that stops a malformed legacy spawn from tripping the
-///   interpreter's `try_case` invariant (a host panic on user bytecode).
-///
-/// Returns `None` for any other shape (e.g. a non-atom tuple element, a tuple of
-/// the wrong size, a non-fun non-tuple); the caller raises `badarg` in the
-/// SPAWNING process, matching OTP's fun-form spawn guards.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn decompose_spawn_target(fun_or_mf: &Term) -> Option<SpawnIntent> {
-    match fun_or_mf.view() {
-        ReprView::Fun(closure) => {
-            if closure.arity == 0 {
-                Some(SpawnIntent::mfa(
-                    closure.module.clone(),
-                    closure.function.clone(),
-                    closure.env.clone(),
-                ))
-            } else {
-                Some(SpawnIntent::bad_arity_fun(fun_or_mf))
-            }
-        }
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            // Both elements must be atoms; otherwise OTP's `is_atom(M),
-            // is_atom(F)` guard fails and the wrapper raises `badarg`
-            // in the caller (it never reaches the `erlang:apply` lowering).
-            if !matches!(elems[0].view(), ReprView::Atom(_))
-                || !matches!(elems[1].view(), ReprView::Atom(_))
-            {
-                return None;
-            }
-            // Detach the `{M, F}` tuple off-heap: the intent outlives the
-            // spawner's slot (it is drained later, after the spawner's
-            // slot-boundary GC), so an on-arena tuple would be relocated /
-            // reclaimed out from under the still-pending intent under the C4
-            // copying collector. The typed constructor applies the same
-            // boundary discipline as `SpawnIntent::mfa` does to its args.
-            Some(SpawnIntent::bad_fun_tuple(fun_or_mf))
-        }
-        _ => None,
-    }
-}
-
-/// Build the `(erlang, apply, [Fun, []])` MFA components OTP reports for the
-/// fun-arity spawn forms (`spawn/1`, `spawn_link/1`).
-///
-/// `fun_or_mf` is the ORIGINAL fun (or legacy `{M, F}`) term passed to the
-/// spawn BIF; OTP's trace MFA carries it verbatim as the first element of the
-/// apply arg list (`{erlang, apply, [<that term>, []]}`).
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `spawn_link/1` /  `spawn/1`,
-/// which lower to `erlang:spawn(erlang, apply, [F, []])`; the trace MFA reflects
-/// that `{erlang, apply, [F, []]}` shape (probed against OTP 29.0.5).
-fn fun_apply_mfa(fun_or_mf: &Term) -> (Term, Term, Term) {
-    let mfa_mod = Term::atom(erly_symbols::Atom::from_utf8(b"erlang").expect("static atom"));
-    let mfa_fun = Term::atom(erly_symbols::Atom::from_utf8(b"apply").expect("static atom"));
-    // args = [Fun, []]
-    let mfa_args = Term::cons(fun_or_mf.clone(), Term::cons(Term::nil(), Term::nil()));
-    (mfa_mod, mfa_fun, mfa_args)
-}
-
-/// Pre-seed `process_info(Pid, initial_call)` to `{erlang, apply, 2}` for a
-/// fun-form native spawn (`spawn/1`, `spawn_link/1`).
-///
-/// OTP lowers `spawn(F)` -> `spawn(erlang, apply, [F, []])` and records
-/// `{erlang, apply, 2}` in `rp->u.initial`, NOT the closure's defining
-/// `{Mod, '-fun-name-', 0}`. DREAM dispatches the closure body directly via a
-/// `SpawnIntent::Mfa` carrying the closure MFA, so without this pre-seed the
-/// scheduler's drain would record the closure MFA -- a divergence recon /
-/// observer_cli / the shell's `i()` observe when identifying a fun-spawned
-/// process. `drain_spawn_intents` only adopts the dispatch MFA when
-/// `initial_call` is still unset, so this pre-seed wins.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `spawn/1` (lowering rule) +
-/// `erts/emulator/beam/erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL`.
-fn seed_fun_initial_call(table: &mut dreamvm_process::ResidentOps<'_>, child: &Pid) {
-    if let (Ok(m), Ok(f)) = (
-        table.atom_table().intern("erlang"),
-        table.atom_table().intern("apply"),
-    ) {
-        table.set_initial_call(child, m, f, 2);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// erlang:spawn/3
-// ---------------------------------------------------------------------------
-
-/// `erlang:spawn/3` -- spawn a new process.
-///
-/// Validates M (atom), F (atom), A (list), registers a fresh PID, records the
-/// `SpawnIntent`, and returns the PID.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `spawn_3` -- calls
-/// `erl_create_process` after validating BIF_ARG_1 (atom), BIF_ARG_2 (atom),
-/// BIF_ARG_3 (list).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "spawn",
-    arity = 3,
-    cost = 5,
-    wants_process = true
-)]
-fn bif_spawn(
-    caller: &Pid,
-    module: Term,
-    function: Term,
-    args: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    local_pid_key(caller, table)?;
-    spawn_mfa(module, function, args, caller, table, false)
-}
-
-// ---------------------------------------------------------------------------
-// erlang:spawn_link/3
-// ---------------------------------------------------------------------------
-
-/// `erlang:spawn_link/3` -- spawn a process and link bidirectionally.
-///
-/// Uses `ProcessTable::spawn_link` which establishes the link atomically
-/// at PCB creation, closing the spawn-link race. After spawn, pushes a
-/// `Signal::Link` into the child's signal queue and adds the child PID to
-/// `signal_wakeups` so the scheduler wakes it if it was already Waiting
-/// (rare for a newly-spawned process, but correct per the signal API contract).
-///
-/// OTP source: `erts/emulator/beam/bif.c` `spawn_link_3` -- calls
-/// `create_process` with the link flag set. The bidirectional link is
-/// established atomically before the new process is enqueued.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "spawn_link",
-    arity = 3,
-    cost = 5,
-    wants_process = true
-)]
-fn bif_spawn_link(
-    caller: &Pid,
-    module: Term,
-    function: Term,
-    args: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    local_pid_key(caller, table)?;
-    spawn_mfa(module, function, args, caller, table, true)
-}
-
-// ---------------------------------------------------------------------------
-// Shared spawn helper
-// ---------------------------------------------------------------------------
-// erlang:spawn_link/1
-// ---------------------------------------------------------------------------
-
-/// `erlang:spawn_link/1` -- spawn-link a fun/0 process.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `spawn_link/1`:
-/// ```erlang
-/// spawn_link(F) when erlang:is_function(F, 0) ->
-///     erlang:spawn_link(erlang, apply, [F, []]);
-/// ```
-///
-/// DREAM implements this directly (without going through the preloaded module)
-/// to avoid depending on `erlang.beam` being autoloaded for a BIF that is
-/// called by `global:init/1` (`start_the_locker/1` and `start_the_registrar/0`
-/// both use `spawn_link(Fun)`).
-///
-/// Raises `error:badarg` if `F` is not a fun or has arity != 0
-/// (OTP: `badarg_with_info([F])`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "spawn_link",
-    arity = 1,
-    cost = 5,
-    wants_process = true
-)]
-fn bif_spawn_link_1(
-    caller: &Pid,
-    fun_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Validate: must be an arity-0 fun.
-    let (mod_idx, fun_idx, env) = match fun_term.view() {
-        ReprView::Fun(closure) if closure.arity == 0 => (
-            closure.module.clone(),
-            closure.function.clone(),
-            closure.env.clone(),
-        ),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    let intent = SpawnIntent::mfa(mod_idx, fun_idx, env);
-    let child_erl = match table.try_spawn_beam_link(caller, SpawnOpts::default(), intent) {
-        Ok(Some(pid)) => pid,
-        Ok(None) => return Err(Exception::badarg_no_interner()),
-        Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-    };
-    let child_pid = child_erl.clone();
-    let child_pid_term = Term::pid(child_pid.clone());
-
-    // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
-    seed_fun_initial_call(table, &child_erl);
-
-    // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link, the
-    // spawn links): propagate parent trace flags + tracer to the child.
-    inherit_spawn_trace(table, caller, &child_pid, true);
-
-    // Chain B: emit the parent-side `spawn` + `link` pair (a linked spawn) if
-    // the parent has TRACE_PROCS set, plus the child-side `spawned` +
-    // `getting_linked` when the child inherited tracing. The fun-form spawn
-    // reports `{erlang, apply, [Fun, []]}` (the ORIGINAL fun term), matching
-    // `spawn_link(F)`'s `erlang:apply(F, [])` lowering.
-    // OTP: `erl_process.c:12885-12901`; `erlang.erl` spawn_link/1.
-    {
-        let (mfa_mod, mfa_fun, mfa_args) = fun_apply_mfa(&fun_term);
-        maybe_emit_spawn_trace(
-            table,
-            caller,
-            &child_pid,
-            &mfa_mod,
-            &mfa_fun,
-            mfa_args.clone(),
-            true,
-        );
-        maybe_emit_spawned_trace(
-            table, caller, &child_pid, &mfa_mod, &mfa_fun, mfa_args, true,
-        );
-    }
-
-    Ok(child_pid_term)
-}
-
-// ---------------------------------------------------------------------------
-
-/// Shared spawn implementation for `spawn/3` and `spawn_link/3`.
-///
-/// `parent_pid`: the calling process. The spawner is always recorded so the
-///               child inherits its group leader (OTP `erl_create_process`).
-/// `link`: whether to link the caller and the new process.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn spawn_mfa(
-    module: Term,
-    function: Term,
-    args_term: Term,
-    parent_pid: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    link: bool,
-) -> Result<Term, Exception> {
-    // Validate M and F are atoms.
-    if !matches!(module.view(), ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    if !matches!(function.view(), ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    // Validate A is a list.
-    if !is_list_or_nil(&args_term) {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    let module_idx = match module.view() {
-        ReprView::Atom(idx) => idx.clone(),
-        _ => unreachable!("validated above"),
-    };
-    let func_idx = match function.view() {
-        ReprView::Atom(idx) => idx.clone(),
-        _ => unreachable!("validated above"),
-    };
-    let spawn_args = collect_list(&args_term);
-
-    let intent = SpawnIntent::mfa(module_idx, func_idx, spawn_args);
-    let erl_pid = if link {
-        // `try_spawn_link` returns Err(SpawnLimitError) on system_limit, Ok(None)
-        // when the parent is not in the table (programmer error -- should not occur).
-        match table.try_spawn_beam_link(parent_pid, SpawnOpts::default(), intent) {
-            Ok(Some(pid)) => pid,
-            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-            Ok(None) => return Err(Exception::badarg_no_interner()),
-        }
-    } else {
-        // No link, but the spawner is still recorded so the child inherits
-        // the caller's group leader (OTP `erl_create_process`).
-        match table.try_spawn_beam_from(parent_pid, SpawnOpts::default(), intent) {
-            Ok(pid) => pid,
-            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-        }
-    };
-    let child_pid = erl_pid.clone();
-
-    // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
-    // this spawn links): propagate the parent's trace flags + tracer to the
-    // child. OTP: `erl_create_process` in erl_process.c:12684.
-    inherit_spawn_trace(table, parent_pid, &child_pid, link);
-
-    // Chain B: emit spawn trace event (+ paired `link` on a linked spawn) if
-    // the parent has TRACE_PROCS set. OTP: `erl_process.c:12885-12887`.
-    maybe_emit_spawn_trace(
-        table,
-        parent_pid,
-        &child_pid,
-        &module,
-        &function,
-        args_term.clone(),
-        link,
-    );
-    // Child-side `spawned` (+ `getting_linked` when linked) when the child
-    // inherited TRACE_PROCS via set_on_spawn.
-    maybe_emit_spawned_trace(
-        table,
-        parent_pid,
-        &child_pid,
-        &module,
-        &function,
-        args_term.clone(),
-        link,
-    );
-
-    Ok(Term::pid(child_pid))
-}
-
-// ---------------------------------------------------------------------------
 // erts_internal:spawn_system_process/3
 // ---------------------------------------------------------------------------
 
@@ -1962,6 +1536,48 @@ fn selected_spawn_option(
         .ok_or(SelectedSpawnParseFailure::Invariant)?
 }
 
+/// Create a local child through the rooted spawn transaction.
+///
+/// OTP `bif.c::spawn_3` uses the default spawn options.
+/// The scheduler publishes the caller PID result and child together.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "spawn",
+    arity = 3,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_spawn_3_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_spawn_mfa(caller, call, args, process, None, false)
+}
+
+/// Create a local child through the rooted spawn transaction.
+///
+/// OTP `bif.c::spawn_link_3` uses the default spawn options with SPO_LINK.
+/// The scheduler publishes the caller PID result and child together.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "spawn_link",
+    arity = 3,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_spawn_link_3_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_spawn_mfa(caller, call, args, process, None, true)
+}
+
 /// Select one local child admission while the lexical argument cohort still
 /// roots its exact MFA arguments and option terms. The scheduler replaces the
 /// private placeholder with the PID terminal before publishing the child.
@@ -1978,6 +1594,18 @@ fn bif_spawn_opt_4_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_spawn_mfa(caller, call, args, process, Some(3), false)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_mfa<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    options_argument: Option<usize>,
+    link: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let reject = |failure| match failure {
         SelectedSpawnParseFailure::Badarg => ExceptionSpec::Badarg,
@@ -2016,41 +1644,44 @@ fn bif_spawn_opt_4_selected<'call>(
         arity,
         opts: SpawnOpts::default(),
         scheduler: None,
-        link: None,
+        link: link.then_some(dreamvm_process::SelectedLocalSpawnLink { priority: false }),
         monitor: None,
     };
-    let mut option_failure = None;
-    let mut option_index = 0usize;
-    let options = args.with_term_ref(3, |options| {
-        options.visit_list(usize::MAX, |item| match item {
-            TermRefListItem::Element(option) => {
-                if let Err(failure) = selected_spawn_option(option, option_index, &mut request) {
-                    option_failure = Some(failure);
+    if let Some(options_argument) = options_argument {
+        let mut option_failure = None;
+        let mut option_index = 0usize;
+        let options = args.with_term_ref(options_argument, |options| {
+            options.visit_list(usize::MAX, |item| match item {
+                TermRefListItem::Element(option) => {
+                    if let Err(failure) = selected_spawn_option(option, option_index, &mut request)
+                    {
+                        option_failure = Some(failure);
+                    }
+                    option_index += 1;
+                    option_failure.is_none()
                 }
-                option_index += 1;
-                option_failure.is_none()
+                TermRefListItem::ImproperTail(_) => {
+                    option_failure = Some(SelectedSpawnParseFailure::Badarg);
+                    false
+                }
+            })
+        });
+        let option_end = match options {
+            Ok(Ok(end)) => end,
+            Ok(Err(rejection)) => {
+                return selected_process_observation_raise(
+                    call,
+                    reject(selected_spawn_projection_failure(rejection)),
+                );
             }
-            TermRefListItem::ImproperTail(_) => {
-                option_failure = Some(SelectedSpawnParseFailure::Badarg);
-                false
-            }
-        })
-    });
-    let option_end = match options {
-        Ok(Ok(end)) => end,
-        Ok(Err(rejection)) => {
-            return selected_process_observation_raise(
-                call,
-                reject(selected_spawn_projection_failure(rejection)),
-            );
+            Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        };
+        if let Some(failure) = option_failure {
+            return selected_process_observation_raise(call, reject(failure));
         }
-        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
-    };
-    if let Some(failure) = option_failure {
-        return selected_process_observation_raise(call, reject(failure));
-    }
-    if let Err(failure) = selected_spawn_list_end(option_end) {
-        return selected_process_observation_raise(call, reject(failure));
+        if let Err(failure) = selected_spawn_list_end(option_end) {
+            return selected_process_observation_raise(call, reject(failure));
+        }
     }
     if request.opts.max_heap_size.is_some_and(|maximum| {
         maximum > 0
@@ -11349,131 +10980,6 @@ mod tests {
 
 
     // -----------------------------------------------------------------------
-    // erlang:spawn/3
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn spawn_3_returns_a_pid_term() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let mod_term = atom_term(&at, "ring");
-        let fun_term = atom_term(&at, "loop");
-        let args_term = Term::nil();
-        let result = bif_spawn_inner(
-            &caller,
-            mod_term,
-            fun_term,
-            args_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            matches!(result.view(), ReprView::Pid(_)),
-            "spawn/3 must return a pid"
-        );
-    }
-
-    #[test]
-    fn spawn_3_registers_pid_in_table() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let mod_term = atom_term(&at, "ring");
-        let fun_term = atom_term(&at, "loop");
-        let args_term = Term::nil();
-        let result = bif_spawn_inner(
-            &caller,
-            mod_term,
-            fun_term,
-            args_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let spawned_erl = match result.view() {
-            ReprView::Pid(p) => p.clone(),
-            _ => panic!("expected Pid"),
-        };
-        assert!(pt.contains(&spawned_erl), "spawned pid must be in table");
-    }
-
-    #[test]
-    fn spawn_3_non_atom_module_raises_badarg() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let err = bif_spawn_inner(
-            &caller,
-            Term::from(42i64),
-            Term::nil(),
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    #[test]
-    fn spawn_3_non_list_args_raises_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let m = atom_term(&at, "m");
-        let f = atom_term(&at, "f");
-        let err = bif_spawn_inner(
-            &caller,
-            m,
-            f,
-            Term::from(99i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    // -----------------------------------------------------------------------
-    // erlang:spawn_link/3
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn spawn_link_creates_bidirectional_link() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        // Insert caller into the table so spawn_link can establish the link.
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let m = atom_term(&at, "ring");
-        let f = atom_term(&at, "loop");
-        let result = bif_spawn_link_inner(
-            &caller,
-            m,
-            f,
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let child_erl = match result.view() {
-            ReprView::Pid(p) => p.clone(),
-            _ => panic!("expected pid"),
-        };
-        assert!(pt.contains(&child_erl), "child must be in table");
-        // Both should be linked.
-        let parent = pt.get(&caller_erl).unwrap();
-        let child = pt.get(&child_erl).unwrap();
-        assert!(
-            parent
-                .rare_opt()
-                .is_some_and(|r| r.links.contains(&child_erl)),
-            "parent must link to child"
-        );
-        assert!(
-            child
-                .rare_opt()
-                .is_some_and(|r| r.links.contains(&caller_erl)),
-            "child must link to parent"
-        );
-    }
-
-    // -----------------------------------------------------------------------
     // erlang:link/1 and erlang:unlink/1
     // -----------------------------------------------------------------------
 
@@ -15528,46 +15034,6 @@ mod tests {
             is_sys,
             Term::atom(erly_symbols::Atom::from_utf8(b"true").unwrap()),
             "is_system_process must return true for a system-spawned process"
-        );
-    }
-
-    /// A regular `spawn/3` process is NOT a system process.
-    #[test]
-    fn regular_spawn_is_not_system_process() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl;
-
-        let m = Term::atom_indexed(at.intern("some_module").unwrap());
-        let f = Term::atom_indexed(at.intern("start").unwrap());
-        let a = Term::nil();
-
-        let result = bif_spawn_inner(
-            &caller,
-            m,
-            f,
-            a,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let child_erl = match result.view() {
-            ReprView::Pid(p) => p.clone(),
-            other => panic!("spawn must return a Pid, got {other:?}"),
-        };
-
-        let child_term = Term::pid(child_erl);
-        let is_sys = bif_erts_internal_is_system_process_inner(
-            &caller,
-            child_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(
-            is_sys,
-            Term::atom(erly_symbols::Atom::from_utf8(b"false").unwrap()),
-            "is_system_process must return false for a regular spawn"
         );
     }
 

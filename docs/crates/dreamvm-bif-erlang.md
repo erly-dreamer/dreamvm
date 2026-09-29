@@ -234,6 +234,12 @@ its resolver reads those inventories. A linked crate therefore cannot restore
 the old callback ABI by contributing an inventory row. Process MFAs without a
 complete lexical producer and consumer boundary stay absent and fail closed.
 
+Selected `erlang:spawn/3` and `spawn_link/3` use the same child-admission
+transaction with default options and an ordinary link for `spawn_link`.
+The pinned `spawn/1` and `spawn_link/1` bodies lower closures to
+`erlang:apply/2`, preserving the authored MFA, initial call, and child error
+semantics. Their displaced direct native callbacks are deleted.
+
 Selected `erlang:spawn_opt/4` validates the module and function atoms, proper
 argument list, and OTP's local spawn-option grammar through lexical term
 projections. The row retains only canonical atom identities, scalar process
