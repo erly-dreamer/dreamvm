@@ -1017,6 +1017,7 @@ fn selected_match_pattern(pattern: TermRef<'_>) -> Result<Arc<CompiledPattern>, 
             .ok_or(ExceptionSpec::Badarg)?
             .map_err(crate::arith::selected_projection_exception)?
             .flatten()
+            .flatten()
             .ok_or(ExceptionSpec::Badarg);
     }
     let mut patterns = Vec::new();

@@ -298,23 +298,30 @@ pub fn bif_prim_tty_isatty_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let descriptor = match args.with_term_ref(0, |value| {
-        match value.as_atom().as_ref().map(erly_symbols::Atom::as_str) {
-            Some("stdin") => Some(0),
-            Some("stdout") => Some(1),
-            Some("stderr") => Some(2),
-            _ => None,
-        }
+        value
+            .as_atom()
+            .map(|atom| match atom.as_ref().map(erly_symbols::Atom::as_str) {
+                Some("stdin") => Some(0),
+                Some("stdout") => Some(1),
+                Some("stderr") => Some(2),
+                _ => None,
+            })
     }) {
-        Ok(Some(descriptor)) => descriptor,
-        Ok(None) => {
+        Ok(Ok(Some(descriptor))) => descriptor,
+        Ok(Ok(None)) => {
             return call
                 .raise(dreamvm_bif_traits::ExceptionSpec::Badarg)
                 .expect("invalid isatty descriptor leaves a terminal");
         }
-        Err(_) => {
+        Ok(Err(rejection)) => {
             return call
-                .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
-                .expect("invalid isatty projection leaves a terminal");
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("rejected isatty projection leaves a terminal");
+        }
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("rejected isatty argument leaves a terminal");
         }
     };
     let borrowed = match descriptor {

@@ -597,6 +597,19 @@ impl<'view> TermRef<'view> {
         self.joined.as_resource_ref()
     }
 
+    /// Project rootless function identity and scalar metadata.
+    ///
+    /// Captured terms remain in the resident owner and cannot escape this view.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn fun_metadata(
+        self,
+    ) -> Result<Option<dreamvm_term::RegionSetFunMetadata>, RegionSetTermProjectionRejection> {
+        self.joined.fun_metadata()
+    }
+
     /// Lend one payload-bearing reference from this exact resident owner.
     ///
     /// # Errors

@@ -374,7 +374,7 @@ pub fn parse_selected_halt_options(
                 let key = option
                     .with_tuple_element(0, |key| {
                         if key.atom_name_is("flush")? {
-                            Ok(0_u8)
+                            Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(0_u8)
                         } else if key.atom_name_is("flush_timeout")? {
                             Ok(1_u8)
                         } else {
@@ -389,7 +389,7 @@ pub fn parse_selected_halt_options(
                         let value = option
                             .with_tuple_element(1, |value| {
                                 if value.atom_name_is("true")? {
-                                    Ok(Some(true))
+                                    Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(Some(true))
                                 } else if value.atom_name_is("false")? {
                                     Ok(Some(false))
                                 } else {
@@ -406,7 +406,9 @@ pub fn parse_selected_halt_options(
                         let value = option
                             .with_tuple_element(1, |value| {
                                 if cfg!(target_pointer_width = "64") {
-                                    Ok(value.as_small().is_some_and(|number| number >= 0))
+                                    Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(
+                                        value.as_small().is_some_and(|number| number >= 0),
+                                    )
                                 } else {
                                     Ok(matches!(
                                         value.integer_sign_magnitude()?,
