@@ -17249,6 +17249,34 @@ mod tests {
     }
 
     #[test]
+    fn owned_semantic_pair_indexes_fragment_bignum_limbs_across_yields() {
+        let domains = TestDomains::new();
+        let magnitude = NumBigInt::from(1_u8) << 192_u32;
+        let (left, _) = domains.boxed_bigint(&(magnitude.clone() + NumBigInt::from(3_u8)));
+        let (right, _) = domains.boxed_bigint(&(magnitude + NumBigInt::from(4_u8)));
+        let left_source = PersistentRootSemanticSource::new(&left).unwrap();
+        let right_source = PersistentRootSemanticSource::new(&right).unwrap();
+        let mut cursor = OwnedSemanticPairCursor::<ResolvedFragmentRoot>::new();
+        let mut pending = 0;
+        let ordering = loop {
+            match cursor.resume(&left_source, &right_source, 1).unwrap() {
+                OwnedSemanticPairProgress::Pending { work_charged: 1 } => pending += 1,
+                OwnedSemanticPairProgress::NeedCapacity {
+                    required_tasks,
+                    required_seen,
+                    ..
+                } => cursor
+                    .reserve_capacity(required_tasks, required_seen)
+                    .unwrap(),
+                OwnedSemanticPairProgress::Ready { ordering, .. } => break ordering,
+                _ => panic!("bignum comparison exceeded its one-step budget"),
+            }
+        };
+        assert!(pending >= 4);
+        assert_eq!(ordering, Ordering::Less);
+    }
+
+    #[test]
     fn owned_semantic_structural_map_sort_resumes_without_losing_source() {
         let domains = TestDomains::new();
         let proof = execution_word_proof();
