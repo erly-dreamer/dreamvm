@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{MatchKind, automaton::Automaton, nfa::noncontiguous::NFA};
 use num_bigint::{BigInt as NumBigInt, Sign};
 
 use dreamvm_bif_traits::EnvOps;
@@ -370,6 +370,7 @@ mod selected_longest_common_tests {
 ///
 /// OTP reference: `erts/emulator/beam/erl_bif_binary.c` `create_bmdata`
 /// (~line 879) and `create_acdata` (~line 700).
+#[derive(Clone)]
 struct CompiledPattern {
     /// Compiled automaton.  `MatchKind::LeftmostLongest` matches OTP's
     /// `binary:match`/`matches` tie-break: at a given start position the
@@ -381,10 +382,7 @@ struct CompiledPattern {
     /// OTP docs (`binary:matches/2`): on overlapping matches "the first and
     /// longest" match is returned. Both the C Boyer-Moore and Aho-Corasick
     /// backends report the longest match starting at the leftmost position.
-    ac: AhoCorasick,
-    /// Pattern byte lengths indexed by AC pattern id.  Required to emit
-    /// `{Start, Length}` pairs that match OTP's output shape.
-    pat_lens: Vec<usize>,
+    automaton: Arc<NFA>,
     /// The tag `compile_pattern/1` paired this automaton with: `"bm"` for one
     /// pattern, `"ac"` for two or more.
     ///
@@ -409,12 +407,10 @@ impl CompiledPattern {
     /// the caller from the pattern count exactly as OTP's
     /// `do_binary_match_compile` does (`words == 1` -> `am_bm`).
     fn build(patterns: &[&[u8]], tag: &'static str) -> Option<Arc<Self>> {
-        let pat_lens: Vec<usize> = patterns.iter().map(|p| p.len()).collect();
-        let ac = AhoCorasickBuilder::new()
-            .match_kind(MatchKind::LeftmostLongest)
-            .build(patterns)
-            .ok()?;
-        Some(Arc::new(Self { ac, pat_lens, tag }))
+        let mut builder = NFA::builder();
+        builder.match_kind(MatchKind::LeftmostLongest);
+        let automaton = Arc::new(builder.build(patterns).ok()?);
+        Some(Arc::new(Self { automaton, tag }))
     }
 
     /// Find matches in `haystack`, returning `(start, length)` pairs.
@@ -422,8 +418,12 @@ impl CompiledPattern {
     /// When `global` is `false`, stops after the first match.
     fn find_matches(&self, haystack: &[u8], global: bool) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        for m in self.ac.find_iter(haystack) {
-            let len = self.pat_lens[m.pattern().as_usize()];
+        let matches = self
+            .automaton
+            .try_find_iter(haystack)
+            .expect("the unanchored NFA accepts borrowed binary windows");
+        for m in matches {
+            let len = m.len();
             out.push((m.start(), len));
             if !global {
                 break;
