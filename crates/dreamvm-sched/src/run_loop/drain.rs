@@ -6589,6 +6589,14 @@ impl Scheduler {
             PendingSelectedApplyMfaState::Spawn(request) => {
                 self.admit_selected_apply_mfa(request, route, true);
             }
+            PendingSelectedApplyMfaState::Unresolved => {
+                if let Some(route) = self.finish_selected_unresolved_apply(route) {
+                    self.io.pending_selected_apply_mfa = Some(PendingSelectedApplyMfa {
+                        state: PendingSelectedApplyMfaState::Unresolved,
+                        route,
+                    });
+                }
+            }
         }
     }
 
@@ -6677,7 +6685,10 @@ impl Scheduler {
             }
             super::SelectedFiberEvalJoinedAdmission::Unavailable(request, route) => {
                 drop(request);
-                self.fail_selected_apply_result_route(route);
+                self.io.pending_selected_apply_mfa = Some(crate::io::PendingSelectedApplyMfa {
+                    state: crate::io::PendingSelectedApplyMfaState::Unresolved,
+                    route,
+                });
             }
             super::SelectedFiberEvalJoinedAdmission::Fatal(route) => {
                 self.fail_selected_apply_result_route(route);
@@ -6966,6 +6977,15 @@ impl Scheduler {
             PendingSelectedNativeApplyFunState::Spawn(request) => {
                 self.admit_selected_native_apply_fun(request, route);
             }
+            PendingSelectedNativeApplyFunState::Unresolved => {
+                if let Some(route) = self.finish_selected_unresolved_apply(route) {
+                    self.io.pending_selected_native_apply_fun =
+                        Some(PendingSelectedNativeApplyFun {
+                            state: PendingSelectedNativeApplyFunState::Unresolved,
+                            route,
+                        });
+                }
+            }
         }
     }
 
@@ -6982,7 +7002,11 @@ impl Scheduler {
 
         let Some(module) = target.module().cloned() else {
             drop(values);
-            self.fail_selected_apply_result_route(route);
+            self.io.pending_selected_native_apply_fun =
+                Some(crate::io::PendingSelectedNativeApplyFun {
+                    state: crate::io::PendingSelectedNativeApplyFunState::Unresolved,
+                    route,
+                });
             return;
         };
         let module_index = AtomIndex::pack(module, 0, 0);
@@ -7015,7 +7039,11 @@ impl Scheduler {
         let (module, function) = match target {
             SelectedNativeApplyFunTarget::Invalid => {
                 drop(values);
-                self.fail_selected_apply_result_route(route);
+                self.io.pending_selected_native_apply_fun =
+                    Some(crate::io::PendingSelectedNativeApplyFun {
+                        state: crate::io::PendingSelectedNativeApplyFunState::Unresolved,
+                        route,
+                    });
                 return;
             }
             SelectedNativeApplyFunTarget::External {
@@ -7038,7 +7066,11 @@ impl Scheduler {
                 let module_index = AtomIndex::pack(module.clone(), 0, 0);
                 let Some(activated) = self.acquire_current_dispatch_module(&module_index) else {
                     drop(values);
-                    self.fail_selected_apply_result_route(route);
+                    self.io.pending_selected_native_apply_fun =
+                        Some(crate::io::PendingSelectedNativeApplyFun {
+                            state: crate::io::PendingSelectedNativeApplyFunState::Unresolved,
+                            route,
+                        });
                     return;
                 };
                 let Some(resolution) = activated
@@ -7046,7 +7078,11 @@ impl Scheduler {
                     .resolve_wire_lambda(index, arity, new_uniq)
                 else {
                     drop(values);
-                    self.fail_selected_apply_result_route(route);
+                    self.io.pending_selected_native_apply_fun =
+                        Some(crate::io::PendingSelectedNativeApplyFun {
+                            state: crate::io::PendingSelectedNativeApplyFunState::Unresolved,
+                            route,
+                        });
                     return;
                 };
                 let Some(function) = activated.atom(resolution.function) else {
@@ -7103,7 +7139,11 @@ impl Scheduler {
             }
             super::SelectedFiberEvalAdmission::Unavailable(request) => {
                 drop(request);
-                self.fail_selected_apply_result_route(route);
+                self.io.pending_selected_native_apply_fun =
+                    Some(crate::io::PendingSelectedNativeApplyFun {
+                        state: crate::io::PendingSelectedNativeApplyFunState::Unresolved,
+                        route,
+                    });
             }
             super::SelectedFiberEvalAdmission::Fatal => {
                 self.fail_selected_apply_result_route(route);
@@ -8152,6 +8192,96 @@ impl Scheduler {
         }
     }
 
+    /// Complete the existing native callback catch shape for an absent target.
+    ///
+    /// The HostOp head retains the same result holder while its canonical ETF
+    /// cursor advances. No runner identity or second result queue is minted for
+    /// a call that never admits execution. Legacy native callbacks return
+    /// `{'EXIT', undef}` for this input, distinct from a structural failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_selected_unresolved_apply(
+        &mut self,
+        route: crate::io::ApplyResultRoute,
+    ) -> Option<crate::io::ApplyResultRoute> {
+        use crate::io::{SelectedNativeApplyResultKind, SelectedNativeApplyResultState};
+        let crate::io::ApplyResultRoute::Native { mut pending } = route else {
+            self.fail_selected_apply_result_route(route);
+            return None;
+        };
+        if pending
+            .reply
+            .as_ref()
+            .is_none_or(dreamvm_node_substrate::NativeCallbackSender::is_closed)
+        {
+            return None;
+        }
+        let state = pending
+            .state
+            .take()
+            .expect("one unresolved reply owns its state");
+        let session = match state {
+            SelectedNativeApplyResultState::Awaiting => {
+                SelectedOwnedEtfEncodeSession::new(OwnedTerm::portable_atom(Atom::known("undef")))
+            }
+            SelectedNativeApplyResultState::Encoding { kind, session } => {
+                assert_eq!(kind, SelectedNativeApplyResultKind::CaughtExit);
+                session
+            }
+        };
+        match session.resume(SELECTED_NATIVE_APPLY_ETF_WORK_BUDGET) {
+            SelectedOwnedEtfEncodeProgress::Pending { session, .. } => {
+                pending.state = Some(SelectedNativeApplyResultState::Encoding {
+                    kind: SelectedNativeApplyResultKind::CaughtExit,
+                    session,
+                });
+                Some(crate::io::ApplyResultRoute::Native { pending })
+            }
+            SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                mut session,
+                required,
+                ..
+            } => {
+                if let Err(error) = session.reserve_work_capacity(required) {
+                    Self::settle_selected_native_apply_encoding_failure(
+                        &mut pending,
+                        session.into_source(),
+                        dreamvm_node_substrate::NativeCallbackProjectionError::EncodingCapacity(
+                            error,
+                        ),
+                    );
+                    return None;
+                }
+                pending.state = Some(SelectedNativeApplyResultState::Encoding {
+                    kind: SelectedNativeApplyResultKind::CaughtExit,
+                    session,
+                });
+                Some(crate::io::ApplyResultRoute::Native { pending })
+            }
+            SelectedOwnedEtfEncodeProgress::Ready { encoded, .. } => {
+                let reply = pending
+                    .reply
+                    .take()
+                    .expect("one unresolved reply publishes once");
+                let result = dreamvm_node_substrate::SelectedNativeApplyReply::new(
+                    dreamvm_node_substrate::SelectedNativeApplyOutcome::CaughtExit,
+                    encoded,
+                );
+                if let Err(result) = reply.send_selected(result) {
+                    drop(result);
+                }
+                None
+            }
+            SelectedOwnedEtfEncodeProgress::Failed { source, error, .. } => {
+                Self::settle_selected_native_apply_encoding_failure(
+                    &mut pending,
+                    source,
+                    dreamvm_node_substrate::NativeCallbackProjectionError::Encoding(error),
+                );
+                None
+            }
+        }
+    }
+
     /// Terminalize one selected apply-result route without crossing a mailbox
     /// or raw-term boundary.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -8188,8 +8318,8 @@ impl Scheduler {
                 // These routes have no additive caller to resume.
             }
             crate::io::ApplyResultRoute::Native { pending } => {
-                // Unresolved target parity remains a later input/lifecycle cut.
-                // Consuming the awaiting holder closes the receiver today.
+                // Structural source or admission failure closes an unlinked
+                // receiver. Absent targets use the retained undef terminal.
                 assert!(
                     pending.is_awaiting(),
                     "generic native route failure is restricted to an unlinked awaiting owner"
@@ -18497,6 +18627,75 @@ mod selected_apply_route_fail_close_tests {
         assert!(matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "port"));
         assert_eq!(fields[3], Term::port(port));
         assert!(matches!(fields[4].view(), ReprView::Atom(atom) if atom.atom() == &reason_atom));
+    }
+
+    #[test]
+    fn absent_native_targets_publish_caught_undef_and_cancel_without_admission() {
+        for target in 0..3 {
+            for cancelled in [false, true] {
+                let mut scheduler = scheduler();
+                scheduler.set_boot_mode(dreamvm_config::BootMode::Embedded);
+                let (reply, mut receiver) = native_reply(&mut scheduler);
+                let route = crate::io::ApplyResultRoute::Native {
+                    pending: crate::io::SelectedNativeApplyResult::awaiting(reply),
+                };
+                match target {
+                    0 => scheduler.admit_selected_apply_mfa(
+                        crate::task::PreparedResidentFiberEval {
+                            module: Atom::known("absent_native_target"),
+                            function: Atom::known("absent"),
+                            deadline_ms: u64::MAX,
+                            arguments: Vec::new(),
+                        },
+                        route,
+                        false,
+                    ),
+                    1 => scheduler.continue_selected_native_apply_fun(
+                        dreamvm_node_substrate::SelectedNativeApplyFunTarget::Invalid,
+                        Vec::new(),
+                        route,
+                        false,
+                    ),
+                    _ => scheduler.continue_selected_native_apply_fun(
+                        dreamvm_node_substrate::SelectedNativeApplyFunTarget::External {
+                            module: Atom::known("absent_native_target"),
+                            function: Atom::known("absent"),
+                            arity: 0,
+                        },
+                        Vec::new(),
+                        route,
+                        false,
+                    ),
+                }
+                // Neither semantic rejection nor cancellation admits a runner
+                // or invents a result-route key for an absent target.
+                assert!(scheduler.io.apply_result_routes.is_empty());
+                if cancelled {
+                    drop(receiver);
+                    for _ in 0..8 {
+                        scheduler.drive_pending_selected_apply_mfa();
+                        scheduler.drive_pending_selected_native_apply_fun();
+                    }
+                } else {
+                    for _ in 0..8 {
+                        scheduler.drive_pending_selected_apply_mfa();
+                        scheduler.drive_pending_selected_native_apply_fun();
+                    }
+                    assert_eq!(
+                        receiver
+                            .try_recv()
+                            .expect("the unresolved callback replies once"),
+                        erly_etf::Term::Tuple(vec![
+                            erly_etf::Term::Atom(Atom::known("EXIT")),
+                            erly_etf::Term::Atom(Atom::known("undef")),
+                        ])
+                    );
+                }
+                assert!(scheduler.io.pending_selected_apply_mfa.is_none());
+                assert!(scheduler.io.pending_selected_native_apply_fun.is_none());
+                assert!(scheduler.io.apply_result_routes.is_empty());
+            }
+        }
     }
 
     #[test]

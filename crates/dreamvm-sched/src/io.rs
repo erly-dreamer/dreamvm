@@ -319,6 +319,8 @@ pub(crate) enum PendingSelectedNativeApplyFunState {
         values: Vec<OwnedTerm>,
     },
     Spawn(crate::task::PreparedResidentFiberEval),
+    /// Encode the caught `undef` reason through the existing result owner.
+    Unresolved,
 }
 
 /// One selected MFA application retained at the HostOp FIFO head.
@@ -349,6 +351,8 @@ pub(crate) enum PendingSelectedApplyMfaState {
         arguments: Vec<OwnedTerm>,
     },
     Spawn(crate::task::PreparedResidentFiberEval),
+    /// Encode the caught `undef` reason through the existing result owner.
+    Unresolved,
 }
 
 /// One provider-quiescence result returning to its old-owner scheduler.

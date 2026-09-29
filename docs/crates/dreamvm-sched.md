@@ -2219,9 +2219,12 @@ admission refusal restores the exact phase before later host work can dequeue.
 The scheduler reserves result-map capacity before admission. Once the private
 pid and resident seat are fully prepared, an allocation-free commit tail
 installs the exact Device or Native route before the resident seat, pid, or run
-token becomes visible. Missing or unresolved targets retain the current close
-or drop behavior until the separate target-lifecycle cut supplies the exact OTP
-`undef` result.
+token becomes visible. Missing or unresolved native callback targets instead
+retain an Unresolved phase at this same HostOp head. It encodes the caught
+`undef` reason with the canonical bounded ETF cursor and publishes the existing
+`{'EXIT', undef}` callback contract once. Cancellation retires that same holder
+without admitting a runner or allocating a result-route identity. Structural
+source or admission failures retain their distinct failure terminal.
 
 Selected Fiber Exit also uses one task-private transaction. It freezes a
 local resident route or remote distribution admission before building the
