@@ -3228,7 +3228,10 @@ impl PreparedResidentSignalDelivery {
 
     /// Select the owner result of an admitted suspension reply.
     #[doc(hidden)]
-    pub fn select_process_suspension_result(&mut self, result: dreamvm_resources::ProcessSuspensionResult) {
+    pub fn select_process_suspension_result(
+        &mut self,
+        result: dreamvm_resources::ProcessSuspensionResult,
+    ) {
         let PreparedResidentDeliveryBatch::Signal(batch) = &mut self.batch else {
             unreachable!("a suspension reply retains one identity signal")
         };
@@ -3668,11 +3671,31 @@ impl PreparedResidentDeliveryRoute {
         ack: dreamvm_resources::ProcessSuspensionAck,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
         let mut fence = ack.into_reply_fence();
-        fence.select(dreamvm_resources::ProcessSuspensionResult::Badarg);
+        fence.select(
+            if matches!(
+                control,
+                crate::signal_queue::ProcessSuspensionControl::Suspend {
+                    increment: false,
+                    asynchronous: true
+                }
+            ) {
+                dreamvm_resources::ProcessSuspensionResult::DeadUnlessSuspending
+            } else {
+                dreamvm_resources::ProcessSuspensionResult::Badarg
+            },
+        );
         let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::ProcessSuspensionReply { target, control, fence },
-        ).map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
+            crate::Signal::ProcessSuspensionReply {
+                target,
+                control,
+                fence,
+            },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
     }
 
     /// Admit one exact target-owned suspension request and its caller replies.
@@ -3685,9 +3708,35 @@ impl PreparedResidentDeliveryRoute {
         tag_reply: Option<PreparedResidentSignalDelivery>,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
         let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::ProcessSuspensionRequest { requester, control, reply, tag_reply },
-        ).map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
+            crate::Signal::ProcessSuspensionRequest {
+                requester,
+                control,
+                reply,
+                tag_reply,
+            },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Admit a rootless sequential-token reset and its ordered caller reply.
+    #[doc(hidden)]
+    pub fn prepare_reset_seq_trace_request(
+        self,
+        reply: PreparedResidentSignalDelivery,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch =
+            crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::ResetSeqTrace {
+                reply,
+            })
+            .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
     }
 
     /// Bind one ordered liveness request to this stable target route.
@@ -3827,8 +3876,9 @@ impl PreparedResidentDeliveryRoute {
         tag: OwnedTerm,
         status: erly_symbols::Atom,
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentSystemTaskReplyFailure> {
-        let batch = crate::inbox::PreparedResidentSystemTaskReplyBatch::try_suspension_tag(tag, status)
-            .map_err(PreparedResidentSystemTaskReplyFailure)?;
+        let batch =
+            crate::inbox::PreparedResidentSystemTaskReplyBatch::try_suspension_tag(tag, status)
+                .map_err(PreparedResidentSystemTaskReplyFailure)?;
         Ok(PreparedResidentSignalDelivery {
             route: self.0,
             batch: PreparedResidentDeliveryBatch::SystemTaskReply(batch),
@@ -3945,6 +3995,7 @@ impl PreparedResidentDeliveryRoute {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitSuspendRelease {
+    OriginGone(PreparedResidentSignalDelivery),
     Local {
         target: Pid,
         wake: PreparedResidentPostleaseReconcile,
@@ -4997,6 +5048,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
         .suspending
         .len()
         .checked_add(snapshot.suspending_remote.len())
+        .and_then(|count| count.checked_add(snapshot.suspended_by.len()))
         .ok_or(SelectedOwnerExitPrepareError::Storage)?;
     let mut suspend_releases = Vec::new();
     suspend_releases
@@ -5013,6 +5065,18 @@ pub fn prepare_selected_owner_exit<DetachError>(
             .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
         {
             suspend_releases.push(release);
+        }
+    }
+    for suspender in &snapshot.suspended_by {
+        if let Some(route) = owner.state().prepare_resident_delivery_route(suspender)
+            .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
+        {
+            let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+                crate::Signal::SuspendTargetGone { target: exact_pid.clone() },
+            ).map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+            suspend_releases.push(SelectedOwnerExitSuspendRelease::OriginGone(
+                PreparedResidentSignalDelivery { route: route.0, batch: PreparedResidentDeliveryBatch::Signal(batch) },
+            ));
         }
     }
     let mut fiber_apply_cancel =
@@ -7043,6 +7107,16 @@ fn retire_unpublished_selected_signal_entry(
     entry: crate::StagedEntry,
     first: &mut Option<Box<dyn std::any::Any + Send>>,
 ) {
+    let entry = match entry.retire_selected_process_suspension_request() {
+        Ok((tag, reply)) => {
+            if let Some(tag) = tag {
+                retain_first_selected_incident(commit_prepared_resident_signal_delivery(owner, tag).map(|_| ()), first);
+            }
+            retain_first_selected_incident(commit_prepared_resident_signal_delivery(owner, reply).map(|_| ()), first);
+            return;
+        }
+        Err(entry) => entry,
+    };
     let entry = match entry.retire_selected_process_liveness_request() {
         Ok(retired) => {
             let (reply, source_drop) = retired.into_parts();
@@ -7297,6 +7371,7 @@ fn commit_selected_owner_exit_suspend_release(
     release: SelectedOwnerExitSuspendRelease,
 ) -> std::thread::Result<bool> {
     match release {
+        SelectedOwnerExitSuspendRelease::OriginGone(delivery) => commit_prepared_resident_signal_delivery(owner, delivery),
         SelectedOwnerExitSuspendRelease::Local { target, wake } => {
             let Ok(prepared) = owner.prepare_postlease_reconcile(wake) else {
                 return Ok(false);
@@ -9085,6 +9160,12 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn live_pids(&self) -> Vec<Pid> {
         self.pid_directory.live_set().snapshot()
+    }
+
+    /// Fallibly snapshot exact VM live addresses for complete owner fanout.
+    #[doc(hidden)]
+    pub fn try_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        self.pid_directory.live_set().try_snapshot()
     }
 
     /// Return the name registered by one PID.

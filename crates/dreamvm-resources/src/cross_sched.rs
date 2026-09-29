@@ -2151,6 +2151,8 @@ pub enum ProcessSuspensionResult {
     False,
     /// The target is gone, or the caller has no hold to resume.
     Badarg,
+    /// An asynchronous conditional hold finds its prior target has died.
+    DeadUnlessSuspending,
     /// Relationship count or allocation admission refuses another hold.
     SystemLimit,
     /// A retained request or reply retires before owner settlement.

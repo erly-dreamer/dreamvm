@@ -2145,6 +2145,50 @@ impl LiveSet {
         pids.sort_by_key(|pid| (pid.id(), pid.serial()));
         pids
     }
+    /// Copy the exact VM's live PID addresses with fallible scratch admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns the scratch allocation refusal before producing a snapshot.
+    pub fn try_snapshot(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        let mut guards = Vec::new();
+        guards.try_reserve_exact(self.publication.shards.len())?;
+        for shard in &self.publication.shards {
+            guards.push(
+                shard
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+        let mut pids = Vec::new();
+        pids.try_reserve_exact(guards.iter().map(|shard| shard.entries.len()).sum())?;
+        for shard in guards {
+            pids.extend(shard.entries.iter().filter_map(|(key, entry)| {
+                let cell = entry.live()?;
+                let state = cell
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cell.decode(&state)
+                    .is_ok_and(|decoded| {
+                        matches!(
+                            decoded.phase,
+                            ArrivalPhase::PendingSpawn
+                                | ArrivalPhase::Active
+                                | ArrivalPhase::Moving
+                        )
+                    })
+                    .then(|| {
+                        self.publication
+                            .domain
+                            .mint_pid(key.id, key.serial)
+                            .expect("live-set entries were minted by this VM")
+                    })
+            }));
+        }
+        pids.sort_by_key(|pid| (pid.id(), pid.serial()));
+        Ok(pids)
+    }
 
     /// Number of live pids tracked (test/introspection helper). Sums across all
     /// shards, locking each read-side in turn.

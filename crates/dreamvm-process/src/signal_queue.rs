@@ -40,7 +40,7 @@ pub enum ProcessBooleanQuery {
 #[doc(hidden)]
 pub enum ProcessSuspensionControl {
     /// A caller-side `unless_suspending` decision selects the increment once.
-    Suspend { increment: bool },
+    Suspend { increment: bool, asynchronous: bool },
     /// Release one caller hold.
     Resume,
 }
@@ -423,6 +423,13 @@ pub enum Signal {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
+    /// Reset the owner's sequential token and every already queued token.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResetSeqTrace {
+        /// Preadmitted caller completion, also settled when the target exits.
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+
     /// Ordered suspension control carrying only preadmitted caller replies.
     #[cfg(feature = "term-heap-kernel-migration")]
     ProcessSuspensionRequest {
@@ -431,6 +438,10 @@ pub enum Signal {
         reply: crate::PreparedResidentSignalDelivery,
         tag_reply: Option<crate::PreparedResidentSignalDelivery>,
     },
+
+    /// Retire the caller-owned count after the canonical target exits.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SuspendTargetGone { target: Pid },
 
     /// Caller-ingress settlement of one exact origin count change.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -640,16 +651,26 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            Self::ProcessBooleanQuery { reply, query: _ } => {
+            Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            Self::ProcessSuspensionRequest { requester, control, reply, tag_reply } => {
+            Self::ProcessSuspensionRequest {
+                requester,
+                control,
+                reply,
+                tag_reply,
+            } => {
                 let _: &Pid = requester;
                 let _: &ProcessSuspensionControl = control;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
                 let _: &Option<crate::PreparedResidentSignalDelivery> = tag_reply;
             }
-            Self::ProcessSuspensionReply { target, control, fence } => {
+            Self::SuspendTargetGone { target } => { let _: &Pid = target; }
+            Self::ProcessSuspensionReply {
+                target,
+                control,
+                fence,
+            } => {
                 let _: &Pid = target;
                 let _: &ProcessSuspensionControl = control;
                 let _: &dreamvm_resources::ProcessSuspensionReplyFence = fence;
@@ -741,9 +762,11 @@ impl Signal {
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
             | Self::ProcessBooleanQuery { .. }
+            | Self::ResetSeqTrace { .. }
             | Self::ProcessLivenessReply { .. }
             | Self::ProcessSuspensionRequest { .. }
             | Self::ProcessSuspensionReply { .. }
+            | Self::SuspendTargetGone { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
             | Self::InetControlOwnerGrant { .. }
@@ -806,9 +829,11 @@ impl Signal {
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
             | Self::ProcessBooleanQuery { .. }
+            | Self::ResetSeqTrace { .. }
             | Self::ProcessLivenessReply { .. }
             | Self::ProcessSuspensionRequest { .. }
             | Self::ProcessSuspensionReply { .. }
+            | Self::SuspendTargetGone { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
             | Self::InetControlOwnerGrant { .. }

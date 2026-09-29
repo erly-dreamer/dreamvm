@@ -83860,6 +83860,17 @@ fn drain_signals_inner(
                 DrainOutcome::Discard
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::ResetSeqTrace { reply } => {
+                let reset = ctx.resident_ops.reset_owner_seq_trace_state(caller_erl_pid);
+                if let Err(incident) = ctx
+                    .resident_ops
+                    .publish_process_liveness_reply(reply, reset)
+                {
+                    std::panic::resume_unwind(incident);
+                }
+                DrainOutcome::Discard
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             Signal::ProcessBooleanQuery { query, reply } => {
                 let value = match query {
                     dreamvm_process::ProcessBooleanQuery::Alive => true,

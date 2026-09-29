@@ -6794,6 +6794,128 @@ fn bif_erts_internal_spawn_request_4(
     Ok(ref_term)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Default)]
+struct SelectedSuspendOptions {
+    unless_suspending: bool,
+    asynchronous: bool,
+    tag_option_index: Option<usize>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_suspend_options(options: TermRef<'_>) -> Result<SelectedSuspendOptions, ExceptionSpec> {
+    let mut parsed = SelectedSuspendOptions::default();
+    let mut index = 0usize;
+    let mut failure = None;
+    let visit = options.visit_list(usize::MAX, |item| {
+        let parsed_option = (|| {
+            let TermRefListItem::Element(option) = item else { return Err(ExceptionSpec::Badarg); };
+            if let Some(atom) = option.as_atom().map_err(crate::arith::selected_projection_exception)? {
+                match atom.as_str() {
+                    "unless_suspending" => parsed.unless_suspending = true,
+                    "asynchronous" => parsed.asynchronous = true,
+                    _ => return Err(ExceptionSpec::Badarg),
+                }
+            } else if option.tuple_arity().map_err(crate::arith::selected_projection_exception)? == Some(2) {
+                let asynchronous = option.with_tuple_element(0, |tag| tag.as_atom())
+                    .map_err(crate::arith::selected_projection_exception)?
+                    .ok_or(ExceptionSpec::Badarg)?
+                    .map_err(crate::arith::selected_projection_exception)?
+                    .is_some_and(|tag| tag.as_str() == "asynchronous");
+                if !asynchronous { return Err(ExceptionSpec::Badarg); }
+                parsed.asynchronous = true;
+                parsed.tag_option_index = Some(index);
+            } else {
+                return Err(ExceptionSpec::Badarg);
+            }
+            index = index.checked_add(1).ok_or(ExceptionSpec::SystemLimit)?;
+            Ok(())
+        })();
+        if let Err(error) = parsed_option { failure = Some(error); false } else { true }
+    }).map_err(crate::arith::selected_projection_exception)?;
+    if let Some(error) = failure { return Err(error); }
+    if !matches!(visit, TermRefListVisit::Proper { .. }) { return Err(ExceptionSpec::Badarg); }
+    Ok(parsed)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_suspension_return_atom<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>, atom: &'static str) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let value = builder.atom(Atom::known(atom))?;
+        builder.select(value)
+    }).unwrap_or_else(|_| selected_process_observation_raise(call, ExceptionSpec::SystemLimit))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_suspension_trap<'call>(wait: dreamvm_resources::ProcessSuspensionWait, internal: bool, asynchronous: bool) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+        use dreamvm_resources::ProcessSuspensionResult as Result;
+        let (atom, raises) = match wait.await {
+            Result::True => ("true", false),
+            Result::False | Result::DeadUnlessSuspending => ("false", false),
+            Result::Badarg if asynchronous => ("true", false),
+            Result::Badarg => ("badarg", !internal),
+            Result::SystemLimit => ("system_limit", !internal),
+            Result::Cancelled => panic!("a selected suspension request retired before settlement"),
+        };
+        let build = move |builder: &mut dreamvm_term::TermBuilder<'_>| {
+            let value = builder.atom(Atom::known(atom))?;
+            builder.select_result(value)
+        };
+        dreamvm_error::TrapCompletion::Resume(if raises {
+            dreamvm_error::resume::raise_build(dreamvm_error::Class::Error, build)
+        } else {
+            dreamvm_error::resume::return_build(build)
+        })
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_suspension<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>, internal: bool, resume: bool) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) { return selected_process_observation_raise(call, ExceptionSpec::RustPanic); }
+    let target = match args.with_term_ref(0, |term| term.as_pid()) {
+        Ok(Ok(Some(target))) if target != *caller && process.is_local_pid(&target) => target,
+        Ok(Ok(_)) => return if internal { selected_suspension_return_atom(call, args, "badarg") } else { selected_process_observation_raise(call, ExceptionSpec::Badarg) },
+        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let options = if internal {
+        match args.with_term_ref(1, selected_suspend_options) {
+            Ok(Ok(options)) => options,
+            Ok(Err(ExceptionSpec::Badarg)) => return selected_suspension_return_atom(call, args, "badopt"),
+            Ok(Err(error)) => return selected_process_observation_raise(call, error),
+            Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        }
+    } else { SelectedSuspendOptions::default() };
+    let operation = if resume { dreamvm_process::SelectedProcessSuspensionOperation::Resume } else {
+        dreamvm_process::SelectedProcessSuspensionOperation::Suspend { unless_suspending: options.unless_suspending, asynchronous: options.asynchronous }
+    };
+    match process.select_process_suspension(target, operation, options.tag_option_index) {
+        Ok(wait) => selected_suspension_trap(wait, internal, options.asynchronous),
+        Err(()) => selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
+/// Suspend a local peer with a caller-owned nested hold and an ordered completion.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "suspend_process", arity = 1, cost = 2, wants_process = true)]
+fn bif_suspend_process_1_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_suspension(caller, call, args, process, false, false)
+}
+
+/// Release one matching caller-owned hold, rejecting a missing hold with badarg.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "resume_process", arity = 1, cost = 2, wants_process = true)]
+fn bif_resume_process_1_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_suspension(caller, call, args, process, false, true)
+}
+
+/// Back the Erlang wrappers with exact options and unrestricted asynchronous tags.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erts_internal", name = "suspend_process", arity = 2, cost = 2, wants_process = true)]
+fn bif_erts_internal_suspend_process_2_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_suspension(caller, call, args, process, true, false)
+}
+
 // ---------------------------------------------------------------------------
 // Cross-scheduler suspend / resume of a SIBLING-owned target (K-A 5f)
 // ---------------------------------------------------------------------------

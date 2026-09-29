@@ -52,7 +52,7 @@ pub enum ProcessBifLiveness {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedProcessSuspensionOperation {
-    Suspend { unless_suspending: bool },
+    Suspend { unless_suspending: bool, asynchronous: bool },
     Resume,
 }
 

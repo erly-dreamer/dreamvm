@@ -2074,6 +2074,10 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum PreparedSelectedProcessBifRelationship {
+    SuspensionOrigin {
+        origin: Option<dreamvm_process::PreparedSelectedSuspendOrigin>,
+        failure_tag: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    },
     Monitor {
         reference: DreamRef,
         setup: PreparedSelectedProcessMonitor,
@@ -8150,6 +8154,16 @@ pub(crate) fn commit_contained_staged_failures(
         retain_first_panic(result, &mut first);
     }
     for entry in std::mem::take(&mut containment.retired) {
+        let entry = match entry.retire_selected_process_suspension_request() {
+            Ok((tag, reply)) => {
+                if let Some(tag) = tag {
+                    retain_first_panic(dreamvm_process::commit_prepared_resident_signal_delivery(owner, tag).map(|_| ()), &mut first);
+                }
+                retain_first_panic(dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply).map(|_| ()), &mut first);
+                continue;
+            }
+            Err(entry) => entry,
+        };
         let entry = match entry.retire_selected_process_liveness_request() {
             Ok(retired) => {
                 let (delivery, source_drop) = retired.into_parts();
@@ -30052,7 +30066,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let displaced = match result {
                 Ok(((), displaced)) => displaced,
                 Err((failure, incoming)) => {
-                    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incoming))) {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incoming)))
+                    {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
                     return Err(failure);
@@ -30079,7 +30095,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let result = vm.spawn_defaults.commit_system_flag_after(
                 |next| match flag {
                     Flag::FullsweepAfter(n) => next.fullsweep_after = n,
-                    Flag::MinHeapSize(n) => next.min_heap_size = dreamvm_gc::next_bin_vheap_size_with_floor(n, 0),
+                    Flag::MinHeapSize(n) => {
+                        next.min_heap_size = dreamvm_gc::next_bin_vheap_size_with_floor(n, 0)
+                    }
                     Flag::MinBinVheapSize(n) => {
                         next.min_bin_vheap_size = dreamvm_gc::next_bin_vheap_size_with_floor(n, 0)
                     }
@@ -30174,31 +30192,53 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let mut incident = false;
             let result = dreamvm_process::commit_trace_control_word_after(*value, |prior| {
                 let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-                    if !roots.is_empty() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
+                    if !roots.is_empty() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
                     let value = builder.unsigned_integer(prior as u64)?;
                     builder.select_result(value)
-                }).map_err(|_| Failure::TerminalInstall)?;
-                let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+                })
+                .map_err(|_| Failure::TerminalInstall)?;
+                let built =
+                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
                 incident = built.retirement_incident;
-                task.interp.finish_direct_process_bif_return_build(call, built.built)
+                task.interp
+                    .finish_direct_process_bif_return_build(call, built.built)
             });
-            report_running_resident_stateless_build_retirement(incident, "trace-control-prior-value");
+            report_running_resident_stateless_build_retirement(
+                incident,
+                "trace-control-prior-value",
+            );
             result?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         if let Flag::SchedulerBindType(value) = &flag {
             let mut incident = false;
-            let result = dreamvm_process::commit_scheduler_bind_type_after(value.as_str(), |prior| {
-                let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-                    if !roots.is_empty() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
-                    let value = builder.atom(erly_symbols::Atom::known(prior))?;
-                    builder.select_result(value)
-                }).map_err(|_| Failure::TerminalInstall)?;
-                let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-                incident = built.retirement_incident;
-                task.interp.finish_direct_process_bif_return_build(call, built.built)
-            }).ok_or(Failure::Dispatch)?;
-            report_running_resident_stateless_build_retirement(incident, "binding-policy-prior-value");
+            let result =
+                dreamvm_process::commit_scheduler_bind_type_after(value.as_str(), |prior| {
+                    let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                        if !roots.is_empty() {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        }
+                        let value = builder.atom(erly_symbols::Atom::known(prior))?;
+                        builder.select_result(value)
+                    })
+                    .map_err(|_| Failure::TerminalInstall)?;
+                    let built = self.build_running_resident_stateless_term(
+                        task,
+                        heap_scope,
+                        plan,
+                        Vec::new(),
+                    )?;
+                    incident = built.retirement_incident;
+                    task.interp
+                        .finish_direct_process_bif_return_build(call, built.built)
+                })
+                .ok_or(Failure::Dispatch)?;
+            report_running_resident_stateless_build_retirement(
+                incident,
+                "binding-policy-prior-value",
+            );
             result?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
@@ -33968,6 +34008,173 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     relationship: None,
                 })
             }
+            dreamvm_process::SelectedProcessBifEffect::ProcessSuspension {
+                target,
+                requester,
+                operation,
+                tag_option_index,
+                ack,
+            } => {
+                use dreamvm_process::SelectedProcessSuspensionOperation as Operation;
+                use dreamvm_process::signal_queue::ProcessSuspensionControl as Control;
+                let route = self
+                    .context
+                    .state
+                    .prepare_resident_delivery_route(&target)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                let remote = !dreamvm_process::ResidentOwner::home_is_local(&self.context, &target);
+                let (control, origin, refused) = match operation {
+                    Operation::Suspend {
+                        unless_suspending,
+                        asynchronous,
+                    } => {
+                        let increment = !unless_suspending
+                            || self.process().selected_suspend_origin_count(&target) == 0;
+                        let admission = if route.is_some() && increment {
+                            self.process_mut().prepare_selected_suspend_origin(
+                                target.clone(),
+                                false,
+                                remote,
+                            )
+                        } else {
+                            Ok(None)
+                        };
+                        match admission {
+                            Ok(origin) => (
+                                Control::Suspend {
+                                    increment,
+                                    asynchronous,
+                                },
+                                origin,
+                                false,
+                            ),
+                            Err(_) => (
+                                Control::Suspend {
+                                    increment,
+                                    asynchronous,
+                                },
+                                None,
+                                true,
+                            ),
+                        }
+                    }
+                    Operation::Resume => (Control::Resume, None, false),
+                };
+                let missing_origin = matches!(control, Control::Resume)
+                    && self.process().selected_suspend_origin_count(&target) == 0;
+                let request_exists = route.is_some() && !refused && !missing_origin;
+                let reply_route = if request_exists {
+                    self.context
+                        .state
+                        .prepare_transferable_resident_delivery_route(&requester)
+                } else {
+                    self.context
+                        .state
+                        .prepare_resident_delivery_route(&requester)
+                }
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let reply_control = if refused {
+                    match control {
+                        Control::Suspend { asynchronous, .. } => Control::Suspend { increment: false, asynchronous },
+                        Control::Resume => Control::Resume,
+                    }
+                } else { control };
+                let mut reply = reply_route
+                    .prepare_process_suspension_reply(target.clone(), reply_control, ack)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                if refused {
+                    reply.select_process_suspension_result(
+                        dreamvm_resources::ProcessSuspensionResult::SystemLimit,
+                    );
+                }
+                let tag_reply = if !refused {
+                    if let Some(option_index) = tag_option_index {
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let root_plan = RootCountPlan::running(
+                            self.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                        );
+                        let tag = self.with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                inventory.detach_direct_process_bif_suspend_tag(
+                                    heap_scope,
+                                    term_lease,
+                                    call,
+                                    option_index,
+                                )
+                            },
+                        ).map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                        let tag_route = if request_exists {
+                            self.context
+                                .state
+                                .prepare_transferable_resident_delivery_route(&requester)
+                        } else {
+                            self.context
+                                .state
+                                .prepare_resident_delivery_route(&requester)
+                        }
+                        .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                        Some(
+                            tag_route
+                                .prepare_suspension_tag_reply(
+                                    tag,
+                                    erly_symbols::Atom::known(if request_exists {
+                                        "exited"
+                                    } else {
+                                        "badarg"
+                                    }),
+                                )
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if request_exists {
+                    Ok(PreparedSelectedProcessBifEffect {
+                        request: Some(
+                            route
+                                .expect("accepted target retains its route")
+                                .prepare_process_suspension_request(
+                                    requester, control, reply, tag_reply,
+                                )
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                        ),
+                        failure_reply: None,
+                        pg_request: None,
+                        trace_delivered: None,
+                        relationship: origin.map(|origin| {
+                            PreparedSelectedProcessBifRelationship::SuspensionOrigin {
+                                origin: Some(origin),
+                                failure_tag: None,
+                            }
+                        }),
+                    })
+                } else {
+                    Ok(PreparedSelectedProcessBifEffect {
+                        request: None,
+                        failure_reply: Some(reply),
+                        pg_request: None,
+                        trace_delivered: None,
+                        relationship: tag_reply.map(|tag| {
+                            PreparedSelectedProcessBifRelationship::SuspensionOrigin {
+                                origin: None,
+                                failure_tag: Some(tag),
+                            }
+                        }),
+                    })
+                }
+            }
             dreamvm_process::SelectedProcessBifEffect::ProcessLiveness {
                 query,
                 target,
@@ -34245,6 +34452,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } = effect;
         if let Some(relationship) = relationship {
             match relationship {
+                PreparedSelectedProcessBifRelationship::SuspensionOrigin {
+                    origin,
+                    failure_tag,
+                } => {
+                    if let Some(origin) = origin {
+                        self.process_mut().commit_selected_suspend_origin(origin);
+                    }
+                    if let Some(tag) = failure_tag {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(
+                            &mut self.context,
+                            tag,
+                        )
+                        .map_err(|_| ())?;
+                    }
+                }
                 PreparedSelectedProcessBifRelationship::Monitor { reference, setup } => {
                     self.commit_running_selected_process_monitor(reference, setup)?;
                 }
@@ -57482,6 +57704,17 @@ impl ProcessKernel {
                     "selected native drains preclassify internal tasks under Service authority"
                 ),
                 #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::ResetSeqTrace { mut reply } => {
+                    self.process_mut().reset_seq_trace_state();
+                    self.process_mut().inbox.clear_message_tokens();
+                    reply.mark_process_liveness_alive();
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) {
+                        std::panic::resume_unwind(incident);
+                    }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 Signal::ProcessBooleanQuery { query, mut reply } => {
                     let value = match query {
                         dreamvm_process::ProcessBooleanQuery::Alive => true,
@@ -57497,6 +57730,97 @@ impl ProcessKernel {
                     }) {
                         std::panic::resume_unwind(incident);
                     }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::ProcessSuspensionRequest { requester, control, mut reply, mut tag_reply } => {
+                    use dreamvm_process::signal_queue::ProcessSuspensionControl as Control;
+                    use dreamvm_resources::ProcessSuspensionResult as Result;
+                    // A release can outrun a routed request only after the origin
+                    // has closed. Rechecking the canonical live set under this
+                    // sole target owner prevents a late hold after that release.
+                    let requester_alive = self.state.live_set_handle().contains(&requester);
+                    let outcome = self.with_rescheduled_resident_mut(pid, |process| {
+                        if !requester_alive || matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited) {
+                            return None;
+                        }
+                        let result = match control {
+                            Control::Suspend { increment: false, .. } => Result::False,
+                            Control::Suspend { increment: true, .. } => {
+                                match process.prepare_selected_suspend_hold(requester.clone()) {
+                                    Ok(hold) => {
+                                        let total = process.commit_selected_suspend_hold(hold);
+                                        if total == 1 && matches!(process.status,
+                                            ProcessStatus::Created | ProcessStatus::Runnable
+                                            | ProcessStatus::Running | ProcessStatus::Waiting)
+                                        {
+                                            process.status = ProcessStatus::Suspended;
+                                        }
+                                        Result::True
+                                    }
+                                    Err(_) => Result::SystemLimit,
+                                }
+                            }
+                            Control::Resume => match process.remove_suspender(&requester) {
+                                Some(total) => {
+                                    if total == 0 && !process.has_suspend_hold()
+                                        && process.status == ProcessStatus::Suspended
+                                    { process.status = ProcessStatus::Runnable; }
+                                    Result::True
+                                }
+                                None => Result::Badarg,
+                            },
+                        };
+                        Some((result, process.status == ProcessStatus::Suspended))
+                    }).flatten();
+                    if let Some((result, suspended)) = outcome {
+                        reply.select_process_suspension_result(result);
+                        if let Some(tag) = tag_reply.as_mut() {
+                            tag.select_suspension_tag_status(erly_symbols::Atom::known(
+                                if suspended { "suspended" } else { "not_suspended" },
+                            ));
+                        }
+                        // Count refusal generates no asynchronous status reply.
+                        if result == Result::SystemLimit {
+                            if let Some(tag) = tag_reply.take() {
+                                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(tag))) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                            }
+                        }
+                    }
+                    let mut incident = None;
+                    if let Some(tag) = tag_reply {
+                        if let Err(error) = self.with_resident_owner(|owner| {
+                            dreamvm_process::commit_prepared_resident_signal_delivery(owner, tag)
+                        }) { incident = Some(error); }
+                    }
+                    if let Err(error) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) {
+                        if let Some(previous) = incident.replace(error) {
+                            crate::host_attachment::retire_panic_contained(previous);
+                        }
+                    }
+                    if let Some(incident) = incident { std::panic::resume_unwind(incident); }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::SuspendTargetGone { target } => {
+                    self.with_resident_mut(pid, |process| process.retire_selected_suspend_origin(&target));
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::ProcessSuspensionReply { target, control, fence } => {
+                    use dreamvm_process::signal_queue::ProcessSuspensionControl as Control;
+                    use dreamvm_resources::ProcessSuspensionResult as Result;
+                    let result = fence.result();
+                    self.with_resident_mut(pid, |process| match (result, control) {
+                        (Result::Badarg | Result::DeadUnlessSuspending, _) => process.retire_selected_suspend_origin(&target),
+                        (Result::True, Control::Resume)
+                        | (Result::SystemLimit, Control::Suspend { increment: true, .. }) => process.release_selected_suspend_origin(&target),
+                        _ => {}
+                    });
+                    fence.complete();
+                    #[cfg(feature = "beam")]
+                    let _ = self.publish_pending_trap(pid);
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Signal::ProcessLivenessReply { fence } => {

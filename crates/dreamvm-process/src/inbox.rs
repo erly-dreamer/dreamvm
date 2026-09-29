@@ -2624,8 +2624,10 @@ impl ResidentSystemTaskReplyRecipe {
         ResidentSystemTaskReplyPlanPreparationFailure,
     > {
         let (result_atom, suspension_tag) = match &self.result {
-            ResidentSystemTaskReplyResult::SystemTask(result) =>
-                (erly_symbols::Atom::known(if *result { "true" } else { "false" }), false),
+            ResidentSystemTaskReplyResult::SystemTask(result) => (
+                erly_symbols::Atom::known(if *result { "true" } else { "false" }),
+                false,
+            ),
             ResidentSystemTaskReplyResult::SuspensionTag(status) => (status.clone(), true),
         };
         let tag = self.tag.clone();
@@ -6805,6 +6807,22 @@ impl StagedEntry {
         }
     }
 
+    /// Recover both preadmitted replies when a suspension target route closes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_selected_process_suspension_request(self) -> Result<
+        (Option<crate::PreparedResidentSignalDelivery>, crate::PreparedResidentSignalDelivery), Self,
+    > {
+        if !matches!(&self, StagedEntry::Signal(signal)
+            if matches!(&signal.0, StagedSignalKind::ProcessSuspensionRequest { .. }))
+        { return Err(self); }
+        let StagedEntry::Signal(signal) = self else { unreachable!("selected suspension retirement retains its signal"); };
+        let StagedSignalKind::ProcessSuspensionRequest { reply, tag_reply, .. } = signal.0 else {
+            unreachable!("selected suspension retirement retains its exact purpose");
+        };
+        Ok((tag_reply, reply))
+    }
+
     /// Retire an admitted liveness request and recover its false reply.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -6816,7 +6834,7 @@ impl StagedEntry {
             StagedEntry::Signal(signal)
                 if matches!(
                     &signal.0,
-                    StagedSignalKind::ProcessBooleanQuery { .. }
+                    StagedSignalKind::ProcessBooleanQuery { .. } | StagedSignalKind::ResetSeqTrace { .. }
                         | StagedSignalKind::InternalSystemTask { .. }
                 )
         ) {
@@ -6827,6 +6845,7 @@ impl StagedEntry {
         };
         let reply = match signal.0 {
             StagedSignalKind::ProcessBooleanQuery { reply, .. }
+            | StagedSignalKind::ResetSeqTrace { reply }
             | StagedSignalKind::InternalSystemTask { reply, .. } => reply,
             _ => unreachable!("boolean request retirement preclassified its exact variant"),
         };
@@ -6970,6 +6989,10 @@ enum StagedSignalKind {
     #[cfg(feature = "term-heap-kernel-migration")]
     Resident(ResidentSignalPublicationRecipe),
     #[cfg(feature = "term-heap-kernel-migration")]
+    ResetSeqTrace {
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+    #[cfg(feature = "term-heap-kernel-migration")]
     ProcessBooleanQuery {
         query: crate::signal_queue::ProcessBooleanQuery,
         reply: crate::PreparedResidentSignalDelivery,
@@ -6981,6 +7004,8 @@ enum StagedSignalKind {
         reply: crate::PreparedResidentSignalDelivery,
         tag_reply: Option<crate::PreparedResidentSignalDelivery>,
     },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SuspendTargetGone { target: dreamvm_term::Pid },
     #[cfg(feature = "term-heap-kernel-migration")]
     ProcessSuspensionReply {
         target: dreamvm_term::Pid,
@@ -7046,18 +7071,29 @@ impl StagedSignalKind {
                 let _: &ResidentSignalPublicationRecipe = recipe;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::ProcessBooleanQuery { reply, query: _ } => {
+            Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::ProcessSuspensionRequest { requester, control, reply, tag_reply } => {
+            Self::ProcessSuspensionRequest {
+                requester,
+                control,
+                reply,
+                tag_reply,
+            } => {
                 let _: &dreamvm_term::Pid = requester;
                 let _: &crate::signal_queue::ProcessSuspensionControl = control;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
                 let _: &Option<crate::PreparedResidentSignalDelivery> = tag_reply;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::ProcessSuspensionReply { target, control, fence } => {
+            Self::SuspendTargetGone { target } => { let _: &dreamvm_term::Pid = target; }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ProcessSuspensionReply {
+                target,
+                control,
+                fence,
+            } => {
                 let _: &dreamvm_term::Pid = target;
                 let _: &crate::signal_queue::ProcessSuspensionControl = control;
                 let _: &dreamvm_resources::ProcessSuspensionReplyFence = fence;
@@ -7129,16 +7165,35 @@ impl StagedSignal {
     pub fn into_resident_signal(self) -> ResidentStagedSignal {
         match self.0 {
             StagedSignalKind::Resident(recipe) => ResidentStagedSignal::Recipe(recipe),
+            StagedSignalKind::ResetSeqTrace { reply } => {
+                ResidentStagedSignal::Identity(Signal::ResetSeqTrace { reply })
+            }
             StagedSignalKind::ProcessBooleanQuery { query, reply } => {
                 ResidentStagedSignal::Identity(Signal::ProcessBooleanQuery { query, reply })
             }
-            StagedSignalKind::ProcessSuspensionRequest { requester, control, reply, tag_reply } => {
-                ResidentStagedSignal::Identity(Signal::ProcessSuspensionRequest { requester, control, reply, tag_reply })
-            }
+            StagedSignalKind::ProcessSuspensionRequest {
+                requester,
+                control,
+                reply,
+                tag_reply,
+            } => ResidentStagedSignal::Identity(Signal::ProcessSuspensionRequest {
+                requester,
+                control,
+                reply,
+                tag_reply,
+            }),
             #[cfg(feature = "term-heap-kernel-migration")]
-            StagedSignalKind::ProcessSuspensionReply { target, control, fence } => {
-                ResidentStagedSignal::Identity(Signal::ProcessSuspensionReply { target, control, fence })
-            }
+            StagedSignalKind::SuspendTargetGone { target } => { ResidentStagedSignal::Identity(Signal::SuspendTargetGone { target }) }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            StagedSignalKind::ProcessSuspensionReply {
+                target,
+                control,
+                fence,
+            } => ResidentStagedSignal::Identity(Signal::ProcessSuspensionReply {
+                target,
+                control,
+                fence,
+            }),
             #[cfg(feature = "term-heap-kernel-migration")]
             StagedSignalKind::ProcessLivenessReply { fence } => {
                 ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { fence })
@@ -7216,16 +7271,33 @@ impl StagedSignal {
             Signal::SetGroupLeader { new_leader } => {
                 StagedSignalKind::SetGroupLeader { new_leader }
             }
+            Signal::ResetSeqTrace { reply } => StagedSignalKind::ResetSeqTrace { reply },
             Signal::ProcessBooleanQuery { query, reply } => {
                 StagedSignalKind::ProcessBooleanQuery { query, reply }
             }
-            Signal::ProcessSuspensionRequest { requester, control, reply, tag_reply } => {
-                StagedSignalKind::ProcessSuspensionRequest { requester, control, reply, tag_reply }
-            }
+            Signal::ProcessSuspensionRequest {
+                requester,
+                control,
+                reply,
+                tag_reply,
+            } => StagedSignalKind::ProcessSuspensionRequest {
+                requester,
+                control,
+                reply,
+                tag_reply,
+            },
             #[cfg(feature = "term-heap-kernel-migration")]
-            Signal::ProcessSuspensionReply { target, control, fence } => {
-                StagedSignalKind::ProcessSuspensionReply { target, control, fence }
-            }
+            Signal::SuspendTargetGone { target } => { StagedSignalKind::SuspendTargetGone { target } }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::ProcessSuspensionReply {
+                target,
+                control,
+                fence,
+            } => StagedSignalKind::ProcessSuspensionReply {
+                target,
+                control,
+                fence,
+            },
             #[cfg(feature = "term-heap-kernel-migration")]
             Signal::ProcessLivenessReply { fence } => {
                 StagedSignalKind::ProcessLivenessReply { fence }
@@ -8202,18 +8274,26 @@ impl PreparedResidentSystemTaskReplyBatch {
         };
         let batch = match PreparedOwnedBatch::try_with_capacity(1) {
             Ok(batch) => batch,
-            Err(_) => return Err(ResidentSystemTaskReplyRecipeFailure {
-                request_id: recipe.into_request_id(),
-            }),
+            Err(_) => {
+                return Err(ResidentSystemTaskReplyRecipeFailure {
+                    request_id: recipe.into_request_id(),
+                });
+            }
         };
-        Ok(Self { entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)), batch })
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
+            batch,
+        })
     }
 
     pub(crate) fn select_suspension_status(&mut self, status: erly_symbols::Atom) {
         let Some(StagedEntry::ResidentSystemTaskReply(recipe)) = self.entry.as_mut() else {
             unreachable!("a prepared tag reply retains its canonical source role")
         };
-        assert!(matches!(recipe.result, ResidentSystemTaskReplyResult::SuspensionTag(_)));
+        assert!(matches!(
+            recipe.result,
+            ResidentSystemTaskReplyResult::SuspensionTag(_)
+        ));
         recipe.result = ResidentSystemTaskReplyResult::SuspensionTag(status);
     }
 
@@ -8359,7 +8439,10 @@ impl PreparedResidentSignalBatch {
         })
     }
 
-    pub(crate) fn select_process_suspension_result(&mut self, result: dreamvm_resources::ProcessSuspensionResult) {
+    pub(crate) fn select_process_suspension_result(
+        &mut self,
+        result: dreamvm_resources::ProcessSuspensionResult,
+    ) {
         let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
             unreachable!("a suspension reply retains one identity signal")
         };
@@ -11369,25 +11452,25 @@ impl Inbox {
     pub(crate) fn prepare_selected_exit_reply_order(
         &self,
     ) -> Result<Vec<SelectedQueuedExitReplyOrder>, std::collections::TryReserveError> {
-        let count = self
-            .signal_iter()
-            .filter(|signal| {
-                matches!(
-                    signal,
-                    Signal::SystemTask { .. }
-                        | Signal::ProcessBooleanQuery { .. }
-                        | Signal::InternalSystemTask { .. }
-                )
+        let count = self.signal_iter().try_fold(0usize, |count, signal| {
+            count.checked_add(match signal {
+                Signal::SystemTask { .. } | Signal::ProcessBooleanQuery { .. }
+                | Signal::ResetSeqTrace { .. } | Signal::InternalSystemTask { .. } => 1,
+                Signal::ProcessSuspensionRequest { tag_reply, .. } => 1 + usize::from(tag_reply.is_some()),
+                _ => 0,
             })
-            .count();
+        }).unwrap_or(usize::MAX);
         let mut order = Vec::new();
         order.try_reserve_exact(count)?;
-        order.extend(self.signal_iter().filter_map(|signal| match signal {
-            Signal::SystemTask { .. } => Some(SelectedQueuedExitReplyOrder::SystemTask),
-            Signal::ProcessBooleanQuery { .. } | Signal::InternalSystemTask { .. } => {
-                Some(SelectedQueuedExitReplyOrder::ProcessLiveness)
-            }
-            _ => None,
+        order.extend(self.signal_iter().flat_map(|signal| {
+            let scalar = Some(SelectedQueuedExitReplyOrder::ProcessLiveness);
+            match signal {
+                Signal::SystemTask { .. } => [Some(SelectedQueuedExitReplyOrder::SystemTask), None],
+                Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. }
+                | Signal::InternalSystemTask { .. } => [scalar, None],
+                Signal::ProcessSuspensionRequest { tag_reply, .. } => [scalar, tag_reply.as_ref().map(|_| SelectedQueuedExitReplyOrder::ProcessLiveness)],
+                _ => [None, None],
+            }.into_iter().flatten()
         }));
         Ok(order)
     }
@@ -11395,14 +11478,12 @@ impl Inbox {
     /// Count queued ordered-liveness requests before owner exit mutates state.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
-        self.signal_iter()
-            .filter(|signal| {
-                matches!(
-                    signal,
-                    Signal::ProcessBooleanQuery { .. } | Signal::InternalSystemTask { .. }
-                )
-            })
-            .count()
+        self.signal_iter().map(|signal| match signal {
+            Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. }
+            | Signal::InternalSystemTask { .. } => 1,
+            Signal::ProcessSuspensionRequest { tag_reply, .. } => 1 + usize::from(tag_reply.is_some()),
+            _ => 0,
+        }).sum()
     }
 
     /// Count queued ordered introspection requests before owner exit mutates
@@ -11521,7 +11602,7 @@ impl Inbox {
                 InboxEntry::Signal(signal)
                     if matches!(
                         &**signal,
-                        Signal::ProcessBooleanQuery { .. } | Signal::InternalSystemTask { .. }
+                        Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::InternalSystemTask { .. } | Signal::ProcessSuspensionRequest { .. }
                     )
             );
             if !is_request {
@@ -11534,7 +11615,12 @@ impl Inbox {
                 unreachable!("liveness preflight selected one signal")
             };
             let reply = match *signal {
+                Signal::ProcessSuspensionRequest { reply, tag_reply, .. } => {
+                    if let Some(tag) = tag_reply { replies.push(tag); }
+                    reply
+                }
                 Signal::ProcessBooleanQuery { reply, .. }
+                | Signal::ResetSeqTrace { reply }
                 | Signal::InternalSystemTask { reply, .. } => reply,
                 _ => unreachable!("boolean request preflight selected its exact request"),
             };
@@ -11641,8 +11727,19 @@ impl Inbox {
             .iter_mut()
             .chain(self.priority_messages.iter_mut())
         {
-            if let InboxEntry::Message { token, .. } = entry {
-                removed_roots += token.reset_seq_trace();
+            match entry {
+                InboxEntry::Message { token, .. } => {
+                    removed_roots += token.reset_seq_trace();
+                }
+                InboxEntry::Signal(signal) => match signal.as_mut() {
+                    Signal::AliasMsg { token, .. } => {
+                        token.reset_seq_trace();
+                    }
+                    Signal::Exit { trace_token, .. } => {
+                        *trace_token = None;
+                    }
+                    _ => {}
+                },
             }
         }
         self.remove_message_counts(0, removed_roots);
@@ -13071,8 +13168,10 @@ impl Inbox {
     pub fn has_pending_process_liveness_barrier(&self) -> bool {
         self.signal_count != 0
             && self.signal_iter().any(|signal| {
-                matches!(signal, Signal::ProcessBooleanQuery { .. })
-                    || matches!(signal, Signal::ProcessLivenessReply { .. })
+                matches!(
+                    signal,
+                    Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. }
+                ) || matches!(signal, Signal::ProcessLivenessReply { .. } | Signal::ProcessSuspensionReply { .. })
             })
     }
 
