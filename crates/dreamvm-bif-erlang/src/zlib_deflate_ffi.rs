@@ -44,10 +44,10 @@ use std::mem::{MaybeUninit, size_of};
 use std::os::raw::c_int;
 
 use libz_sys::{
-    Bytef, Z_DEFAULT_COMPRESSION, Z_DEFAULT_STRATEGY, Z_DEFLATED, Z_FILTERED, Z_FINISH,
-    Z_FULL_FLUSH, Z_HUFFMAN_ONLY, Z_MEM_ERROR, Z_OK, Z_RLE, Z_STREAM_END, Z_STREAM_ERROR,
-    Z_SYNC_FLUSH, Z_VERSION_ERROR, deflate, deflateEnd, deflateInit2_, deflateParams, deflateReset,
-    deflateSetDictionary, uInt, z_stream, zlibVersion,
+    Bytef, Z_BUF_ERROR, Z_DATA_ERROR, Z_DEFAULT_COMPRESSION, Z_DEFAULT_STRATEGY, Z_DEFLATED,
+    Z_ERRNO, Z_FILTERED, Z_FINISH, Z_FULL_FLUSH, Z_HUFFMAN_ONLY, Z_MEM_ERROR, Z_NO_FLUSH, Z_OK,
+    Z_RLE, Z_STREAM_END, Z_STREAM_ERROR, Z_SYNC_FLUSH, Z_VERSION_ERROR, deflate, deflateEnd,
+    deflateInit2_, deflateParams, deflateReset, deflateSetDictionary, uInt, z_stream, zlibVersion,
 };
 
 /// zlib `memLevel`. Mirrors OTP's `?DEFAULT_MEMLEVEL`, the value
@@ -78,11 +78,12 @@ const CHUNK: usize = 16 * 1024;
 
 /// Flush mode for a `deflate` call, mirroring zlib's flush constants.
 ///
-/// There is no `none` variant: `zlib:deflate(_, _, none)` buffers input in the
-/// BIF layer and never reaches `RawDeflate::run` (the bytes surface on the next
-/// non-`none` flush), so `Z_NO_FLUSH` is never needed here.
+/// `None` is used by OTP's private codec to feed a bounded input window before
+/// applying the caller's flush mode when its queue is empty.
 #[derive(Clone, Copy)]
 pub(crate) enum DeflateFlush {
+    /// `Z_NO_FLUSH`: feed input while keeping the current compression block.
+    None,
     /// `Z_SYNC_FLUSH`: flush to a byte boundary with a sync marker, keep open.
     Sync,
     /// `Z_FULL_FLUSH`: like sync but also resets the dictionary.
@@ -94,6 +95,7 @@ pub(crate) enum DeflateFlush {
 impl DeflateFlush {
     fn to_zlib(self) -> c_int {
         match self {
+            DeflateFlush::None => Z_NO_FLUSH,
             DeflateFlush::Sync => Z_SYNC_FLUSH,
             DeflateFlush::Full => Z_FULL_FLUSH,
             DeflateFlush::Finish => Z_FINISH,
@@ -114,6 +116,34 @@ pub(crate) enum DeflateInitError {
     Version,
     Other,
 }
+
+/// The exact zlib result of one bounded `deflate` invocation. OTP's private
+/// codec distinguishes stream completion, buffer pressure, and zlib failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeflateStepStatus {
+    Ok,
+    StreamEnd,
+    Buffer,
+    StreamError,
+    DataError,
+    MemoryError,
+    VersionError,
+    Errno,
+    Other,
+}
+
+/// Work completed in exactly one zlib call, with no input or output retained
+/// by the FFI wrapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeflateStep {
+    pub(crate) consumed: usize,
+    pub(crate) produced: usize,
+    pub(crate) status: DeflateStepStatus,
+}
+
+/// A Rust slice cannot be represented by zlib's `uInt` extent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeflateStepExtent;
 
 // SAFETY: `RawDeflate` exclusively owns its `z_stream`; nothing else aliases it.
 // The raw pointers inside the stream are NULL between calls and only ever point
@@ -173,6 +203,62 @@ impl RawDeflate {
         if rc == Z_OK { Ok(()) } else { Err(()) }
     }
 
+    /// Invoke zlib once with bounded borrowed input and output windows. The
+    /// caller owns any queue cursor and result publication; this method never
+    /// retains slice pointers or allocates. OTP's `zlib_flush_queue` uses this
+    /// shape with an input limit and a fixed output buffer.
+    pub(crate) fn step(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        flush: DeflateFlush,
+    ) -> Result<DeflateStep, DeflateStepExtent> {
+        let input_len = uInt::try_from(input.len()).map_err(|_| DeflateStepExtent)?;
+        let output_len = uInt::try_from(output.len()).map_err(|_| DeflateStepExtent)?;
+        let p = self.strm.as_mut_ptr();
+        // SAFETY: both slices remain borrowed through the single zlib call.
+        // The stream is exclusively owned, and all borrowed pointers are
+        // cleared immediately afterward, including on zlib error returns.
+        let (rc, remaining_input, remaining_output) = unsafe {
+            (*p).next_in = if input.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                input.as_ptr() as *mut Bytef
+            };
+            (*p).avail_in = input_len;
+            (*p).next_out = if output.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                output.as_mut_ptr()
+            };
+            (*p).avail_out = output_len;
+            let rc = deflate(p, flush.to_zlib());
+            let remaining_input = (*p).avail_in;
+            let remaining_output = (*p).avail_out;
+            (*p).next_in = std::ptr::null_mut();
+            (*p).avail_in = 0;
+            (*p).next_out = std::ptr::null_mut();
+            (*p).avail_out = 0;
+            (rc, remaining_input, remaining_output)
+        };
+        let status = match rc {
+            Z_OK => DeflateStepStatus::Ok,
+            Z_STREAM_END => DeflateStepStatus::StreamEnd,
+            Z_BUF_ERROR => DeflateStepStatus::Buffer,
+            Z_STREAM_ERROR => DeflateStepStatus::StreamError,
+            Z_DATA_ERROR => DeflateStepStatus::DataError,
+            Z_MEM_ERROR => DeflateStepStatus::MemoryError,
+            Z_VERSION_ERROR => DeflateStepStatus::VersionError,
+            Z_ERRNO => DeflateStepStatus::Errno,
+            _ => DeflateStepStatus::Other,
+        };
+        Ok(DeflateStep {
+            consumed: (input_len - remaining_input) as usize,
+            produced: (output_len - remaining_output) as usize,
+            status,
+        })
+    }
+
     /// Feed `input` and run `deflate` with `flush`, returning all output produced.
     pub(crate) fn run(&mut self, input: &[u8], flush: DeflateFlush) -> Result<Vec<u8>, ()> {
         let zflush = flush.to_zlib();
@@ -196,6 +282,14 @@ impl RawDeflate {
             // next_out and their avail_* are set above.
             let rc = unsafe { deflate(p, zflush) };
             if rc == Z_STREAM_ERROR {
+                // SAFETY: neither borrowed slice may remain in the stream on
+                // this error exit.
+                unsafe {
+                    (*p).next_in = std::ptr::null_mut();
+                    (*p).avail_in = 0;
+                    (*p).next_out = std::ptr::null_mut();
+                    (*p).avail_out = 0;
+                }
                 return Err(());
             }
             // SAFETY: reading the scalar avail_out the call just updated.
@@ -225,6 +319,8 @@ impl RawDeflate {
         unsafe {
             (*p).next_in = std::ptr::null_mut();
             (*p).avail_in = 0;
+            (*p).next_out = std::ptr::null_mut();
+            (*p).avail_out = 0;
         }
         Ok(out)
     }
@@ -248,6 +344,14 @@ impl RawDeflate {
         let rc = unsafe { deflateParams(p, level, strategy) };
         // SAFETY: reading the scalar avail_out the call just updated.
         let avail_out = unsafe { (*p).avail_out };
+        // SAFETY: `dummy` is stack storage and cannot remain in the stream
+        // after this call, including on an error return.
+        unsafe {
+            (*p).next_in = std::ptr::null_mut();
+            (*p).avail_in = 0;
+            (*p).next_out = std::ptr::null_mut();
+            (*p).avail_out = 0;
+        }
         if avail_out == 0 {
             // The dummy buffer filled: pending data did not fit, which only happens
             // if the caller failed to flush first. OTP returns Z_STREAM_ERROR here.
@@ -280,5 +384,62 @@ impl Drop for RawDeflate {
         unsafe {
             let _ = deflateEnd(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn bounded_steps_keep_exact_cursors_and_clear_borrowed_pointers() {
+        let input: Vec<u8> = (0..200).map(|index| (index * 31) as u8).collect();
+        let mut encoder =
+            RawDeflate::new(6, DEFAULT_WINDOW_BITS, DEFAULT_MEM_LEVEL, STRATEGY_DEFAULT)
+                .expect("valid zlib stream");
+        let mut compressed = Vec::new();
+        let mut offset = 0;
+        let mut finished = false;
+        for _ in 0..1000 {
+            let end = (offset + 17).min(input.len());
+            let flush = if offset == input.len() {
+                DeflateFlush::Finish
+            } else {
+                DeflateFlush::None
+            };
+            let mut output = [0u8; 11];
+            let step = encoder
+                .step(&input[offset..end], &mut output, flush)
+                .expect("bounded windows fit zlib extents");
+            assert!(step.consumed <= end - offset);
+            assert!(step.produced <= output.len());
+            // SAFETY: the test is in the audited FFI module and reads only the
+            // stream's pointer and extent fields after `step` returns.
+            unsafe {
+                let stream = encoder.strm.as_ptr();
+                assert!((*stream).next_in.is_null());
+                assert_eq!((*stream).avail_in, 0);
+                assert!((*stream).next_out.is_null());
+                assert_eq!((*stream).avail_out, 0);
+            }
+            compressed.extend_from_slice(&output[..step.produced]);
+            offset += step.consumed;
+            if step.status == DeflateStepStatus::StreamEnd {
+                finished = true;
+                break;
+            }
+            assert!(
+                step.consumed != 0 || step.produced != 0,
+                "bounded deflate made no progress"
+            );
+        }
+        assert!(finished, "bounded deflate did not finish");
+        assert_eq!(offset, input.len());
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(compressed.as_slice())
+            .read_to_end(&mut decoded)
+            .expect("bounded deflate emits a valid zlib stream");
+        assert_eq!(decoded, input);
     }
 }
