@@ -1309,6 +1309,8 @@ A missing key returns `false`; a present value returns a charlist. On Unix,
 native values that are not UTF-8 become a list of their bytes, matching the
 existing OTP conversion contract. The selected callback builds the result in
 the destination and retains no resident argument or result owner.
+`os:getenv/2` uses the pinned OTP `os.erl` wrapper around that BIF, including
+its default return and `badarg_with_info` error mapping.
 
 Selected `os:type/0` and `os:version/0` return the host classification and
 kernel version through lexical BIFs, building their tuples in the caller's

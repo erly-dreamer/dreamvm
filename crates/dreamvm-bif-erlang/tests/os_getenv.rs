@@ -1,4 +1,4 @@
-//! Behavioural tests for `os:getenv/{1,2}`.
+//! Behavioural tests for the direct `os:getenv/1` BIF.
 //!
 //! The tests cannot call `std::env::set_var` (forbidden by the `unsafe-code`
 //! gate -- ADR 0009) and so use existing host env state instead: `PATH` for
@@ -116,30 +116,6 @@ fn getenv_1_non_string_arg_is_badarg() {
     let t = BifTable::new();
     let err = call_os(&t, "getenv", &[Term::from(42i64)]).expect_err("integer name must be badarg");
     assert_eq!(err.class, dreamvm_error::Class::Error);
-}
-
-#[test]
-fn getenv_2_returns_default_on_miss() {
-    let default = charlist("the-default");
-    let t = BifTable::new();
-    let got = call_os(&t, "getenv", &[charlist(MISS_NAME), default.clone()]).expect("getenv/2");
-    assert_eq!(got, default);
-}
-
-#[test]
-fn getenv_2_returns_value_on_hit_ignoring_default() {
-    let Some(host_path) = assume_path_is_set() else {
-        eprintln!("skipping: PATH not set");
-        return;
-    };
-    let t = BifTable::new();
-    let got = call_os(
-        &t,
-        "getenv",
-        &[charlist("PATH"), charlist("ignored-default")],
-    )
-    .expect("getenv/2");
-    assert_eq!(flatten_charlist(&got).as_deref(), Some(host_path.as_str()));
 }
 
 // ---------------------------------------------------------------------------

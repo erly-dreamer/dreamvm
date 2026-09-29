@@ -9031,11 +9031,6 @@ fn term_to_env_charlist(term: &Term, reject_eq: bool) -> Result<String, Exceptio
     }
 }
 
-/// Decode a `VarName` operand for `os:getenv/1,2`.
-fn term_to_env_name(name: &Term) -> Result<String, Exception> {
-    term_to_env_charlist(name, true)
-}
-
 /// `badarg` carrying OTP's `badopt` cause for an `os` BIF.
 ///
 /// The cause selects a whole branch of `erl_kernel_errors:format_os_error/3`,
@@ -9252,19 +9247,6 @@ fn selected_os_getenv_exception<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     call.raise(exception)
         .expect("a rejected getenv terminal leaves the exception terminal available")
-}
-
-/// The old `os:getenv/2` BIF overrides OTP's pure Erlang wrapper. Selected
-/// dispatch leaves that wrapper in charge, so its `os:getenv/1` call and
-/// `badarg_with_info` error remapping remain visible to BEAM callers.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 2, cost = 1)]
-pub fn bif_os_getenv_2(var_name: Term, default: Term) -> Result<Term, Exception> {
-    let name = term_to_env_name(&var_name)?;
-    match current_environment().get(std::ffi::OsStr::new(&name)) {
-        Some(val) => Ok(native_string_to_charlist(&val)),
-        None => Ok(default),
-    }
 }
 
 // ---------------------------------------------------------------------------
