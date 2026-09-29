@@ -1546,6 +1546,7 @@ fn selected_make_tuple_exception<'call>(
 /// or `InitList` is not a proper list of `{pos_integer(), term()}` pairs.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:7661-7665` (spec; BIF body in C).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_tuple", arity = 3, cost = 1)]
 pub fn bif_make_tuple3(
     arity: Term,
@@ -1588,6 +1589,182 @@ pub fn bif_make_tuple3(
         }
     }
     Ok(Term::tuple(elems))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_make_tuple_pair_position(
+    pair: TermRef<'_>,
+    arity: usize,
+) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+    if pair.tuple_arity()? != Some(2) {
+        return Ok(None);
+    }
+    let Some(Some(position)) = pair.with_tuple_element(0, |value| value.as_small())? else {
+        return Ok(None);
+    };
+    if position < 1 || position > arity as i64 {
+        return Ok(None);
+    }
+    Ok(Some((position - 1) as usize))
+}
+
+/// Build only the last value named for each tuple field. OTP's make_tuple_3
+/// walks the full proper list and overwrites duplicate positions in order.
+/// Two lexical passes keep pin storage bounded by the result arity even when
+/// a valid InitList repeats one position arbitrarily many times.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "make_tuple", arity = 3, cost = 1)]
+pub fn bif_make_tuple3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let arity = match args.with_term_ref(0, |value| value.as_small()) {
+        Ok(Some(arity)) if (0..=ERTS_MAX_TUPLE_SIZE).contains(&arity) => arity as usize,
+        Ok(Some(_) | None) => return selected_make_tuple_exception(call, ExceptionSpec::Badarg),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_make_tuple_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_make_tuple_exception(call, ExceptionSpec::RustPanic),
+    };
+    let mut last = Vec::new();
+    if last.try_reserve_exact(arity).is_err() {
+        return selected_make_tuple_exception(call, ExceptionSpec::SystemLimit);
+    }
+    last.resize(arity, None);
+    let mut ordinal = 0usize;
+    let mut bad_pair = false;
+    let mut pair_projection = None;
+    let first = args.with_term_ref(2, |list| {
+        list.visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(pair) => {
+                match selected_make_tuple_pair_position(pair, arity) {
+                    Ok(Some(position)) => last[position] = Some(ordinal),
+                    Ok(None) => {
+                        bad_pair = true;
+                        return false;
+                    }
+                    Err(error) => {
+                        pair_projection = Some(error);
+                        return false;
+                    }
+                }
+                ordinal += 1;
+                true
+            }
+            TermRefListItem::ImproperTail(_) => {
+                bad_pair = true;
+                false
+            }
+        })
+    });
+    if let Some(error) = pair_projection {
+        return selected_make_tuple_exception(
+            call,
+            if error == RegionSetTermProjectionRejection::Allocation {
+                ExceptionSpec::SystemLimit
+            } else {
+                ExceptionSpec::RustPanic
+            },
+        );
+    }
+    let first = match first {
+        Ok(Ok(visit)) => visit,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_make_tuple_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => {
+            return selected_make_tuple_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+    if bad_pair || matches!(first, TermRefListVisit::Improper { .. }) {
+        return selected_make_tuple_exception(call, ExceptionSpec::Badarg);
+    }
+    let TermRefListVisit::Proper { elements } = first else {
+        return selected_make_tuple_exception(call, ExceptionSpec::RustPanic);
+    };
+
+    let mut pins: Vec<NativePinned<'call>> = Vec::new();
+    let mut positions = Vec::new();
+    if positions.try_reserve_exact(arity).is_err() {
+        return selected_make_tuple_exception(call, ExceptionSpec::SystemLimit);
+    }
+    positions.resize(arity, None);
+    let mut ordinal = 0usize;
+    let mut pin_failure = None;
+    let second = args.with_term_ref(2, |list| {
+        list.visit_list(elements, |item| match item {
+            TermRefListItem::Element(pair) => {
+                let position = match selected_make_tuple_pair_position(pair, arity) {
+                    Ok(Some(position)) => position,
+                    Err(RegionSetTermProjectionRejection::Allocation) => {
+                        pin_failure = Some(NativeCallInstallRejection::Allocation);
+                        return false;
+                    }
+                    Ok(None) | Err(_) => {
+                        pin_failure = Some(NativeCallInstallRejection::BackendInvariant);
+                        return false;
+                    }
+                };
+                if last[position] == Some(ordinal) {
+                    if pins.try_reserve(1).is_err() {
+                        pin_failure = Some(NativeCallInstallRejection::Allocation);
+                        return false;
+                    }
+                    match pair.with_tuple_element(1, |value| call.pin(value)) {
+                        Ok(Some(Ok(pin))) => {
+                            positions[position] = Some(pins.len());
+                            pins.push(pin);
+                        }
+                        Ok(Some(Err(error))) => pin_failure = Some(error),
+                        Err(RegionSetTermProjectionRejection::Allocation) => {
+                            pin_failure = Some(NativeCallInstallRejection::Allocation)
+                        }
+                        Ok(None) | Err(_) => {
+                            pin_failure = Some(NativeCallInstallRejection::BackendInvariant)
+                        }
+                    }
+                    if pin_failure.is_some() {
+                        return false;
+                    }
+                }
+                ordinal += 1;
+                true
+            }
+            TermRefListItem::ImproperTail(_) => false,
+        })
+    });
+    if let Some(failure) = pin_failure {
+        return selected_make_tuple_install_failure(call, failure);
+    }
+    match second {
+        Ok(Ok(TermRefListVisit::Proper { elements: second_elements }))
+            if second_elements == elements => {}
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_make_tuple_exception(call, ExceptionSpec::SystemLimit);
+        }
+        _ => return selected_make_tuple_exception(call, ExceptionSpec::RustPanic),
+    }
+    let result = call.return_built_with_pins(args, &[1], &pins, |builder| {
+        let default = builder.argument(0)?;
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(arity)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for position in positions {
+            fields.push(match position {
+                Some(ordinal) => builder.pinned(ordinal)?,
+                None => default,
+            });
+        }
+        let tuple = builder.tuple(&fields)?;
+        builder.select(tuple)
+    });
+    match result {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_make_tuple_install_failure(call, failure),
+    }
 }
 
 // ---------------------------------------------------------------------------

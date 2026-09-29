@@ -359,6 +359,10 @@ Selected `erlang:make_tuple/2` accepts only a small nonnegative arity within
 OTP's 24-bit tuple limit. It repeats the borrowed initial-value root in one
 destination tuple build, so a nested value stays under the caller's term
 owner and allocation refusal leaves no partial return.
+Selected `erlang:make_tuple/3` validates a proper list of indexed overrides
+and applies the last value named for each position. Its two lexical passes
+retain at most one value per result field before the destination build, even
+when the input repeats a position many times.
 Selected `erlang:append_element/2` pins each existing tuple field in order,
 then appends the second argument under one destination build. A non-tuple or
 result beyond OTP's tuple arity limit raises `badarg`; pin or build storage
