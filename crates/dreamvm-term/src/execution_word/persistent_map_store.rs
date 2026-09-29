@@ -45,8 +45,8 @@ use crate::{FunKind, ResourceRef};
 use super::fragment_lifecycle::{
     FragmentHeapCopySource, JoinedFragmentBinarySemanticView,
     JoinedFragmentExternalIdentityNumericRef, JoinedFragmentExternalIdentitySemantic,
-    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
-    LocalFragmentBuilding, ModuleLiteralInternalRootRejection, OwnedTerm, RootResolutionRejection,
+    JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity, LocalFragmentBuilding,
+    ModuleLiteralInternalRootRejection, OwnedTerm, OwnedTermStorage, RootResolutionRejection,
 };
 use super::persistent_map::{
     PersistentFragmentSemanticEdge, PersistentFragmentSemanticWeakEdge, PersistentMapPairRoot,
@@ -6419,6 +6419,14 @@ enum OwnedSemanticMapLookupProgress {
     Missing { work_charged: usize },
 }
 
+/// An exact selected value retained independently of its comparison schedule.
+/// A nested Store remains an explicit pending materialization source because
+/// `OwnedTerm` has only portable immediate and Fragment storage.
+enum OwnedSemanticRetainedMapValue {
+    Owned(OwnedTerm),
+    Nested(PersistentNestedStoreEdge),
+}
+
 /// Retains a map value's source-relative locus while the prepared source owns
 /// every backing. Comparison of one candidate key can span many reductions;
 /// allocation refusal leaves that candidate and its pair cursor intact.
@@ -6464,6 +6472,34 @@ impl OwnedSemanticMapLookupCursor {
             });
         }
         Ok(self.found)
+    }
+
+    fn retain_selected_value(
+        &self,
+        map_source: &PreparedSemanticSource<'_>,
+    ) -> Result<Option<OwnedSemanticRetainedMapValue>, PersistentMapRejection> {
+        if self.selected_value()?.is_none() {
+            return Ok(None);
+        }
+        let SemanticValue::Object(map_object) =
+            OwnedSemanticPairCursor::<PreparedSemanticObject>::value_at(map_source, self.map)?
+        else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let retained = match map_source.map_value_import_borrowed(map_object, self.next_pair)? {
+            PersistentMapPairRoot::Inline(immediate) => {
+                OwnedSemanticRetainedMapValue::Owned(OwnedTerm {
+                    storage: OwnedTermStorage::Inline(immediate),
+                })
+            }
+            PersistentMapPairRoot::Fragment(root) => {
+                OwnedSemanticRetainedMapValue::Owned(OwnedTerm {
+                    storage: OwnedTermStorage::FragmentRoot(root),
+                })
+            }
+            PersistentMapPairRoot::NestedMap(edge) => OwnedSemanticRetainedMapValue::Nested(edge),
+        };
+        Ok(Some(retained))
     }
 
     fn resume(
@@ -20901,7 +20937,7 @@ mod tests {
                 OwnedSemanticCrossBackingScheduleProgress::Ready { .. } => break,
             }
         }
-        {
+        let retained = {
             let fragment_edge = |owner: usize| {
                 schedule
                     .fragments
@@ -21048,8 +21084,14 @@ mod tests {
                 }
             }
             assert!(missing.selected_value().unwrap().is_none());
-        }
+            assert!(missing.retain_selected_value(&left).unwrap().is_none());
+            lookup.retain_selected_value(&left).unwrap().unwrap()
+        };
         drop(schedule);
+        let OwnedSemanticRetainedMapValue::Owned(retained) = retained else {
+            panic!("portable map value unexpectedly retained a nested Store");
+        };
+        assert_eq!(retained.as_portable_small(), Some(20));
         assert!(left_probe.upgrade().is_none());
         assert!(right_probe.upgrade().is_none());
     }
