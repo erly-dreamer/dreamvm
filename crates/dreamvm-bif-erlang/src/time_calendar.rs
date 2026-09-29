@@ -955,61 +955,6 @@ fn posix_to_utc_fields(secs: i64) -> [i64; 6] {
 // erlang:is_builtin/3
 // ---------------------------------------------------------------------------
 
-/// `erlang:is_builtin/3` -- true iff `Module:Function/Arity` is a BEAM
-/// built-in function.
-///
-/// Used by `erl_eval`, `dialyzer`, and OTP's own test suite to distinguish
-/// BIFs from user-module functions. Consults OTP's canonical C-BIF set.
-///
-/// Raises `badarg` unless `Module` and `Function` are atoms and `Arity` is a
-/// small integer. Negative small arities return `false`.
-///
-/// OTP source: `bif.c` `is_builtin_3`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_builtin", arity = 3, cost = 1)]
-pub fn bif_erlang_is_builtin_3(
-    module: Term,
-    function: Term,
-    arity: Term,
-) -> Result<Term, Exception> {
-    let mod_idx = match module.view() {
-        ReprView::Atom(a) => a.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let fun_idx = match function.view() {
-        ReprView::Atom(a) => a.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let ar: u32 = match arity.view() {
-        ReprView::Int(n) if n >= 0 => n as u32,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // `is_builtin/3` asks "is this an emulator BIF?", which is a strictly
-    // smaller set than "does DREAM serve this from BIF_REGISTRY?". DREAM
-    // implements many stdlib functions natively (e.g.
-    // erlang:binary_to_integer/1, unicode:characters_to_binary/1,
-    // lists:reverse/1) that C BEAM implements in Erlang; those are NOT
-    // builtins for is_builtin/3. Consult the canonical OTP C-BIF set
-    // (bif.tab + special cases) rather than DREAM's Rust-BIF registry. See
-    // `canonical_bifs` and OTP `beam_common.c::erts_is_builtin`.
-    let found = crate::canonical_bifs::is_canonical_bif(
-        mod_idx.atom().as_str(),
-        fun_idx.atom().as_str(),
-        ar,
-    );
-    let atom = if found {
-        erly_symbols::Atom::from_utf8(b"true").expect("true")
-    } else {
-        erly_symbols::Atom::from_utf8(b"false").expect("false")
-    };
-    Ok(Term::atom_indexed(
-        dreamvm_atom_table::AtomTable::default()
-            .intern(atom.as_str())
-            .expect("intern"),
-    ))
-}
-
 /// Selected `erlang:is_builtin/3` projects only immediate atom and small
 /// operands. OTP accepts negative small arities and returns `false` for them.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1067,10 +1012,6 @@ mod tests {
     use dreamvm_term::{ReprView, Term};
     use erly_symbols::Atom;
 
-    fn int(n: i64) -> Term {
-        Term::int(n)
-    }
-
     fn atom_term(name: &str) -> Term {
         let a = Atom::from_utf8(name.as_bytes()).expect("valid atom");
         Term::atom_indexed(
@@ -1078,14 +1019,6 @@ mod tests {
                 .intern(a.as_str())
                 .expect("intern"),
         )
-    }
-
-    /// Extract the atom name from a Term, panicking if it is not an atom.
-    fn atom_name(t: &Term) -> String {
-        match t.view() {
-            ReprView::Atom(a) => a.atom().as_str().to_owned(),
-            _ => panic!("expected Atom, got {:?}", t),
-        }
     }
 
     // -- now/0 --
@@ -1336,70 +1269,6 @@ mod tests {
             let days = civil_to_days(y, m, d);
             let (ry, rm, rd) = days_to_civil_pub(days);
             assert_eq!((ry, rm, rd), (y, m, d), "round-trip for {y}-{m:02}-{d:02}");
-        }
-    }
-
-    // -- is_builtin/3 --
-
-    #[test]
-    fn is_builtin_true_for_erlang_plus() {
-        let m = atom_term("erlang");
-        let f = atom_term("+");
-        let a = int(2);
-        let result = bif_erlang_is_builtin_3_inner(m, f, a).expect("ok");
-        assert_eq!(atom_name(&result).as_str(), "true");
-    }
-
-    #[test]
-    fn is_builtin_false_for_user_module() {
-        let m = atom_term("my_module");
-        let f = atom_term("foo");
-        let a = int(1);
-        let result = bif_erlang_is_builtin_3_inner(m, f, a).expect("ok");
-        assert_eq!(atom_name(&result).as_str(), "false");
-    }
-
-    #[test]
-    fn is_builtin_badarg_on_non_atom_module() {
-        let m = int(42);
-        let f = atom_term("foo");
-        let a = int(1);
-        assert!(bif_erlang_is_builtin_3_inner(m, f, a).is_err());
-    }
-
-    #[test]
-    fn is_builtin_true_for_erlang_self() {
-        // erlang:self/0 is in PROCESS_BIF_REGISTRY
-        let m = atom_term("erlang");
-        let f = atom_term("self");
-        let a = int(0);
-        let result = bif_erlang_is_builtin_3_inner(m, f, a).expect("ok");
-        assert_eq!(atom_name(&result).as_str(), "true");
-    }
-
-    #[test]
-    fn is_builtin_true_for_every_pdict_bif() {
-        // OTP 29 returns true for all seven pdict BIFs (verified live
-        // against the mise.toml-pinned 29.0.5). The pdict ops are served
-        // by the interp intercept, but they are still BIFs in OTP's
-        // bif.tab -- each needs a #[bif] registration for is_builtin/3
-        // and function_exported/3 BEAM compat.
-        for &(f, a) in &[
-            ("get", 0),
-            ("get", 1),
-            ("put", 2),
-            ("erase", 0),
-            ("erase", 1),
-            ("get_keys", 0),
-            ("get_keys", 1),
-        ] {
-            let result = bif_erlang_is_builtin_3_inner(atom_term("erlang"), atom_term(f), int(a))
-                .expect("ok");
-            assert_eq!(
-                atom_name(&result).as_str(),
-                "true",
-                "erlang:is_builtin(erlang, {f}, {a}) must be true (OTP 29 parity)"
-            );
         }
     }
 }

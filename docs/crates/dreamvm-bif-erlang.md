@@ -296,7 +296,10 @@ Selected `erlang:is_builtin/3` borrows canonical atoms and a small integer,
 then consults the pinned OTP C-BIF inventory. OTP's `bif.c::is_builtin_3`
 accepts negative small arities and returns `false`; a bignum or a non-atom
 module/function raises `badarg`. The lexical provider keeps that distinction
-without converting the operands to owning terms.
+without converting the operands to owning terms. The owning-term callback and
+its callback-only tests are retired; the selected provider is the only
+production route. Existing real BEAM differentials exercise builtin queries
+through loaded code.
 
 Selected `erlang:date/0`, `time/0`, `localtime/0`, and `universaltime/0`
 sample the host wall clock once per call and build their calendar tuples in
