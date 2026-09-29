@@ -28,8 +28,6 @@ use dreamvm_error::{
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::DecodeLimits;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Pid;
 use dreamvm_term::VmIdentityDomain;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{FunKind, ReprView, Term};
@@ -2854,39 +2852,17 @@ pub fn bif_binary_to_term_2_selected<'call>(
 // erlang:term_to_iovec/1,2
 // ---------------------------------------------------------------------------
 //
-// OTP source: `erts/preloaded/src/erlang.erl` -- `term_to_iovec/1` and
+// OTP source: `erts/preloaded/src/erlang.erl` - `term_to_iovec/1` and
 // `term_to_iovec/2` are NIF stubs (`erlang:nif_error(undefined)`). The C
 // implementation can scatter large off-heap refc binaries directly into the
 // iovec rather than copying them into the output binary.
 //
-// The selected path retains OTP's aligned refc-binary payload split while
-// hashing LOCAL_EXT, then installs the flattened bytes as one binary element.
-// On pinned OTP the local iovec hash can differ from the flat hash when its
-// final partial block crosses a scattered payload boundary. The selected
-// stream reproduces that boundary even though its return has one element.
-//
-// Both `/1` and `/2` accept the same option set as `term_to_binary/2`.
-// Residual: full scatter-gather refc-binary path deferred -- tracked in
-// `docs/crates/dreamvm-bif-erlang.md` deferred section.
+// The selected path retains OTP's aligned refc-binary payload split, builds
+// one list element per copied or scattered iov segment, and preserves the
+// common backing of every copied result segment. Its LOCAL_EXT hash follows
+// the segmented hash boundary used by the pinned C implementation.
 
-/// `erlang:term_to_iovec/1` -- serialise to an iovec (list of binaries).
-///
-/// Returns `[term_to_binary(Term)]` in the inverse representation.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/1` (NIF stub);
-/// `erts/emulator/beam/erl_bif_binary.c` `binary_term_to_iovec_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_iovec", arity = 1, cost = 1)]
-pub fn bif_term_to_iovec_1(term: Term) -> Result<Term, Exception> {
-    let opts = T2bOptions::default();
-    let bytes = encode_term(&term, &opts, None)?;
-    let bin = Term::binary(bytes);
-    // Single-element proper list: [bin].
-    Ok(Term::cons(bin, Term::nil()))
-}
-
-/// Encode the exact source through the selected ETF continuation, then return
-/// its bytes in a one-binary iovec rooted in the caller destination.
+/// Encode the exact source and return OTP's segmented iovec in the caller.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -2917,38 +2893,6 @@ pub fn bif_term_to_iovec_2_selected<'call>(
     _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_iovec(true))
-}
-
-/// `erlang:term_to_iovec/2` -- serialise with options, returning an iovec.
-///
-/// Accepts the same option set as `term_to_binary/2`.
-/// Unrecognised options raise `badarg`.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/2` (NIF stub);
-/// `erts/emulator/beam/erl_bif_binary.c` `binary_term_to_iovec_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "term_to_iovec",
-    arity = 2,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_term_to_iovec_2_process(
-    _caller: &Pid,
-    term: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
-    let mut parsed = T2bOptions::default();
-    for opt in &options {
-        parse_t2b_option(opt, &mut parsed)?;
-    }
-    check_t2b_option_combo(&parsed)?;
-    let bytes = encode_term(&term, &parsed, Some(table.identity_domain()))?;
-    let bin = Term::binary(bytes);
-    Ok(Term::cons(bin, Term::nil()))
 }
 
 // ---------------------------------------------------------------------------
@@ -3630,7 +3574,6 @@ pub fn decode_nif_external_term_selected(
 
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
-    use dreamvm_term::ReprOwned;
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
@@ -3789,12 +3732,6 @@ mod tests {
         let parsed = parse_t2b_option_list(&opts)?;
         let bytes = encode_term(&term, &parsed, None)?;
         Ok(Term::binary(bytes))
-    }
-
-    fn bif_term_to_iovec_2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
-        with_test_process(|caller, table| {
-            bif_term_to_iovec_2_process_inner(caller, term, opts, table)
-        })
     }
 
     fn small_utf8_atom_etf(name: &str) -> Vec<u8> {
@@ -4742,95 +4679,6 @@ mod tests {
             .unwrap();
     }
 
-    // -----------------------------------------------------------------------
-    // term_to_iovec/1,2
-    // -----------------------------------------------------------------------
-    //
-    // OTP contract: iolist_to_binary(term_to_iovec(T)) == term_to_binary(T).
-    // DREAM's single-binary iovec satisfies this property.
-
-    fn flatten_iovec(iovec: Term) -> Vec<u8> {
-        let mut cur = iovec;
-        let mut out = Vec::new();
-        loop {
-            match cur.into_repr_owned() {
-                ReprOwned::Nil => break,
-                ReprOwned::Cons(cell_h, cell_t) => {
-                    let (head, tail) = (cell_h, cell_t);
-                    match head.view() {
-                        ReprView::Binary(b) => out.extend_from_slice(b),
-                        other => panic!("iovec element not a binary: {other:?}"),
-                    }
-                    cur = tail;
-                }
-                other => panic!("iovec not a proper list: {other:?}"),
-            }
-        }
-        out
-    }
-
-    /// `term_to_iovec/1` returns a proper list of binaries whose concatenation
-    /// equals `term_to_binary/1`.
-    ///
-    /// OTP: `iolist_to_binary(term_to_iovec(T)) == term_to_binary(T)`.
-    #[test]
-    fn term_to_iovec_1_equals_term_to_binary_1() {
-        for term in [
-            Term::from(42i64),
-            atom("hello"),
-            Term::binary(vec![1, 2, 3]),
-            tuple(vec![Term::from(1i64), atom("ok")]),
-        ] {
-            let expected = encode_default_for_test(term.clone()).unwrap();
-            let ReprView::Binary(expected_bytes) = expected.view() else {
-                panic!("term_to_binary must return a binary");
-            };
-            let iovec = bif_term_to_iovec_1_inner(term.clone()).unwrap();
-            let flat = flatten_iovec(iovec);
-            assert_eq!(
-                flat, *expected_bytes,
-                "iovec flattened bytes must match term_to_binary for {term:?}"
-            );
-        }
-    }
-
-    /// `term_to_iovec/2` with `compressed` option produces the same output as
-    /// `term_to_binary/2` with `compressed`.
-    ///
-    /// OTP: `iolist_to_binary(term_to_iovec(T, Opts)) == term_to_binary(T, Opts)`.
-    #[test]
-    fn term_to_iovec_2_with_compressed_equals_term_to_binary_2() {
-        let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
-        let term = Term::binary(big);
-        let opts = list(vec![atom("compressed")]);
-        let expected = encode_with_options_for_test(term.clone(), opts.clone()).unwrap();
-        let ReprView::Binary(expected_bytes) = expected.view() else {
-            panic!("expected binary");
-        };
-        let iovec = bif_term_to_iovec_2_inner(term, opts).unwrap();
-        let flat = flatten_iovec(iovec);
-        assert_eq!(
-            flat, *expected_bytes,
-            "iovec with compressed must match term_to_binary with compressed"
-        );
-    }
-
-    /// `term_to_iovec/2` with `deterministic` option is valid (OTP compat).
-    #[test]
-    fn term_to_iovec_2_deterministic_option_accepted() {
-        let iovec =
-            bif_term_to_iovec_2_inner(atom("ok"), list(vec![atom("deterministic")])).unwrap();
-        // Must be a non-empty list of binaries.
-        assert!(matches!(iovec.view(), ReprView::Cons(_, _)));
-    }
-
-    /// `term_to_iovec/2` with unknown option raises badarg.
-    #[test]
-    fn term_to_iovec_2_unknown_option_is_badarg() {
-        let r = bif_term_to_iovec_2_inner(atom("ok"), list(vec![atom("bogus_opt")]));
-        assert!(r.is_err());
-    }
-
     /// `term_to_binary/2` emits a same-VM `LOCAL_EXT` value for `local`.
     #[test]
     fn term_to_binary_2_local_option_accepted() {
@@ -4851,13 +4699,6 @@ mod tests {
                     .expect("same VM decodes its local bytes"),
                 source,
             );
-
-            let iovec = bif_term_to_iovec_2_process_inner(caller, source, opts, table).unwrap();
-            let ReprView::Cons(iovec_bin, tail) = iovec.view() else {
-                panic!("term_to_iovec/2 returns one binary");
-            };
-            assert!(tail.is_nil());
-            assert_eq!(iovec_bin, &bin);
         });
     }
 
