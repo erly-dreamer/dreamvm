@@ -1262,12 +1262,33 @@ impl SelectedEtfChunkVisitor {
     }
 }
 
+/// One exact OTP iovec element over the completed versioned byte stream.
+///
+/// A scattered element retains its source through the producer's matching
+/// ordinal; the ETF layer carries only byte geometry and no resident owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedEtfIovecSegment {
+    /// Bytes copied from the complete versioned encoding.
+    Copied { start: usize, len: usize },
+    /// Aligned bytes retained from one source binary occurrence.
+    Scattered {
+        start: usize,
+        len: usize,
+        source_index: usize,
+    },
+}
+
 /// Pure lower encode stream fed by a resident traversal.
 #[doc(hidden)]
 pub struct SelectedEtfEncodeStream {
     visitor: SelectedEtfChunkVisitor,
     options: SelectedEtfEncodeOptions,
     iovec_hash: bool,
+    iovec_layout: bool,
+    iovec_segments: Vec<SelectedEtfIovecSegment>,
+    next_iovec_copied_start: usize,
+    next_iovec_scatter_index: usize,
     last_scattered_binary: Option<(usize, usize)>,
     deferred_magic: Vec<SelectedEtfMagicSave>,
     wire_limit: usize,
@@ -1288,6 +1309,10 @@ impl SelectedEtfEncodeStream {
             visitor,
             options,
             iovec_hash: false,
+            iovec_layout: false,
+            iovec_segments: Vec::new(),
+            next_iovec_copied_start: 0,
+            next_iovec_scatter_index: 0,
             last_scattered_binary: None,
             deferred_magic: Vec::new(),
             wire_limit,
@@ -1300,20 +1325,21 @@ impl SelectedEtfEncodeStream {
     /// applying a nonzero compression level.
     #[must_use]
     pub fn new_iovec(options: SelectedEtfEncodeOptions, wire_limit: usize) -> Self {
-        let iovec_hash = options.local_domain.is_some()
-            && matches!(
-                options.compression,
-                SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0)
-            );
+        let iovec_layout = matches!(
+            options.compression,
+            SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0)
+        );
+        let iovec_hash = iovec_layout && options.local_domain.is_some();
         let mut stream = Self::new(options, wire_limit);
         stream.iovec_hash = iovec_hash;
+        stream.iovec_layout = iovec_layout;
         stream
     }
 
     /// Whether the caller must project OTP's source binary split.
     #[must_use]
     pub const fn uses_iovec_layout(&self) -> bool {
-        self.iovec_hash
+        self.iovec_layout
     }
 
     /// Splice one complete version-free owned-term body as one semantic child.
@@ -1477,21 +1503,49 @@ impl SelectedEtfEncodeStream {
                 bit_len,
                 iovec_scatter,
             } => {
-                let scattered = if self.iovec_hash && iovec_scatter {
+                let scattered = if self.iovec_layout && iovec_scatter {
                     let header_len = if bit_len.is_multiple_of(8) { 5 } else { 6 };
                     let payload_len = usize::try_from(bit_len / 8)
                         .map_err(|_| SelectedEtfEncodeFailure::WireLimit)?;
-                    let payload_end = (self.visitor.total_len as usize)
+                    let body_payload_start = (self.visitor.total_len as usize)
                         .checked_add(header_len)
-                        .and_then(|start| start.checked_add(payload_len))
                         .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
-                    Some((payload_end, payload_len))
+                    let body_payload_end = body_payload_start
+                        .checked_add(payload_len)
+                        .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
+                    let prefix_len = 1 + usize::from(self.options.local_domain.is_some()) * 5;
+                    let payload_start = prefix_len
+                        .checked_add(body_payload_start)
+                        .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
+                    let payload_end = prefix_len
+                        .checked_add(body_payload_end)
+                        .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
+                    self.iovec_segments
+                        .try_reserve(3)
+                        .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+                    Some((body_payload_end, payload_start, payload_end, payload_len))
                 } else {
                     None
                 };
                 self.visitor.begin_binary(bit_len)?;
-                if let Some(scattered) = scattered {
-                    self.last_scattered_binary = Some(scattered);
+                if let Some((body_end, start, end, len)) = scattered {
+                    if start > self.next_iovec_copied_start {
+                        self.iovec_segments.push(SelectedEtfIovecSegment::Copied {
+                            start: self.next_iovec_copied_start,
+                            len: start - self.next_iovec_copied_start,
+                        });
+                    }
+                    self.iovec_segments
+                        .push(SelectedEtfIovecSegment::Scattered {
+                            start,
+                            len,
+                            source_index: self.next_iovec_scatter_index,
+                        });
+                    self.next_iovec_copied_start = end;
+                    self.next_iovec_scatter_index += 1;
+                    if self.iovec_hash {
+                        self.last_scattered_binary = Some((body_end, len));
+                    }
                 }
                 Ok(())
             }
@@ -1514,7 +1568,7 @@ impl SelectedEtfEncodeStream {
     ///
     /// Returns a malformed-stream or capacity failure when the supplied
     /// events did not close exactly one semantic root.
-    pub fn finish(self) -> Result<SelectedEtfEncodeFinishSession, SelectedEtfEncodeFailure> {
+    pub fn finish(mut self) -> Result<SelectedEtfEncodeFinishSession, SelectedEtfEncodeFailure> {
         if self.root_values != 1 || !self.shape_frames.is_empty() {
             return Err(SelectedEtfEncodeFailure::Etf(projection(
                 "ETF semantic stream did not close exactly one root",
@@ -1540,6 +1594,20 @@ impl SelectedEtfEncodeStream {
             }
             None => None,
         };
+        if !self.iovec_segments.is_empty() {
+            let prefix_len = 1 + usize::from(self.options.local_domain.is_some()) * 5;
+            let complete_len = prefix_len
+                .checked_add(self.visitor.total_len as usize)
+                .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
+            if complete_len > self.next_iovec_copied_start {
+                // Each scattered event reserves its own pair plus this final
+                // copied run before publishing any segment metadata.
+                self.iovec_segments.push(SelectedEtfIovecSegment::Copied {
+                    start: self.next_iovec_copied_start,
+                    len: complete_len - self.next_iovec_copied_start,
+                });
+            }
+        }
         let chunks = self.visitor.finish()?;
         let mut body = Vec::new();
         if self.options.local_domain.is_some() {
@@ -1555,6 +1623,7 @@ impl SelectedEtfEncodeStream {
                 body,
             },
             last_iov_segment_len,
+            iovec_segments: self.iovec_segments,
             options: self.options,
             deferred_magic: self.deferred_magic,
             wire_limit: self.wire_limit,
@@ -1590,6 +1659,7 @@ enum SelectedEtfEncodeFinishState {
 pub struct SelectedEtfEncodeFinishSession {
     state: SelectedEtfEncodeFinishState,
     last_iov_segment_len: Option<usize>,
+    iovec_segments: Vec<SelectedEtfIovecSegment>,
     options: SelectedEtfEncodeOptions,
     deferred_magic: Vec<SelectedEtfMagicSave>,
     wire_limit: usize,
@@ -1626,6 +1696,7 @@ pub enum SelectedEtfEncodeFinishProgress {
 pub struct SelectedEtfEncodedTerm {
     chunks: Vec<Box<[u8]>>,
     deferred_magic: SelectedEtfMagicSaveCursor,
+    iovec_segments: Vec<SelectedEtfIovecSegment>,
 }
 
 impl SelectedEtfEncodedTerm {
@@ -1638,6 +1709,19 @@ impl SelectedEtfEncodedTerm {
     /// Consume the terminal into versioned chunks and its publication cursor.
     pub fn into_parts(self) -> (Vec<Box<[u8]>>, SelectedEtfMagicSaveCursor) {
         (self.chunks, self.deferred_magic)
+    }
+
+    /// Consume encoded chunks, deferred saves, and exact iovec segmentation.
+    /// An empty segment manifest denotes one copied element covering all
+    /// chunks; compression always uses that single-element form.
+    pub fn into_iovec_parts(
+        self,
+    ) -> (
+        Vec<Box<[u8]>>,
+        SelectedEtfMagicSaveCursor,
+        Vec<SelectedEtfIovecSegment>,
+    ) {
+        (self.chunks, self.deferred_magic, self.iovec_segments)
     }
 }
 
@@ -1662,6 +1746,7 @@ impl SelectedEtfEncodeFinishSession {
                 deferred_magic: SelectedEtfMagicSaveCursor {
                     pending: self.deferred_magic.into(),
                 },
+                iovec_segments: self.iovec_segments,
             },
             work_charged,
         }
@@ -1756,7 +1841,7 @@ impl SelectedEtfEncodeFinishSession {
                     let complete_body = std::mem::take(body);
                     let _deterministic = self.options.deterministic;
                     match self.options.compression {
-                        SelectedEtfCompression::Disabled => {
+                        SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0) => {
                             return self.ready_chunks(
                                 vec![Box::from([VERSION_BYTE]), complete_body.into_boxed_slice()],
                                 work_charged,
@@ -2063,9 +2148,10 @@ mod tests {
     use super::{
         OwnedTermBoundedVisitor, SelectedEtfChunkVisitor, SelectedEtfCompression,
         SelectedEtfEncodeEvent, SelectedEtfEncodeFinishProgress, SelectedEtfEncodeOptions,
-        SelectedEtfEncodeStream, SelectedEtfMinorVersion, SelectedOwnedEtfEncodeProgress,
-        SelectedOwnedEtfEncodeSession, TAG_ATOM_EXT, TAG_COMPRESSED, TAG_FLOAT_EXT, TAG_LIST_EXT,
-        TAG_LOCAL_EXT, TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, VERSION_BYTE,
+        SelectedEtfEncodeStream, SelectedEtfIovecSegment, SelectedEtfMinorVersion,
+        SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession, TAG_ATOM_EXT,
+        TAG_COMPRESSED, TAG_FLOAT_EXT, TAG_LIST_EXT, TAG_LOCAL_EXT, TAG_SMALL_INTEGER_EXT,
+        TAG_STRING_EXT, VERSION_BYTE,
     };
 
     fn decode_chunks(chunks: Vec<Box<[u8]>>) -> Term {
@@ -2535,6 +2621,59 @@ mod tests {
         assert_eq!(&flat[6..], &scattered[6..]);
         assert_ne!(&flat[2..6], &scattered[2..6]);
         assert_eq!(flat, copied);
+    }
+
+    #[test]
+    fn selected_iovec_manifest_coalesces_copied_runs_around_scattered_payload() {
+        let mut stream =
+            SelectedEtfEncodeStream::new_iovec(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
+        stream
+            .push(SelectedEtfEncodeEvent::BeginTuple { arity: 2 })
+            .unwrap();
+        stream
+            .push(SelectedEtfEncodeEvent::BeginBinary {
+                bit_len: 65 * 8,
+                iovec_scatter: true,
+            })
+            .unwrap();
+        for offset in (0..65).step_by(8) {
+            stream
+                .push(SelectedEtfEncodeEvent::BinaryChunk {
+                    bits: u64::from_be_bytes([b'a'; 8]),
+                    width: ((65 - offset).min(8) * 8) as u8,
+                })
+                .unwrap();
+        }
+        stream.push(SelectedEtfEncodeEvent::EndBinary).unwrap();
+        stream.push(SelectedEtfEncodeEvent::Small(1)).unwrap();
+        stream.push(SelectedEtfEncodeEvent::End).unwrap();
+        let mut finish = stream.finish().unwrap();
+        let (chunks, segments) = loop {
+            match finish.resume(7) {
+                SelectedEtfEncodeFinishProgress::Pending { session, .. } => finish = session,
+                SelectedEtfEncodeFinishProgress::Ready { encoded, .. } => {
+                    let (chunks, _, segments) = encoded.into_iovec_parts();
+                    break (chunks, segments);
+                }
+                SelectedEtfEncodeFinishProgress::Failed { error, .. } => {
+                    panic!("selected iovec encode failed: {error:?}")
+                }
+            }
+        };
+        let flattened: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(flattened.len(), 75);
+        assert_eq!(
+            segments,
+            vec![
+                SelectedEtfIovecSegment::Copied { start: 0, len: 8 },
+                SelectedEtfIovecSegment::Scattered {
+                    start: 8,
+                    len: 65,
+                    source_index: 0,
+                },
+                SelectedEtfIovecSegment::Copied { start: 73, len: 2 },
+            ]
+        );
     }
 
     #[test]
