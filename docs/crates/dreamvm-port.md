@@ -56,9 +56,10 @@ unknown complete option returns `einval` while committing its valid prefix.
 `INET_REQ_GETOPTS` reads back the supported descriptor-local fields in request
 order, with OTP's 64 KiB reply bound and full `einval` reply for an invalid ID.
 The lower `INET_REQ_BIND` seam parses an owned address and formats the private
-result bytes, but does not call `bind(2)`: the assigned port is known only
-after binding the sole socket, so the scheduler still needs an admitted
-one-shot effect whose reply survives destination retries.
+result bytes. Its separate one-shot method checks the saved socket generation,
+then binds the sole socket and returns the assigned port. The scheduler must
+still admit that effect before calling it and retain the reply across
+destination retries; bind is not yet routed through public `port_control/3`.
 Socket and event options, later control commands, and port commands remain
 required before pure BEAM `prim_inet` can use these slots end to end.
 

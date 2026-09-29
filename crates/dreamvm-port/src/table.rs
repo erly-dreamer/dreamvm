@@ -31,8 +31,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_inet::{
-    InetDriverBindError, InetDriverBindRequest, InetDriverGetoptsError, InetDriverOpenError,
-    InetDriverPort, PreparedInetDriverOpen, PreparedInetDriverSetopts,
+    InetDriverBindEffectResult, InetDriverBindError, InetDriverBindRequest, InetDriverGetoptsError,
+    InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen, PreparedInetDriverSetopts,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
@@ -3389,6 +3389,31 @@ impl PortTable {
             .map(|(driver, _, _)| driver.prepare_bind_request(data)))
     }
 
+    /// Run one source-free bind request after the scheduler admits a one-shot
+    /// terminal, retaining the returned result for destination retries.
+    ///
+    /// `None` is a live non-inet port. A stale socket generation never runs
+    /// the host syscall and is reported separately from OTP's private bind
+    /// errors. This method must not be called again for a `Finished` result.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn bind_inet_driver_after_admission(
+        &mut self,
+        port: &DreamPort,
+        request: &InetDriverBindRequest,
+    ) -> Result<Option<InetDriverBindEffectResult>, crate::ResidentPortControlError> {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        Ok(self
+            .inet_drivers
+            .get_mut(&port_id)
+            .map(|(driver, _, _)| driver.bind_after_admission(request)))
+    }
+
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn write_data(
         &mut self,
@@ -6567,6 +6592,19 @@ mod tests {
             .expect("inet control");
         assert_eq!(empty_options.reply_bytes(), &[1]);
         empty_options.commit();
+
+        let bound_port = match table
+            .bind_inet_driver_after_admission(&port, &parsed_bind)
+            .expect("same port identity")
+            .expect("inet driver")
+        {
+            dreamvm_bif_inet::InetDriverBindEffectResult::Finished(Ok(port)) => port,
+            _ => panic!("first bind of an open IPv4 socket must succeed"),
+        };
+        assert_ne!(bound_port, 0);
+        let reply = selected_inet_bind_reply(Ok(bound_port)).expect("bound reply bytes");
+        assert_eq!(&reply[..1], &[1]);
+        assert_eq!(&reply[1..], &bound_port.to_be_bytes());
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

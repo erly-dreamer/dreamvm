@@ -75,6 +75,15 @@ pub enum InetDriverBindError {
     Host(std::io::Error),
 }
 
+/// One admitted bind attempt on the exact saved linked-driver socket.
+#[derive(Debug)]
+pub enum InetDriverBindEffectResult {
+    /// The port's socket changed after its address request was parsed.
+    Stale,
+    /// The single host bind finished with an OTP private reply disposition.
+    Finished(Result<u16, InetDriverBindError>),
+}
+
 /// Descriptor-local fields initialized by OTP's `inet_start`.
 ///
 /// These fields retain the exact signed or wrapping C assignment made by
@@ -486,5 +495,39 @@ impl InetDriverPort {
             requested_port,
             socket_generation: self.socket_generation,
         })
+    }
+
+    /// Bind the sole PortTable-owned socket after scheduler trap admission.
+    ///
+    /// The request's generation must still name this exact opened socket.
+    /// A stale request never runs `bind(2)`; the scheduler may reparse its
+    /// saved source against the current slot or complete a closed-port error.
+    /// The returned result must be retained for destination-build retries,
+    /// since calling this method twice would replay a host effect.
+    pub fn bind_after_admission(
+        &mut self,
+        request: &InetDriverBindRequest,
+    ) -> InetDriverBindEffectResult {
+        let Some(socket) = self.socket.as_ref() else {
+            return InetDriverBindEffectResult::Stale;
+        };
+        if request.socket_generation != self.socket_generation {
+            return InetDriverBindEffectResult::Stale;
+        }
+        if let Err(error) = socket.bind(request.address()) {
+            return InetDriverBindEffectResult::Finished(Err(InetDriverBindError::Host(error)));
+        }
+        let port = if request.requested_port() == 0 {
+            // OTP ignores `sock_name` failure here and returns zero after a
+            // successful bind. Unix paths also have no network port number.
+            socket
+                .local_addr()
+                .ok()
+                .and_then(|address| address.as_socket().map(|address| address.port()))
+                .unwrap_or(0)
+        } else {
+            request.requested_port()
+        };
+        InetDriverBindEffectResult::Finished(Ok(port))
     }
 }

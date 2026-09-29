@@ -44,7 +44,8 @@ and event options, later control and command operations still
 need their selected producer and scheduler terminal before that route has
 public parity.
 The descriptor can parse OTP's bind address tags into a source-free request;
-it does not bind the socket until the scheduler has a one-shot admitted effect.
+its one-shot bind method is available only after the scheduler has admitted
+the effect and will reject a stale socket generation without a host syscall.
 Existing Rust-native public socket entry points remain their current owners
 until the linked protocol can replace their complete consumer path.
 
