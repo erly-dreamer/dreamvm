@@ -2290,34 +2290,6 @@ pub fn bif_raise_3_selected<'call>(
 /// Raises `badarg` for any other input shape (matches OTP).
 ///
 /// OTP source: `erts/emulator/beam/dist.c` `node_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "node",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_node_1(
-    _caller: &dreamvm_term::Pid,
-    term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let node = match term.view() {
-        ReprView::Pid(p) => p.node_atom(),
-        ReprView::Port(p) => p.node_atom(),
-        ReprView::Ref(r) => r.node_atom(),
-        // OTP resources are magic references and therefore node containers.
-        // DREAM resources intentionally expose no identity owner, so their
-        // node is the current VM's live local node.
-        ReprView::Resource(_) => table.local_node().clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    // Internal wrappers project their owning identity domain's current node.
-    // External wrappers retain their imported node incarnation.
-    Ok(Term::atom(node))
-}
-
 /// Selected lexical `erlang:node/1` implementation.
 ///
 /// Identity-bearing node containers carry either the current node of their
