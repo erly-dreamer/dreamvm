@@ -1008,6 +1008,23 @@ impl DistInboxSender {
         &self,
         events: &mut Vec<DistEvent>,
     ) -> Result<(), std::collections::TryReserveError> {
+        self.try_push_batch_with(events, || {})
+    }
+
+    /// Reserve the full cohort, commit source bookkeeping, then publish it.
+    ///
+    /// The callback cannot fail or reenter this inbox. All preparation and
+    /// source reservations must finish before calling this method.
+    ///
+    /// # Errors
+    ///
+    /// Refusal leaves the cohort intact and never calls `commit`.
+    #[doc(hidden)]
+    pub fn try_push_batch_with(
+        &self,
+        events: &mut Vec<DistEvent>,
+        commit: impl FnOnce(),
+    ) -> Result<(), std::collections::TryReserveError> {
         let (depth, overflow) = {
             let mut queue = self
                 .inner
@@ -1015,6 +1032,7 @@ impl DistInboxSender {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             queue.try_reserve(events.len())?;
+            commit();
             let before = queue.len();
             let overflow = events
                 .len()

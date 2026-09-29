@@ -105,8 +105,16 @@ The router decodes distribution control messages into scheduler-facing
 - OTP 28's alternative-action signal form for pid, name, and alias targets.
 
 The scheduler-facing event path is the production and direct-crate default.
-The node coordinator drives each peer through `route_events_to_inbox` and
-flushes connection-owned replies after the scheduler applies retained events.
+The node coordinator installs every gathered transport batch into its exact
+peer before sequential routing. Each peer retains the refused head, unread
+suffix, and prepared event under one destination VM stamp. Polling does not
+read past that source. Identity, relationship, and inbox reservations finish
+before an infallible source commit publishes the event. Public
+`route_events_to_inbox` returns `RouteEventsFailure` with any unadmitted
+incoming batch intact; an admitted source remains in its peer for retry.
+A different destination VM cannot publish the retained projection. The
+coordinator flushes connection-owned replies after the scheduler applies
+retained events.
 
 The selected runtime has one scheduler-facing ingress. Ordinary `SEND`,
 `SEND_SENDER`, `REG_SEND`, `ALIAS_SEND`, and message-form alternative-action
@@ -189,6 +197,12 @@ node's creation. The value retains its `VmIdentityDomain`, so later
 distribution encoding projects the domain's current node and creation at the
 wire seam. Compound terms, closure environments, and native-record fields need
 no separate identity rewrite: each nested wrapper projects itself.
+
+Inbound routing requires an explicit `PeerConnection::bind_inbound_domain`
+join to the canonical owning VM before its first batch. The node coordinator
+binds each folded peer and validates the inbox before polling any transport.
+Standalone compositions bind their own peer before calling the router. A
+binding cannot be replaced by another VM, even after a batch completes.
 
 Inbound distribution decodes under the inbox's explicit VM domain. Only an
 exact match for the current node and creation becomes Internal; stale and

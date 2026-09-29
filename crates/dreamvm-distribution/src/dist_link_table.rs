@@ -273,8 +273,17 @@ impl DistLinkTable {
     /// `(local_pid, remote_pid)`
     /// pairs; the node coordinator turns each into a `Signal::Exit { from:
     /// remote, reason }` for the local pid.
+
     pub fn links_on_nodedown(&self) -> Vec<(DreamPid, ErlPid)> {
         self.links.clone()
+    }
+
+    /// Borrow the dying connection's link cohort without allocating a snapshot.
+    #[doc(hidden)]
+    pub fn links_on_nodedown_borrowed(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&DreamPid, &ErlPid)> {
+        self.links.iter().map(|(local, remote)| (local, remote))
     }
 
     /// Number of recorded links (for tests and diagnostics).
@@ -358,6 +367,31 @@ impl DistMonitorTable {
             ref_,
             local_target: Some(local_pid.clone()),
             wire_target: MonitorTarget::Pid(local_pid.to_erly()),
+            remote_watcher: watcher_pid,
+        });
+    }
+
+    /// Reserve one registered-name monitor request without changing its order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_reserve_named_insert(
+        &mut self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.monitors.try_reserve(1)
+    }
+
+    /// Commit one name monitor after reserving its reference seat.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn insert_named_prepared(
+        &mut self,
+        ref_: ErlRef,
+        name: erly_symbols::Atom,
+        watcher_pid: ErlPid,
+    ) {
+        debug_assert!(self.monitors.len() < self.monitors.capacity());
+        self.monitors.push(RemoteMonitorEntry {
+            ref_,
+            local_target: None,
+            wire_target: MonitorTarget::Name(name),
             remote_watcher: watcher_pid,
         });
     }
@@ -488,6 +522,7 @@ impl DistMonitorTable {
     /// connection is gone, but the watched local processes must still forget
     /// those watchers. Otherwise `process_info(Pid, monitored_by)` remains
     /// stale and a later local exit tries to notify a dead connection.
+
     pub fn local_cleanup_on_nodedown(&self) -> Vec<(DreamPid, ErlRef)> {
         self.monitors
             .iter()
@@ -498,6 +533,17 @@ impl DistMonitorTable {
                     .map(|target| (target.clone(), entry.ref_.clone()))
             })
             .collect()
+    }
+
+    /// Borrow bound inbound monitors without allocating a cleanup snapshot.
+    #[doc(hidden)]
+    pub fn local_cleanup_on_nodedown_borrowed(&self) -> impl Iterator<Item = (&DreamPid, &ErlRef)> {
+        self.monitors.iter().filter_map(|entry| {
+            entry
+                .local_target
+                .as_ref()
+                .map(|target| (target, &entry.ref_))
+        })
     }
 
     /// Number of recorded monitors (for tests and diagnostics).
@@ -716,6 +762,14 @@ impl DistLocalMonitorTable {
     /// recipient registry.
     pub fn entries_on_nodedown(&self) -> Vec<DistLocalMonitorEntry> {
         self.monitors.clone()
+    }
+
+    /// Project the exact monitor cohort without allocating an intermediate vector.
+    #[doc(hidden)]
+    pub fn entries_on_nodedown_borrowed(
+        &self,
+    ) -> impl ExactSizeIterator<Item = DistLocalMonitorEntry> + '_ {
+        self.monitors.iter().cloned()
     }
 
     /// Drain all entries where the watcher is `watcher_pid`.

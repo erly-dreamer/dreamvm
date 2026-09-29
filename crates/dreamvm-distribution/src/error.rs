@@ -132,6 +132,22 @@ pub enum DistError {
         cap: usize,
     },
 
+    /// Inbound event or relationship storage refused before publication.
+    #[error("inbound distribution storage capacity exhausted")]
+    InboundStorageCapacity,
+
+    /// A prior decoded batch must finish before another batch can be admitted.
+    #[error("an inbound distribution batch is already retained for retry")]
+    InboundBatchPending,
+
+    /// Inbound routing requires the canonical owning VM binding.
+    #[error("inbound distribution connection has no VM owner binding")]
+    InboundOwnerUnbound,
+
+    /// A decoded source names another VM destination.
+    #[error("inbound distribution retry belongs to another VM destination")]
+    InboundDestinationChanged,
+
     /// A source-erased wire identity had an invalid exact-current shape.
     ///
     /// This is a protocol failure, not an unsupported payload to skip: keeping

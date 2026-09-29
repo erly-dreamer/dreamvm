@@ -22,11 +22,11 @@ use dreamvm_resources::{
     OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason, SelectedEtfSeqTraceToken,
     SelectedMessageFrom, StagedToken,
 };
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 
-use erly_erldist::{AltactTarget, SpawnOptList, SpawnOption, SpawnResult};
 #[cfg(test)]
 use erly_erldist::SpawnReplyFlags;
+use erly_erldist::{AltactTarget, SpawnOptList, SpawnOption, SpawnResult};
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
@@ -808,8 +808,30 @@ pub fn collect_dist_events_for_recipient(
     peer_node: &erly_symbols::NodeName,
     monitor_route: Option<(DreamRef, DistMonitorRecipient)>,
 ) -> Result<bool, DistError> {
+    match prepare_dist_event_for_recipient(
+        msg,
+        atom_table,
+        inbox.identity_domain(),
+        peer_node,
+        monitor_route,
+    )? {
+        Some(event) => {
+            inbox.push(event);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Prepare one exact inbound event before connection or inbox publication.
+pub(crate) fn prepare_dist_event_for_recipient(
+    msg: &DistMessage,
+    atom_table: &Arc<AtomTable>,
+    identity_domain: &VmIdentityDomain,
+    peer_node: &erly_symbols::NodeName,
+    monitor_route: Option<(DreamRef, DistMonitorRecipient)>,
+) -> Result<Option<DistEvent>, DistError> {
     validate_peer_bound_control_source(msg, peer_node)?;
-    let identity_domain = inbox.identity_domain();
     match msg {
         // -------------------------------------------------------------------
         // SEND -- deliver a message to a local pid by pid.
@@ -830,7 +852,7 @@ pub fn collect_dist_events_for_recipient(
         } => {
             trace_pg_payload(message, "SEND", to.node().as_str(), to.id());
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
             #[cfg(feature = "term-heap-kernel-migration")]
             {
@@ -843,13 +865,12 @@ pub fn collect_dist_events_for_recipient(
                     peer_node,
                 )?
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                inbox.push(DistEvent::Send {
+                Ok(Some(DistEvent::Send {
                     to: normalized_to,
                     message,
-                });
-                Ok(true)
+                }))
             }
         }
 
@@ -870,7 +891,7 @@ pub fn collect_dist_events_for_recipient(
         } => {
             trace_pg_payload(message, "SEND_SENDER", to.node().as_str(), to.id());
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
             #[cfg(feature = "term-heap-kernel-migration")]
             {
@@ -883,13 +904,12 @@ pub fn collect_dist_events_for_recipient(
                     peer_node,
                 )?
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                inbox.push(DistEvent::Send {
+                Ok(Some(DistEvent::Send {
                     to: normalized_to,
                     message,
-                });
-                Ok(true)
+                }))
             }
         }
 
@@ -920,7 +940,7 @@ pub fn collect_dist_events_for_recipient(
         } => {
             // Early-exit: unknown name -> cannot resolve -> skip ETF decode.
             if atom_table.by_name(to_name.as_str()).is_none() {
-                return Ok(false);
+                return Ok(None);
             }
             trace_pg_payload(message, "REG_SEND", to_name.as_str(), 0);
             trace_global_payload(message, to_name.as_str());
@@ -939,14 +959,11 @@ pub fn collect_dist_events_for_recipient(
                     false,
                     peer_node,
                 ) {
-                    Ok(Some(message)) => {
-                        inbox.push(DistEvent::RegSend {
-                            to_name: to_name.as_str().to_owned(),
-                            message,
-                        });
-                        Ok(true)
-                    }
-                    Ok(None) => Ok(false),
+                    Ok(Some(message)) => Ok(Some(DistEvent::RegSend {
+                        to_name: to_name.as_str().to_owned(),
+                        message,
+                    })),
+                    Ok(None) => Ok(None),
                     Err(error) => Err(error),
                 }
             }
@@ -973,7 +990,7 @@ pub fn collect_dist_events_for_recipient(
             trace_token,
         } => {
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
             #[cfg(feature = "term-heap-kernel-migration")]
             {
@@ -983,13 +1000,12 @@ pub fn collect_dist_events_for_recipient(
                     atom_table,
                     identity_domain,
                 )?;
-                inbox.push(DistEvent::Exit {
+                Ok(Some(DistEvent::Exit {
                     to: normalized_to,
-                    from: DreamPid::external(from.clone()),
+                    from: DreamPid::external(from.clone()).retained_in(identity_domain)?,
                     envelope,
                     link_exit: true,
-                });
-                Ok(true)
+                }))
             }
         }
 
@@ -1006,7 +1022,7 @@ pub fn collect_dist_events_for_recipient(
             trace_token,
         } => {
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
             #[cfg(feature = "term-heap-kernel-migration")]
             {
@@ -1016,13 +1032,12 @@ pub fn collect_dist_events_for_recipient(
                     atom_table,
                     identity_domain,
                 )?;
-                inbox.push(DistEvent::Exit {
+                Ok(Some(DistEvent::Exit {
                     to: normalized_to,
-                    from: DreamPid::external(from.clone()),
+                    from: DreamPid::external(from.clone()).retained_in(identity_domain)?,
                     envelope,
                     link_exit: false,
-                });
-                Ok(true)
+                }))
             }
         }
 
@@ -1037,7 +1052,7 @@ pub fn collect_dist_events_for_recipient(
             trace_token,
         } => {
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
             #[cfg(feature = "term-heap-kernel-migration")]
             {
@@ -1047,13 +1062,12 @@ pub fn collect_dist_events_for_recipient(
                     atom_table,
                     identity_domain,
                 )?;
-                inbox.push(DistEvent::Exit {
+                Ok(Some(DistEvent::Exit {
                     to: normalized_to,
-                    from: DreamPid::external(from.clone()),
+                    from: DreamPid::external(from.clone()).retained_in(identity_domain)?,
                     envelope,
                     link_exit: true,
-                });
-                Ok(true)
+                }))
             }
         }
 
@@ -1064,7 +1078,7 @@ pub fn collect_dist_events_for_recipient(
             trace_token,
         } => {
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
             #[cfg(feature = "term-heap-kernel-migration")]
             {
@@ -1074,13 +1088,12 @@ pub fn collect_dist_events_for_recipient(
                     atom_table,
                     identity_domain,
                 )?;
-                inbox.push(DistEvent::Exit {
+                Ok(Some(DistEvent::Exit {
                     to: normalized_to,
-                    from: DreamPid::external(from.clone()),
+                    from: DreamPid::external(from.clone()).retained_in(identity_domain)?,
                     envelope,
                     link_exit: false,
-                });
-                Ok(true)
+                }))
             }
         }
 
@@ -1101,11 +1114,10 @@ pub fn collect_dist_events_for_recipient(
                     value: to.to_string(),
                 });
             }
-            inbox.push(DistEvent::Link {
+            Ok(Some(DistEvent::Link {
                 to: normalized_to,
-                from: DreamPid::external(from.clone()),
-            });
-            Ok(true)
+                from: DreamPid::external(from.clone()).retained_in(identity_domain)?,
+            }))
         }
 
         // -------------------------------------------------------------------
@@ -1128,13 +1140,12 @@ pub fn collect_dist_events_for_recipient(
                         value: target_pid.to_string(),
                     });
                 }
-                inbox.push(DistEvent::MonitorP {
+                Ok(Some(DistEvent::MonitorP {
                     peer_node: peer_node.clone(),
                     to: admitted_to,
-                    ref_: DreamRef::external(ref_.clone()),
-                    by: DreamPid::external(from.clone()),
-                });
-                Ok(true)
+                    ref_: DreamRef::external(ref_.clone()).retained_in(identity_domain)?,
+                    by: DreamPid::external(from.clone()).retained_in(identity_domain)?,
+                }))
             }
             MonitorTarget::Name(name) => {
                 // The collect path has no resident authority; pass the name
@@ -1143,13 +1154,12 @@ pub fn collect_dist_events_for_recipient(
                 // OTP: dist.c:2375-2378 -- `erts_whereis_name_to_id`
                 // resolves the atom; if undefined or a port, the noproc
                 // reply is sent immediately.
-                inbox.push(DistEvent::MonitorPName {
+                Ok(Some(DistEvent::MonitorPName {
                     peer_node: peer_node.clone(),
                     name: name.as_str().to_owned(),
-                    ref_: DreamRef::external(ref_.clone()),
-                    by: DreamPid::external(from.clone()),
-                });
-                Ok(true)
+                    ref_: DreamRef::external(ref_.clone()).retained_in(identity_domain)?,
+                    by: DreamPid::external(from.clone()).retained_in(identity_domain)?,
+                }))
             }
         },
 
@@ -1163,21 +1173,20 @@ pub fn collect_dist_events_for_recipient(
                     // A stale demonitor for this node is a no-op. Crucially, do
                     // not let it bind a recycled current process.
                     if identity_domain.wire_identity().atom() == watched.node() {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     return Err(DistError::NonLocalControlIdentity {
                         kind: "demonitor target pid",
                         value: watched.to_string(),
                     });
                 };
-                inbox.push(DistEvent::DemonitorP {
+                Ok(Some(DistEvent::DemonitorP {
                     to: normalized_to,
                     // The peer minted this ref when it established MONITOR_P.
                     // Preserve that external provenance: visible equality with
                     // one of this VM's refs must never confer local authority.
-                    ref_: DreamRef::external(ref_.clone()),
-                });
-                Ok(true)
+                    ref_: DreamRef::external(ref_.clone()).retained_in(identity_domain)?,
+                }))
             }
             MonitorTarget::Name(name) => {
                 // The collect path has no resident authority; pass the name
@@ -1186,14 +1195,13 @@ pub fn collect_dist_events_for_recipient(
                 //
                 // OTP: dist.c:2440-2456 -- `is_atom(watched)` looks up the
                 // name-keyed monitor by ref and deletes it.
-                inbox.push(DistEvent::DemonitorPName {
+                Ok(Some(DistEvent::DemonitorPName {
                     peer_node: peer_node.clone(),
                     name: name.as_str().to_owned(),
                     // As above, this is the remote initiator's ref, not a
                     // locally minted ref bounced back by the peer.
-                    ref_: DreamRef::external(ref_.clone()),
-                });
-                Ok(true)
+                    ref_: DreamRef::external(ref_.clone()).retained_in(identity_domain)?,
+                }))
             }
         },
 
@@ -1215,7 +1223,7 @@ pub fn collect_dist_events_for_recipient(
                 MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
             };
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: watcher is on a previous incarnation, drop
+                return Ok(None); // stale pid: watcher is on a previous incarnation, drop
             };
             #[cfg(feature = "term-heap-kernel-migration")]
             {
@@ -1228,13 +1236,12 @@ pub fn collect_dist_events_for_recipient(
                     None => admitted_local_ref(ref_.clone(), identity_domain)?,
                 };
                 let reason = compile_selected_exit_reason(reason, atom_table, identity_domain)?;
-                inbox.push(DistEvent::MonitorPExit {
+                Ok(Some(DistEvent::MonitorPExit {
                     recipient,
                     ref_: admitted_ref,
                     from,
                     reason,
-                });
-                Ok(true)
+                }))
             }
         }
 
@@ -1256,7 +1263,7 @@ pub fn collect_dist_events_for_recipient(
                 MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
             };
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: watcher is on a previous incarnation, drop
+                return Ok(None); // stale pid: watcher is on a previous incarnation, drop
             };
             #[cfg(feature = "term-heap-kernel-migration")]
             {
@@ -1269,13 +1276,12 @@ pub fn collect_dist_events_for_recipient(
                     None => admitted_local_ref(ref_.clone(), identity_domain)?,
                 };
                 let reason = compile_selected_exit_reason(reason, atom_table, identity_domain)?;
-                inbox.push(DistEvent::MonitorPExit {
+                Ok(Some(DistEvent::MonitorPExit {
                     recipient,
                     ref_: admitted_ref,
                     from,
                     reason,
-                });
-                Ok(true)
+                }))
             }
         }
 
@@ -1284,14 +1290,13 @@ pub fn collect_dist_events_for_recipient(
         // -------------------------------------------------------------------
         DistMessage::UnlinkId { id, from, to } => {
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
-            inbox.push(DistEvent::Unlink {
+            Ok(Some(DistEvent::Unlink {
                 to: normalized_to,
-                from: DreamPid::external(from.clone()),
+                from: DreamPid::external(from.clone()).retained_in(identity_domain)?,
                 id: *id,
-            });
-            Ok(true)
+            }))
         }
 
         // -------------------------------------------------------------------
@@ -1304,14 +1309,13 @@ pub fn collect_dist_events_for_recipient(
         // -------------------------------------------------------------------
         DistMessage::UnlinkIdAck { id, from, to } => {
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
-            inbox.push(DistEvent::UnlinkAck {
+            Ok(Some(DistEvent::UnlinkAck {
                 to: normalized_to,
-                from: DreamPid::external(from.clone()),
+                from: DreamPid::external(from.clone()).retained_in(identity_domain)?,
                 id: *id,
-            });
-            Ok(true)
+            }))
         }
 
         // -------------------------------------------------------------------
@@ -1323,17 +1327,16 @@ pub fn collect_dist_events_for_recipient(
         // -------------------------------------------------------------------
         DistMessage::GroupLeader { from, to } => {
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
-            inbox.push(DistEvent::SetGroupLeader {
+            Ok(Some(DistEvent::SetGroupLeader {
                 to: normalized_to,
                 // The leader field is a semantic pid, not a declaration that
                 // the identity belongs to the sending peer. OTP forwards a
                 // process's group leader verbatim, so a remote request can
                 // legitimately point back into this receiving VM.
                 leader: identity_domain.classify_pid(from.clone(), None)?,
-            });
-            Ok(true)
+            }))
         }
 
         // -------------------------------------------------------------------
@@ -1368,11 +1371,8 @@ pub fn collect_dist_events_for_recipient(
                     false,
                     peer_node,
                 ) {
-                    Ok(Some(message)) => {
-                        inbox.push(DistEvent::AliasSend { alias, message });
-                        Ok(true)
-                    }
-                    Ok(None) => Ok(false),
+                    Ok(Some(message)) => Ok(Some(DistEvent::AliasSend { alias, message })),
+                    Ok(None) => Ok(None),
                     Err(error) => Err(error),
                 }
             }
@@ -1430,7 +1430,7 @@ pub fn collect_dist_events_for_recipient(
                         let options = match parse_selected_dist_spawn_options(options) {
                             Ok(options) => options,
                             Err(()) => {
-                                inbox.push(DistEvent::SpawnRequest {
+                                return Ok(Some(DistEvent::SpawnRequest {
                                     peer_node: peer_node.clone(),
                                     request_id,
                                     from,
@@ -1438,8 +1438,7 @@ pub fn collect_dist_events_for_recipient(
                                     request: SelectedInboundDistSpawnRequest::Reject(
                                         SelectedInboundDistSpawnRejection::BadOpt,
                                     ),
-                                });
-                                return Ok(true);
+                                }));
                             }
                         };
                         let arguments_are_exact = match arg_list {
@@ -1476,14 +1475,13 @@ pub fn collect_dist_events_for_recipient(
                         }
                     }
                 };
-                inbox.push(DistEvent::SpawnRequest {
+                Ok(Some(DistEvent::SpawnRequest {
                     peer_node: peer_node.clone(),
                     request_id,
                     from,
                     group_leader,
                     request,
-                });
-                Ok(true)
+                }))
             }
         }
 
@@ -1502,7 +1500,7 @@ pub fn collect_dist_events_for_recipient(
             ..
         } => {
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
-                return Ok(false); // stale pid: drop silently
+                return Ok(None); // stale pid: drop silently
             };
             let link = flags.link_setup;
             let monitor = flags.monitor_setup;
@@ -1513,7 +1511,7 @@ pub fn collect_dist_events_for_recipient(
                         identity_domain,
                         "SPAWN_REPLY child pid",
                     )?;
-                    inbox.push(DistEvent::SpawnReply {
+                    Ok(Some(DistEvent::SpawnReply {
                         to: normalized_to,
                         request_id: admitted_local_ref(request_id.clone(), identity_domain)?,
                         ok: true,
@@ -1521,12 +1519,11 @@ pub fn collect_dist_events_for_recipient(
                         error_reason: String::new(),
                         link,
                         monitor,
-                    });
-                    Ok(true)
+                    }))
                 }
                 SpawnResult::Error(reason_atom) => {
                     // Use a zero pid as the error-case pid (not meaningful).
-                    inbox.push(DistEvent::SpawnReply {
+                    Ok(Some(DistEvent::SpawnReply {
                         to: normalized_to.clone(),
                         request_id: admitted_local_ref(request_id.clone(), identity_domain)?,
                         ok: false,
@@ -1534,11 +1531,10 @@ pub fn collect_dist_events_for_recipient(
                         error_reason: reason_atom.as_str().to_owned(),
                         link: false,
                         monitor: false,
-                    });
-                    Ok(true)
+                    }))
                 }
                 // SpawnResult is #[non_exhaustive]; future variants are unknown.
-                _ => Ok(false),
+                _ => Ok(None),
             }
         }
 
@@ -1585,7 +1581,7 @@ pub fn collect_dist_events_for_recipient(
                 (false, AltactTarget::Pid(pid)) => {
                     let Some(normalized_to) = classify_local_pid(pid.clone(), identity_domain)?
                     else {
-                        return Ok(false); // stale pid: drop silently
+                        return Ok(None); // stale pid: drop silently
                     };
                     // AltactSigSend carries a token in `trace_token` when
                     // `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02) is set. Decode it
@@ -1601,13 +1597,12 @@ pub fn collect_dist_events_for_recipient(
                             peer_node,
                         )?
                         else {
-                            return Ok(false);
+                            return Ok(None);
                         };
-                        inbox.push(DistEvent::Send {
+                        Ok(Some(DistEvent::Send {
                             to: normalized_to,
                             message,
-                        });
-                        Ok(true)
+                        }))
                     }
                 }
                 (false, AltactTarget::Name(name)) => {
@@ -1615,7 +1610,7 @@ pub fn collect_dist_events_for_recipient(
                     // rationale as DOP_REG_SEND -- avoids atom interning from
                     // hostile payloads).
                     if atom_table.by_name(name.as_str()).is_none() {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     // Forward the token when `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02)
                     // was set -- same pattern as the `DOP_REG_SEND_TT` path above.
@@ -1630,13 +1625,12 @@ pub fn collect_dist_events_for_recipient(
                             peer_node,
                         )?
                         else {
-                            return Ok(false);
+                            return Ok(None);
                         };
-                        inbox.push(DistEvent::RegSend {
+                        Ok(Some(DistEvent::RegSend {
                             to_name: name.as_str().to_owned(),
                             message,
-                        });
-                        Ok(true)
+                        }))
                     }
                 }
                 (false, AltactTarget::Alias(alias)) => {
@@ -1663,10 +1657,9 @@ pub fn collect_dist_events_for_recipient(
                             peer_node,
                         )?
                         else {
-                            return Ok(false);
+                            return Ok(None);
                         };
-                        inbox.push(DistEvent::AliasSend { alias, message });
-                        Ok(true)
+                        Ok(Some(DistEvent::AliasSend { alias, message }))
                     }
                 }
 
@@ -1677,7 +1670,7 @@ pub fn collect_dist_events_for_recipient(
                 (true, AltactTarget::Pid(pid)) => {
                     let Some(normalized_to) = classify_local_pid(pid.clone(), identity_domain)?
                     else {
-                        return Ok(false); // stale pid: drop silently
+                        return Ok(None); // stale pid: drop silently
                     };
                     // OTP passes the op-37 token through to
                     // `erts_proc_sig_send_dist_exit` for every target form
@@ -1690,7 +1683,7 @@ pub fn collect_dist_events_for_recipient(
                         atom_table,
                         identity_domain,
                     )?;
-                    inbox.push(DistEvent::Exit {
+                    Ok(Some(DistEvent::Exit {
                         to: normalized_to,
                         from: exit_from
                             .as_ref()
@@ -1699,8 +1692,7 @@ pub fn collect_dist_events_for_recipient(
                         #[cfg(feature = "term-heap-kernel-migration")]
                         envelope,
                         link_exit: false, // EXIT2 semantics: direct, not link-propagated
-                    });
-                    Ok(true)
+                    }))
                 }
                 // Name-targeted exit: the collect path has no resident
                 // authority, so it cannot resolve the name. Push
@@ -1722,7 +1714,7 @@ pub fn collect_dist_events_for_recipient(
                         atom_table,
                         identity_domain,
                     )?;
-                    inbox.push(DistEvent::RegExit {
+                    Ok(Some(DistEvent::RegExit {
                         name: name.as_str().to_owned(),
                         from: exit_from
                             .as_ref()
@@ -1730,8 +1722,7 @@ pub fn collect_dist_events_for_recipient(
                             .clone(),
                         #[cfg(feature = "term-heap-kernel-migration")]
                         envelope,
-                    });
-                    Ok(true)
+                    }))
                 }
                 // Alias-targeted exit: carry the alias ref through as
                 // DistEvent::AliasExit; the scheduler drain resolves it in the
@@ -1748,23 +1739,22 @@ pub fn collect_dist_events_for_recipient(
                         atom_table,
                         identity_domain,
                     )?;
-                    inbox.push(DistEvent::AliasExit {
+                    Ok(Some(DistEvent::AliasExit {
                         alias: admitted_local_ref(alias.clone(), identity_domain)?,
                         from: exit_from.expect("exit sender classified above"),
                         #[cfg(feature = "term-heap-kernel-migration")]
                         envelope,
                         priority: *prio,
-                    });
-                    Ok(true)
+                    }))
                 }
                 // Future AltactTarget variant (the enum is #[non_exhaustive]):
                 // silently drop until DREAM learns to route it.
-                _ => Ok(false),
+                _ => Ok(None),
             }
         }
 
         // All other variants are skipped (deferred or no-op at this version).
-        _ => Ok(false),
+        _ => Ok(None),
     }
 }
 

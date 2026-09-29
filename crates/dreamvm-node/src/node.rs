@@ -244,7 +244,7 @@ struct PendingRestartFanout {
 }
 
 fn local_monitor_events(
-    entries: Vec<DistLocalMonitorEntry>,
+    entries: impl ExactSizeIterator<Item = DistLocalMonitorEntry>,
     domain: &VmIdentityDomain,
 ) -> Result<Vec<(DistMonitorRecipient, DreamRef, DistMonitorObject)>, NodeCoordError> {
     let mut events = Vec::new();
@@ -2627,6 +2627,7 @@ impl DreamNode {
         mut conn: PeerConnection,
         incoming: PeerDirection,
     ) -> Result<bool, NodeCoordError> {
+        conn.bind_inbound_domain(&self.identity_domain)?;
         if self
             .pool
             .get(&node)
@@ -3834,8 +3835,9 @@ impl DreamNode {
     ///
     /// # Errors
     ///
-    /// Identity admission or event storage refusal leaves the peer connected
-    /// with its relationship tables intact. Retrying repeats preparation before
+    /// Identity admission or event storage refusal leaves the source and its
+    /// connected controller retained, with traffic quarantined and relationship
+    /// tables intact. Retrying repeats preparation before
     /// publishing the complete ordered teardown cohort.
     ///
     /// # OTP citation
@@ -4792,6 +4794,9 @@ impl DreamNode {
         inbox: &DistInboxSender,
         read_window: Duration,
     ) -> Result<usize, NodeCoordError> {
+        if !self.identity_domain.same_vm(inbox.identity_domain()) {
+            return Err(DistError::InboundDestinationChanged.into());
+        }
         let atom_table = Arc::clone(&self.atom_table);
         self.identity_domain.retire_node_entries(64);
 
@@ -4855,94 +4860,83 @@ impl DreamNode {
         });
         let gathered: Vec<(NodeName, Result<Vec<_>, DistError>)> = join_all(gathers).await;
 
-        // --- Phase 2: route the gathered events SEQUENTIALLY per peer. ---
-        // Uses `route_events_to_inbox` so events go onto the scheduler inbox
-        // instead of directly mutating the process table.
-        let mut total = 0usize;
-        // (node, cause) for peers that closed this cycle; drained after routing.
-        let mut closed: Vec<(NodeName, NodeDownCause)> = Vec::new();
-
+        // Install every read batch into its exact peer before fallible routing.
+        // A refusal on one peer must not destroy another peer's unread suffix.
+        let mut gather_failure = None;
         for (node, result) in gathered {
-            let events = match result {
-                Ok(events) => events,
-                // Transport-level connection error -> the peer is gone; OTP folds
-                // these into `connection_closed`.
+            match result {
+                Ok(events) => {
+                    let events = if self.link_faults.is_empty() {
+                        events
+                    } else {
+                        self.link_faults.apply(&node, events)
+                    };
+                    if let Some(peer) = self.pool.get_mut(&node) {
+                        // Poll suppresses reads while a prior batch remains. No
+                        // fallible allocation occurs at this same-owner handoff.
+                        peer.conn
+                            .install_decoded_events(events, inbox.identity_domain())
+                            .expect("a gathered batch names its unchanged routable peer source");
+                    }
+                }
                 Err(DistError::Connection(_) | DistError::Tls(_)) => {
-                    self.retain_peer_teardown(&node, DistInboxNodeDownCause::ConnectionClosed);
-                    closed.push((node, NodeDownCause::ConnectionClosed));
+                    self.retain_peer_teardown(&node, DistInboxNodeDownCause::ConnectionClosed)
+                }
+                Err(error) => {
+                    if gather_failure.is_none() {
+                        gather_failure = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = gather_failure {
+            return Err(error.into());
+        }
+
+        let mut total = 0;
+        for (node, peer) in &mut self.pool {
+            if peer.pending_teardown.is_some() {
+                continue;
+            }
+            let outcome = match peer
+                .conn
+                .retry_decoded_events_to_inbox(inbox, &atom_table)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(
+                    error @ (DistError::InboundStorageCapacity
+                    | DistError::IdentityClassification(
+                        dreamvm_term::IdentityClassificationError::NodeEntryCapacity,
+                    )),
+                ) => return Err(error.into()),
+                Err(
+                    error @ (DistError::IdentityClassification(_)
+                    | DistError::NonLocalControlIdentity { .. }
+                    | DistError::UnexpectedLocalControlIdentity { .. }
+                    | DistError::PeerSourceMismatch { .. }),
+                ) => {
+                    tracing::warn!(peer = %node, %error, "dist: invalid peer control identity; closing connection");
+                    peer.pending_teardown
+                        .get_or_insert(DistInboxNodeDownCause::BadFrame);
+                    peer.conn.quarantine_for_teardown();
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(error) => return Err(error.into()),
             };
-
-            // Pillar-2 inbound fault injection: transform this peer's message
-            // events before routing. A no-op (and no per-peer lookup) unless a
-            // test installed a fault; control events always pass through.
-            let events = if self.link_faults.is_empty() {
-                events
-            } else {
-                self.link_faults.apply(&node, events)
-            };
-
-            if let Some(peer) = self.pool.get_mut(&node) {
-                let outcome = match peer
-                    .conn
-                    .route_events_to_inbox(events, inbox, &atom_table)
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(
-                        error @ DistError::IdentityClassification(
-                            dreamvm_term::IdentityClassificationError::NodeEntryCapacity,
-                        ),
-                    ) => return Err(error.into()),
-                    Err(
-                        error @ (DistError::IdentityClassification(_)
-                        | DistError::NonLocalControlIdentity { .. }
-                        | DistError::UnexpectedLocalControlIdentity { .. }
-                        | DistError::PeerSourceMismatch { .. }),
-                    ) => {
-                        tracing::warn!(
-                            peer = %node,
-                            %error,
-                            "dist: peer supplied an invalid control identity; closing connection"
-                        );
-                        peer.pending_teardown
-                            .get_or_insert(DistInboxNodeDownCause::BadFrame);
-                        peer.conn.quarantine_for_teardown();
-                        closed.push((node, NodeDownCause::BadFrame));
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
+            total += outcome.routed;
+            if let Some(cause) = outcome.closed {
+                let retained = match cause {
+                    NodeDownCause::ConnectionClosed => DistInboxNodeDownCause::ConnectionClosed,
+                    NodeDownCause::NetTickTimeout => DistInboxNodeDownCause::NetTickTimeout,
+                    NodeDownCause::SendNetTickFailed => DistInboxNodeDownCause::SendNetTickFailed,
+                    NodeDownCause::BadFrame => DistInboxNodeDownCause::BadFrame,
                 };
-                total += outcome.routed;
-                if let Some(cause) = outcome.closed {
-                    let retained = match cause {
-                        NodeDownCause::ConnectionClosed => DistInboxNodeDownCause::ConnectionClosed,
-                        NodeDownCause::NetTickTimeout => DistInboxNodeDownCause::NetTickTimeout,
-                        NodeDownCause::SendNetTickFailed => {
-                            DistInboxNodeDownCause::SendNetTickFailed
-                        }
-                        NodeDownCause::BadFrame => DistInboxNodeDownCause::BadFrame,
-                    };
-                    peer.pending_teardown.get_or_insert(retained);
-                    peer.conn.quarantine_for_teardown();
-                    closed.push((node, cause));
-                }
+                peer.pending_teardown.get_or_insert(retained);
+                peer.conn.quarantine_for_teardown();
             }
         }
-
-        // --- Phase 3: nodedown fan-out, then remove the dead peers. ---
-        for (node, cause) in closed {
-            self.nodedown_fanout(&node, cause, inbox)?;
-            // Tell the pg host the peer is gone so it drops that peer's
-            // overlay contribution (the symmetric twin of the peer_connected
-            // discover probe). Fire-and-forget; a shut-down host is ignored.
-            if let Some(host) = &self.pg_host {
-                let _ = host.peer_disconnected(&node);
-            }
-            self.pool.remove(&node);
-        }
+        self.retry_peer_teardowns(inbox)?;
 
         Ok(total)
     }
@@ -5163,25 +5157,25 @@ impl DreamNode {
         notify_node_observers: bool,
     ) -> Result<Vec<DistEvent>, NodeCoordError> {
         let peer = self.pool.get(node);
-        let wire_links =
-            peer.map_or_else(Vec::new, |peer| peer.conn.dist_links.links_on_nodedown());
-        let wire_monitors = peer.map_or_else(Vec::new, |peer| {
-            peer.conn.local_monitors.entries_on_nodedown()
-        });
-        let inbound = peer.map_or_else(Vec::new, |peer| {
-            peer.conn.dist_monitors.local_cleanup_on_nodedown()
-        });
         let mut links = Vec::new();
         links
-            .try_reserve_exact(wire_links.len())
+            .try_reserve_exact(peer.map_or(0, |peer| peer.conn.dist_links.len()))
             .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
-        for (local, remote) in wire_links {
-            links.push((
-                local.retained_in(&self.identity_domain)?,
-                DreamPid::external(remote).retained_in(&self.identity_domain)?,
-            ));
+        if let Some(peer) = peer {
+            for (local, remote) in peer.conn.dist_links.links_on_nodedown_borrowed() {
+                links.push((
+                    local.retained_in(&self.identity_domain)?,
+                    DreamPid::external(remote.clone()).retained_in(&self.identity_domain)?,
+                ));
+            }
         }
-        let monitors = local_monitor_events(wire_monitors, &self.identity_domain)?;
+        let monitors = match peer {
+            Some(peer) => local_monitor_events(
+                peer.conn.local_monitors.entries_on_nodedown_borrowed(),
+                &self.identity_domain,
+            )?,
+            None => Vec::new(),
+        };
         #[cfg(test)]
         if NODEDOWN_COHORT_RESERVATION_REFUSAL.with(|fault| fault.replace(false)) {
             return Err(NodeCoordError::PeerStorageCapacity);
@@ -5189,8 +5183,7 @@ impl DreamNode {
         let mut events = Vec::new();
         events
             .try_reserve_exact(
-                inbound
-                    .len()
+                peer.map_or(0, |peer| peer.conn.dist_monitors.len())
                     .checked_add(1)
                     .ok_or(NodeCoordError::PeerStorageCapacity)?,
             )
@@ -5208,11 +5201,15 @@ impl DreamNode {
             link_pairs: links,
             local_monitors: monitors,
         });
-        for (target, reference) in inbound {
-            events.push(DistEvent::DemonitorP {
-                to: target.retained_in(&self.identity_domain)?,
-                ref_: DreamRef::external(reference).retained_in(&self.identity_domain)?,
-            });
+        if let Some(peer) = peer {
+            for (target, reference) in peer.conn.dist_monitors.local_cleanup_on_nodedown_borrowed()
+            {
+                events.push(DistEvent::DemonitorP {
+                    to: target.retained_in(&self.identity_domain)?,
+                    ref_: DreamRef::external(reference.clone())
+                        .retained_in(&self.identity_domain)?,
+                });
+            }
         }
         Ok(events)
     }
@@ -5660,7 +5657,7 @@ mod tests {
         creation: u32,
     ) -> (NodeName, erly_erldist_tokio::DistConnection) {
         use erly_erldist_tokio::{
-            bind_without_epmd, AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole,
+            AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
         };
 
         let peer = node_name(peer);
@@ -5684,10 +5681,32 @@ mod tests {
             node.dialer.connect_peer_at(&peer, address),
         );
         let connection = connected.expect("connect selected node test peer");
-        assert!(node
-            .fold_peer(peer.clone(), connection, PeerDirection::Outbound)
-            .unwrap());
+        assert!(
+            node.fold_peer(peer.clone(), connection, PeerDirection::Outbound)
+                .unwrap()
+        );
         (peer, accepted.expect("accept selected node test peer"))
+    }
+
+    #[tokio::test]
+    async fn foreign_distribution_inbox_refuses_before_pending_nodeup() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let (_peer, accepted) = attach_test_peer(&mut node, "inbox-fence-peer@localhost", 39).await;
+        let pending = node.pending_nodeups.len();
+        assert!(pending > 0);
+        let (foreign, receiver) =
+            dreamvm_resources::DistInbox::new_in_domain(VmIdentityDomain::new());
+        assert!(matches!(
+            node.poll_all_with_read_window(&foreign, Duration::ZERO)
+                .await,
+            Err(NodeCoordError::Transport(
+                DistError::InboundDestinationChanged
+            ))
+        ));
+        assert_eq!(node.pending_nodeups.len(), pending);
+        assert!(receiver.drain().is_empty());
+        drop(accepted);
     }
 
     #[tokio::test]
@@ -5709,20 +5728,22 @@ mod tests {
             .retained_in(&node.identity_domain)
             .unwrap();
         node.disconnect(&peer).await;
-        assert!(node
-            .identity_domain
-            .connected_node_entry(peer.as_atom())
-            .is_none());
+        assert!(
+            node.identity_domain
+                .connected_node_entry(peer.as_atom())
+                .is_none()
+        );
         let known = node.identity_domain.snapshot_node_entries(|_| {}).unwrap();
         assert_eq!(known.len(), 1);
         assert_eq!(known[0].node, *peer.as_atom());
         assert!(known[0].connected.is_none());
         drop(retained);
-        assert!(node
-            .identity_domain
-            .snapshot_node_entries(|_| {})
-            .unwrap()
-            .is_empty());
+        assert!(
+            node.identity_domain
+                .snapshot_node_entries(|_| {})
+                .unwrap()
+                .is_empty()
+        );
         drop(accepted);
     }
 
@@ -7071,7 +7092,8 @@ mod tests {
             let mut node = dream_node(&at);
             let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
             node.disconnect_and_fanout(&node_name("never_connected@host"), &tx)
-                .await.unwrap();
+                .await
+                .unwrap();
             assert_eq!(node.connection_count(), 0);
             assert!(
                 rx.is_empty(),
@@ -7784,7 +7806,8 @@ mod tests {
                 "no prior connections; peer_creations must start empty"
             );
 
-            node.check_peer_restart(&node_name("peer@host"), 42).unwrap();
+            node.check_peer_restart(&node_name("peer@host"), 42)
+                .unwrap();
 
             assert_eq!(
                 node.peer_creations.get(&node_name("peer@host")).copied(),
@@ -7923,7 +7946,7 @@ mod tests {
                             })
                             .collect(),
                         local_monitors: super::super::local_monitor_events(
-                            monitor_table.entries_on_nodedown(),
+                            monitor_table.entries_on_nodedown_borrowed(),
                             node.identity_domain(),
                         )
                         .unwrap(),

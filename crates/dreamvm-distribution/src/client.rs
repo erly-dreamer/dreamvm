@@ -46,7 +46,7 @@ use crate::dist_link_table::{
 };
 use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
-use crate::router::{collect_dist_events_for_recipient, validate_peer_bound_control_source};
+use crate::router::{prepare_dist_event_for_recipient, validate_peer_bound_control_source};
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::term_conv::owned_to_etf;
 use crate::tls_config::DistTlsConfig;
@@ -137,6 +137,49 @@ pub struct PollOutcome {
     pub closed: Option<NodeDownCause>,
 }
 
+/// Rejected input remains caller-owned; an already admitted head stays in its peer.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct RouteEventsFailure {
+    /// The exact admission or routing failure.
+    pub error: DistError,
+    /// Incoming events which were never installed into this peer's source.
+    pub unadmitted_events: Vec<DistEvent>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INBOUND_PRECOMMIT_RESERVATION_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct PreparedInboundEvent {
+    events: Vec<dreamvm_resources::DistEvent>,
+    monitor_exit: Option<DreamRef>,
+}
+
+enum InboundRelationship {
+    None,
+    Link {
+        local: DreamPid,
+        remote: ErlPid,
+    },
+    Unlink {
+        local: DreamPid,
+        remote: ErlPid,
+    },
+    Monitor {
+        reference: ErlRef,
+        target: DreamPid,
+        watcher: ErlPid,
+    },
+    NamedMonitor {
+        reference: ErlRef,
+        name: Atom,
+        watcher: ErlPid,
+    },
+    Demonitor(ErlRef),
+}
+
 /// A live distribution connection to one peer node.
 pub struct PeerConnection {
     /// The underlying async distribution transport: plaintext
@@ -178,6 +221,11 @@ pub struct PeerConnection {
     /// adopted by the owning VM domain.
     pending_local_activation: Option<NodeIdentityReservation>,
     teardown_pending: bool,
+    inbound_domain: Option<VmIdentityDomain>,
+    retained_decoded: Option<std::vec::IntoIter<DistEvent>>,
+    retained_destination: Option<VmIdentityDomain>,
+    retained_head: Option<DistEvent>,
+    retained_projection: Option<PreparedInboundEvent>,
 }
 
 /// Failure to commit one selected prepared send to its exact live peer.
@@ -520,6 +568,11 @@ impl PeerConnection {
             _peer_identity_lease: peer_identity_lease,
             pending_local_activation: None,
             teardown_pending: false,
+            inbound_domain: None,
+            retained_decoded: None,
+            retained_destination: None,
+            retained_head: None,
+            retained_projection: None,
         }
     }
 
@@ -718,6 +771,9 @@ impl PeerConnection {
         read_timeout: std::time::Duration,
     ) -> Result<Vec<DistEvent>, DistError> {
         self.ensure_routable()?;
+        if self.retained_decoded.is_some() || self.retained_head.is_some() {
+            return Ok(Vec::new());
+        }
         self.conn.poll_with_timeout(read_timeout).await
     }
 
@@ -811,8 +867,10 @@ impl PeerConnection {
     ///
     /// # Connection-level recording
     ///
-    /// `dist_links` and `dist_monitors` are recorded on `PeerConnection`
-    /// before the event enters the inbox. Resident writes occur in the scheduler.
+    /// Event projection, identity admission, and all queue and relationship
+    /// reservations finish first. An infallible source commit records the
+    /// connection relationship and publishes its event under the inbox lock.
+    /// Resident writes occur in the scheduler.
     ///
     /// # Return value
     ///
@@ -823,171 +881,147 @@ impl PeerConnection {
     ///
     /// # Errors
     ///
-    /// Returns `DistError::DynamicNameAdoptionPending` if this connection is
-    /// a quarantined NameMe dial still awaiting identity adoption. Returns
-    /// `DistError::PeerSourceMismatch` if a LINK/UNLINK_ID/UNLINK_ID_ACK/
-    /// MONITOR_P/DEMONITOR_P/EXIT/PAYLOAD_EXIT/EXIT2/PAYLOAD_EXIT2 message's
-    /// source pid names a node other than this connection's negotiated peer.
-    /// Returns `DistError::IdentityClassification` if a control message
-    /// carries a malformed wire pid or reference. Otherwise propagates
-    /// whatever [`collect_dist_events_for_recipient`] returns for a given
-    /// message, EXCEPT `DistError::AtomCapExceeded`: that variant is caught
-    /// here and folded into `Ok(PollOutcome { closed: Some(..), .. })`
-    /// instead of an `Err`, closing the connection to bound atom-table
-    /// growth from a flooding peer. A transport error while sending the
-    /// optimistic `UNLINK_ID_ACK` reply is folded the same way when it is a
-    /// physical `DistError::Connection` or `DistError::Tls`; any other send
-    /// failure propagates.
+    /// Returns [`RouteEventsFailure`] with the exact routing error. Its
+    /// `unadmitted_events` contains any incoming batch rejected before source
+    /// installation. An installed head and suffix remain owned by this peer.
+    /// [`DistError::InboundStorageCapacity`] and node-entry capacity refusal
+    /// occur before relationship mutation or inbox publication and permit retry.
+    /// Malformed control identities remain available for connection teardown.
+    /// Atom-table exhaustion and a physical unlink-ack transport failure return
+    /// a closed [`PollOutcome`]; a published event is never replayed.
     pub async fn route_events_to_inbox(
         &mut self,
         events: Vec<DistEvent>,
         inbox: &DistInboxSender,
         atom_table: &Arc<AtomTable>,
+    ) -> Result<PollOutcome, RouteEventsFailure> {
+        self.install_decoded_events(events, inbox.identity_domain())?;
+        self.retry_decoded_events_to_inbox(inbox, atom_table)
+            .await
+            .map_err(|error| RouteEventsFailure {
+                error,
+                unadmitted_events: Vec::new(),
+            })
+    }
+
+    /// Bind inbound routing to the VM that owns this connection.
+    ///
+    /// Call this before routing the first decoded batch. The binding survives
+    /// batch completion and cannot be replaced by another VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DistError::InboundDestinationChanged`] for another VM owner.
+    pub fn bind_inbound_domain(&mut self, domain: &VmIdentityDomain) -> Result<(), DistError> {
+        if self
+            .inbound_domain
+            .as_ref()
+            .is_some_and(|owner| !owner.same_vm(domain))
+        {
+            return Err(DistError::InboundDestinationChanged);
+        }
+        self.inbound_domain = Some(domain.clone());
+        Ok(())
+    }
+
+    fn validate_inbound_domain(&self, domain: &VmIdentityDomain) -> Result<(), DistError> {
+        match self.inbound_domain.as_ref() {
+            Some(owner) if owner.same_vm(domain) => Ok(()),
+            Some(_) => Err(DistError::InboundDestinationChanged),
+            None => Err(DistError::InboundOwnerUnbound),
+        }
+    }
+
+    /// Retain one decoded transport batch before any fallible event projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unadmitted input if the peer is quarantined or already owns
+    /// a head or batch. Empty input permits retry of an already retained batch.
+    #[doc(hidden)]
+    pub fn install_decoded_events(
+        &mut self,
+        events: Vec<DistEvent>,
+        destination: &VmIdentityDomain,
+    ) -> Result<(), RouteEventsFailure> {
+        if let Err(error) = self.ensure_routable() {
+            return Err(RouteEventsFailure {
+                error,
+                unadmitted_events: events,
+            });
+        }
+        if let Err(error) = self.validate_inbound_domain(destination) {
+            return Err(RouteEventsFailure {
+                error,
+                unadmitted_events: events,
+            });
+        }
+        if self
+            .retained_destination
+            .as_ref()
+            .is_some_and(|owner| !owner.same_vm(destination))
+        {
+            return Err(RouteEventsFailure {
+                error: DistError::InboundDestinationChanged,
+                unadmitted_events: events,
+            });
+        }
+        if events.is_empty() {
+            return Ok(());
+        }
+        if self.retained_decoded.is_some() || self.retained_head.is_some() {
+            return Err(RouteEventsFailure {
+                error: DistError::InboundBatchPending,
+                unadmitted_events: events,
+            });
+        }
+        self.retained_destination = Some(destination.clone());
+        self.retained_decoded = Some(events.into_iter());
+        Ok(())
+    }
+
+    /// Retry the exact admitted head before permitting another transport read.
+    ///
+    /// # Errors
+    ///
+    /// Resource refusal retains the decoded head, suffix, and any prepared
+    /// projection. Protocol failure leaves that same source for quarantined
+    /// connection teardown; a successfully published event is never replayed.
+    #[doc(hidden)]
+    pub async fn retry_decoded_events_to_inbox(
+        &mut self,
+        inbox: &DistInboxSender,
+        atom_table: &Arc<AtomTable>,
     ) -> Result<PollOutcome, DistError> {
         self.ensure_routable()?;
-        let mut routed = 0usize;
-        for event in events {
-            match event {
-                DistEvent::Message(msg) => {
-                    let peer_node = self.conn.peer_name();
-                    validate_peer_bound_control_source(msg.as_ref(), &peer_node)?;
-                    let monitor_exit =
-                        self.monitor_exit_route(msg.as_ref(), inbox.identity_domain())?;
-                    // --- Q2: connection-level recording (dist-side, before collect) ---
-                    match msg.as_ref() {
-                        DistMessage::Link { from, to } => {
-                            let domain = inbox.identity_domain();
-                            let key = domain.classify_pid(to.clone(), None)?;
-                            if key.local_parts(domain).is_some()
-                                || to.node() == domain.wire_identity().atom()
-                            {
-                                // Retain same-node stale targets so the
-                                // queued-noproc drain can remove the exact
-                                // pair and emit EXIT from the stale pid.
-                                self.dist_links.insert(key, from.clone());
-                            }
-                        }
-                        DistMessage::UnlinkId { from, to, .. } => {
-                            let key = inbox.identity_domain().classify_pid(to.clone(), None)?;
-                            if key.local_parts(inbox.identity_domain()).is_some() {
-                                self.dist_links.remove(&key, from);
-                            }
-                        }
-                        DistMessage::MonitorP {
-                            from,
-                            to: MonitorTarget::Pid(target),
-                            ref_,
-                        } => {
-                            let key = inbox.identity_domain().classify_pid(target.clone(), None)?;
-                            if key.local_parts(inbox.identity_domain()).is_some() {
-                                self.dist_monitors.insert(ref_.clone(), key, from.clone());
-                            }
-                        }
-                        DistMessage::MonitorP {
-                            from,
-                            to: MonitorTarget::Name(name),
-                            ref_,
-                        } => {
-                            self.dist_monitors.insert_named(
-                                ref_.clone(),
-                                name.clone(),
-                                from.clone(),
-                            );
-                        }
-                        DistMessage::DemonitorP { ref_, .. } => {
-                            // Removal is idempotent; strip unconditionally.
-                            self.dist_monitors.remove(ref_);
-                        }
-                        _ => {}
+        self.validate_inbound_domain(inbox.identity_domain())?;
+        if self
+            .retained_destination
+            .as_ref()
+            .is_some_and(|owner| !owner.same_vm(inbox.identity_domain()))
+        {
+            return Err(DistError::InboundDestinationChanged);
+        }
+        let mut routed = 0;
+        loop {
+            if self.retained_head.is_none() {
+                self.retained_head = self.retained_decoded.as_mut().and_then(Iterator::next);
+            }
+            let Some(head) = self.retained_head.as_ref() else {
+                self.retained_decoded = None;
+                self.retained_destination = None;
+                return Ok(PollOutcome {
+                    routed,
+                    closed: None,
+                });
+            };
+            match head {
+                DistEvent::Message(_) => {
+                    let (pushed, closed) = self.route_retained_message(inbox, atom_table)?;
+                    routed += usize::from(pushed);
+                    if closed.is_some() {
+                        return Ok(PollOutcome { routed, closed });
                     }
-
-                    // --- Collect: push DreamDistEvent to persistent inbox. ---
-                    // `collect_dist_events` pushes at most one event per wire
-                    // message. Returns `true` when pushed, `false` for skipped
-                    // / unsupported variants.
-                    let pushed_result = collect_dist_events_for_recipient(
-                        msg.as_ref(),
-                        atom_table,
-                        inbox,
-                        &peer_node,
-                        monitor_exit.clone(),
-                    );
-                    // AtomCapExceeded: close the connection cleanly.
-                    // OTP: erts_atom_put -> THE_NON_VALUE -> connection torn down.
-                    let pushed = match pushed_result {
-                        Err(DistError::AtomCapExceeded { .. }) => {
-                            let peer_name = self.conn.peer_name();
-                            tracing::warn!(
-                                peer = %peer_name,
-                                "dist: atom table cap exceeded on inbound frame from peer; \
-                                 closing connection to prevent atom table exhaustion"
-                            );
-                            return Ok(PollOutcome {
-                                routed,
-                                closed: Some(NodeDownCause::ConnectionClosed),
-                            });
-                        }
-                        Err(error) => return Err(error),
-                        Ok(v) => v,
-                    };
-
-                    if pushed {
-                        if let Some((ref_, _)) = monitor_exit {
-                            self.local_monitors.remove_entry(&ref_);
-                        }
-                        routed += 1;
-
-                        // Emit wire replies without resident authority.
-                        // Only UNLINK_ID_ACK is emitted optimistically here.
-                        // MONITOR_P noproc reply is handled scheduler-side (Q1).
-                        if let DistMessage::UnlinkId { id, from, to } = msg.as_ref()
-                            && *id != 0
-                        {
-                            // ACK: from = our local pid (to), to = remote unlinker (from).
-                            // Optimistic: ack even if the local pid has exited
-                            // (the link is already gone in that case; the ack
-                            // is harmless and prevents the remote's unlink
-                            // state machine from hanging).
-                            //
-                            // A transport error while sending this optimistic ack
-                            // means the peer's connection is already gone -- most
-                            // often the peer sent UNLINK_ID and immediately closed,
-                            // so the same poll batch also carries a `Closed` event.
-                            // Fold that into a clean ConnectionClosed (as the
-                            // AtomCapExceeded arm above does, and as the gather
-                            // phase folds `DistError::Connection`) rather than
-                            // propagating an `Err` that would abort routing for
-                            // every other peer this cycle and drop the clean
-                            // node-down. A non-transport error is a genuine bug and
-                            // still propagates.
-                            if let Err(err) = self.dispatch_control(DistMessage::UnlinkIdAck {
-                                id: *id,
-                                from: to.clone(),
-                                to: from.clone(),
-                            }) {
-                                match err {
-                                    DistError::Connection(_) | DistError::Tls(_) => {
-                                        return Ok(PollOutcome {
-                                            routed,
-                                            closed: Some(NodeDownCause::ConnectionClosed),
-                                        });
-                                    }
-                                    other => return Err(other),
-                                }
-                            }
-                        }
-                    }
-                    // If collect returned false (genuinely unsupported variant:
-                    // AliasSend, AltactSigSend), the message is silently dropped
-                    // in the inbox path. No proc_table shim is available here.
-                    //
-                    // NOTE: SpawnRequest IS collected here (returns true) and
-                    // drained scheduler-side by `drain_dist_inbox`, which parks
-                    // a `PendingDistSpawnReply`; the daemon's
-                    // `flush_pending_dist_spawn_req_replies` flushes the wire
-                    // reply and records the dist-side link (`dist_links`) and/or
-                    // monitor (`dist_monitors`) in `DreamNode::send_spawn_reply`.
-                    // It is NOT dropped.
                 }
                 DistEvent::Closed { reason } => {
                     let cause = match reason {
@@ -1006,22 +1040,15 @@ impl PeerConnection {
                         closed: Some(cause),
                     });
                 }
-                DistEvent::Tick => {}
                 DistEvent::BadFrame { .. } => {
                     return Ok(PollOutcome {
                         routed,
                         closed: Some(NodeDownCause::BadFrame),
                     });
                 }
-                // Fragment frames: when DFLAG_FRAGMENTS is negotiated (the default
-                // in normal negotiation), erly reassembles fragment sequences at the codec
-                // level and delivers DistEvent::Message once the last fragment
-                // arrives. A FragmentFrame reaching DREAM here means the peer sent
-                // a fragment without DFLAG_FRAGMENTS being in the negotiated set --
-                // a protocol violation by the peer. Skip non-fatally.
-                //
-                // OTP wire refs: erts/emulator/beam/external.h DIST_FRAG_HEADER/'E',
-                //   DIST_FRAG_CONT/'F'; erts/emulator/beam/dist.h DFLAG_FRAGMENTS=0x800000.
+                DistEvent::Tick => {
+                    self.retained_head = None;
+                }
                 DistEvent::FragmentFrame {
                     seq_id,
                     frag_id,
@@ -1031,16 +1058,186 @@ impl PeerConnection {
                         seq_id,
                         frag_id,
                         is_header,
-                        "dist: received fragment frame (route_events_to_inbox path) \
-                         from peer without DFLAG_FRAGMENTS negotiation -- skipping"
+                        "dist: skipping unnegotiated fragment frame"
                     );
+                    self.retained_head = None;
                 }
             }
         }
-        Ok(PollOutcome {
-            routed,
-            closed: None,
-        })
+    }
+
+    fn route_retained_message(
+        &mut self,
+        inbox: &DistInboxSender,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<(bool, Option<NodeDownCause>), DistError> {
+        let Some(DistEvent::Message(message)) = self.retained_head.as_ref() else {
+            unreachable!("message route retains its exact head")
+        };
+        if self.retained_projection.is_none() {
+            let peer_node = self.conn.peer_name();
+            validate_peer_bound_control_source(message, &peer_node)?;
+            let monitor_exit = self.monitor_exit_route(message, inbox.identity_domain())?;
+            let mut events = Vec::new();
+            events
+                .try_reserve_exact(1)
+                .map_err(|_| DistError::InboundStorageCapacity)?;
+            let prepared = match prepare_dist_event_for_recipient(
+                message,
+                atom_table,
+                inbox.identity_domain(),
+                &peer_node,
+                monitor_exit.clone(),
+            ) {
+                Err(DistError::AtomCapExceeded { .. }) => {
+                    return Ok((false, Some(NodeDownCause::ConnectionClosed)));
+                }
+                other => other?,
+            };
+            if let Some(prepared) = prepared {
+                events.push(prepared);
+            }
+            self.retained_projection = Some(PreparedInboundEvent {
+                events,
+                monitor_exit: monitor_exit.map(|(reference, _)| reference),
+            });
+        }
+        let projection = self
+            .retained_projection
+            .as_mut()
+            .expect("prepared projection retains the exact head");
+        let relationship = Self::reserve_inbound_relationship(
+            message,
+            projection.events.first(),
+            inbox.identity_domain(),
+            &mut self.dist_links,
+            &mut self.dist_monitors,
+        )?;
+        #[cfg(test)]
+        if INBOUND_PRECOMMIT_RESERVATION_REFUSAL.with(|fault| fault.replace(false)) {
+            return Err(DistError::InboundStorageCapacity);
+        }
+        let pushed = !projection.events.is_empty();
+        let acknowledgement = match message.as_ref() {
+            DistMessage::UnlinkId { id, from, to } if pushed && *id != 0 => {
+                Some((*id, to.clone(), from.clone()))
+            }
+            _ => None,
+        };
+        let monitor_exit = projection.monitor_exit.clone();
+        let links = &mut self.dist_links;
+        let monitors = &mut self.dist_monitors;
+        let local_monitors = &mut self.local_monitors;
+        let mut retired_monitor = None;
+        inbox
+            .try_push_batch_with(&mut projection.events, || {
+                match relationship {
+                    InboundRelationship::None => {}
+                    InboundRelationship::Link { local, remote } => {
+                        links.insert_prepared(local, remote)
+                    }
+                    InboundRelationship::Unlink { local, remote } => links.remove(&local, &remote),
+                    InboundRelationship::Monitor {
+                        reference,
+                        target,
+                        watcher,
+                    } => monitors.insert_prepared(reference, target, watcher),
+                    InboundRelationship::NamedMonitor {
+                        reference,
+                        name,
+                        watcher,
+                    } => monitors.insert_named_prepared(reference, name, watcher),
+                    InboundRelationship::Demonitor(reference) => monitors.remove(&reference),
+                }
+                if pushed {
+                    if let Some(reference) = monitor_exit {
+                        retired_monitor = local_monitors.remove_entry(&reference);
+                    }
+                }
+            })
+            .map_err(|_| DistError::InboundStorageCapacity)?;
+        // Retained resources may run destructors. Release the old monitor after
+        // the inbox publication lock is gone.
+        drop(retired_monitor);
+        self.retained_projection = None;
+        self.retained_head = None;
+        if let Some((id, from, to)) = acknowledgement {
+            if let Err(error) = self.dispatch_control(DistMessage::UnlinkIdAck { id, from, to }) {
+                match error {
+                    DistError::Connection(_) | DistError::Tls(_) => {
+                        return Ok((pushed, Some(NodeDownCause::ConnectionClosed)));
+                    }
+                    other => return Err(other),
+                }
+            }
+        }
+        Ok((pushed, None))
+    }
+
+    fn reserve_inbound_relationship(
+        message: &DistMessage,
+        event: Option<&dreamvm_resources::DistEvent>,
+        domain: &VmIdentityDomain,
+        links: &mut DistLinkTable,
+        monitors: &mut DistMonitorTable,
+    ) -> Result<InboundRelationship, DistError> {
+        use dreamvm_resources::DistEvent as Inbound;
+        let relationship = match (message, event) {
+            (DistMessage::Link { from, .. }, Some(Inbound::Link { to, .. })) => {
+                links
+                    .try_reserve_insert(to, from)
+                    .map_err(|_| DistError::InboundStorageCapacity)?;
+                InboundRelationship::Link {
+                    local: to.clone(),
+                    remote: from.clone(),
+                }
+            }
+            (DistMessage::UnlinkId { from, .. }, Some(Inbound::Unlink { to, .. })) => {
+                InboundRelationship::Unlink {
+                    local: to.clone(),
+                    remote: from.clone(),
+                }
+            }
+            (
+                DistMessage::MonitorP {
+                    from,
+                    to: MonitorTarget::Pid(_),
+                    ref_,
+                },
+                Some(Inbound::MonitorP { to, .. }),
+            ) if to.local_parts(domain).is_some() => {
+                monitors
+                    .try_reserve_insert(ref_)
+                    .map_err(|_| DistError::InboundStorageCapacity)?;
+                InboundRelationship::Monitor {
+                    reference: ref_.clone(),
+                    target: to.clone(),
+                    watcher: from.clone(),
+                }
+            }
+            (
+                DistMessage::MonitorP {
+                    from,
+                    to: MonitorTarget::Name(name),
+                    ref_,
+                },
+                Some(Inbound::MonitorPName { .. }),
+            ) => {
+                monitors
+                    .try_reserve_named_insert()
+                    .map_err(|_| DistError::InboundStorageCapacity)?;
+                InboundRelationship::NamedMonitor {
+                    reference: ref_.clone(),
+                    name: name.clone(),
+                    watcher: from.clone(),
+                }
+            }
+            (DistMessage::DemonitorP { ref_, .. }, _) => {
+                InboundRelationship::Demonitor(ref_.clone())
+            }
+            _ => InboundRelationship::None,
+        };
+        Ok(relationship)
     }
 
     /// Record that local `watcher` monitors remote `target` under `ref_`.
@@ -2901,7 +3098,10 @@ mod tests {
             assert!(matches!(
                 peer.route_events_to_inbox(Vec::new(), &inbox, &atom_table)
                     .await,
-                Err(DistError::DynamicNameAdoptionPending)
+                Err(RouteEventsFailure {
+                    error: DistError::DynamicNameAdoptionPending,
+                    ..
+                })
             ));
         }
 
@@ -3163,6 +3363,116 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn retained_inbound_refusal_preserves_head_suffix_and_admission_receipt() {
+        use std::time::Duration;
+
+        let (mut peer, server_connection) = connected_test_peer().await;
+        let atom_table = Arc::new(AtomTable::default());
+        let domain = distributed_identity("unlink-target-client@127.0.0.1", 1);
+        domain.set_node_table_gc_delay(Some(0));
+        let local = domain.mint_pid(51, 0).unwrap();
+        let remote = ErlPid::new(Atom::known("server@127.0.0.1"), 52, 0, 2);
+        let (inbox, receiver) = DistInbox::new_in_domain(domain.clone());
+        let unbound = peer
+            .route_events_to_inbox(vec![DistEvent::Tick], &inbox, &atom_table)
+            .await
+            .err()
+            .expect("unbound connection refuses its first source");
+        assert!(matches!(unbound.error, DistError::InboundOwnerUnbound));
+        assert_eq!(unbound.unadmitted_events.len(), 1);
+        assert!(peer.retained_decoded.is_none());
+        peer.bind_inbound_domain(inbox.identity_domain()).unwrap();
+        super::INBOUND_PRECOMMIT_RESERVATION_REFUSAL.with(|fault| fault.set(true));
+        let failure = peer
+            .route_events_to_inbox(
+                vec![
+                    DistEvent::Message(Box::new(DistMessage::Link {
+                        from: remote.clone(),
+                        to: local.to_erly(),
+                    })),
+                    DistEvent::Message(Box::new(DistMessage::UnlinkId {
+                        id: 0,
+                        from: remote.clone(),
+                        to: local.to_erly(),
+                    })),
+                ],
+                &inbox,
+                &atom_table,
+            )
+            .await
+            .err()
+            .expect("typed precommit refusal");
+        assert!(matches!(failure.error, DistError::InboundStorageCapacity));
+        assert!(failure.unadmitted_events.is_empty());
+        assert!(receiver.drain().is_empty());
+        assert!(peer.dist_links.is_empty());
+        assert!(peer.retained_head.is_some());
+        assert_eq!(peer.retained_decoded.as_ref().unwrap().len(), 1);
+        assert_eq!(peer.retained_projection.as_ref().unwrap().events.len(), 1);
+
+        let (other_inbox, other_receiver) = DistInbox::new_in_domain(VmIdentityDomain::new());
+        assert!(matches!(
+            peer.bind_inbound_domain(other_inbox.identity_domain()),
+            Err(DistError::InboundDestinationChanged)
+        ));
+        let wrong_vm = peer
+            .route_events_to_inbox(Vec::new(), &other_inbox, &atom_table)
+            .await
+            .err()
+            .expect("wrong destination cannot publish a prepared event");
+        assert!(matches!(
+            wrong_vm.error,
+            DistError::InboundDestinationChanged
+        ));
+        assert!(other_receiver.drain().is_empty());
+        assert_eq!(peer.retained_projection.as_ref().unwrap().events.len(), 1);
+
+        let rejected = peer
+            .route_events_to_inbox(vec![DistEvent::Tick], &inbox, &atom_table)
+            .await
+            .err()
+            .expect("incoming batch returned intact");
+        assert!(matches!(rejected.error, DistError::InboundBatchPending));
+        assert!(matches!(
+            rejected.unadmitted_events.as_slice(),
+            [DistEvent::Tick]
+        ));
+        assert!(
+            peer.poll_events(Duration::from_secs(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let outcome = peer
+            .retry_decoded_events_to_inbox(&inbox, &atom_table)
+            .await
+            .unwrap();
+        assert_eq!(outcome.routed, 2);
+        assert!(outcome.closed.is_none());
+        assert!(peer.retained_head.is_none());
+        assert!(peer.retained_decoded.is_none());
+        assert!(peer.retained_projection.is_none());
+        assert!(peer.dist_links.is_empty());
+        let events = receiver.drain();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                DreamDistEvent::Link { .. },
+                DreamDistEvent::Unlink { id: 0, .. }
+            ]
+        ));
+        let known = domain.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(
+            known.len(),
+            1,
+            "queued remote identities retain the peer entry"
+        );
+        drop(events);
+        assert!(domain.snapshot_node_entries(|_| {}).unwrap().is_empty());
+        drop(server_connection);
+    }
+
     // The scheduler-inbox route owns the complete modern unlink response. It
     // retires connection relationship state, publishes one process event, and
     // emits one wire acknowledgement without a later process-side duplicate.
@@ -3177,6 +3487,7 @@ mod tests {
         let remote = ErlPid::new(Atom::known("server@127.0.0.1"), 22, 0, 2);
         peer.dist_links.insert(local.clone(), remote.clone());
         let (inbox, receiver) = DistInbox::new_in_domain(domain);
+        peer.bind_inbound_domain(inbox.identity_domain()).unwrap();
 
         let outcome = peer
             .route_events_to_inbox(
@@ -3242,6 +3553,7 @@ mod tests {
     async fn optimistic_unlink_ack_send_failure_folds_into_clean_nodedown() {
         let (mut peer, server_connection) = connected_test_peer().await;
         let (inbox, _rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+        peer.bind_inbound_domain(inbox.identity_domain()).unwrap();
         let atom_table = Arc::new(AtomTable::default());
         let local_node: Atom = "client@127.0.0.1".parse().unwrap();
         let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
@@ -3621,6 +3933,7 @@ mod tests {
         );
 
         let (tx, rx) = DistInbox::new_in_domain(domain);
+        peer.bind_inbound_domain(tx.identity_domain()).unwrap();
         peer.route_events_to_inbox(
             vec![DistEvent::Message(Box::new(DistMessage::MonitorPExit {
                 from: MonitorTarget::Pid(remote_target.clone()),
