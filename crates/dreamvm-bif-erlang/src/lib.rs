@@ -172,8 +172,6 @@ mod magic_ref;
 mod math_constants_selected;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod math_libm_ffi;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod math_mod;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod math_selected;
 pub mod msacc;

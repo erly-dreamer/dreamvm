@@ -224,7 +224,7 @@ pub use dreamvm_error::BifFn;
 
 // --- binary:* (Phase 5 iter 1) --------------------------------------------
 
-// --- math:* shims (v0.5 Phase 5 substrate; see math_mod doc-comment).
+// --- math:* shims (selected native libm authority).
 // --- re:compile / re:run / re:inspect -------------------------------------
 
 // --- unicode:characters_to_list -------------------------------------------
