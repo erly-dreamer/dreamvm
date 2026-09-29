@@ -208,8 +208,16 @@ impl YieldingBifSeed for PortableHashSeed {
             source,
             result,
             range: None,
+            pending_terminal: None,
         }))
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum PortableHashTerminal {
+    Return(u64),
+    Badarg,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -217,6 +225,8 @@ struct PortableHashContinuation {
     source: YieldingRootId,
     result: PortableHashResult,
     range: Option<u64>,
+    /// Retains the completed hash after the resident hash session is retired.
+    pending_terminal: Option<PortableHashTerminal>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -233,7 +243,6 @@ impl PortableHashContinuation {
             return Ok(true);
         }
         let Some(range) = context.portable_hash_range(range_root)? else {
-            context.raise_badarg()?;
             return Ok(false);
         };
         self.range = Some(range);
@@ -269,30 +278,57 @@ impl YieldingBifContinuation for PortableHashContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        if !self.prepare_range(context)? {
-            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        let mut reductions = 0;
+        if self.pending_terminal.is_none() {
+            if !self.prepare_range(context)? {
+                self.pending_terminal = Some(PortableHashTerminal::Badarg);
+            } else {
+                match context.advance_portable_hash(
+                    self.source,
+                    self.result.algorithm(),
+                    PORTABLE_HASH_WORK_PER_SLICE,
+                )? {
+                    YieldingPortableHashStep::Pending { reductions } => {
+                        return Ok(YieldingBifStep::Yielded { reductions });
+                    }
+                    YieldingPortableHashStep::Badarg { reductions: work } => {
+                        reductions = work;
+                        self.pending_terminal = Some(PortableHashTerminal::Badarg);
+                    }
+                    YieldingPortableHashStep::Ready {
+                        hash,
+                        reductions: work,
+                    } => {
+                        reductions = work;
+                        self.pending_terminal =
+                            Some(PortableHashTerminal::Return(self.final_value(hash)?));
+                    }
+                }
+            }
         }
-        match context.advance_portable_hash(
-            self.source,
-            self.result.algorithm(),
-            PORTABLE_HASH_WORK_PER_SLICE,
-        )? {
-            YieldingPortableHashStep::Pending { reductions } => {
-                Ok(YieldingBifStep::Yielded { reductions })
-            }
-            YieldingPortableHashStep::Badarg { reductions } => {
-                context.raise_badarg()?;
-                Ok(YieldingBifStep::Complete { reductions })
-            }
-            YieldingPortableHashStep::Ready { hash, reductions } => {
-                let value = self.final_value(hash)?;
+        let pending = self
+            .pending_terminal
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let terminal = match pending {
+            PortableHashTerminal::Return(value) => {
                 context.return_term(&[], move |builder, roots| {
                     debug_assert!(roots.is_empty());
                     let value = builder.unsigned_integer(value)?;
                     builder.select_result(value)
-                })?;
-                Ok(YieldingBifStep::Complete { reductions })
+                })
             }
+            PortableHashTerminal::Badarg => context.raise_badarg(),
+        };
+        match terminal {
+            Ok(()) => Ok(YieldingBifStep::Complete { reductions }),
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => Ok(YieldingBifStep::Yielded {
+                reductions: reductions.max(1),
+            }),
+            Err(failure) => Err(failure),
         }
     }
 }

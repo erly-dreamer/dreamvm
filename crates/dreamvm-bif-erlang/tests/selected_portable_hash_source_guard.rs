@@ -62,7 +62,7 @@ fn selected_exports_use_one_bounded_yielding_hash_authority() {
     assert!(resume.contains("context.advance_portable_hash("));
     assert!(resume.contains("YieldingPortableHashStep::Pending"));
     assert!(resume.contains("YieldingPortableHashStep::Ready"));
-    assert!(resume.contains("context.raise_badarg()?"));
+    assert!(resume.contains("context.raise_badarg()"));
     assert!(!resume.contains("take_owned_roots"));
 }
 
