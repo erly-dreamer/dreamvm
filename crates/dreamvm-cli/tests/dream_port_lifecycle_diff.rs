@@ -217,6 +217,36 @@ fn port_close_private_sentinel_matches_otp() {
     );
 }
 
+/// The private open NIF returns option, name, and host error atoms before the
+/// public wrapper maps them to exceptions.
+#[test]
+fn port_open_private_error_atoms_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: port_open_private_error_atoms_match_otp requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "open-private-errors",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20Catch = fun(F) -> try F() of V -> {ok, V} catch C:R -> {C, R} end end,\n\
+         \x20\x20\x20\x20Name = {spawn_executable, \"/bin/cat\"},\n\
+         \x20\x20\x20\x20Badopt = erts_internal:open_port(Name, [bogus]),\n\
+         \x20\x20\x20\x20Priority = erts_internal:open_port(foo, [bogus]),\n\
+         \x20\x20\x20\x20Badname = erts_internal:open_port(foo, []),\n\
+         \x20\x20\x20\x20Missing = erts_internal:open_port({spawn_executable, \"/dream-no-such-port-program-54b\"}, []),\n\
+         \x20\x20\x20\x20Public = Catch(fun() -> erlang:open_port(Name, [bogus]) end),\n\
+         \x20\x20\x20\x20Opened = erts_internal:open_port(Name, [binary, use_stdio]),\n\
+         \x20\x20\x20\x20P = case Opened of Ref when is_reference(Ref) -> receive {Ref, Port} -> Port end; Port -> Port end,\n\
+         \x20\x20\x20\x20Live = erlang:is_port(P),\n\
+         \x20\x20\x20\x20true = erlang:port_close(P),\n\
+         \x20\x20\x20\x20io:format(\"port_open=~p~n\", [{Badopt, Priority, Badname, Missing, Public, Live}]),\n\
+         \x20\x20\x20\x20halt(0).\n",
+    );
+}
+
 /// `port_info(Port, registered_name)` on an unnamed port returns the bare `[]`,
 /// not `{registered_name, []}`.
 #[test]

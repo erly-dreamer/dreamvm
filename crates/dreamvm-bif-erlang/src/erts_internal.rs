@@ -1796,9 +1796,9 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(_prio: Term) -> Resul
 //
 // The `#[bif]` entries below keep these MFAs registered for built-in queries
 // and BIF resolution. Normal VM calls enter `try_intercept_port` first. The
-// selected `port_connect/2` and `port_close/1` off-slot bodies return OTP's
-// raw `badarg` atom; the remaining inverse-only lifecycle stubs raise
-// `badarg` without a port table.
+// selected `open_port/2`, `port_connect/2`, and `port_close/1` off-slot bodies
+// return OTP's raw `badarg` atom. The inverse-only `port_command/3` stub still
+// raises `badarg` without a port table.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:183`   (open_port/2)
@@ -1816,21 +1816,23 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(_prio: Term) -> Resul
 /// a statically-linked NIF (`erl_bif_port.c`).  DREAM routes it to
 /// `dreamvm_port::ops::open_port` via `try_intercept_port` in `dreamvm-interp`.
 ///
-/// This off-slot stub returns `badarg` when there is no scheduler context
-/// (no port table reachable).  That matches the interpreter's own fallback
-/// when `ctx.port_table` is `None`.
+/// This off-slot selected body returns OTP's raw `badarg` atom when no
+/// scheduler-owned port table is reachable. The live scheduler route returns
+/// `badopt`, `badarg`, `system_limit`, or host errno atoms before the
+/// `erlang.erl` wrapper maps them to public exceptions.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:179` (spec + NIF stub);
 /// `erts/preloaded/src/erlang.erl:7986` (calling wrapper).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "open_port", arity = 2, cost = 5)]
-pub fn bif_erts_internal_open_port(
-    _port_name: Term,
-    _port_settings: Term,
-) -> Result<Term, Exception> {
-    // Off-slot stub: the real path is try_intercept_port in dreamvm-interp.
-    // Without a scheduler context there is no port table to open a port into.
-    Err(Exception::badarg_no_interner())
+pub fn bif_erts_internal_open_port_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_atom(args, Atom::known("badarg")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 /// `erts_internal:port_command(Port, Data, OptionList) -> true | false | Ref | Error`.
@@ -2814,33 +2816,10 @@ mod tests {
         }
     }
 
-    // ---- port lifecycle BIF stubs (interp-layer-delegated) ----
+    // ---- remaining inverse port lifecycle BIF stub ----
     //
-    // These remaining lifecycle BIFs delegate to try_intercept_port in
-    // dreamvm-interp when a scheduler context is present. Without one, their
-    // off-slot stubs return badarg. The tests below verify:
-    //   1. The stubs are registered (BIF table resolves the MFA).
-    //   2. Off-slot calls return badarg (not a panic or undef).
-    //   3. The honest-error BIFs (port_control/3, port_call/3) return badarg.
-
-    /// erts_internal:open_port/2 off-slot stub returns badarg.
-    ///
-    /// The real open-port operation requires a port table (scheduler context).
-    /// Without one, any call should surface as badarg, not undef/panic.
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl:183`.
-    #[test]
-    fn open_port_off_slot_stub_returns_badarg() {
-        let port_name = Term::tuple(vec![
-            atom_named("spawn_executable"),
-            Term::binary(b"/bin/true".to_vec()),
-        ]);
-        let result = bif_erts_internal_open_port_inner(port_name, nil());
-        assert!(
-            result.is_err(),
-            "erts_internal:open_port/2 off-slot must return badarg (no port table)"
-        );
-    }
+    // `port_command/3` still delegates to try_intercept_port in the
+    // scheduler, with this inverse callback as its off-slot fallback.
 
     /// erts_internal:port_command/3 off-slot stub returns badarg.
     ///

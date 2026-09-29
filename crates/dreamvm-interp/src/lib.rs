@@ -8267,7 +8267,6 @@ pub enum ResidentPortCallRecipe {
     OpenOwned {
         name_argument: usize,
         options_argument: usize,
-        module: Atom,
     },
     /// `port_command/2,3`, retaining iodata and optional policy-list roles.
     CommandOwned {
@@ -66528,8 +66527,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("open_port", 2) => ResidentPortCallRecipe::OpenOwned {
                     name_argument: 0,
                     options_argument: 1,
-                    module: Atom::from_utf8(module_name.as_bytes())
-                        .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
                 },
                 ("port_command", 2 | 3) => ResidentPortCallRecipe::CommandOwned {
                     target: resolve_target(0)?,
