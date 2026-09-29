@@ -94,7 +94,7 @@ use crate::zlib_deflate_ffi::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::zlib_deflate_ffi::{DeflateInitError, DeflateStepStatus};
 #[cfg(feature = "term-heap-kernel-migration")]
-use crate::zlib_inflate_ffi::{InflateInitError, RawInflate};
+use crate::zlib_inflate_ffi::{InflateInitError, InflateStatus, RawInflate};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, Pid, ReprView, ResourceRef, Term};
@@ -1601,6 +1601,314 @@ impl SelectedDeflate {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedDeflate {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let result = (|| {
+            if self.terminal.is_none() {
+                self.compute()?;
+            }
+            self.publish(context)
+        })();
+        match result {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
+/// OTP's private inflate codec uses an 8 KiB input window and a 16 KiB output
+/// window. Keep the source-free queue and decoder under the resource lock,
+/// then retain the complete reply after any irreversible zlib step. A refused
+/// destination install retries the reply without consuming input twice.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "inflate_nif",
+    arity = 4,
+    cost = 768,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_inflate_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let options: Result<[c_int; 3], ExceptionSpec> = (|| {
+        Ok([
+            selected_zlib_int(args, 1)?,
+            selected_zlib_int(args, 2)?,
+            selected_zlib_int(args, 3)?,
+        ])
+    })();
+    let [input_chunk, output_chunk, flush] = match options {
+        Ok(options) => options,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    // Pinned `zlib.erl` keeps these private NIF limits literal and never
+    // exports the NIF. Reject a mismatched private call before host work.
+    if input_chunk != 8 * 1024 || output_chunk != 16 * 1024 {
+        return selected_zlib_raise(call, ExceptionSpec::Badarg);
+    }
+    if flush != 0 {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("stream_error"));
+    }
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    if !matches!(
+        &*stream.state.lock().unwrap_or_else(|p| p.into_inner()),
+        StreamState::Inflate(_)
+    ) {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_initialized"));
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedInflateSeed { resource }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedInflateSeed {
+    resource: ResourceRef,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedInflateSeed {
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+
+    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedInflate {
+            resource: self.resource,
+            terminal: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedInflateTerminal {
+    Chunk { finished: bool, bytes: Vec<u8> },
+    NeedDictionary { adler: u32, bytes: Vec<u8> },
+    Atom(&'static str),
+    Error(&'static str),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedInflate {
+    resource: ResourceRef,
+    terminal: Option<SelectedInflateTerminal>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedInflate {
+    const INPUT_CHUNK: usize = 8 * 1024;
+    const OUTPUT_CHUNK: usize = 16 * 1024;
+
+    fn compute(&mut self) -> Result<(), YieldingResumeFailure> {
+        let stream = self
+            .resource
+            .as_erased_any()
+            .downcast_ref::<ZlibStreamResource>()
+            .expect("the checked zlib resource retains its type");
+        let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        let StreamState::Inflate(inflate) = &mut *state else {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        };
+        let mut queue = stream
+            .selected_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if inflate.eos && !queue.is_empty() && inflate.eos_behavior == EosBehavior::Error {
+            self.terminal = Some(SelectedInflateTerminal::Error("data_error"));
+            return Ok(());
+        }
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(Self::OUTPUT_CHUNK)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        output.resize(Self::OUTPUT_CHUNK, 0);
+        let decoder = inflate
+            .selected_dec
+            .as_mut()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        if inflate.eos && !queue.is_empty() {
+            match inflate.eos_behavior {
+                EosBehavior::Error => unreachable!("handled before allocation"),
+                EosBehavior::Reset => {
+                    let status = decoder.reset();
+                    if status != InflateStatus::Ok {
+                        self.terminal = Some(Self::status_terminal(status));
+                        return Ok(());
+                    }
+                    inflate.eos = false;
+                }
+                EosBehavior::Cut => queue.clear(),
+            }
+        }
+
+        let mut consumed = 0usize;
+        let mut produced = 0usize;
+        let mut status = InflateStatus::Ok;
+        let mut adler = 0u32;
+        while status == InflateStatus::Ok
+            && !queue.is_empty()
+            && consumed < Self::INPUT_CHUNK
+            && produced < Self::OUTPUT_CHUNK
+        {
+            let front = queue.front().expect("nonempty queue has a front");
+            let available = &front.bytes[front.offset..];
+            let take = available.len().min(Self::INPUT_CHUNK - consumed);
+            let step = decoder
+                .step(&available[..take], &mut output[produced..])
+                .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+            consumed += step.consumed;
+            produced += step.produced;
+            status = step.status;
+            adler = step.adler;
+            let front = queue.front_mut().expect("stepped front remains queued");
+            front.offset += step.consumed;
+            if front.offset == front.bytes.len() {
+                queue.pop_front();
+            }
+            if step.consumed == 0 && step.produced == 0 {
+                break;
+            }
+        }
+        if status == InflateStatus::Ok && queue.is_empty() && produced < Self::OUTPUT_CHUNK {
+            let step = decoder
+                .step(&[], &mut output[produced..])
+                .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+            produced += step.produced;
+            status = step.status;
+            adler = step.adler;
+        }
+        if status == InflateStatus::StreamEnd {
+            inflate.eos = true;
+        }
+        let queue_remaining = !queue.is_empty();
+        output.truncate(produced);
+        self.terminal = Some(match status {
+            InflateStatus::StreamError => SelectedInflateTerminal::Error("stream_error"),
+            InflateStatus::DataError => SelectedInflateTerminal::Error("data_error"),
+            InflateStatus::MemoryError => SelectedInflateTerminal::Atom("mem_error"),
+            InflateStatus::VersionError => SelectedInflateTerminal::Atom("version_error"),
+            InflateStatus::Errno | InflateStatus::Other => {
+                SelectedInflateTerminal::Atom("unknown_error")
+            }
+            InflateStatus::Ok
+            | InflateStatus::StreamEnd
+            | InflateStatus::Buffer
+            | InflateStatus::NeedDictionary
+                if consumed == 0 && produced == 0 && queue_remaining =>
+            {
+                SelectedInflateTerminal::Error("data_error")
+            }
+            InflateStatus::NeedDictionary => SelectedInflateTerminal::NeedDictionary {
+                adler,
+                bytes: output,
+            },
+            InflateStatus::Ok | InflateStatus::StreamEnd | InflateStatus::Buffer => {
+                SelectedInflateTerminal::Chunk {
+                    finished: !queue_remaining && produced < Self::OUTPUT_CHUNK,
+                    bytes: output,
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn status_terminal(status: InflateStatus) -> SelectedInflateTerminal {
+        match status {
+            InflateStatus::StreamError => SelectedInflateTerminal::Error("stream_error"),
+            InflateStatus::DataError => SelectedInflateTerminal::Error("data_error"),
+            InflateStatus::MemoryError => SelectedInflateTerminal::Atom("mem_error"),
+            InflateStatus::VersionError => SelectedInflateTerminal::Atom("version_error"),
+            _ => SelectedInflateTerminal::Atom("unknown_error"),
+        }
+    }
+
+    fn publish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let terminal = self.terminal.as_ref().expect("codec result is retained");
+        match terminal {
+            SelectedInflateTerminal::Chunk { bytes, .. }
+            | SelectedInflateTerminal::NeedDictionary { bytes, .. } => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(bytes.len())
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                copy.extend_from_slice(bytes);
+                let (tag, adler) = match terminal {
+                    SelectedInflateTerminal::Chunk { finished, .. } => {
+                        (if *finished { "finished" } else { "continue" }, None)
+                    }
+                    SelectedInflateTerminal::NeedDictionary { adler, .. } => {
+                        ("need_dictionary", Some(*adler))
+                    }
+                    _ => unreachable!("matched a chunk terminal"),
+                };
+                context.return_term(&[], move |builder, _| {
+                    let tag = builder.atom(erly_symbols::Atom::known(tag))?;
+                    let nil = builder.nil()?;
+                    let chunks = if copy.is_empty() {
+                        nil
+                    } else {
+                        let binary =
+                            builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(copy))?;
+                        builder.cons(binary, nil)?
+                    };
+                    let result = if let Some(adler) = adler {
+                        let adler = builder.small(i64::from(adler))?;
+                        builder.tuple(&[tag, adler, chunks])?
+                    } else {
+                        builder.tuple(&[tag, chunks])?
+                    };
+                    builder.select_result(result)
+                })?;
+            }
+            SelectedInflateTerminal::Atom(name) => {
+                context.return_term(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(name))?;
+                    builder.select_result(atom)
+                })?;
+            }
+            SelectedInflateTerminal::Error(reason) => {
+                context.raise_error(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(reason))?;
+                    builder.select_result(atom)
+                })?;
+            }
+        }
+        self.terminal = None;
+        Ok(YieldingBifStep::Complete { reductions: 768 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedInflate {
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
