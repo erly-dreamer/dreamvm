@@ -111,7 +111,7 @@ fn assert_badarg(t: &BifTable, m: &str, f: &str, ar: u32, args: &[Term]) {
 }
 
 // ===========================================================================
-// matches / match -- leftmost-LONGEST tie-break (DIVERGENCE 1, fixed)
+// matches -- leftmost-LONGEST tie-break (DIVERGENCE 1, fixed)
 // ===========================================================================
 
 /// `matches` returns the LONGEST match at the leftmost start, independent of
@@ -210,60 +210,10 @@ fn matches_non_overlapping_repeats() {
     );
 }
 
-/// `match` single result follows the same tie-break.
-///
-/// OTP: binary:match(<<"abcd">>, [<<"ab">>, <<"abc">>]) -> {0,3}
-///      binary:match(<<"abcd">>, [<<"abc">>, <<"ab">>]) -> {0,3}
+/// An empty subject has no matches.
 #[test]
-fn match_tie_break_is_leftmost_longest() {
+fn matches_empty_subject() {
     let t = BifTable::new();
-    let want = tup(vec![int(0), int(3)]);
-    assert_term(
-        &t,
-        "binary",
-        "match",
-        2,
-        &[bin("abcd"), list(vec![bin("ab"), bin("abc")])],
-        want.clone(),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "match",
-        2,
-        &[bin("abcd"), list(vec![bin("abc"), bin("ab")])],
-        want,
-    );
-}
-
-/// `match` picks the leftmost START even when a later match is longer.
-///
-/// OTP: binary:match(<<"xxabyyab">>, [<<"ab">>, <<"yy">>]) -> {2,2}
-#[test]
-fn match_leftmost_start_wins() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "match",
-        2,
-        &[bin("xxabyyab"), list(vec![bin("ab"), bin("yy")])],
-        tup(vec![int(2), int(2)]),
-    );
-}
-
-/// Empty subject: `match` -> nomatch, `matches` -> [].
-#[test]
-fn match_empty_subject() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "match",
-        2,
-        &[bin(""), bin("a")],
-        atom("nomatch"),
-    );
     assert_term(
         &t,
         "binary",
@@ -275,7 +225,7 @@ fn match_empty_subject() {
 }
 
 // ===========================================================================
-// match / matches -- {scope, {Pos, Len}} direction (incl. negative Len)
+// matches -- {scope, {Pos, Len}} window
 // ===========================================================================
 
 /// Positive scope window restricts the search.
@@ -292,60 +242,6 @@ fn matches_scope_positive() {
         3,
         &[bin("abcabcabc"), bin("abc"), list(vec![scope(0, 6)])],
         list(vec![tup(vec![int(0), int(3)]), tup(vec![int(3), int(3)])]),
-    );
-}
-
-/// Negative scope length counts backwards (`{5,-3}` == bytes `[2,5)`).
-///
-/// OTP: binary:match(<<"hello">>, <<"l">>, [{scope,{5,-3}}]) -> {2,1}
-///      binary:match(<<"hello">>, <<"h">>, [{scope,{5,-3}}]) -> nomatch
-#[test]
-fn match_scope_negative_length_reverses() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "match",
-        3,
-        &[bin("hello"), bin("l"), list(vec![scope(5, -3)])],
-        tup(vec![int(2), int(1)]),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "match",
-        3,
-        &[bin("hello"), bin("h"), list(vec![scope(5, -3)])],
-        atom("nomatch"),
-    );
-}
-
-/// Out-of-range scope is badarg.
-///
-/// OTP: binary:match(<<"ab">>, <<"a">>, [{scope,{0,5}}]) -> badarg
-#[test]
-fn match_scope_out_of_range_badarg() {
-    let t = BifTable::new();
-    assert_badarg(
-        &t,
-        "binary",
-        "match",
-        3,
-        &[bin("ab"), bin("a"), list(vec![scope(0, 5)])],
-    );
-}
-
-/// Normalizing the minimum signed length cannot negate it; OTP rejects the
-/// impossible window with `badarg`.
-#[test]
-fn match_scope_minimum_length_is_badarg() {
-    let t = BifTable::new();
-    assert_badarg(
-        &t,
-        "binary",
-        "match",
-        3,
-        &[bin("ab"), bin("a"), list(vec![scope(2, i64::MIN)])],
     );
 }
 

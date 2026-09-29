@@ -201,6 +201,9 @@ main(_) ->
     Pr("match2_nomatch",  binary:match(<<"abcabc">>, <<"xyz">>)),
     Pr("match2_empty_sub", binary:match(<<>>, <<"a">>)),
     Pr("match3_scope",    binary:match(<<"abcabc">>, <<"bc">>, [{scope, {3, 3}}])),
+    %% Pinned OTP: a negative length reverses the scope; i64::MIN is badarg.
+    Pr("match3_scope_negative", binary:match(<<"hello">>, <<"l">>, [{scope, {5, -3}}])),
+    Pr("match3_scope_minimum", Bg(fun() -> binary:match(<<"ab">>, <<"a">>, [{scope, {2, -9223372036854775808}}]) end)),
     Pr("match2_multi",    binary:match(<<"foobar">>, [<<"foo">>, <<"bar">>])),
     %% The shorter match ends at the selected scan window boundary; the
     %% longer match completes in the next window.

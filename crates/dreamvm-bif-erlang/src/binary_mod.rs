@@ -1077,40 +1077,6 @@ pub fn bif_binary_split_3_selected<'call>(
 // binary:match/{2,3}
 // ---------------------------------------------------------------------------
 
-/// `binary:match(Subject, Pattern) -> {Start, Length} | nomatch`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 2, cost = 1)]
-pub fn bif_binary_match_2(subject: Term, pattern: Term) -> Result<Term, Exception> {
-    match_inner(&subject, &pattern, &Term::nil())
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 3, cost = 1)]
-pub fn bif_binary_match_3(subject: Term, pattern: Term, options: Term) -> Result<Term, Exception> {
-    match_inner(&subject, &pattern, &options)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn match_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
-    let bytes = match subject.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
-    validate_non_empty(&arg)?;
-    let (lo, hi) = match parse_match_scope(options)? {
-        Some((pos, len)) => resolve_scope(pos, len, bytes.len())?,
-        None => (0, bytes.len()),
-    };
-    match find_matches(&bytes[lo..hi], &arg, false).first() {
-        Some(&(s, l)) => Ok(Term::tuple(vec![
-            Term::int((s + lo) as i64),
-            Term::int(l as i64),
-        ])),
-        None => Ok(atom_named("nomatch")),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_match_scope_item(option: TermRef<'_>) -> Result<(u64, i64), ExceptionSpec> {
     if option
@@ -4341,29 +4307,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // compile_pattern/1 + match/2 -- round-trip
-    // -----------------------------------------------------------------------
-
-    /// Single-pattern compiled search: found.
-    ///
-    /// OTP: `binary:match(<<"the rain in Spain">>, binary:compile_pattern(<<"rain">>))`
-    /// -> `{4, 4}`.
-    #[test]
-    fn compiled_single_match_found() {
-        let cp = compile_pattern(bin(b"rain")).unwrap();
-        let result = bif_binary_match_2_inner(bin(b"the rain in Spain"), cp).unwrap();
-        assert_eq!(result, Term::tuple(vec![Term::int(4), Term::int(4)]));
-    }
-
-    /// Single-pattern compiled search: not found.
-    #[test]
-    fn compiled_single_match_not_found() {
-        let cp = compile_pattern(bin(b"xyz")).unwrap();
-        let result = bif_binary_match_2_inner(bin(b"hello world"), cp).unwrap();
-        assert_eq!(result, atom_named("nomatch"));
-    }
-
-    // -----------------------------------------------------------------------
     // Multi-pattern AC correctness -- the case naive scan miscomputes
     // -----------------------------------------------------------------------
 
@@ -4403,21 +4346,5 @@ mod tests {
             Term::tuple(vec![Term::int(6), Term::int(3)]),
         ]);
         assert_eq!(result, expected);
-    }
-
-    /// Pattern present in input.
-    #[test]
-    fn compiled_pattern_found_in_input() {
-        let cp = compile_pattern(bin(b"ell")).unwrap();
-        let result = bif_binary_match_2_inner(bin(b"hello"), cp).unwrap();
-        assert_eq!(result, Term::tuple(vec![Term::int(1), Term::int(3)]));
-    }
-
-    /// Pattern not present in input.
-    #[test]
-    fn compiled_pattern_absent_from_input() {
-        let cp = compile_pattern(bin(b"xyz")).unwrap();
-        let result = bif_binary_match_2_inner(bin(b"hello"), cp).unwrap();
-        assert_eq!(result, atom_named("nomatch"));
     }
 }
