@@ -707,116 +707,6 @@ fn normalise_compile_pattern_arg(
 // binary:split/{2,3}
 // ---------------------------------------------------------------------------
 
-/// `binary:split(Subject, Pattern) -> Parts`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "split", arity = 2, cost = 1)]
-pub fn bif_binary_split_2(subject: Term, pattern: Term) -> Result<Term, Exception> {
-    split_inner(&subject, &pattern, &Term::nil())
-}
-
-/// `binary:split(Subject, Pattern, Options) -> Parts`.
-///
-/// Options: `global`, `trim`, `trim_all`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "split", arity = 3, cost = 1)]
-pub fn bif_binary_split_3(subject: Term, pattern: Term, options: Term) -> Result<Term, Exception> {
-    split_inner(&subject, &pattern, &options)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn split_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
-    let bytes = match subject.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
-    validate_non_empty(&arg)?;
-    let (global, trim, trim_all, scope) = parse_split_opts(options)?;
-
-    // `{scope, {Pos, Len}}` restricts where split points are searched; the
-    // surrounding bytes still appear in the output parts (matches are offset
-    // back into the full subject, which is then split).
-    let (lo, hi) = match scope {
-        Some((pos, len)) => resolve_scope(pos, len, bytes.len())?,
-        None => (0, bytes.len()),
-    };
-    let ms: Vec<(usize, usize)> = find_matches(&bytes[lo..hi], &arg, global)
-        .into_iter()
-        .map(|(s, l)| (s + lo, l))
-        .collect();
-    let mut parts: Vec<Term> = Vec::new();
-    let mut last = 0usize;
-    for (s, l) in &ms {
-        parts.push(Term::binary(bytes[last..*s].to_vec()));
-        last = s + l;
-    }
-    parts.push(Term::binary(bytes[last..].to_vec()));
-
-    if trim_all {
-        parts.retain(|p| !matches!(p.view(), ReprView::Binary(b) if b.is_empty()));
-    } else if trim {
-        while let Some(last_part) = parts.last() {
-            if matches!(last_part.view(), ReprView::Binary(b) if b.is_empty()) {
-                parts.pop();
-            } else {
-                break;
-            }
-        }
-    }
-
-    Ok(build_list(parts))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[allow(clippy::type_complexity)]
-fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool, Option<(i64, i64)>), Exception> {
-    let mut global = false;
-    let mut trim = false;
-    let mut trim_all = false;
-    let mut scope: Option<(i64, i64)> = None;
-    let mut cur = options.clone();
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return Ok((global, trim, trim_all, scope)),
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                match head.view() {
-                    ReprView::Atom(a) => match a.atom().as_str() {
-                        "global" => global = true,
-                        "trim" => trim = true,
-                        "trim_all" => trim_all = true,
-                        _ => return Err(Exception::badarg_no_interner()),
-                    },
-                    ReprView::Tuple(elems)
-                        if elems.len() == 2
-                            && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "scope") =>
-                    {
-                        let ReprView::Tuple(sc) = elems[1].view() else {
-                            return Err(Exception::badarg_no_interner());
-                        };
-                        if sc.len() != 2 {
-                            return Err(Exception::badarg_no_interner());
-                        }
-                        let (ReprView::Int(pos), ReprView::Int(len)) = (sc[0].view(), sc[1].view())
-                        else {
-                            return Err(Exception::badarg_no_interner());
-                        };
-                        scope = Some((pos, len));
-                    }
-                    // Any other tuple, and any non-atom non-tuple element,
-                    // falls through `get_opts_replace`'s clauses to its
-                    // `throw(badopt)` catch-all.
-                    ReprView::Tuple(_) => return Err(badopt()),
-                    _ => return Err(badopt()),
-                }
-                cur = tail;
-            }
-            // An improper list: also no matching clause.
-            _ => return Err(badopt()),
-        }
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedSplitOptions {
     lo: usize,
@@ -4375,10 +4265,6 @@ mod tests {
         Term::binary(s.to_vec())
     }
 
-    fn global_opt() -> Term {
-        Term::cons(atom_named("global"), Term::nil())
-    }
-
     fn list_of_bins(bins: &[&[u8]]) -> Term {
         bins.iter()
             .rev()
@@ -4533,25 +4419,5 @@ mod tests {
         let cp = compile_pattern(bin(b"xyz")).unwrap();
         let result = bif_binary_match_2_inner(bin(b"hello"), cp).unwrap();
         assert_eq!(result, atom_named("nomatch"));
-    }
-
-    // -----------------------------------------------------------------------
-    // split regression
-    // -----------------------------------------------------------------------
-
-    /// `binary:split(<<"a,b,c">>, <<",">>)` -> `[<<"a">>, <<"b,c">>]`.
-    #[test]
-    fn split_2_basic() {
-        let result = bif_binary_split_2_inner(bin(b"a,b,c"), bin(b",")).unwrap();
-        let expected = build_list(vec![bin(b"a"), bin(b"b,c")]);
-        assert_eq!(result, expected);
-    }
-
-    /// `binary:split(<<"a,b,c">>, <<",">>, [global])` -> `[<<"a">>,<<"b">>,<<"c">>]`.
-    #[test]
-    fn split_3_global() {
-        let result = bif_binary_split_3_inner(bin(b"a,b,c"), bin(b","), global_opt()).unwrap();
-        let expected = build_list(vec![bin(b"a"), bin(b"b"), bin(b"c")]);
-        assert_eq!(result, expected);
     }
 }
