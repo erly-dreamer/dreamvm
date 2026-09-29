@@ -68450,6 +68450,63 @@ mod tests {
     }
 
     #[test]
+    fn direct_magnitude_integer_build_normalizes_signed_edges() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            assert!(matches!(
+                builder.integer_from_magnitude(false, &[0]),
+                Err(RegionSetTermBuildRejection::Capacity)
+            ));
+            let values = [
+                builder.integer_from_magnitude(true, &[])?,
+                builder.integer_from_magnitude(false, &[])?,
+                builder.integer_from_magnitude(true, &[1_u64 << 63])?,
+                builder.integer_from_magnitude(false, &[u64::MAX])?,
+                builder.integer_from_magnitude(true, &[0, 1])?,
+            ];
+            let tuple = builder.tuple(&values)?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 0,
+                    old_binary_words: 0,
+                },
+                plan,
+            )
+            .unwrap();
+        owner
+            .with_owner_term_ref(commit.exported_root, |tuple| {
+                let expected = [
+                    NumBigInt::from(0),
+                    NumBigInt::from(0),
+                    NumBigInt::from(i64::MIN),
+                    NumBigInt::from(u64::MAX),
+                    -(NumBigInt::from(1_u8) << 64_u32),
+                ];
+                for (index, expected) in expected.into_iter().enumerate() {
+                    tuple
+                        .with_tuple_element(index, |value| assert_exact_integer(value, expected))
+                        .unwrap()
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
     fn direct_scalar_integer_build_preserves_full_boundaries_and_otp_tuple_shapes() {
         const I61_MIN: i64 = -(1_i64 << 60);
         const I61_MAX: i64 = (1_i64 << 60) - 1;

@@ -346,6 +346,12 @@ erlang_time_shapes() ->
     p("erl_mono_ns_is_int",       norm_int(erlang:monotonic_time(nanosecond))),
     p("erl_mono_ms_is_int",       norm_int(erlang:monotonic_time(millisecond))),
     p("erl_mono_big_hz",          norm_int(erlang:monotonic_time(BigHz))),
+    BigBefore = erlang:monotonic_time(),
+    BigScaled = erlang:monotonic_time(BigHz),
+    BigAfter = erlang:monotonic_time(),
+    p("erl_mono_big_hz_between", norm_bool(
+        erlang:convert_time_unit(BigBefore, native, BigHz) =< BigScaled andalso
+        BigScaled =< erlang:convert_time_unit(BigAfter, native, BigHz))),
     p("erl_mono_bad_unit",        try erlang:monotonic_time(0) catch error:badarg -> badarg end),
 
     %% erlang:system_time/0,1
