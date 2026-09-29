@@ -1268,6 +1268,7 @@ pub struct SelectedEtfEncodeStream {
     visitor: SelectedEtfChunkVisitor,
     options: SelectedEtfEncodeOptions,
     iovec_hash: bool,
+    last_scattered_binary: Option<(usize, usize)>,
     deferred_magic: Vec<SelectedEtfMagicSave>,
     wire_limit: usize,
     shape_frames: Vec<(usize, usize)>,
@@ -1287,6 +1288,7 @@ impl SelectedEtfEncodeStream {
             visitor,
             options,
             iovec_hash: false,
+            last_scattered_binary: None,
             deferred_magic: Vec::new(),
             wire_limit,
             shape_frames: Vec::new(),
@@ -1471,6 +1473,28 @@ impl SelectedEtfEncodeStream {
             | SelectedEtfEncodeEvent::NativeRecordValue => {}
         }
         match event {
+            SelectedEtfEncodeEvent::BeginBinary {
+                bit_len,
+                iovec_scatter,
+            } => {
+                let scattered = if self.iovec_hash && iovec_scatter {
+                    let header_len = if bit_len.is_multiple_of(8) { 5 } else { 6 };
+                    let payload_len = usize::try_from(bit_len / 8)
+                        .map_err(|_| SelectedEtfEncodeFailure::WireLimit)?;
+                    let payload_end = (self.visitor.total_len as usize)
+                        .checked_add(header_len)
+                        .and_then(|start| start.checked_add(payload_len))
+                        .ok_or(SelectedEtfEncodeFailure::WireLimit)?;
+                    Some((payload_end, payload_len))
+                } else {
+                    None
+                };
+                self.visitor.begin_binary(bit_len)?;
+                if let Some(scattered) = scattered {
+                    self.last_scattered_binary = Some(scattered);
+                }
+                Ok(())
+            }
             SelectedEtfEncodeEvent::MagicReference { reference, payload } => {
                 self.deferred_magic
                     .try_reserve(1)
@@ -1496,6 +1520,26 @@ impl SelectedEtfEncodeStream {
                 "ETF semantic stream did not close exactly one root",
             )));
         }
+        // `external.c::store_in_vec` flushes one copied run before each
+        // scattered payload and again at the end. Only the final iov segment
+        // can change the final partial block of OTP's local iovec hash.
+        let last_iov_segment_len = match self.last_scattered_binary {
+            Some((end, payload_len)) => {
+                let copied_tail = (self.visitor.total_len as usize)
+                    .checked_sub(end)
+                    .ok_or_else(|| {
+                        SelectedEtfEncodeFailure::Etf(projection(
+                            "scattered binary ended outside its ETF payload",
+                        ))
+                    })?;
+                Some(if copied_tail == 0 {
+                    payload_len
+                } else {
+                    copied_tail
+                })
+            }
+            None => None,
+        };
         let chunks = self.visitor.finish()?;
         let mut body = Vec::new();
         if self.options.local_domain.is_some() {
@@ -1510,6 +1554,7 @@ impl SelectedEtfEncodeStream {
                 chunk_offset: 0,
                 body,
             },
+            last_iov_segment_len,
             options: self.options,
             deferred_magic: self.deferred_magic,
             wire_limit: self.wire_limit,
@@ -1544,6 +1589,7 @@ enum SelectedEtfEncodeFinishState {
 #[doc(hidden)]
 pub struct SelectedEtfEncodeFinishSession {
     state: SelectedEtfEncodeFinishState,
+    last_iov_segment_len: Option<usize>,
     options: SelectedEtfEncodeOptions,
     deferred_magic: Vec<SelectedEtfMagicSave>,
     wire_limit: usize,
@@ -1691,7 +1737,7 @@ impl SelectedEtfEncodeFinishSession {
                         };
                     }
                     let hash = match std::mem::replace(hash, crate::SelectedBlockHash::new(0, 0))
-                        .finish()
+                        .finish_with_last_iov_segment_len(self.last_iov_segment_len)
                     {
                         Some(hash) => hash,
                         None => {
@@ -2446,6 +2492,49 @@ mod tests {
         };
         assert_eq!(chunks.first().map(Box::as_ref), Some(&[VERSION_BYTE][..]));
         assert_eq!(chunks.len(), 2, "fallback frames without copying the body");
+    }
+
+    #[test]
+    fn selected_local_iovec_hash_uses_the_last_scattered_payload_boundary() {
+        const PAYLOAD_BYTES: usize = 4_101;
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let encode = |iovec: bool, scatter: bool| {
+            let options = SelectedEtfEncodeOptions::new(
+                SelectedEtfMinorVersion::V2,
+                false,
+                Some(domain.clone()),
+                SelectedEtfCompression::Disabled,
+            )
+            .unwrap();
+            let stream = if iovec {
+                SelectedEtfEncodeStream::new_iovec(options, usize::MAX)
+            } else {
+                SelectedEtfEncodeStream::new(options, usize::MAX)
+            };
+            let mut events = Vec::new();
+            events.push(SelectedEtfEncodeEvent::BeginTuple { arity: 2 });
+            events.push(SelectedEtfEncodeEvent::BeginBinary {
+                bit_len: (PAYLOAD_BYTES * 8) as u64,
+                iovec_scatter: scatter,
+            });
+            for offset in (0..PAYLOAD_BYTES).step_by(8) {
+                events.push(SelectedEtfEncodeEvent::BinaryChunk {
+                    bits: u64::from_be_bytes([0x5a; 8]),
+                    width: ((PAYLOAD_BYTES - offset).min(8) * 8) as u8,
+                });
+            }
+            events.push(SelectedEtfEncodeEvent::EndBinary);
+            events.push(SelectedEtfEncodeEvent::Small(1));
+            events.push(SelectedEtfEncodeEvent::End);
+            finish_selected(stream, events)
+        };
+
+        let flat = encode(false, false);
+        let scattered = encode(true, true);
+        let copied = encode(true, false);
+        assert_eq!(&flat[6..], &scattered[6..]);
+        assert_ne!(&flat[2..6], &scattered[2..6]);
+        assert_eq!(flat, copied);
     }
 
     #[test]

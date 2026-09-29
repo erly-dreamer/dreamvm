@@ -1007,15 +1007,16 @@ installs the encoded bytes as one binary element of the returned iovec. OTP's
 `[iovec]` raises `badarg` despite that parser accepting the atom for another
 caller.
 
-One accepted `local` case still blocks complete iovec cutover. On pinned OTP,
-flattening `term_to_iovec(T, [local])` for a composite term with nested
-PID/Port/Ref values and a large reference-counted binary differs from
-`term_to_binary(T, [local])` only in the four `LOCAL_EXT` hash bytes; decoding
-the flattened iovec raises `badarg`. OTP hashes the scattered vectors through
-`external.c::erts_iov_block_hash` and `erl_term_hashing.c`, while DREAM's
-selected encoder currently holds one flat byte stream and produces a valid
-single-binary local value. This accepted behavior needs an exact source-backed
-resolution before retiring the inverse iovec callbacks.
+On pinned OTP, flattening `term_to_iovec(T, [local])` for a composite term
+with nested PID/Port/Ref values and a large aligned reference-counted binary
+differs from `term_to_binary(T, [local])` only in the four `LOCAL_EXT` hash
+bytes; decoding the flattened iovec raises `badarg`. OTP hashes scattered
+vectors through `external.c::erts_iov_block_hash` and
+`erl_term_hashing.c`. The selected encoder now carries the source-qualified
+binary layout, records the final scattered segment boundary, and applies
+OTP's segmented hash rule. An unaligned retained window uses the flat hash.
+The real differential covers both cases; it runs through DREAM after the
+remaining selected BIF callbacks compile.
 
 The doc-hidden `decode_nif_external_term` helper adapts `dreamvm-etf` to
 Rustler 0.37.4's two `Env` decoders. It accepts one version-prefixed portable

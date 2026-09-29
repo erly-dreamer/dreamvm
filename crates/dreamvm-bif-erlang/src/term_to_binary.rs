@@ -2563,12 +2563,11 @@ pub fn bif_binary_to_term_2_selected<'call>(
 // implementation can scatter large off-heap refc binaries directly into the
 // iovec rather than copying them into the output binary.
 //
-// DREAM does not yet have sub-binary / refc-binary tracking; all binaries
-// are heap binaries. The single-element-list form `[term_to_binary(T)]` is
-// therefore byte-identical to OTP's iovec (flattened). The OTP spec says:
-//   "iolist_to_binary(term_to_iovec(Term)) will produce exactly the same
-//    result as term_to_binary(Term)."
-// A single-binary iovec satisfies this property.
+// The selected path retains OTP's aligned refc-binary payload split while
+// hashing LOCAL_EXT, then installs the flattened bytes as one binary element.
+// On pinned OTP the local iovec hash can differ from the flat hash when its
+// final partial block crosses a scattered payload boundary. The selected
+// stream reproduces that boundary even though its return has one element.
 //
 // Both `/1` and `/2` accept the same option set as `term_to_binary/2`.
 // Residual: full scatter-gather refc-binary path deferred -- tracked in
@@ -2576,8 +2575,7 @@ pub fn bif_binary_to_term_2_selected<'call>(
 
 /// `erlang:term_to_iovec/1` -- serialise to an iovec (list of binaries).
 ///
-/// Returns `[term_to_binary(Term)]` -- a single-binary list.  Flattening the
-/// iovec via `iolist_to_binary/1` produces exactly `term_to_binary(Term)`.
+/// Returns `[term_to_binary(Term)]` in the inverse representation.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/1` (NIF stub);
 /// `erts/emulator/beam/erl_bif_binary.c` `binary_term_to_iovec_1`.

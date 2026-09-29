@@ -63,12 +63,28 @@ impl SelectedBlockHash {
         }
     }
 
-    fn finish(mut self) -> Option<u32> {
+    fn finish(self) -> Option<u32> {
+        self.finish_with_last_iov_segment_len(None)
+    }
+
+    /// Reproduce the pinned OTP local iovec terminal. In
+    /// `erl_term_hashing.c::erts_iov_block_hash`, a final partial 12-byte
+    /// block assembled from multiple vectors is passed to
+    /// `block_hash_final_bytes` with the last copied fragment's length,
+    /// while the hash length still covers every byte. An unsplit tail uses
+    /// the ordinary flat hash.
+    fn finish_with_last_iov_segment_len(
+        mut self,
+        last_iov_segment_len: Option<usize>,
+    ) -> Option<u32> {
         if self.seen != self.total_len {
             return None;
         }
         self.c = self.c.wrapping_add(self.total_len as u32);
-        let tail = &self.buffer[..self.buffered];
+        let tail_len = last_iov_segment_len
+            .map(|segment_len| segment_len.min(self.buffered))
+            .unwrap_or(self.buffered);
+        let tail = &self.buffer[..tail_len];
         if tail.len() >= 11 {
             self.c = self.c.wrapping_add((u32::from(tail[10])) << 24);
         }
