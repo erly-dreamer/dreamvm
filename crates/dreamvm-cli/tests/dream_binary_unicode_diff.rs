@@ -376,12 +376,19 @@ main(_) ->
     Pr("ctb2_utf8",    unicode:characters_to_binary(<<"hello">>, utf8)),
     Pr("ctb2_latin1",  unicode:characters_to_binary(<<192, 193>>, latin1)),
     Pr("ctb2_unicode", unicode:characters_to_binary([16#263A], utf8)),   %% U+263A
+    %% The NIF returns a valid input binary itself, including a singleton
+    %% binary list's head. These assert its retained backing, not just bytes.
+    Source = binary:part(binary:copy(<<$A>>, 100), 10, 70),
+    Pr("ctb2_binary_same", erts_debug:same(Source, unicode:characters_to_binary(Source, utf8))),
+    Pr("ctb2_singleton_same", erts_debug:same(Source, unicode:characters_to_binary([Source], utf8))),
+    Pr("ctb2_singleton_backing", binary:referenced_byte_size(unicode:characters_to_binary([Source], utf8))),
     Pr("ctb3_utf8utf8",unicode:characters_to_binary([72, 101, 108, 108, 111], utf8, utf8)),
     Pr("ctb3_lat_utf8",unicode:characters_to_binary(<<192, 193>>, latin1, utf8)),
     %% {error, _EncodedSoFar, Rest} for invalid UTF-8 byte.
     Pr("ctb_err_inv",  unicode:characters_to_binary(<<128>>, utf8)),
     Pr("ctb_err_seq",  unicode:characters_to_binary(<<255, 254>>, utf8)),
     Pr("ctb_err_mid",  unicode:characters_to_binary([104, <<128>>, 105], utf8)),
+    Pr("ctb_err_nested_rest", unicode:characters_to_binary([[<<$a, 255, $b>>, <<$c>>], <<$d>>], utf8)),
     %% {incomplete, _EncodedSoFar, Rest} for truncated multi-byte sequence.
     Pr("ctb_inc_2b",   unicode:characters_to_binary(<<16#C3>>, utf8)),
     Pr("ctb_inc_3b",   unicode:characters_to_binary(<<16#E2, 16#82>>, utf8)),

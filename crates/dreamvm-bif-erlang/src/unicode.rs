@@ -19,11 +19,11 @@
 //!                 unicode_binary() | [])`.
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 use dreamvm_term::{ReprView, Term};
@@ -493,6 +493,7 @@ pub fn bif_characters_to_list_1(data: Term) -> Result<Term, Exception> {
 /// this body never sees a UTF-16 / UTF-32 encoding; `parse_in_enc`'s catch-all
 /// `badarg` only fires for a genuinely-invalid encoding atom (matching the C
 /// BIF).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_list", arity = 2, cost = 1)]
 pub fn bif_characters_to_list_2(data: Term, encoding: Term) -> Result<Term, Exception> {
     match data.view() {
@@ -524,6 +525,7 @@ pub fn bif_characters_to_binary_1(data: Term) -> Result<Term, Exception> {
 
 /// `unicode:characters_to_binary/2` -- encoding-aware flatten to binary
 /// (UTF-8 output).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 2, cost = 1)]
 pub fn bif_characters_to_binary_2(data: Term, in_encoding: Term) -> Result<Term, Exception> {
     match data.view() {
@@ -707,6 +709,772 @@ impl YieldingBifContinuation for BinIs7BitContinuation {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
+// The two conversion NIFs share one retained-root walk. The loaded OTP
+// unicode.beam owns /1 and /3; its /2 stubs are the only native boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedUnicodeOutput {
+    Binary,
+    List,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedUnicodeSeed {
+    input: InEnc,
+    output: SelectedUnicodeOutput,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedUnicodeSeed {
+    fn root_seed_count(&self) -> usize {
+        3
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match index {
+            0 => Some(YieldingRootSeed::Argument(0)),
+            1 | 2 => Some(YieldingRootSeed::Nil),
+            _ => None,
+        }
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [source, output, scratch] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedUnicodeContinuation {
+            input: self.input,
+            output_kind: self.output,
+            source: *source,
+            output: *output,
+            scratch: *scratch,
+            started: false,
+            stack: Vec::new(),
+            utf8: Vec::new(),
+            codepoints: Vec::new(),
+            pending: Vec::new(),
+            phase: SelectedUnicodePhase::Walk,
+            stop: None,
+            rest: None,
+            rest_unwind: 0,
+            scratch_has_part: false,
+            build_index: 0,
+            build_started: false,
+            fast_binary: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+struct SelectedUnicodeFrame {
+    root: YieldingRootId,
+    /// True for a head of an outer list, even after this frame is advanced to
+    /// its own tail. It controls source-tail reconstruction on failure.
+    entered_as_head: bool,
+    accepts_integer: bool,
+    binary: Option<SelectedUnicodeBinary>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+struct SelectedUnicodeBinary {
+    len: usize,
+    offset: usize,
+    /// The lead byte's offset in this binary. None means carry from a prior
+    /// binary leaf and an invalid completion leaves this whole binary intact.
+    pending_start: Option<usize>,
+    carry_prefix_len: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedUnicodePhase {
+    Walk,
+    MakeRest,
+    BuildOutput,
+    WrapResult,
+    Publish,
+    PublishFastBinary,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedUnicodeReason {
+    Error,
+    Incomplete,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedUnicodeRest {
+    Whole,
+    Binary { start: usize, len: usize },
+    CarryOnly(Vec<u8>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedUnicodeStop {
+    reason: SelectedUnicodeReason,
+    source: SelectedUnicodeRest,
+    /// OTP wraps a failed cross-binary completion as [Carry, Rest].
+    carry_before_rest: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedUnicodeContinuation {
+    input: InEnc,
+    output_kind: SelectedUnicodeOutput,
+    source: YieldingRootId,
+    output: YieldingRootId,
+    scratch: YieldingRootId,
+    started: bool,
+    stack: Vec<SelectedUnicodeFrame>,
+    utf8: Vec<u8>,
+    codepoints: Vec<i64>,
+    pending: Vec<u8>,
+    phase: SelectedUnicodePhase,
+    stop: Option<SelectedUnicodeStop>,
+    rest: Option<YieldingRootId>,
+    rest_unwind: usize,
+    scratch_has_part: bool,
+    build_index: usize,
+    build_started: bool,
+    fast_binary: Option<YieldingRootId>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_unicode_body<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    output: SelectedUnicodeOutput,
+) -> NativeOutcome<'call> {
+    let prepared = (|| {
+        // erl_unicode.c selects the encoding before it validates chardata.
+        // UTF16/32 calls are intercepted by the selected interpreter and run
+        // unicode.beam's *_int/2 body, as OTP's NIF trap does.
+        let input = args
+            .with_term_ref(1, |encoding| {
+                let input = match encoding.as_atom()? {
+                    Some(atom) if atom.as_str() == "latin1" => Ok(InEnc::Latin1),
+                    Some(atom) if matches!(atom.as_str(), "utf8" | "unicode") => Ok(InEnc::Utf8),
+                    _ => Err(ExceptionSpec::Badarg),
+                };
+                Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(input)
+            })
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)??;
+        let valid_input = args
+            .with_term_ref(0, |data| {
+                if data.is_nil() || data.with_cons(|_, _| ())?.is_some() {
+                    return Ok(true);
+                }
+                Ok(data.bitstring_bit_len()?.is_some_and(|bits| bits % 8 == 0))
+            })
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?;
+        if !valid_input {
+            return Err(ExceptionSpec::Badarg);
+        }
+        Ok::<_, ExceptionSpec>(SelectedUnicodeSeed { input, output })
+    })();
+    match prepared {
+        Ok(seed) => NativeOutcome::YieldingBifStart(YieldingBifStart::new(seed)),
+        Err(error) => call
+            .raise(error)
+            .expect("unicode failure terminal available"),
+    }
+}
+
+/// OTP's unicode:characters_to_binary/2 NIF, with a destination-owned result.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 2, cost = 1)]
+pub fn bif_characters_to_binary_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_unicode_body(call, args, SelectedUnicodeOutput::Binary)
+}
+
+/// OTP's unicode:characters_to_list/2 NIF, with a destination-owned result.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_list", arity = 2, cost = 1)]
+pub fn bif_characters_to_list_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_unicode_body(call, args, SelectedUnicodeOutput::List)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedUnicodeContinuation {
+    fn reductions(work: usize) -> u32 {
+        u32::try_from(work.div_ceil(32)).expect("one Unicode slice has bounded work")
+    }
+
+    fn badarg(
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn system_limit(
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_system_limit()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn start(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<(), YieldingResumeFailure> {
+        let fast_binary = matches!(self.output_kind, SelectedUnicodeOutput::Binary)
+            && context.binary_len(self.source)?.is_some();
+        self.stack
+            .try_reserve(1)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        let root = context.retain_root(self.source)?;
+        self.stack.push(SelectedUnicodeFrame {
+            root,
+            entered_as_head: false,
+            accepts_integer: false,
+            binary: None,
+        });
+        if fast_binary {
+            self.fast_binary = Some(self.source);
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    fn reserve_output(&mut self, input_bytes: usize) -> Result<(), YieldingResumeFailure> {
+        match self.output_kind {
+            SelectedUnicodeOutput::Binary => {
+                let reserve = input_bytes
+                    .checked_mul(4)
+                    .and_then(|value| value.checked_add(4))
+                    .ok_or(YieldingResumeFailure::Build)?;
+                self.utf8
+                    .try_reserve(reserve)
+                    .map_err(|_| YieldingResumeFailure::Allocation)
+            }
+            SelectedUnicodeOutput::List => self
+                .codepoints
+                .try_reserve(input_bytes.saturating_add(1))
+                .map_err(|_| YieldingResumeFailure::Allocation),
+        }
+    }
+
+    /// All allocation is reserved before this is called within one input
+    /// window, so consuming source bytes cannot be undone by a host refusal.
+    fn push_codepoint(&mut self, cp: i64) {
+        match self.output_kind {
+            SelectedUnicodeOutput::Binary => {
+                let ch = char::from_u32(cp as u32).expect("validated Unicode scalar");
+                let mut encoded = [0_u8; 4];
+                self.utf8
+                    .extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
+            }
+            SelectedUnicodeOutput::List => self.codepoints.push(cp),
+        }
+    }
+
+    fn stop(
+        &mut self,
+        index: usize,
+        reason: SelectedUnicodeReason,
+        source: SelectedUnicodeRest,
+        carry_before_rest: Option<Vec<u8>>,
+    ) {
+        self.stop = Some(SelectedUnicodeStop {
+            reason,
+            source,
+            carry_before_rest,
+        });
+        self.rest_unwind = index;
+        self.phase = SelectedUnicodePhase::MakeRest;
+    }
+
+    fn copy_binary_window(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        index: usize,
+        work: &mut usize,
+    ) -> Result<(), YieldingResumeFailure> {
+        const WINDOW: usize = 4_096;
+        let frame = self.stack[index];
+        let Some(mut binary) = frame.binary else {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        };
+        if binary.offset == binary.len {
+            if self.fast_binary != Some(frame.root) {
+                context.release_root(frame.root)?;
+            }
+            self.stack.pop();
+            // A leftover at a binary boundary is carried into the next leaf.
+            *work += 1;
+            return Ok(());
+        }
+        let take = (binary.len - binary.offset).min(WINDOW).min(WINDOW - *work);
+        self.reserve_output(take)?;
+        self.pending
+            .try_reserve(4)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(take)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        bytes.resize(take, 0);
+        if !context.copy_binary_window(frame.root, binary.offset, &mut bytes)? {
+            return Err(YieldingResumeFailure::Projection);
+        }
+
+        for (local, byte) in bytes.into_iter().enumerate() {
+            let offset = binary.offset + local;
+            if self.input == InEnc::Latin1 {
+                self.push_codepoint(i64::from(byte));
+                continue;
+            }
+            if self.pending.is_empty() {
+                if byte < 128 {
+                    self.push_codepoint(i64::from(byte));
+                    continue;
+                }
+                if utf8_len(byte) == 0 {
+                    self.stop(
+                        index,
+                        SelectedUnicodeReason::Error,
+                        SelectedUnicodeRest::Binary {
+                            start: offset,
+                            len: binary.len,
+                        },
+                        None,
+                    );
+                    *work += local + 1;
+                    return Ok(());
+                }
+                binary.pending_start = Some(offset);
+            }
+            self.pending.push(byte);
+            match decode_one(&self.pending) {
+                DecodeOne::Char(cp, _) => {
+                    self.push_codepoint(cp);
+                    self.pending.clear();
+                    binary.pending_start = None;
+                }
+                DecodeOne::NeedMore => {}
+                DecodeOne::Invalid => {
+                    let carry = if binary.pending_start.is_none() {
+                        // Bytes before this leaf came from an earlier binary;
+                        // OTP leaves the current binary whole on a failed
+                        // completion and prepends that earlier prefix.
+                        Some(self.pending[..binary.carry_prefix_len].to_vec())
+                    } else {
+                        None
+                    };
+                    self.stop(
+                        index,
+                        SelectedUnicodeReason::Error,
+                        SelectedUnicodeRest::Binary {
+                            start: binary.pending_start.unwrap_or(0),
+                            len: binary.len,
+                        },
+                        carry,
+                    );
+                    *work += local + 1;
+                    return Ok(());
+                }
+            }
+        }
+        binary.offset += take;
+        self.stack[index].binary = Some(binary);
+        *work += take;
+        Ok(())
+    }
+
+    fn walk(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        const WORK_PER_SLICE: usize = 4_096;
+        if !self.started {
+            self.start(context)?;
+        }
+        let mut work = 0;
+        while work < WORK_PER_SLICE && matches!(self.phase, SelectedUnicodePhase::Walk) {
+            let Some(index) = self.stack.len().checked_sub(1) else {
+                if self.pending.is_empty() {
+                    self.phase = if let Some(root) = self.fast_binary {
+                        if context.binary_len(root)? == Some(self.utf8.len()) {
+                            SelectedUnicodePhase::PublishFastBinary
+                        } else {
+                            SelectedUnicodePhase::BuildOutput
+                        }
+                    } else {
+                        SelectedUnicodePhase::BuildOutput
+                    };
+                } else {
+                    let pending = self.pending.clone();
+                    let reason = if leftover_is_incomplete(&pending) {
+                        SelectedUnicodeReason::Incomplete
+                    } else {
+                        SelectedUnicodeReason::Error
+                    };
+                    self.stop(0, reason, SelectedUnicodeRest::CarryOnly(pending), None);
+                }
+                break;
+            };
+            let frame = self.stack[index];
+            if frame.binary.is_some() {
+                self.copy_binary_window(context, index, &mut work)?;
+                continue;
+            }
+            if let Some(len) = context.binary_len(frame.root)? {
+                if matches!(self.output_kind, SelectedUnicodeOutput::Binary)
+                    && index == 1
+                    && frame.entered_as_head
+                    && matches!(
+                        context.pop_list_root(self.stack[0].root)?,
+                        YieldingListCell::Nil
+                    )
+                {
+                    // erl_unicode.c unwraps [Binary] as its subject before
+                    // checking whether the encoded bytes can be returned as
+                    // the original binary with its full backing intact.
+                    self.fast_binary = Some(frame.root);
+                }
+                self.stack[index].binary = Some(SelectedUnicodeBinary {
+                    len,
+                    offset: 0,
+                    pending_start: None,
+                    carry_prefix_len: self.pending.len(),
+                });
+                work += 1;
+                continue;
+            }
+            if frame.accepts_integer {
+                match context.integer_sign_magnitude(frame.root)? {
+                    dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(cp)
+                        if cp <= 0x10_FFFF
+                            && codepoint_in_range(cp as i64)
+                            && (self.input != InEnc::Latin1 || cp <= 255)
+                            && self.pending.is_empty() =>
+                    {
+                        self.reserve_output(1)?;
+                        self.push_codepoint(cp as i64);
+                        context.release_root(frame.root)?;
+                        self.stack.pop();
+                        work += 1;
+                        continue;
+                    }
+                    dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(_)
+                    | dreamvm_term::RegionSetIntegerSignMagnitude::Negative(_)
+                    | dreamvm_term::RegionSetIntegerSignMagnitude::PositiveOverflow
+                    | dreamvm_term::RegionSetIntegerSignMagnitude::NegativeOverflow => {
+                        self.stop(
+                            index,
+                            SelectedUnicodeReason::Error,
+                            SelectedUnicodeRest::Whole,
+                            (!self.pending.is_empty()).then(|| self.pending.clone()),
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            self.stack
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            match context.pop_list_root(frame.root)? {
+                YieldingListCell::Nil => {
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                }
+                YieldingListCell::Cons { head } => {
+                    self.stack[index].accepts_integer = false;
+                    self.stack.push(SelectedUnicodeFrame {
+                        root: head,
+                        entered_as_head: true,
+                        accepts_integer: true,
+                        binary: None,
+                    });
+                }
+                YieldingListCell::Improper => return Self::badarg(context, work),
+            }
+            work += 1;
+        }
+        if matches!(self.phase, SelectedUnicodePhase::Walk) {
+            Ok(YieldingBifStep::Yielded {
+                reductions: Self::reductions(work),
+            })
+        } else {
+            self.resume_after_walk(context, work)
+        }
+    }
+
+    fn make_rest(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        work: &mut usize,
+    ) -> Result<(), YieldingResumeFailure> {
+        let stop = self
+            .stop
+            .as_ref()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        if self.rest.is_none() {
+            let root = match &stop.source {
+                SelectedUnicodeRest::Whole => {
+                    let frame = self
+                        .stack
+                        .get(self.rest_unwind)
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                    context.retain_root(frame.root)?
+                }
+                SelectedUnicodeRest::Binary { start, len } => {
+                    let frame = self
+                        .stack
+                        .get(self.rest_unwind)
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                    if !self.scratch_has_part {
+                        context.prepend_binary_part(
+                            frame.root,
+                            self.scratch,
+                            *start as u64,
+                            (len - start) as u64,
+                        )?;
+                        self.scratch_has_part = true;
+                    }
+                    let YieldingListCell::Cons { head } = context.pop_list_root(self.scratch)?
+                    else {
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    };
+                    self.scratch_has_part = false;
+                    head
+                }
+                SelectedUnicodeRest::CarryOnly(bytes) => {
+                    if !self.scratch_has_part {
+                        let bytes = bytes.clone();
+                        context.replace_root(self.scratch, &[], move |builder, roots| {
+                            debug_assert!(roots.is_empty());
+                            let binary =
+                                builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                            builder.select_result(binary)
+                        })?;
+                        self.scratch_has_part = true;
+                    }
+                    context.retain_root(self.scratch)?
+                }
+            };
+            self.rest = Some(root);
+            *work += 1;
+        }
+        while self.rest_unwind > 0 && *work < 64 {
+            let child = self.stack[self.rest_unwind];
+            if child.entered_as_head {
+                let parent = self.stack[self.rest_unwind - 1];
+                let rest = self.rest.ok_or(YieldingResumeFailure::BackendInvariant)?;
+                context.replace_root(rest, &[rest, parent.root], |builder, roots| {
+                    let head =
+                        builder.existing(roots.get(0).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    let tail =
+                        builder.existing(roots.get(1).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    let list = builder.cons(head, tail)?;
+                    builder.select_result(list)
+                })?;
+            }
+            self.rest_unwind -= 1;
+            *work += 1;
+        }
+        if self.rest_unwind > 0 {
+            return Ok(());
+        }
+        if let Some(carry) = self
+            .stop
+            .as_ref()
+            .and_then(|stop| stop.carry_before_rest.as_ref())
+        {
+            let carry = carry.clone();
+            let rest = self.rest.ok_or(YieldingResumeFailure::BackendInvariant)?;
+            context.replace_root(rest, &[rest], move |builder, roots| {
+                let old_rest = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let carry = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(carry))?;
+                let nil = builder.nil()?;
+                let tail = builder.cons(old_rest, nil)?;
+                let list = builder.cons(carry, tail)?;
+                builder.select_result(list)
+            })?;
+            self.stop
+                .as_mut()
+                .ok_or(YieldingResumeFailure::BackendInvariant)?
+                .carry_before_rest = None;
+            *work += 1;
+        }
+        self.phase = SelectedUnicodePhase::BuildOutput;
+        Ok(())
+    }
+
+    fn build_output(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        work: &mut usize,
+    ) -> Result<(), YieldingResumeFailure> {
+        match self.output_kind {
+            SelectedUnicodeOutput::Binary => {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(self.utf8.len())
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                bytes.extend_from_slice(&self.utf8);
+                context.replace_root(self.output, &[], move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                    builder.select_result(binary)
+                })?;
+                self.phase = SelectedUnicodePhase::WrapResult;
+                *work += 1;
+            }
+            SelectedUnicodeOutput::List => {
+                if !self.build_started {
+                    self.build_index = self.codepoints.len();
+                    self.build_started = true;
+                }
+                if self.build_index == 0 {
+                    self.phase = SelectedUnicodePhase::WrapResult;
+                    return Ok(());
+                }
+                let from = self.build_index.saturating_sub(128);
+                let chunk = self.codepoints[from..self.build_index].to_vec();
+                context.replace_root(self.output, &[self.output], move |builder, roots| {
+                    let mut tail =
+                        builder.existing(roots.get(0).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    for cp in chunk.into_iter().rev() {
+                        let head = builder.small(cp)?;
+                        tail = builder.cons(head, tail)?;
+                    }
+                    builder.select_result(tail)
+                })?;
+                self.build_index = from;
+                *work += 128;
+                if self.build_index == 0 {
+                    self.phase = SelectedUnicodePhase::WrapResult;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn wrap_result(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<(), YieldingResumeFailure> {
+        if let Some(stop) = &self.stop {
+            let rest = self.rest.ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let reason = match stop.reason {
+                SelectedUnicodeReason::Error => "error",
+                SelectedUnicodeReason::Incomplete => "incomplete",
+            };
+            context.replace_root(self.output, &[self.output, rest], move |builder, roots| {
+                let partial = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let rest = builder.existing(
+                    roots
+                        .get(1)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let reason = builder.atom(erly_symbols::Atom::known(reason))?;
+                let tuple = builder.tuple(&[reason, partial, rest])?;
+                builder.select_result(tuple)
+            })?;
+        }
+        self.phase = SelectedUnicodePhase::Publish;
+        Ok(())
+    }
+
+    fn resume_after_walk(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        mut work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        while work < 4_096 {
+            match self.phase {
+                SelectedUnicodePhase::Walk => return self.walk(context),
+                SelectedUnicodePhase::MakeRest => self.make_rest(context, &mut work)?,
+                SelectedUnicodePhase::BuildOutput => self.build_output(context, &mut work)?,
+                SelectedUnicodePhase::WrapResult => {
+                    self.wrap_result(context)?;
+                    work += 1;
+                }
+                SelectedUnicodePhase::Publish => {
+                    context.return_root(self.output)?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions(work),
+                    });
+                }
+                SelectedUnicodePhase::PublishFastBinary => {
+                    let root = self
+                        .fast_binary
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                    context.return_root(root)?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions(work),
+                    });
+                }
+            }
+        }
+        Ok(YieldingBifStep::Yielded {
+            reductions: Self::reductions(work),
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedUnicodeContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let result = match self.phase {
+            SelectedUnicodePhase::Walk => self.walk(context),
+            _ => self.resume_after_walk(context, 0),
+        };
+        match result {
             Err(YieldingResumeFailure::Allocation)
             | Err(YieldingResumeFailure::Build)
             | Err(YieldingResumeFailure::RootInventory) => {
