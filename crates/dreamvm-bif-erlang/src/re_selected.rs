@@ -36,6 +36,7 @@ struct CompiledInput {
     payload: MagicPayload,
     captures: i64,
     unicode: bool,
+    unicode_metadata: i64,
 }
 
 enum PatternInput {
@@ -93,6 +94,7 @@ fn inspect_pattern(
             payload,
             captures,
             unicode: unicode != 0,
+            unicode_metadata: unicode,
         }),
         None => PatternInput::Invalid,
     })
@@ -178,6 +180,7 @@ impl YieldingBifSeed for RegexSeed {
             parser: None,
             input: None,
             subject: None,
+            validate_subject_unicode: false,
             source: None,
             initialized: false,
             import_tag: None,
@@ -651,6 +654,7 @@ struct InputContinuation {
     parser: Option<OptionParser>,
     input: Option<ByteInput>,
     subject: Option<Vec<u8>>,
+    validate_subject_unicode: bool,
     source: Option<Vec<u8>>,
     initialized: bool,
     import_tag: Option<YieldingRootId>,
@@ -777,6 +781,14 @@ impl InputContinuation {
             };
             if !self.operation.compiles() && self.subject.is_none() {
                 if self.input.is_none() {
+                    let binary = matches!(
+                        context.etf_term_class(self.arguments[0])?,
+                        LexicalTermClass::Binary { .. }
+                    );
+                    self.validate_subject_unicode = unicode
+                        && (!binary
+                            || (matches!(self.options.run.capture_type, CaptureType::List)
+                                && !self.options.run.global));
                     self.input = Some(ByteInput::new(context, self.arguments[0], unicode)?)
                 }
                 match self
@@ -860,6 +872,7 @@ impl InputContinuation {
             pattern: std::mem::replace(&mut self.pattern, PatternInput::Invalid),
             options: std::mem::take(&mut self.options),
             subject: self.subject.take().unwrap_or_default(),
+            validate_subject_unicode: self.validate_subject_unicode,
             source: self.source.take().unwrap_or_default(),
         };
         let operation = self.operation;
@@ -928,7 +941,14 @@ impl dreamvm_error::ResumeRecipe for RegexResumeRecipe {
 pub(super) struct Capture {
     pub(super) span: Option<(usize, usize)>,
     pub(super) ty: CaptureType,
+    pub(super) list_failure: Option<ListFailure>,
 }
+#[derive(Clone, Copy)]
+pub(super) struct ListFailure {
+    valid_end: usize,
+    incomplete: bool,
+}
+
 pub(super) enum RunResult {
     Nomatch,
     Match,
@@ -962,6 +982,7 @@ struct RegexJob {
     pattern: PatternInput,
     options: Options,
     subject: Vec<u8>,
+    validate_subject_unicode: bool,
     source: Vec<u8>,
 }
 impl RegexJob {
@@ -1010,17 +1031,32 @@ impl RegexJob {
         };
         if !self.operation.compiles()
             && (self.options.run.offset > self.subject.len()
-                || (unicode && std::str::from_utf8(&self.subject).is_err()))
+                || (self.validate_subject_unicode && std::str::from_utf8(&self.subject).is_err()))
         {
             return Err(WorkerFailure::Badarg);
         }
         let subject: Arc<[u8]> = self.subject.into();
-        let execute = |engine: &Engine, captures: Option<i64>| {
-            run_engine(engine, &subject, unicode, &self.options.run, captures).map(|result| {
+        let output_unicode = match &self.pattern {
+            PatternInput::Compiled(input) if self.options.run.global => input.unicode_metadata == 1,
+            _ => unicode,
+        };
+        let execute = |engine: &Engine, engine_unicode: bool, captures: Option<i64>| {
+            if engine_unicode && std::str::from_utf8(&subject).is_err() {
+                return Err(WorkerFailure::Badarg);
+            }
+            run_engine(
+                engine,
+                &subject,
+                engine_unicode,
+                &self.options.run,
+                captures,
+            )
+            .map(|mut result| {
+                annotate_list_conversion(&mut result, &subject, output_unicode);
                 WorkerResult::Run {
                     result,
                     subject: subject.clone(),
-                    unicode,
+                    unicode: output_unicode,
                 }
             })
         };
@@ -1033,11 +1069,9 @@ impl RegexJob {
                 .program_in(&self.vm.regex_programs)
                 .ok_or(WorkerFailure::Badarg)?;
             if self.options.run.compile_only_opt
-                || self
-                    .options
-                    .run
-                    .newline
-                    .is_some_and(|newline| newline != program.flags.newline)
+                || self.options.run.newline.is_some_and(|newline| {
+                    Some(newline) != program.engine.newline(program.flags.newline)
+                })
                 || self
                     .options
                     .run
@@ -1049,7 +1083,13 @@ impl RegexJob {
             return program.with_variant(
                 self.options.run.notbol,
                 self.options.run.noteol,
-                |engine| execute(engine, Some(input.captures)),
+                |engine| {
+                    execute(
+                        engine,
+                        engine.unicode(program.flags.unicode),
+                        Some(input.captures),
+                    )
+                },
             )?;
         }
         if !matches!(self.pattern, PatternInput::Inline) {
@@ -1081,7 +1121,7 @@ impl RegexJob {
                     export,
                 })
             }
-            Ok(engine) => execute(&engine, None),
+            Ok(engine) => execute(&engine, engine.unicode(flags.unicode), None),
             Err(_) if matches!(self.operation, Operation::Import) => Err(WorkerFailure::Badarg),
             Err(error) if self.operation.compiles() || self.options.run.report_errors => {
                 let (message, position) = error_message(&error);
@@ -1092,6 +1132,31 @@ impl RegexJob {
                 })
             }
             Err(_) => Err(WorkerFailure::Badarg),
+        }
+    }
+}
+
+/// OTP's Unicode list conversion reports a valid prefix and the unconverted
+/// binary suffix for captures ending inside a scalar. Matching still uses the
+/// program's mode, independently of the editable MP conversion metadata.
+fn annotate_list_conversion(result: &mut RunResult, subject: &[u8], unicode: bool) {
+    if !unicode {
+        return;
+    }
+    let RunResult::Captures { matches, .. } = result else {
+        return;
+    };
+    for capture in matches.iter_mut().flatten() {
+        if !matches!(capture.ty, CaptureType::List) {
+            continue;
+        }
+        if let Some((start, end)) = capture.span {
+            if let Err(error) = std::str::from_utf8(&subject[start..end]) {
+                capture.list_failure = Some(ListFailure {
+                    valid_end: start + error.valid_up_to(),
+                    incomplete: error.error_len().is_none(),
+                });
+            }
         }
     }
 }
@@ -1220,6 +1285,7 @@ fn run_fancy(
                         )
                     }),
                     ty: options.capture_type,
+                    list_failure: None,
                 };
                 match &spec {
                     CaptureSpec::All | CaptureSpec::AllNames => {
@@ -1365,12 +1431,7 @@ impl ResultContinuation {
                         .expect("prepared regex payload retained");
                     let captures = program.engine.nsub();
                     let unicode = i64::from(program.flags.unicode);
-                    let crlf = i64::from(matches!(
-                        program.flags.newline,
-                        NewlineConvention::CrLf
-                            | NewlineConvention::AnyCrLf
-                            | NewlineConvention::Any
-                    ));
+                    let crlf = i64::from(program.engine.crlf(program.flags.newline));
                     context.return_term(&[], |builder, _| {
                         let tag = builder.atom(erly_symbols::Atom::known("re_pattern"))?;
                         let captures = builder.small(captures)?;
@@ -1492,7 +1553,10 @@ impl ResultContinuation {
                     while self.capture_index > 0 && *work < SLICE_WORK {
                         let capture = &captures[self.capture_index - 1];
                         if matches!(capture.ty, CaptureType::List) {
-                            let (start, end) = capture.span.unwrap_or((0, 0));
+                            let (start, captured_end) = capture.span.unwrap_or((0, 0));
+                            let end = capture
+                                .list_failure
+                                .map_or(captured_end, |failure| failure.valid_end);
                             if self.list_position.is_none() {
                                 clear_list(context, self.roots[0])?;
                                 self.list_position = Some(end)
@@ -1533,9 +1597,26 @@ impl ResultContinuation {
                                 self.roots[1],
                                 &[self.roots[0], self.roots[1]],
                                 |builder, roots| {
-                                    let head = builder.existing(roots.get(0).ok_or(
+                                    let list = builder.existing(roots.get(0).ok_or(
                                         dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                                     )?)?;
+                                    let head = if let Some(failure) = capture.list_failure {
+                                        let tag = builder.atom(erly_symbols::Atom::known(
+                                            if failure.incomplete {
+                                                "incomplete"
+                                            } else {
+                                                "error"
+                                            },
+                                        ))?;
+                                        let rest = builder.shared_binary_window(
+                                            subject.clone(),
+                                            end,
+                                            captured_end - end,
+                                        )?;
+                                        builder.tuple(&[tag, list, rest])?
+                                    } else {
+                                        list
+                                    };
                                     let tail = builder.existing(roots.get(1).ok_or(
                                         dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                                     )?)?;

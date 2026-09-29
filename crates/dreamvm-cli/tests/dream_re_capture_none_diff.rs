@@ -1,4 +1,5 @@
-//! Differential: `re:run/3` with a capture spec that captures nothing answers
+//! Differential: selected regex capabilities, retained output, and OTP wrappers.
+//! `re:run/3` with a capture spec that captures nothing answers
 //! the bare atom `match`, DREAM vs the pinned OTP 29.
 //!
 //! ## What it proves
@@ -125,8 +126,52 @@ main(_) ->
     Pr("deep_iodata", re:run(Deep,Live)),
     {match,[LongCapture]} = re:run(lists:duplicate(5000,$a),<<"a+">>,[{capture,all,list}]),
     Pr("long_list_capture", length(LongCapture)),
+    %% Unique runtime cases from the retired synchronous regex BIF fixtures.
+    Pr("trailing_unset", re:run(<<"a">>,<<"(a)(b)?">>,[{capture,all,index}])),
+    Pr("named_unset", re:run(<<"a">>,<<"(?<a>a)(?<b>b)?">>,[{capture,[b,a],index}])),
+    Pr("all_but_first", re:run(<<"abc">>,<<"(a)(b)(c)">>,[{capture,all_but_first,index}])),
+    Pr("offset", re:run(<<"abcabc">>,<<"abc">>,[{offset,1}])),
+    Pr("offset_negative", Bg(fun() -> re:run(<<"abc">>,<<"b">>,[{offset,-1}]) end)),
+    Pr("offset_past_end", Bg(fun() -> re:run(<<"abc">>,<<"b">>,[{offset,4}]) end)),
+    Pr("global_empty", re:run(<<"abc">>,<<"a*">>,[global])),
+    Pr("anchored_global", re:run(<<"aaa">>,<<"a">>,[anchored,global,{capture,first,index}])),
+    Pr("firstline", re:run(<<"a\nb">>,<<"b">>,[firstline])),
+    {ok, LineMP} = re:compile(<<"^a$">>),
+    Pr("notbol", re:run(<<"a">>,LineMP,[notbol])),
+    Pr("noteol", re:run(<<"a">>,LineMP,[noteol])),
+    Pr("unique_compile_option", Bg(fun() -> re:run(<<"ab">>,MP,[caseless]) end)),
+    Pr("capture_negative", Bg(fun() -> re:run(<<"ab">>,MP,[{capture,[-1,0],index}]) end)),
+    Pr("capture_integer_range", Bg(fun() -> re:run(<<"ab">>,MP,[{capture,[2147483648]}]) end)),
+    Pr("match_limit_range", Bg(fun() -> re:run(<<"ab">>,MP,[{match_limit,2147483648}]) end)),
+    Pr("capture_element", Bg(fun() -> re:run(<<"ab">>,MP,[{capture,[{}]}]) end)),
+    Pr("bad_inline", Bg(fun() -> re:run(<<"a">>,<<"(a">>) end)),
+    {error,{CompileMessage,CompilePosition}} = re:compile(<<"(a">>),
+    Pr("compile_error_shape", {is_list(CompileMessage),CompileMessage =/= [],is_integer(CompilePosition)}),
+    {error,{compile,{ReportMessage,ReportPosition}}} = re:run(<<"a">>,<<"(a">>,[report_errors]),
+    Pr("report_error_shape", {is_list(ReportMessage),ReportMessage =/= [],is_integer(ReportPosition)}),
+    Pr("invalid_unicode_subject", Bg(fun() -> re:run(<<255>>,UnicodeDot) end)),
+    Pr("split_trim", re:split(<<"a,b,,">>,<<",">>,[{return,binary},trim])),
+    Pr("split_group", re:split(<<"a1b2c">>,<<"(\\d)">>,[{return,binary},group])),
+    Pr("split_parts_one", re:split(<<"a,b,c">>,<<",">>,[{return,binary},{parts,1}])),
+    Pr("split_empty", re:split(<<"abc">>,<<>>, [{return,binary}])),
+    Pr("split_lookbehind", re:split(<<"a1b2c3">>,<<"(?<=\\d)">>,[{return,binary}])),
+    Pr("replace_amp", re:replace(<<"abc">>,<<"b">>,<<"[&]">>,[{return,binary}])),
+    Pr("replace_braced", re:replace(<<"ab">>,MP,<<"\\g{2}\\g{1}">>,[{return,binary}])),
+    Pr("replace_empty_global", re:replace(<<"abc">>,<<"a*">>,<<"X">>,[global,{return,binary}])),
+    %% optional-pcre2-cases
     halt(0).
 "#;
+
+#[cfg(feature = "c-pcre2")]
+const OPTIONAL_PROBE: &str = r#"
+    Pr("pcre2_split_grapheme", re:split(<<101,204,129,120>>,<<"\\X">>,[unicode,{return,binary},trim])),
+    Pr("pcre2_replace_recursion", re:replace(<<"x(a(b)c)y">>,<<"\\((?:[^()]|(?R))*\\)">>,<<"<>">>,[{return,binary}])),
+    {ok, DirectiveMP} = re:compile(<<"(*UTF)(*CRLF)\\X">>),
+    Pr("pcre2_directive_metadata", {element(3,DirectiveMP),element(4,DirectiveMP),re:run(<<195,169>>,DirectiveMP)}),
+    Pr("pcre2_byte_utf8_pattern", re:run(<<195,169>>,<<195,169>>,[{newline,crlf}])),
+"#;
+#[cfg(not(feature = "c-pcre2"))]
+const OPTIONAL_PROBE: &str = "";
 
 #[test]
 fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
@@ -135,7 +180,11 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
     };
     let dir = tempdir("re-capture-none");
     let script = dir.join("probe.escript");
-    std::fs::write(&script, PROBE_SRC).expect("write probe escript");
+    std::fs::write(
+        &script,
+        PROBE_SRC.replace("%% optional-pcre2-cases", OPTIONAL_PROBE),
+    )
+    .expect("write probe escript");
 
     let otp = run_otp_escript(&otp_root, &script, &[]);
     let dream = run_dream_escript(&otp_root, &script, &[]);
@@ -167,10 +216,51 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
         "replace_nomatch_original=true",
         "deep_iodata={match,[{0,1}]}",
         "long_list_capture=5000",
+        "trailing_unset={match,[{0,1},{0,1}]}",
+        "named_unset={match,[{-1,0},{0,1}]}",
+        "all_but_first={match,[{0,1},{1,1},{2,1}]}",
+        "offset={match,[{3,3}]}",
+        "offset_negative=badarg",
+        "offset_past_end=badarg",
+        "global_empty={match,[[{0,1}],[{1,0}],[{2,0}],[{3,0}]]}",
+        "anchored_global={match,[[{0,1}],[{1,1}],[{2,1}]]}",
+        "firstline=nomatch",
+        "notbol=nomatch",
+        "noteol=nomatch",
+        "unique_compile_option=badarg",
+        "capture_negative=badarg",
+        "capture_integer_range=badarg",
+        "match_limit_range=badarg",
+        "capture_element=badarg",
+        "bad_inline=badarg",
+        "compile_error_shape={true,true,true}",
+        "report_error_shape={true,true,true}",
+        "invalid_unicode_subject=badarg",
+        "split_trim=[<<97>>,<<98>>]",
+        "split_group=[[<<97>>,<<49>>],[<<98>>,<<50>>],[<<99>>]]",
+        "split_parts_one=[<<97,44,98,44,99>>]",
+        "split_empty=[<<97>>,<<98>>,<<99>>,<<>>]",
+        "split_lookbehind=[<<97,49>>,<<98,50>>,<<99,51>>,<<>>]",
+        "replace_amp=<<97,91,98,93,99>>",
+        "replace_braced=<<98,97>>",
+        "replace_empty_global=<<88,88,98,88,99,88>>",
     ] {
         assert!(
             otp_norm.contains(expected),
             "OTP oracle drifted: expected a `{expected}` line\nOTP output:\n{otp}"
+        );
+    }
+
+    #[cfg(feature = "c-pcre2")]
+    for expected in [
+        "pcre2_split_grapheme=[]",
+        "pcre2_replace_recursion=<<120,60,62,121>>",
+        "pcre2_directive_metadata={0,1,{match,[{0,2}]}}",
+        "pcre2_byte_utf8_pattern={match,[{0,2}]}",
+    ] {
+        assert!(
+            otp_norm.contains(expected),
+            "OTP optional regex oracle drifted: {expected}\n{otp}"
         );
     }
 

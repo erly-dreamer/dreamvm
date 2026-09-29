@@ -244,6 +244,31 @@ impl Engine {
             Engine::Pcre2(p) => p.nsub(),
         }
     }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn unicode(&self, fallback: bool) -> bool {
+        match self {
+            Self::Fancy(_) => fallback,
+            #[cfg(feature = "c-pcre2")]
+            Self::Pcre2(program) => program.unicode(),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn newline(&self, fallback: NewlineConvention) -> Option<NewlineConvention> {
+        match self {
+            Self::Fancy(_) => Some(fallback),
+            #[cfg(feature = "c-pcre2")]
+            Self::Pcre2(program) => program.newline(),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn crlf(&self, fallback: NewlineConvention) -> bool {
+        matches!(
+            self.newline(fallback),
+            Some(NewlineConvention::CrLf | NewlineConvention::AnyCrLf | NewlineConvention::Any)
+        )
+    }
 }
 
 /// Compile `pattern_str` under `flags`, choosing the engine.

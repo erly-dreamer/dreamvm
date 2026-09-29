@@ -64,6 +64,8 @@ pub(super) struct Pcre2Program {
     /// Whether the pattern was compiled with PCRE2_UTF (`unicode`). Drives the
     /// empty-match char-step in `global`/`notempty` and `list` capture decoding.
     unicode: bool,
+    /// Effective compiled newline; `None` is the accepted NUL directive.
+    newline: Option<NewlineConvention>,
 }
 
 impl Pcre2Program {
@@ -76,6 +78,13 @@ impl Pcre2Program {
     /// The sorted named-group list for `re:inspect(MP, namelist)`.
     pub(super) fn sorted_names(&self) -> &[String] {
         &self.sorted_names
+    }
+    pub(super) fn unicode(&self) -> bool {
+        self.unicode
+    }
+
+    pub(super) fn newline(&self) -> Option<NewlineConvention> {
+        self.newline
     }
 }
 
@@ -101,7 +110,7 @@ pub(super) fn flags_need_pcre2(flags: &CompileFlags) -> bool {
 }
 
 /// Compile `pattern_str` under `flags` with PCRE2. Returns the same
-/// [`RegexError`] channel as the fancy path so `super::compile_error_reason`
+/// [`RegexError`] channel as the fancy path so the selected result continuation
 /// renders `{ErrString, Position}` and the run path degrades honestly.
 pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Program, RegexError> {
     // `firstline` (PCRE2_FIRSTLINE) and `dollar_endonly` (PCRE2_DOLLAR_ENDONLY)
@@ -127,6 +136,7 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
     }
 
     let prepared = prepare_pattern(pattern_str, flags);
+    let (unicode, newline) = leading_metadata(&prepared, flags);
     let mut builder = RegexBuilder::new();
     builder
         .caseless(flags.case_insensitive)
@@ -156,8 +166,51 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         regex,
         sorted_names,
         name_to_index,
-        unicode: flags.unicode,
+        unicode,
+        newline,
     })
+}
+
+/// Read only the accepted leading settings that affect subject decoding or
+/// MP CRLF metadata. PCRE2's `pso_list` consumes these before the expression;
+/// later newline settings replace earlier ones while UTF is additive.
+fn leading_metadata(mut source: &str, flags: &CompileFlags) -> (bool, Option<NewlineConvention>) {
+    let mut unicode = flags.unicode;
+    let mut newline = Some(flags.newline);
+    while let Some(rest) = source.strip_prefix("(*") {
+        let Some(end) = rest.find(')') else {
+            break;
+        };
+        let directive = &rest[..end];
+        match directive {
+            "UTF" | "UTF8" => unicode = true,
+            "LF" => newline = Some(NewlineConvention::Lf),
+            "CR" => newline = Some(NewlineConvention::Cr),
+            "CRLF" => newline = Some(NewlineConvention::CrLf),
+            "ANY" => newline = Some(NewlineConvention::Any),
+            "ANYCRLF" => newline = Some(NewlineConvention::AnyCrLf),
+            "NUL" => newline = None,
+            "UCP" | "NOTEMPTY" | "NOTEMPTY_ATSTART" | "NO_AUTO_POSSESS" | "NO_DOTSTAR_ANCHOR"
+            | "NO_JIT" | "NO_START_OPT" | "CASELESS_RESTRICT" | "TURKISH_CASING"
+            | "BSR_ANYCRLF" | "BSR_UNICODE" => {}
+            limit
+                if [
+                    "LIMIT_HEAP=",
+                    "LIMIT_MATCH=",
+                    "LIMIT_DEPTH=",
+                    "LIMIT_RECURSION=",
+                ]
+                .iter()
+                .any(|prefix| {
+                    limit.strip_prefix(prefix).is_some_and(|number| {
+                        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                }) => {}
+            _ => break,
+        }
+        source = &rest[end + 1..];
+    }
+    (unicode, newline)
 }
 
 /// Build the PCRE2 source string: leading newline/BSR control verbs, then the
@@ -397,6 +450,7 @@ fn build_captures(
     let capture = |span| Capture {
         span,
         ty: opts.capture_type,
+        list_failure: None,
     };
     match spec {
         CaptureSpec::None => {}
