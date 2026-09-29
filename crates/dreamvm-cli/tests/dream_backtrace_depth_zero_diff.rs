@@ -27,9 +27,9 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
     \x20   OriginalHeap = erlang:system_flag(min_heap_size, 234),\n\
     \x20   {min_heap_size, RoundedHeap} = erlang:system_info(min_heap_size),\n\
     \x20   PreviousHeap = erlang:system_flag(min_heap_size, 377),\n\
-    \x20   {min_heap_size, ExactHeap} = erlang:system_info(min_heap_size),\n\
+    \x20   {min_heap_size, UpperHeap} = erlang:system_info(min_heap_size),\n\
     \x20   _ = erlang:system_flag(min_heap_size, OriginalHeap),\n\
-    \x20   io:format(\"MIN_HEAP=~p~n\", [{RoundedHeap,PreviousHeap,ExactHeap}]),\n\
+    \x20   io:format(\"MIN_HEAP=~p~n\", [{RoundedHeap,PreviousHeap,UpperHeap}]),\n\
     \x20   _ = erlang:system_flag(backtrace_depth, 0),\n\
     \x20   R = (try level(20) catch C:E:S -> {C,E,length(S)} end),\n\
     \x20   io:format(\"R=~p~n\", [R]),\n\
@@ -57,8 +57,8 @@ fn dream_backtrace_depth_zero_keeps_one_frame_like_otp() {
     let dream_norm = normalize_escript_module_names(&dream);
 
     assert!(
-        otp_norm.contains("MIN_HEAP={377,377,377}"),
-        "OTP min_heap_size must round 234 up to 377 and return that prior value\n{otp}"
+        otp_norm.contains("MIN_HEAP={376,376,610}"),
+        "OTP min_heap_size must round 234 to 376, return 376, and round 377 to 610\n{otp}"
     );
 
     // Oracle sanity: a 20-level-deep non-tail recursive raise, with
