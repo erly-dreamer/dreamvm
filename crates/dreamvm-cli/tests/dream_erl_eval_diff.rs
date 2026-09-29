@@ -374,3 +374,55 @@ fn dream_erl_eval_reason_bif_stacktrace_matches_otp() {
         "DREAM reason-BIF stacktrace top frame diverged from OTP 29.0.5"
     );
 }
+
+/// `error/3` preserves the original reason, replaces caller Args only for a
+/// list, and attaches only the last valid EEP-54 map. An invalid option drops
+/// earlier maps, as in pinned OTP 29.0.5 `bif.c::error_3`.
+#[test]
+fn dream_erl_eval_error_3_stacktrace_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let cases = [
+        "erlang:error(e,[a,b],[{error_info,#{note=>first}},{error_info,#{note=>last}}]).",
+        "erlang:error(e,[a,b],[{error_info,#{note=>first}},bad]).",
+        "erlang:error(e,none,[{error_info,#{note=>last}}]).",
+    ];
+    let expected = [
+        "{error,e,erl_eval,do_apply,[a,b],{error_info,#{note => last}}}",
+        "{error,e,erl_eval,do_apply,[a,b],false}",
+        "{error,e,erl_eval,do_apply,7,{error_info,#{note => last}}}",
+    ];
+    let mut body = String::from("#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->\n");
+    for (i, expr) in cases.iter().enumerate() {
+        body.push_str(&format!("    tf({i}, {expr:?}),\n"));
+    }
+    body.push_str("    halt(0).\n");
+    body.push_str(
+        "tf(I, S) ->\n\
+         \x20   {ok,T,_} = erl_scan:string(S),\n\
+         \x20   {ok,E} = erl_parse:parse_exprs(T),\n\
+         \x20   R = try erl_eval:exprs(E, erl_eval:new_bindings()) of\n\
+         \x20           {value,_,_} -> no_raise\n\
+         \x20       catch C:Reason:St ->\n\
+         \x20           case St of\n\
+         \x20               [{M,F,A,L}|_] -> {C,Reason,M,F,A,lists:keyfind(error_info,1,L)};\n\
+         \x20               _ -> St\n\
+         \x20           end\n\
+         \x20       end,\n\
+         \x20   io:format(\"~b|~0tp~n\", [I, R]).\n",
+    );
+    let script = write_escript(&body, "error-3-st");
+    let want: Vec<String> = expected
+        .iter()
+        .enumerate()
+        .map(|(i, top)| format!("{i}|{top}"))
+        .collect();
+    let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert_eq!(
+        otp_lines, want,
+        "pinned OTP 29.0.5 error/3 baseline drifted"
+    );
+    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(dream_lines, otp_lines, "DREAM error/3 top frame diverged");
+}

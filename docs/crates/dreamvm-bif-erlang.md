@@ -533,14 +533,16 @@ only place the message survives: `rust_panic` is a bare reason atom, and the
 daemon's panic hook stays silent for a panic the dispatch boundary is about to
 contain.
 
-Selected `erlang:error/1,2`, `throw/1`, and `exit/1` stage the original resident
+Selected `erlang:error/1,2,3`, `throw/1`, and `exit/1` stage the original resident
 reason as a caller-frame terminal. The scheduler publishes the exception roles
 under one destination plan; the interpreter unwinds from the live caller
 without adding a synthetic BIF frame. `error/2` retains Args as the top-frame
 arity replacement only when it is a cons or nil, matching OTP's stacktrace
-builder; every other value preserves the caller's arity. The same terminal
-schema has an optional EEP-54 `error_info` role for `error/3`; its selected
-option reader still needs to be connected.
+builder; every other value preserves the caller's arity. `error/3` traverses
+the entire options list under the lexical source owner, accepts only a proper
+list of `{error_info, Map}` rows, and pins the final valid map for the EEP-54
+top-frame location. Any invalid row or improper tail drops that role while
+preserving the original reason and Args behavior of `error/2`.
 
 ## Surface organization
 
