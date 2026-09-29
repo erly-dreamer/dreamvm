@@ -6842,28 +6842,15 @@ pub fn bif_iolist_to_iovec_selected<'call>(
 /// scheduler check (the interpreter's reduction-limit check in the dispatch
 /// loop).
 ///
-/// In OTP's BEAM `BIF_RET2(am_true, reds)` sets the per-BIF extra-reduction
-/// count; the interpreter deducts it from `c_p->fcalls` before the normal
-/// BIF cost.  DREAM returns `true` from the BIF body; the actual preemption
-/// mechanism is the interpreter's existing reduction budget check, which
-/// will yield the process at the next boundary after the budget is
-/// exhausted.  The net behaviour is correct: a tight `bump_reductions`
-/// loop yields proportionally.
+/// OTP's `BIF_RET2(am_true, reds)` applies the extra charge with its
+/// successful return. The selected continuation supplies the same capped
+/// charge when the `true` terminal commits.
 ///
 /// `N` must be a non-negative integer; values greater than `CONTEXT_REDS`
 /// (2000) are capped to `CONTEXT_REDS` by OTP to prevent a single BIF call
 /// from consuming more than one scheduler slot.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `bump_reductions_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "bump_reductions", arity = 1, cost = 1)]
-pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
-    match reductions.view() {
-        ReprView::Int(n) if n >= 0 => Ok(atom_true()),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Charge OTP's capped extra reductions only after the selected terminal
 /// commits. OTP rejects bignums even when their numeric value is positive.
 #[cfg(feature = "term-heap-kernel-migration")]
