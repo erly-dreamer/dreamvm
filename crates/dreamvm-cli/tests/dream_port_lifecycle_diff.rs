@@ -338,7 +338,8 @@ fn port_connect_private_sentinel_and_transfer_match_otp() {
 }
 
 /// Registered port names work across the public and raw command surfaces, and
-/// option errors keep OTP's public-versus-internal result contract.
+/// option errors keep OTP's public-versus-internal result contract. Combined
+/// invalid inputs establish options-before-target and options-before-data.
 #[test]
 fn port_command_options_and_registered_names_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
@@ -351,7 +352,7 @@ fn port_command_options_and_registered_names_match_otp() {
         &otp_root,
         "command_options",
         "#!/usr/bin/env escript\n\
-         %%! -noshell\n\
+         %%! -noshell -kernel logger_level none\n\
          main(_) ->\n\
          \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio]),\n\
          \x20\x20\x20\x20true = register(named_cat_port, P),\n\
@@ -363,10 +364,14 @@ fn port_command_options_and_registered_names_match_otp() {
          \x20\x20\x20\x20Raw = [erts_internal:port_command(named_cat_port, <<\"x\">>, [bogus]),\n\
          \x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_command(named_cat_port, <<\"x\">>, [nosuspend | bogus]),\n\
          \x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_command(named_cat_port, <<\"x\">>, [force])],\n\
+         \x20\x20\x20\x20Ordering = [erts_internal:port_command(0, 7, [bogus]),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_command(0, 7, []),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_command(P, 7, [bogus]),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_command(P, 7, [force])],\n\
          \x20\x20\x20\x20Info = [erlang:port_info(P, registered_name),\n\
          \x20\x20\x20\x20\x20\x20\x20\x20\x20erlang:port_info(named_cat_port, registered_name),\n\
          \x20\x20\x20\x20\x20\x20\x20\x20\x20lists:keyfind(registered_name, 1, erlang:port_info(P))],\n\
-         \x20\x20\x20\x20io:format(\"public=~p raw=~p info=~p~n\", [Public, Raw, Info]),\n\
+         \x20\x20\x20\x20io:format(\"public=~p raw=~p ordering=~p info=~p~n\", [Public, Raw, Ordering, Info]),\n\
          \x20\x20\x20\x20true = port_close(named_cat_port),\n\
          \x20\x20\x20\x20undefined = whereis(named_cat_port),\n\
          \x20\x20\x20\x20P2 = open_port({spawn_executable, \"/bin/cat\"}, []),\n\

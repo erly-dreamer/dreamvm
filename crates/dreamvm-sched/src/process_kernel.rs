@@ -2223,6 +2223,31 @@ impl Drop for PendingSelectedPortRequest {
     }
 }
 
+/// Install one private port BIF atom after all earlier checks have settled.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn finish_running_selected_port_atom(
+    task: &mut crate::Task<crate::LatencyPolicy>,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    pending_request: &mut PendingSelectedPortRequest,
+    atom: &dreamvm_term::AtomIndex,
+) -> Result<RunningSelectedPortSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+    let word = task
+        .interp
+        .prepare_direct_port_atom_return(heap_scope, atom)?;
+    let request = pending_request.take();
+    let armed = match task.interp.arm_direct_port_call(request) {
+        Ok(armed) => armed,
+        Err((failure, request)) => {
+            if let Err(payload) = request.retire() {
+                crate::host_attachment::retire_panic_contained(payload);
+            }
+            return Err(failure);
+        }
+    };
+    task.interp.finish_direct_port_return_word(armed, word);
+    Ok(RunningSelectedPortSettlement::Continue)
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_introspect_list<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
@@ -27499,6 +27524,68 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
     }
 
+    /// Decode one private port-command argument under the running inventory.
+    /// A valid source with invalid content stays distinct from installation
+    /// refusal, so the caller can return OTP's raw sentinel atom in order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn decode_running_selected_port_argument<T>(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::ResidentPortSettlementRequest,
+        argument: usize,
+        decode: impl FnOnce(dreamvm_term::OwnedTerm) -> Result<T, dreamvm_port::ResidentPortCallError>,
+    ) -> Result<
+        Result<T, dreamvm_port::ResidentPortCallError>,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+        use dreamvm_port::ResidentPortCallError;
+
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let source = task
+            .interp
+            .prepare_direct_port_argument_detach(request, argument)?;
+        self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, _inventory| {
+                let source = source.detach(heap_scope, term_lease)?;
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(source))) {
+                    Ok(Err(ResidentPortCallError::SystemLimit)) => {
+                        Err(ResidentStatelessBifFailure::TerminalInstall)
+                    }
+                    Ok(result) => Ok(result),
+                    Err(payload) => {
+                        crate::host_attachment::retire_panic_contained(payload);
+                        Err(ResidentStatelessBifFailure::TerminalInstall)
+                    }
+                }
+            },
+        )
+        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_running_selected_port_error(
+        &self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending_request: &mut PendingSelectedPortRequest,
+        reason: &'static str,
+    ) -> Result<RunningSelectedPortSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        let atom = self
+            .context
+            .state
+            .arc_atom_table()
+            .intern(reason)
+            .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
+        finish_running_selected_port_atom(task, heap_scope, pending_request, &atom)
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn build_running_selected_introspect_result(
         &mut self,
@@ -30329,27 +30416,96 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Ok(RunningSelectedPortSettlement::Continue);
             }
             ResidentPortCallRecipe::CommandOwned {
-                target,
+                target_argument,
                 data_argument,
                 options_argument,
             } => {
+                // erl_bif_port.c validates the complete options list before
+                // sig_lookup_port, force support, or the iodata traversal.
+                let policy = match self.decode_running_selected_port_argument(
+                    task,
+                    heap_scope,
+                    pending_request.as_ref(),
+                    options_argument,
+                    dreamvm_port::decode_owned_port_command_policy,
+                )? {
+                    Ok(policy) => policy,
+                    Err(ResidentPortCallError::Badarg | ResidentPortCallError::Notsup) => {
+                        return self.finish_running_selected_port_error(
+                            task,
+                            heap_scope,
+                            &mut pending_request,
+                            "badopt",
+                        );
+                    }
+                    Err(ResidentPortCallError::SystemLimit) => {
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                };
+                let target = task.interp.classify_direct_port_target_argument(
+                    pending_request.as_ref(),
+                    heap_scope,
+                    target_argument,
+                )?;
                 let port = match target {
-                    dreamvm_interp::ResidentPortTarget::Port(port) => port,
-                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                    Some(dreamvm_interp::ResidentPortTarget::Port(port)) => port,
+                    Some(dreamvm_interp::ResidentPortTarget::Registered(name)) => {
                         let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
                         let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
-                            return Err(ResidentStatelessBifFailure::Dispatch);
+                            return self.finish_running_selected_port_error(
+                                task,
+                                heap_scope,
+                                &mut pending_request,
+                                "badarg",
+                            );
                         };
                         port
                     }
+                    None => {
+                        return self.finish_running_selected_port_error(
+                            task,
+                            heap_scope,
+                            &mut pending_request,
+                            "badarg",
+                        );
+                    }
                 };
-                let (data, policy) = self.decode_running_selected_port_command(
+                if !port_table.is_port_open(&port).unwrap_or(false) {
+                    return self.finish_running_selected_port_error(
+                        task,
+                        heap_scope,
+                        &mut pending_request,
+                        "badarg",
+                    );
+                }
+                if policy.force {
+                    return self.finish_running_selected_port_error(
+                        task,
+                        heap_scope,
+                        &mut pending_request,
+                        "notsup",
+                    );
+                }
+                let data = match self.decode_running_selected_port_argument(
                     task,
                     heap_scope,
                     pending_request.as_ref(),
                     data_argument,
-                    options_argument,
-                )?;
+                    dreamvm_port::decode_owned_port_iodata,
+                )? {
+                    Ok(data) => data,
+                    Err(ResidentPortCallError::Badarg | ResidentPortCallError::Notsup) => {
+                        return self.finish_running_selected_port_error(
+                            task,
+                            heap_scope,
+                            &mut pending_request,
+                            "badarg",
+                        );
+                    }
+                    Err(ResidentPortCallError::SystemLimit) => {
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                };
 
                 // Both possible synchronous terminals are allocation-complete
                 // before the lower table is borrowed. The asynchronous branch
@@ -30373,29 +30529,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .prepare_direct_port_atom_return(heap_scope, &false_atom)?;
 
-                // The RAM driver rejects `force` before any callback seat is
-                // reserved. A full profile journal must not mask that badarg.
-                if policy.force
-                    && port_table
-                        .is_ram_file(&port)
-                        .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
-                {
-                    return Err(ResidentStatelessBifFailure::Dispatch);
-                }
-                if let Some(prepared) = port_table.prepare_ram_file_command(&port, &data).map_err(
-                    |error| match error {
-                        dreamvm_port::ResidentPortCommandError::Badarg
-                        | dreamvm_port::ResidentPortCommandError::Notsup => {
-                            ResidentStatelessBifFailure::Dispatch
-                        }
-                        dreamvm_port::ResidentPortCommandError::SystemLimit => {
-                            ResidentStatelessBifFailure::TerminalInstall
-                        }
-                    },
-                )? {
-                    if policy.force {
-                        return Err(ResidentStatelessBifFailure::Dispatch);
+                let prepared_ram = match port_table.prepare_ram_file_command(&port, &data) {
+                    Ok(prepared) => prepared,
+                    Err(dreamvm_port::ResidentPortCommandError::Badarg) => {
+                        return self.finish_running_selected_port_error(
+                            task,
+                            heap_scope,
+                            &mut pending_request,
+                            "badarg",
+                        );
                     }
+                    Err(dreamvm_port::ResidentPortCommandError::Notsup) => {
+                        return self.finish_running_selected_port_error(
+                            task,
+                            heap_scope,
+                            &mut pending_request,
+                            "notsup",
+                        );
+                    }
+                    Err(dreamvm_port::ResidentPortCommandError::SystemLimit) => {
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                };
+                if let Some(prepared) = prepared_ram {
                     let request = pending_request.take();
                     let armed = match task.interp.arm_direct_port_call(request) {
                         Ok(armed) => armed,
@@ -30440,17 +30596,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 }
 
-                match port_table
-                    .prepare_port_command_owned(&port, data, policy)
-                    .map_err(|error| match error {
-                        dreamvm_port::ResidentPortCommandError::Badarg
-                        | dreamvm_port::ResidentPortCommandError::Notsup => {
-                            ResidentStatelessBifFailure::Dispatch
+                let prepared_command =
+                    match port_table.prepare_port_command_owned(&port, data, policy) {
+                        Ok(prepared) => prepared,
+                        Err(dreamvm_port::ResidentPortCommandError::Badarg) => {
+                            return self.finish_running_selected_port_error(
+                                task,
+                                heap_scope,
+                                &mut pending_request,
+                                "badarg",
+                            );
                         }
-                        dreamvm_port::ResidentPortCommandError::SystemLimit => {
-                            ResidentStatelessBifFailure::TerminalInstall
+                        Err(dreamvm_port::ResidentPortCommandError::Notsup) => {
+                            return self.finish_running_selected_port_error(
+                                task,
+                                heap_scope,
+                                &mut pending_request,
+                                "notsup",
+                            );
                         }
-                    })? {
+                        Err(dreamvm_port::ResidentPortCommandError::SystemLimit) => {
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                    };
+                match prepared_command {
                     dreamvm_port::SelectedPortCommandPreparation::Busy => {
                         let request = pending_request.take();
                         let armed = match task.interp.arm_direct_port_call(request) {

@@ -856,9 +856,12 @@ OTP's file layout exactly:
   and for invalid targets or owners. A live local transfer remains owned by
   the scheduler port transaction. Selected `erts_internal:port_close/1`
   returns raw `badarg` off slot and for invalid or closed targets; a live close
-  settles through the scheduler's prepared terminal and effect. The remaining
-  off-slot raw port stubs are
-  inverse-only. The selected lexical
+  settles through the scheduler's prepared terminal and effect. Selected
+  `erts_internal:port_command/3` validates options before classifying its
+  target, checking `force`, or reading iodata, and returns the private raw
+  `badopt`, `badarg`, or `notsup` atom through its prepared terminal. The
+  preloaded `erlang.beam` wrappers map these sentinels to public results. The
+  remaining off-slot raw port stubs are inverse-only. The selected lexical
   `erts_internal:port_control/3` fallback returns the raw `badarg` atom for
   ports without a control callback; `erts_internal:port_call/3` has no
   supported driver callback in DREAM and returns the same sentinel. The pinned

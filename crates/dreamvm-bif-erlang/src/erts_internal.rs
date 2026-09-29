@@ -2099,11 +2099,11 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio_selected<'call>(
 // `erlang:*` and `erts_internal:*` module names to the same
 // `dreamvm_port::ops` implementations.
 //
-// The `#[bif]` entries below keep these MFAs registered for built-in queries
-// and BIF resolution. Normal VM calls enter `try_intercept_port` first. The
-// selected `open_port/2`, `port_connect/2`, and `port_close/1` off-slot bodies
-// return OTP's raw `badarg` atom. The inverse-only `port_command/3` stub still
-// raises `badarg` without a port table.
+// The `#[bif]` entries below keep the remaining MFAs registered for built-in
+// queries and BIF resolution. Normal VM calls enter `try_intercept_port`
+// first. The selected `open_port/2`, `port_connect/2`, and `port_close/1`
+// off-slot bodies return OTP's raw `badarg` atom. The selected port-command
+// path lives in the interpreter and scheduler because it needs the port table.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:183`   (open_port/2)
@@ -2138,32 +2138,6 @@ pub fn bif_erts_internal_open_port_selected<'call>(
         Ok(outcome) => outcome,
         Err(rejection) => selected_scalar_install_failure(call, rejection),
     }
-}
-
-/// `erts_internal:port_command(Port, Data, OptionList) -> true | false | Ref | Error`.
-///
-/// The lower-level entry point backing `erlang:port_command/2,3`.  In OTP
-/// this is a statically-linked NIF.  DREAM routes it to
-/// `dreamvm_port::ops::port_command` via `try_intercept_port`.
-///
-/// `OptionList` may contain `force` or `nosuspend`; DREAM ignores the flags
-/// (no back-pressure plumbing) but validates that the argument is a proper
-/// list before delegating.
-///
-/// This inverse off-slot stub raises `badarg` when there is no scheduler
-/// context.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:186` (NIF stub);
-/// `erts/preloaded/src/erlang.erl:11949,12008` (calling wrappers).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_command", arity = 3, cost = 3)]
-pub fn bif_erts_internal_port_command(
-    _port: Term,
-    _data: Term,
-    _flags: Term,
-) -> Result<Term, Exception> {
-    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
-    Err(Exception::badarg_no_interner())
 }
 
 /// `erts_internal:port_connect(Port, Pid) -> true | Ref | Error`.
@@ -2606,30 +2580,6 @@ mod tests {
         assert!(crate::stdlib::with_test_reference_env(|env| {
             bif_erts_internal_prepare_loading_inner(env, m, not_binary).is_err()
         }));
-    }
-
-    // ---- remaining inverse port lifecycle BIF stub ----
-    //
-    // `port_command/3` still delegates to try_intercept_port in the
-    // scheduler, with this inverse callback as its off-slot fallback.
-
-    /// erts_internal:port_command/3 off-slot stub returns badarg.
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl:186`.
-    #[test]
-    fn port_command_off_slot_stub_returns_badarg() {
-        let fake_erl_port = erly_symbols::Port::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            1,
-            0,
-        );
-        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
-        let result =
-            bif_erts_internal_port_command_inner(port_term, Term::binary(b"hello".to_vec()), nil());
-        assert!(
-            result.is_err(),
-            "erts_internal:port_command/3 off-slot must return badarg"
-        );
     }
 
     // NOTE: the former `erts_internal:breakpoint/4` and

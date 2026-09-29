@@ -8268,11 +8268,12 @@ pub enum ResidentPortCallRecipe {
         name_argument: usize,
         options_argument: usize,
     },
-    /// `port_command/2,3`, retaining iodata and optional policy-list roles.
+    /// Private `port_command/3`, retaining all argument roles so the scheduler can
+    /// validate options before it classifies the target, as OTP does.
     CommandOwned {
-        target: ResidentPortTarget,
+        target_argument: usize,
         data_argument: usize,
-        options_argument: Option<usize>,
+        options_argument: usize,
     },
     /// `port_control/3`, retaining only the iodata role.
     ControlOwned {
@@ -39734,6 +39735,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    /// Classify a retained port target after any earlier private BIF checks.
+    /// The lexical read returns only a rootless identity, never a term view.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn classify_direct_port_target_argument(
+        &self,
+        request: &ResidentPortSettlementRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        argument: usize,
+    ) -> Result<Option<ResidentPortTarget>, ResidentStatelessBifFailure> {
+        let word = self.direct_port_argument_word(request, argument)?;
+        scope
+            .with_term_ref(word, |value| {
+                if let Ok(Some(port)) = value.as_port() {
+                    Some(ResidentPortTarget::Port(port))
+                } else {
+                    value
+                        .as_atom()
+                        .ok()
+                        .flatten()
+                        .map(ResidentPortTarget::Registered)
+                }
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
     /// Prepare one direct port argument for pinning inside the running root
     /// inventory.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -66537,7 +66564,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 (func_name, arity),
                 ("ports", 0)
                     | ("open_port", 2)
-                    | ("port_command", 2 | 3)
+                    | ("port_command", 3)
                     | ("port_control", 3)
                     | ("port_close", 1)
                     | ("port_connect", 2)
@@ -66545,6 +66572,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ("port_get_data", 1)
                     | ("port_set_data", 2)
             )
+            || (func_name == "port_command" && module_name != "erts_internal")
         {
             return None;
         }
@@ -66601,10 +66629,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     name_argument: 0,
                     options_argument: 1,
                 },
-                ("port_command", 2 | 3) => ResidentPortCallRecipe::CommandOwned {
-                    target: resolve_target(0)?,
+                ("port_command", 3) => ResidentPortCallRecipe::CommandOwned {
+                    target_argument: 0,
                     data_argument: 1,
-                    options_argument: (arity == 3).then_some(2),
+                    options_argument: 2,
                 },
                 ("port_control", 3) => {
                     let operation = selected_port_arg_small(args, 1).and_then(|value| {
