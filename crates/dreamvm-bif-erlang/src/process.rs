@@ -42,10 +42,11 @@ use dreamvm_bif_traits::{
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
-use dreamvm_error::{
-    BifCostMetadata, BifCostModel, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, Exception,
-    NativeOutcome, ResolvedBifCostProvenance,
+use dreamvm_bif_traits::{
+    BifCostMetadata, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, ResolvedBifCostProvenance,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::{BifCostModel, Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
@@ -75,9 +76,9 @@ use dreamvm_process::{
 use dreamvm_process::{ProcessTable, Signal};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::LexicalTermClass;
-use dreamvm_term::{
-    Arena, AtomIndex, LocalTextRefKind, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{Arena, OffHeapTerm, ReprOwned, ReprView, Term};
+use dreamvm_term::{AtomIndex, LocalTextRefKind, Pid, Port, Ref};
 #[cfg(any(test, feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 use erly_symbols::NodeName;
