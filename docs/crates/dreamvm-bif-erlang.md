@@ -504,7 +504,10 @@ caller's complete running inventory before publishing the resident request.
 A genuinely foreign target raises `badarg`; a stale local target returns `ok`
 and receives the ordinary `false` fallback. OTP accepts a foreign requester
 but performs no distributed reply, so that destination is intentionally
-reply-silent.
+reply-silent. These lexical rows are the only native BIF authority; the
+displaced owning-Term callbacks, their private reply helpers, and their direct
+raw unit tests are removed. The remote GC and process-code real BEAM
+differentials exercise their OTP wrapper paths.
 
 Selected `erlang:is_process_alive/1` returns `true` synchronously only for the
 exact current process. Every other local PID selects a post-call effect and
