@@ -242,6 +242,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         binary_mod::bif_binary_first_1_selected_shim as *const (),
         binary_mod::bif_binary_last_1_selected_shim as *const (),
         binary_mod::bif_binary_at_2_selected_shim as *const (),
+        binary_mod::bif_binary_match_2_selected_shim as *const (),
+        binary_mod::bif_binary_match_3_selected_shim as *const (),
         checksum::bif_md5_1_selected_shim as *const (),
         checksum::bif_md5_init_0_selected_shim as *const (),
         checksum::bif_md5_update_2_selected_shim as *const (),

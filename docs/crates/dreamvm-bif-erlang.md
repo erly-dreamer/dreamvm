@@ -844,6 +844,17 @@ enforces `index < ERTS_UINT_MAX / 8` and the subject length. Partial-byte
 subjects, empty subjects, and invalid positions raise `badarg`. The old
 owning-term callbacks are confined to the inverse profile.
 
+Selected `binary:match/2,3` searches the borrowed subject through the same
+leftmost-longest pattern core as the existing binary operations. A lexical
+pattern may be a nonempty binary, a proper nonempty binary list, or a tagged
+compiled-pattern magic reference with the matching tag. Scope options use
+OTP's unsigned start and signed length bounds and retain its last-scope-wins
+rule. The result is built in the destination as `{Start, Length}` or the
+canonical `nomatch` atom. `binary:matches/2,3` and compiled-pattern creation
+remain separate selected boundaries.
+The current one-shot matcher needs a resumable scan with bounded reduction
+charging before this selected route can be accepted for production.
+
 ### Longest common binaries
 
 `binary:longest_common_prefix/1` and

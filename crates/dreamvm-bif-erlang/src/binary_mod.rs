@@ -29,7 +29,10 @@ use num_bigint::{BigInt as NumBigInt, Sign};
 
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude};
+use dreamvm_bif_traits::{
+    BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude, TermRef, TermRefListItem,
+    TermRefListVisit,
+};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::extra_reductions::charge_extra_reductions;
 use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
@@ -756,16 +759,19 @@ fn parse_split_opts(options: &Term) -> Result<(bool, bool, bool, Option<(i64, i6
 // ---------------------------------------------------------------------------
 
 /// `binary:match(Subject, Pattern) -> {Start, Length} | nomatch`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 2, cost = 1)]
 pub fn bif_binary_match_2(subject: Term, pattern: Term) -> Result<Term, Exception> {
     match_inner(&subject, &pattern, &Term::nil())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 3, cost = 1)]
 pub fn bif_binary_match_3(subject: Term, pattern: Term, options: Term) -> Result<Term, Exception> {
     match_inner(&subject, &pattern, &options)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn match_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
         ReprView::Binary(b) => b,
@@ -784,6 +790,313 @@ fn match_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, E
         ])),
         None => Ok(atom_named("nomatch")),
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_match_scope_item(option: TermRef<'_>) -> Result<(u64, i64), ExceptionSpec> {
+    if option
+        .tuple_arity()
+        .map_err(crate::arith::selected_projection_exception)?
+        != Some(2)
+    {
+        return Err(ExceptionSpec::Badarg);
+    }
+    let named_scope = option
+        .with_tuple_element(0, |name| {
+            name.as_atom()
+                .map(|atom| atom.is_some_and(|atom| atom.as_str() == "scope"))
+        })
+        .map_err(crate::arith::selected_projection_exception)?
+        .ok_or(ExceptionSpec::Badarg)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    if !named_scope {
+        return Err(ExceptionSpec::Badarg);
+    }
+    option
+        .with_tuple_element(1, |pair| {
+            if pair.tuple_arity()? != Some(2) {
+                return Ok(None);
+            }
+            let start = pair
+                .with_tuple_element(0, |value| value.integer_sign_magnitude())?
+                .ok_or(dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)??;
+            let length = pair
+                .with_tuple_element(1, |value| value.integer_sign_magnitude())?
+                .ok_or(dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)??;
+            Ok(Some((start, length)))
+        })
+        .map_err(crate::arith::selected_projection_exception)?
+        .ok_or(ExceptionSpec::Badarg)?
+        .map_err(crate::arith::selected_projection_exception)?
+        .ok_or(ExceptionSpec::Badarg)
+        .and_then(|(start, length)| {
+            let TermIntegerSignMagnitude::Nonnegative(start) = start else {
+                return Err(ExceptionSpec::Badarg);
+            };
+            let length = match length {
+                TermIntegerSignMagnitude::Nonnegative(value) => {
+                    i64::try_from(value).map_err(|_| ExceptionSpec::Badarg)?
+                }
+                TermIntegerSignMagnitude::Negative(value) => {
+                    -i64::try_from(value).map_err(|_| ExceptionSpec::Badarg)?
+                }
+                _ => return Err(ExceptionSpec::Badarg),
+            };
+            Ok((start, length))
+        })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_match_scope(
+    options: TermRef<'_>,
+    size: usize,
+) -> Result<(usize, usize), ExceptionSpec> {
+    if options.is_nil() {
+        return Ok((0, size));
+    }
+    let mut scope = None;
+    let mut failure = None;
+    let visit = options
+        .visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(option) => match selected_match_scope_item(option) {
+                Ok(value) => {
+                    scope = Some(value);
+                    true
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    false
+                }
+            },
+            // OTP parse_match_opts_list stops when the cons spine ends,
+            // including an improper tail after at least one option.
+            TermRefListItem::ImproperTail(_) => true,
+        })
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    match visit {
+        TermRefListVisit::Proper { .. } => {}
+        TermRefListVisit::Improper { elements } if elements > 0 => {}
+        _ => return Err(ExceptionSpec::Badarg),
+    }
+    let Some((start, length)) = scope else {
+        return Ok((0, size));
+    };
+    let start = usize::try_from(start).map_err(|_| ExceptionSpec::Badarg)?;
+    let (lo, hi) = if length < 0 {
+        let count = usize::try_from(-length).map_err(|_| ExceptionSpec::Badarg)?;
+        (
+            start.checked_sub(count).ok_or(ExceptionSpec::Badarg)?,
+            start,
+        )
+    } else {
+        let count = usize::try_from(length).map_err(|_| ExceptionSpec::Badarg)?;
+        (
+            start,
+            start.checked_add(count).ok_or(ExceptionSpec::Badarg)?,
+        )
+    };
+    if hi > size {
+        return Err(ExceptionSpec::Badarg);
+    }
+    Ok((lo, hi))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_match_pattern(
+    pattern: TermRef<'_>,
+    haystack: &[u8],
+) -> Result<Option<(usize, usize)>, ExceptionSpec> {
+    if pattern
+        .bitstring_bit_len()
+        .map_err(crate::arith::selected_projection_exception)?
+        .is_some()
+    {
+        return pattern
+            .with_binary_bytes(|bytes| {
+                if bytes.is_empty() {
+                    return Err(ExceptionSpec::Badarg);
+                }
+                let compiled =
+                    CompiledPattern::build(&[bytes], "bm").ok_or(ExceptionSpec::SystemLimit)?;
+                Ok(compiled.find_matches(haystack, false).into_iter().next())
+            })
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+    }
+    if pattern
+        .tuple_arity()
+        .map_err(crate::arith::selected_projection_exception)?
+        .is_some()
+    {
+        if pattern
+            .tuple_arity()
+            .map_err(crate::arith::selected_projection_exception)?
+            != Some(2)
+        {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let tag = pattern
+            .with_tuple_element(0, |value| {
+                let tag = value.as_atom()?;
+                if tag.as_ref().is_some_and(|atom| atom.as_str() == "bm") {
+                    Ok(Some("bm"))
+                } else if tag.as_ref().is_some_and(|atom| atom.as_str() == "ac") {
+                    Ok(Some("ac"))
+                } else {
+                    Ok(None)
+                }
+            })
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        let found = pattern
+            .with_tuple_element(1, |value| {
+                value.with_magic_ref(|magic| {
+                    magic.with_downcast::<CompiledPattern, _>(|compiled| {
+                        (compiled.tag == tag)
+                            .then(|| compiled.find_matches(haystack, false).into_iter().next())
+                    })
+                })
+            })
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .flatten()
+            .flatten()
+            .ok_or(ExceptionSpec::Badarg)?;
+        return Ok(found);
+    }
+    let mut patterns = Vec::new();
+    let mut failure = None;
+    let visit = pattern
+        .visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(value) => {
+                match value
+                    .as_binary_bytes()
+                    .map_err(crate::arith::selected_projection_exception)
+                {
+                    Ok(Some(bytes)) if !bytes.is_empty() => {
+                        if patterns.try_reserve(1).is_err() {
+                            failure = Some(ExceptionSpec::SystemLimit);
+                            false
+                        } else {
+                            patterns.push(bytes);
+                            true
+                        }
+                    }
+                    Ok(_) => {
+                        failure = Some(ExceptionSpec::Badarg);
+                        false
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        false
+                    }
+                }
+            }
+            TermRefListItem::ImproperTail(_) => {
+                failure = Some(ExceptionSpec::Badarg);
+                false
+            }
+        })
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if !matches!(visit, TermRefListVisit::Proper { .. }) || patterns.is_empty() {
+        return Err(ExceptionSpec::Badarg);
+    }
+    let tag = if patterns.len() == 1 { "bm" } else { "ac" };
+    let slices: Vec<&[u8]> = patterns.iter().map(Vec::as_slice).collect();
+    let compiled = CompiledPattern::build(&slices, tag).ok_or(ExceptionSpec::SystemLimit)?;
+    Ok(compiled.find_matches(haystack, false).into_iter().next())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_match_body<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    scoped: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let found = (|| {
+        let bit_len = args
+            .with_term_ref(0, |subject| subject.bitstring_bit_len())
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        if bit_len % 8 != 0 {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let size = usize::try_from(bit_len / 8).map_err(|_| ExceptionSpec::SystemLimit)?;
+        let (lo, hi) = if scoped {
+            args.with_term_ref(2, |options| selected_match_scope(options, size))
+                .map_err(crate::arith::selected_access_exception)??
+        } else {
+            (0, size)
+        };
+        args.with_term_ref_pair(0, 1, |subject, pattern| {
+            subject.with_binary_bytes(|bytes| {
+                selected_match_pattern(pattern, &bytes[lo..hi])
+                    .map(|found| found.map(|(start, length)| (start + lo, length)))
+            })
+        })
+        .map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?
+        .ok_or(ExceptionSpec::Badarg)?
+    })();
+    match found {
+        Ok(Some((start, length))) => {
+            let Ok(start) = i64::try_from(start) else {
+                return call
+                    .raise(ExceptionSpec::SystemLimit)
+                    .expect("match terminal available");
+            };
+            let Ok(length) = i64::try_from(length) else {
+                return call
+                    .raise(ExceptionSpec::SystemLimit)
+                    .expect("match terminal available");
+            };
+            call.return_built(args, &[], move |builder| {
+                let start = builder.signed_integer(start)?;
+                let length = builder.signed_integer(length)?;
+                let result = builder.tuple(&[start, length])?;
+                builder.select(result)
+            })
+            .unwrap_or_else(|error| {
+                call.raise(crate::arith::selected_install_exception(error))
+                    .expect("rejected match build leaves exception terminal available")
+            })
+        }
+        Ok(None) => call
+            .return_atom(args, erly_symbols::Atom::known("nomatch"))
+            .unwrap_or_else(|error| {
+                call.raise(crate::arith::selected_install_exception(error))
+                    .expect("rejected nomatch terminal leaves exception terminal available")
+            }),
+        Err(error) => call.raise(error).expect("match failure terminal available"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 2, cost = 1)]
+pub fn bif_binary_match_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_match_body(call, args, false)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 3, cost = 1)]
+pub fn bif_binary_match_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_match_body(call, args, true)
 }
 
 // ---------------------------------------------------------------------------
