@@ -1,6 +1,7 @@
 //! OTP's built-in `erl_tracer` module forwards a local Port State through
 //! the same trace session order as a process tracer. The IP port exercises
-//! the Module callback route for receive, send, call, and exception_from.
+//! the Module callback route for receive, send, call, and exception_from. A
+//! packet-framed OS port checks that the same callback can use port_command.
 
 mod support;
 
