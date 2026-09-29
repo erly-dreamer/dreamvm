@@ -34672,6 +34672,127 @@ impl RunningYieldingResumeDestination<'_, '_> {
         plan: PreparedTermBuildPlan,
         local_roots: &[dreamvm_error::YieldingRootId],
     ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_error::YieldingResumeFailure> {
+        if plan.is_bounded_cons_build() {
+            use dreamvm_gc::{
+                ProcessRegionConsBuildAttempt as Attempt, ProcessRegionConsGrowthFailure as Failure,
+            };
+            let pins = self
+                .task
+                .interp
+                .pin_resident_yielding_roots(self.heap_scope, local_roots)?;
+            let atom_table = self.resident.context.state.arc_atom_table();
+            let lease = self.resident.context.state.term_domain_lease();
+            let pending = match self
+                .heap_scope
+                .try_bounded_cons_build(lease, plan, pins, |atom: erly_symbols::Atom| {
+                    atom_table.intern(atom.as_str())
+                })
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?
+            {
+                Attempt::Appended(built) => return Ok(built),
+                Attempt::NeedsGrowth(pending) => pending,
+            };
+            let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+            let slab_extent = self.task.interp.resident_yielding_root_storage_extent()?;
+            let root_plan = RootCountPlan::running(
+                self.resident.process(),
+                &self.task.interp,
+                x_extent,
+                y_extent,
+            );
+            // Some signal and deferred-build entries retain no roots. Their
+            // physical extents still participate in immutable and mutable walks.
+            let process = self.resident.process();
+            let process_walk_extent = process
+                .inbox
+                .entry_count()
+                .saturating_add(process.inbox.pending_signal_len())
+                .saturating_add(
+                    process
+                        .rare_opt()
+                        .map_or(0, |rare| rare.deferred_message_builders.len()),
+                );
+            // Charge the entire completed count pass before growth preparation
+            // can refuse, including holders and physical holes outside X/Y.
+            let count_work = x_extent
+                .saturating_add(y_extent)
+                .saturating_add(root_plan.capacity())
+                .saturating_add(slab_extent)
+                .saturating_add(process_walk_extent.saturating_mul(2));
+            let count_reductions = u32::try_from(count_work.div_ceil(32)).unwrap_or(u32::MAX);
+            self.task
+                .interp
+                .charge_resident_yielding_reductions(count_reductions);
+            self.heap_scope
+                .charge_bounded_cons_growth_attempt(lease, &pending, root_plan.capacity(), |work| {
+                    let reductions = u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX);
+                    self.task
+                        .interp
+                        .charge_resident_yielding_reductions(reductions);
+                })
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+            // Inventory refusal can follow a partial slot enumeration. Charge
+            // the entire exact traversal bound before lending mutable roots.
+            let inventory_work = root_plan
+                .capacity()
+                .saturating_mul(2)
+                .saturating_add(slab_extent)
+                .saturating_add(process_walk_extent.saturating_mul(2));
+            let inventory_reductions =
+                u32::try_from(inventory_work.div_ceil(32)).unwrap_or(u32::MAX);
+            self.task
+                .interp
+                .charge_resident_yielding_reductions(inventory_reductions);
+            let authority = self
+                .task
+                .interp
+                .current_dispatch_literal_semantic_authority();
+            let grow = |capability| {
+                self.resident.with_running_root_inventory(
+                    self.task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut zero_roots = None;
+                        let outcome = self.heap_scope.grow_bounded_cons_build(
+                            term_lease,
+                            pending,
+                            capability,
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero, refresh) =
+                                    inventory.into_process_region_collection_parts();
+                                zero_roots = Some(zero);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                    roots, refresh,
+                                ))
+                            },
+                        );
+                        drop(zero_roots);
+                        outcome
+                    },
+                )
+            };
+            let outcome = match authority {
+                Some(authority) => authority.consume(|capability| grow(Some(capability))),
+                None => grow(None),
+            };
+            return outcome
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
+                .map(|(built, _, retirement_incident)| {
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "yielding-cons",
+                    );
+                    built
+                })
+                .map_err(|failure| match failure {
+                    Failure::Inventory(_) => dreamvm_error::YieldingResumeFailure::RootInventory,
+                    Failure::Allocation => dreamvm_error::YieldingResumeFailure::Allocation,
+                    Failure::Build(_) => dreamvm_error::YieldingResumeFailure::Build,
+                });
+        }
         let ordinals = self
             .task
             .interp

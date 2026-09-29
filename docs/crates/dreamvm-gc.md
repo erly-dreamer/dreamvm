@@ -96,6 +96,20 @@ to cons one existing item onto the accumulating list. Vacant B5 young capacity
 publishes without moving roots; exhausted capacity grows the sole owner and
 rewrites every admitted slot before returning an opaque built result. The
 scope preserves binary-vheap usage because this step adds no binary lease.
+Bounded cons-only semantic plans share that writer. Their selected source pins
+validate under the current owner before vacant capacity appends without a
+complete-inventory scan. Exhaustion returns an opaque stamped receipt, consumed
+in the same stopped turn under the complete root inventory for geometric
+growth. The transaction rewrites its complete prefix and transient pins once,
+refreshes semantic workspaces, and returns the retirement incident for scheduler
+reporting. Before moving admission, the scheduler precharges a conservative
+attempt bound from exact source and selected destination capacities, complete
+roots and transient pins, and deep cold payload extents. The fixed bound charges
+the descriptor metadata scan before traversal; payload lengths then charge
+copying before owner withdrawal. Vacant destination initialization and late
+allocation refusal remain covered even when the transaction never commits.
+Inventory construction has its separate existing charge. Every refusal before
+publication preserves the source slab and heap owner.
 The resident map-query collection category carries its ordinary roots,
 semantic roots, and separate result slot. Postcollection refresh receives the
 first two ranges while the result slot remains in the rewritten root inventory.

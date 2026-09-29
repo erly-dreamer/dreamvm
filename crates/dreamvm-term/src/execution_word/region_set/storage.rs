@@ -22945,6 +22945,91 @@ impl RegionSetOwner {
         )))
     }
 
+    /// Charge a conservative bound before any moving cons-growth attempt.
+    ///
+    /// The fixed source and selected destination extents are charged before
+    /// visiting the descriptor directory. Borrow-only descriptor metadata then
+    /// adds every deep-copy limb, child, and native field-name extent. All
+    /// charges precede owner withdrawal, including attempts that later refuse.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an unavailable source, invalid cold metadata, or impossible growth.
+    #[doc(hidden)]
+    pub fn charge_prepared_cons_growth_attempt(
+        &self,
+        lease: &SchedulerTermLease,
+        existing_root_count: usize,
+        plan: &PreparedTermBuild,
+        mut charge: impl FnMut(usize),
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        self.root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        let descriptor = source.descriptor;
+        let capacity = Self::cons_build_growth_capacity(descriptor, plan.direct_words)?;
+        // Repeated validation, start initialization, copied words, root
+        // rewrite, publication, and retirement share this conservative bound.
+        let fixed = descriptor
+            .young_capacity
+            .saturating_add(descriptor.old_capacity)
+            .saturating_add(descriptor.cold_capacity)
+            .saturating_add(capacity)
+            .saturating_add(descriptor.old_capacity)
+            .saturating_add(descriptor.cold_capacity)
+            .saturating_add(existing_root_count)
+            .saturating_add(plan.nodes.len());
+        charge(fixed.saturating_mul(8));
+        let mut payload = 0_usize;
+        let mut manifest_count = 0;
+        for index in 0..descriptor.cold_len {
+            let (slot, record, _) = source
+                .record_pointer(index)
+                .map_err(map_term_build_relocation_rejection)?;
+            if matches!(
+                record.kind,
+                DescriptorRecordKind::ResidentBigInt
+                    | DescriptorRecordKind::ResidentFun
+                    | DescriptorRecordKind::ResidentFlatMap
+                    | DescriptorRecordKind::ResidentNativeRecord
+            ) {
+                // The existing borrow-only shape projection reads lengths in
+                // constant work without copying or visiting payload elements.
+                let shape =
+                    detach_descriptor_plan(&source, index, slot.generation, &mut manifest_count)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                payload = payload.saturating_add(shape.fragment_span);
+            } else if record.kind == DescriptorRecordKind::ResidentMapOrigin {
+                payload = payload.saturating_add(ResidentMapOriginDescriptor::CHILD_COUNT);
+            } else if record.kind == DescriptorRecordKind::ResidentMatchContext {
+                payload = payload.saturating_add(1);
+            }
+        }
+        charge(payload.saturating_mul(8));
+        Ok(())
+    }
+
+    fn cons_build_growth_capacity(
+        descriptor: CanonicalDescriptor,
+        direct_words: usize,
+    ) -> Result<usize, RegionSetTermBuildRejection> {
+        let needed = descriptor
+            .young_len
+            .checked_add(direct_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let capacity = needed
+            .max(descriptor.young_capacity.saturating_add(1))
+            .max(64)
+            .checked_next_power_of_two()
+            .filter(|capacity| u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS))
+            .unwrap_or(needed);
+        if capacity <= descriptor.young_capacity {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+        Ok(capacity)
+    }
+
     /// Grow the sole owner geometrically under complete roots, then append.
     ///
     /// The complete prefix and bounded transient suffix are rewritten together.
@@ -22967,19 +23052,7 @@ impl RegionSetOwner {
         let descriptor = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?
             .descriptor;
-        let needed = descriptor
-            .young_len
-            .checked_add(plan.direct_words)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let capacity = needed
-            .max(descriptor.young_capacity.saturating_add(1))
-            .max(64)
-            .checked_next_power_of_two()
-            .filter(|capacity| u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS))
-            .unwrap_or(needed);
-        if capacity <= descriptor.young_capacity {
-            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-        }
+        let capacity = Self::cons_build_growth_capacity(descriptor, plan.direct_words)?;
         let work = existing_roots
             .len()
             .saturating_add(descriptor.young_len)
@@ -67458,6 +67531,66 @@ mod tests {
                 assert_eq!(list.visit_list(32, |_| true).unwrap(), RegionSetListVisit::Proper { elements: 17 });
             })
             .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn bounded_cons_growth_precharge_covers_vacant_capacity_and_deep_payloads() {
+        let domain = Domain::new();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let head = builder.small(1)?;
+            let tail = builder.nil()?;
+            let result = builder.cons(head, tail)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let limbs = vec![1; 4096];
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(2, 4096, DirectStartShape::Boxed),
+                old: direct_input_with_capacity(2, 2048, DirectStartShape::Cons),
+                resident_descriptors: vec![
+                    Some(big_int(ResidentBigIntSign::Positive, &limbs)),
+                    Some(fun(&domain, vec![nil_word(); 127].into_boxed_slice())),
+                    Some(flat_map(32)),
+                    Some(native_record(32)),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let descriptor = owner.current_descriptor().unwrap();
+        let capacity =
+            RegionSetOwner::cons_build_growth_capacity(descriptor, plan.direct_words).unwrap();
+        let mut charges = Vec::new();
+        owner
+            .charge_prepared_cons_growth_attempt(&domain.lease, 23, &plan, |work| {
+                // Both callbacks run while the exact stopped source still owns all
+                // coordinates. Merely asking for the attempt bound publishes nothing.
+                assert!(
+                    identity.same_publication(&owner.root_scan_identity(&domain.lease).unwrap())
+                );
+                charges.push(work);
+            })
+            .unwrap();
+        assert_eq!(charges.len(), 2);
+        // Source vacant words, destination vacant initialization, complete
+        // roots, and cold directory traversal are covered before metadata reads.
+        assert!(charges[0] >= (4096 + 2048 + capacity + 2048 + 23) * 8);
+        // Actual copied cold extents contribute independently of descriptor
+        // count: BigInt limbs, Fun environment, map children, and record fields.
+        assert!(charges[1] >= (4096 + 127 + 64 + 64) * 8);
+        assert_eq!(owner.current_descriptor().unwrap(), descriptor);
         owner.close();
     }
 

@@ -257,6 +257,156 @@ mod guarded_owned_cohort_tests {
 }
 
 #[cfg(test)]
+mod bounded_cons_process_facade_tests {
+    use super::*;
+    use core::convert::Infallible;
+
+    fn cons_plan() -> PreparedTermBuildPlan {
+        PreparedTermBuildPlan::build(1, |builder, roots| {
+            let mut tail = builder.existing(roots.get(0).unwrap())?;
+            let head = builder.small(7)?;
+            for _ in 0..64 {
+                tail = builder.cons(head, tail)?;
+            }
+            builder.select_result(tail)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn cons_inventory_refusal_retries_and_growth_preserves_unselected_roots() {
+        let vm = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = vm.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut accumulator = heap.with_term_scope(|scope| scope.nil());
+        let mut unrelated = accumulator;
+        let initial = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(99)?;
+            let tuple = builder.tuple(&[value])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        heap.with_term_scope(|mut scope| {
+            scope
+                .prepare_term_build(
+                    &lease,
+                    initial,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                    |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+                .publish_into(&mut unrelated);
+        });
+        let mut appended = 0;
+        let mut grew = 0;
+        let mut refused = false;
+        for _ in 0..4 {
+            heap.with_term_scope(|mut scope| {
+                let capture = |scope: &mut ProcessTermScope<'_>| {
+                    let pin = scope
+                        .with_term_ref(accumulator, |value| ProcessTermScope::pin_term_ref(&value))
+                        .unwrap()
+                        .unwrap();
+                    scope
+                        .try_bounded_cons_build(
+                            &lease,
+                            cons_plan(),
+                            vec![pin],
+                            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                        )
+                        .unwrap()
+                };
+                let built = match capture(&mut scope) {
+                    ProcessRegionConsBuildAttempt::Appended(built) => {
+                        appended += 1;
+                        built
+                    }
+                    ProcessRegionConsBuildAttempt::NeedsGrowth(mut pending) => {
+                        let mut attempted_work = 0_usize;
+                        if !refused {
+                            scope
+                                .charge_bounded_cons_growth_attempt(&lease, &pending, 2, |work| {
+                                    attempted_work = attempted_work.saturating_add(work);
+                                })
+                                .unwrap();
+                            assert!(attempted_work >= 64 * 8);
+                            let before = [accumulator, unrelated];
+                            let failure =
+                                scope.grow_bounded_cons_build(&lease, pending, None, |_| {
+                                    Err::<(Rootset<'_>, ProcessRegionPostCollection<'_>), _>(
+                                        "inventory unavailable",
+                                    )
+                                });
+                            assert!(matches!(
+                                failure,
+                                Err(ProcessRegionConsGrowthFailure::Inventory(
+                                    "inventory unavailable"
+                                ))
+                            ));
+                            assert_eq!([accumulator, unrelated], before);
+                            refused = true;
+                            pending = match capture(&mut scope) {
+                                ProcessRegionConsBuildAttempt::NeedsGrowth(pending) => pending,
+                                _ => panic!("refusal preserves the exhausted owner"),
+                            };
+                        }
+                        // A refused attempt is still charged. Retrying its
+                        // conserved owner receives a fresh prepublication charge.
+                        let before_retry = attempted_work;
+                        scope
+                            .charge_bounded_cons_growth_attempt(&lease, &pending, 2, |work| {
+                                attempted_work = attempted_work.saturating_add(work);
+                            })
+                            .unwrap();
+                        assert!(attempted_work > before_retry);
+                        let (built, work, retirement_incident) = scope
+                            .grow_bounded_cons_build(&lease, pending, None, |admission| {
+                                admission.admit(accumulator).unwrap();
+                                admission.admit(unrelated).unwrap();
+                                let mut roots = Rootset::with_capacity(2);
+                                roots.push(&mut accumulator);
+                                roots.push(&mut unrelated);
+                                Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+                            })
+                            .unwrap();
+                        assert!(work > 0);
+                        assert!(!retirement_incident);
+                        grew += 1;
+                        built
+                    }
+                };
+                built.publish_into(&mut accumulator);
+                scope
+                    .with_term_ref(unrelated, |term| {
+                        assert_eq!(
+                            term.with_tuple_element(0, |child| child.as_small())
+                                .unwrap(),
+                            Some(Some(99))
+                        );
+                    })
+                    .unwrap();
+            });
+        }
+        assert!(refused && appended > 0 && grew > 0);
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(accumulator, |term| {
+                    assert_eq!(
+                        term.visit_list(256, |_| true).unwrap(),
+                        RegionSetListVisit::Proper { elements: 256 }
+                    );
+                })
+                .unwrap();
+        });
+    }
+}
+
+#[cfg(test)]
 mod active_writable_process_facade_tests {
     use core::convert::Infallible;
 
@@ -3736,6 +3886,196 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Try a bounded rooted-cons plan before enumerating complete roots.
+    ///
+    /// Sources stay in the caller's selected slab. Transient pins validate the
+    /// exact publication; only vacant nonmoving capacity can commit here.
+    /// `NeedsGrowth` is consumed immediately through the complete-root sibling.
+    ///
+    /// # Errors
+    ///
+    /// Every typed rejection precedes direct-word or owner publication.
+    #[doc(hidden)]
+    pub fn try_bounded_cons_build<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        plan: PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+    ) -> Result<ProcessRegionConsBuildAttempt, ProcessRegionConsBuildFailure<ResolveError>> {
+        use ProcessRegionConsBuildFailure::{Build, Preparation};
+        use ProcessRegionTermBuildPreparationFailure as Failure;
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(|error| Preparation(Failure::TermDomain(error)))?;
+        let pin_count = pins.len();
+        let prepared = plan
+            .prepare_same_vm_process_term_build_with_transient_pins(resolve_atom, 0, pin_count)
+            .map_err(|error| Preparation(Failure::Plan(error)))?;
+        let local_roots = self
+            .heap
+            .region_set
+            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
+            .map_err(|error| Preparation(Failure::Pins(error)))?;
+        let base = self.heap.region_set_binary_vheap_base();
+        match self
+            .heap
+            .region_set
+            .try_install_prepared_cons_build(lease, &local_roots, &prepared, base)
+            .map_err(Build)?
+        {
+            Some(commit) => {
+                debug_assert!(commit.rewritten_existing_roots.is_none());
+                self.heap.settle_region_set_binary_usage(
+                    commit.replacement_young_binary_words,
+                    commit.replacement_old_binary_words,
+                );
+                Ok(ProcessRegionConsBuildAttempt::Appended(ProcessBuiltTerm {
+                    word: commit.exported_root,
+                    _thread_bound: core::marker::PhantomData,
+                }))
+            }
+            None => Ok(ProcessRegionConsBuildAttempt::NeedsGrowth(
+                PreparedProcessRegionConsBuild {
+                    identity,
+                    local_roots,
+                    plan: prepared,
+                },
+            )),
+        }
+    }
+
+    /// Precharge the complete conservative moving-growth attempt.
+    ///
+    /// The receipt remains borrowed and the owner remains installed. Fixed
+    /// extents are charged before the cold metadata scan; deep payload extents
+    /// are charged before any copying, even when later admission refuses.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale receipts, unavailable sources, or impossible growth.
+    #[doc(hidden)]
+    pub fn charge_bounded_cons_growth_attempt(
+        &self,
+        lease: &SchedulerTermLease,
+        pending: &PreparedProcessRegionConsBuild,
+        complete_root_count: usize,
+        charge: impl FnMut(usize),
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        if !identity.same_publication(&pending.identity) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        self.heap.region_set.charge_prepared_cons_growth_attempt(
+            lease,
+            complete_root_count.saturating_add(pending.local_roots.len()),
+            &pending.plan,
+            charge,
+        )
+    }
+
+    /// Consume a cons growth receipt under the complete selected root authority.
+    ///
+    /// The source stamp, all scratch, and ordinal arithmetic precede growth.
+    /// Its single replacement rewrites complete roots and bounded transient
+    /// inputs together. Only the complete prefix is published back to holders;
+    /// postcollection semantic refresh finishes before the opaque result leaves.
+    /// The returned extent is diagnostic; scheduler work is precharged by
+    /// `charge_bounded_cons_growth_attempt` before admission or copying.
+    ///
+    /// # Errors
+    ///
+    /// Every rejection conserves the original owner and caller root slots.
+    #[doc(hidden)]
+    pub fn grow_bounded_cons_build<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        mut pending: PreparedProcessRegionConsBuild,
+        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<(ProcessBuiltTerm, usize, bool), ProcessRegionConsGrowthFailure<InventoryError>>
+    {
+        use ProcessRegionConsGrowthFailure::{Allocation, Build, Inventory};
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(|error| Build(RegionSetTermBuildRejection::TermDomain(error)))?;
+        if !identity.same_publication(&pending.identity) {
+            return Err(Build(RegionSetTermBuildRejection::InvalidBuiltTerm));
+        }
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let (mut roots, refresh) = build(&mut admission).map_err(Inventory)?;
+        drop(admission);
+        let complete_count = roots.len();
+        let combined_count = complete_count
+            .checked_add(pending.local_roots.len())
+            .ok_or(Allocation)?;
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(combined_count)
+            .map_err(|_| Allocation)?;
+        words.extend(roots.iter().copied());
+        words.extend(pending.local_roots.iter().copied());
+        pending
+            .plan
+            .prepend_existing_root_prefix(complete_count)
+            .map_err(Build)?;
+        let base = self.heap.region_set_binary_vheap_base();
+        let (commit, work) = self
+            .heap
+            .region_set
+            .install_prepared_cons_build_growing(
+                lease,
+                words.into_boxed_slice(),
+                &pending.plan,
+                base,
+            )
+            .map_err(Build)?;
+        let rewritten = commit
+            .rewritten_existing_roots
+            .as_ref()
+            .expect("cons growth returns its complete rewritten root prefix");
+        for (slot, word) in roots
+            .slots_mut()
+            .zip(rewritten[..complete_count].iter().copied())
+        {
+            **slot = word;
+        }
+        refresh.run(
+            &self.heap.region_set,
+            lease,
+            capability,
+            &rewritten[..complete_count],
+        );
+        self.heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
+        Ok((
+            ProcessBuiltTerm {
+                word: commit.exported_root,
+                _thread_bound: core::marker::PhantomData,
+            },
+            work,
+            commit.retirement_incident,
+        ))
+    }
     /// Prepare one direct term build over transaction-local resident pins.
     ///
     /// The complete process root inventory remains the published prefix. Pins
@@ -5845,6 +6185,50 @@ pub struct ProcessRegionTermBuilder<'heap, 'roots> {
     root_words: Box<[ExecutionWord]>,
     prepared: PreparedTermBuild,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Result of a bounded cons build before any moving-root admission.
+#[doc(hidden)]
+#[must_use = "a cons result must publish or its growth receipt must be consumed"]
+pub enum ProcessRegionConsBuildAttempt {
+    /// Vacant direct capacity committed without moving existing roots.
+    Appended(ProcessBuiltTerm),
+    /// The same semantic plan needs complete roots for geometric growth.
+    NeedsGrowth(PreparedProcessRegionConsBuild),
+}
+
+/// Move-only owner-stamped cons preparation consumed in the same stopped turn.
+///
+/// Its bounded transient inputs expose no word or owner projection. The caller
+/// keeps the original sources in its resident root slab until publication.
+#[doc(hidden)]
+#[must_use = "prepared cons growth must settle under complete resident roots"]
+pub struct PreparedProcessRegionConsBuild {
+    identity: RegionRootScanIdentity,
+    local_roots: Box<[ExecutionWord]>,
+    plan: PreparedTermBuild,
+}
+
+/// A bounded cons attempt rejected before its first owner mutation.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionConsBuildFailure<ResolveError> {
+    /// Owner, semantic-plan, or transient-pin preparation failed.
+    Preparation(ProcessRegionTermBuildPreparationFailure<core::convert::Infallible, ResolveError>),
+    /// Direct capacity or construction validation failed.
+    Build(RegionSetTermBuildRejection),
+}
+
+/// A complete-root cons growth rejected without publishing a result.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionConsGrowthFailure<InventoryError> {
+    /// The selected complete holder inventory refused admission.
+    Inventory(InventoryError),
+    /// Complete-root scratch could not be reserved.
+    Allocation,
+    /// The exact owner, source stamp, or geometric growth rejected.
+    Build(RegionSetTermBuildRejection),
 }
 
 /// Prepared fused literal import and enclosing build under one root inventory.

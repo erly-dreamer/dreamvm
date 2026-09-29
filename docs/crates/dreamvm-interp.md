@@ -1013,7 +1013,14 @@ process-owned `ExecutionWord` spill through the versioned scheduler statepoint
 segment instead. The
 running scope admits its selected X and Y extents, dictionary, caught trace,
 exception, pending exception events, pending apply state, and yielding BIF.
-The yielding holder owns a generational root slab. Binary-length, bounded
+The yielding holder owns a generational root slab. An intrusive vacancy index
+selects reusable slots without scanning retained values. An occupancy index
+bounds category-rank and mutation work by the machine index width while
+preserving stable slot identities and collector order. Take/restore rollback
+unlinks the exact vacancy without allocating, and exhausted generations never
+reenter reuse. Bounded cons builds capture opaque source pins from this same
+slab; only geometric growth asks for its complete mutable root inventory.
+Binary-length, bounded
 binary-window, and small-integer requests validate the wrapper and slot
 generations before joining the process term scope, while the complete root
 inventory visits only occupied slots. A scoped binary-window request delegates

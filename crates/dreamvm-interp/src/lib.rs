@@ -45687,6 +45687,59 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .release(root)
     }
 
+    /// Capture a bounded selected cohort as opaque transaction-local pins.
+    ///
+    /// Generations validate before any projection. The slab keeps every source
+    /// live until the same stopped cons transaction publishes its result.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn pin_resident_yielding_roots(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        roots: &[dreamvm_error::YieldingRootId],
+    ) -> Result<Vec<dreamvm_term::RegionSetPinnedTerm>, dreamvm_error::YieldingResumeFailure> {
+        if roots.len() > 65 {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let slab = &self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots;
+        for root in roots {
+            slab.validate(*root)?;
+        }
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(roots.len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        for root in roots {
+            let word = slab.word(*root)?;
+            let pin = scope
+                .with_term_ref(word, |value| dreamvm_gc::ProcessTermScope::pin_term_ref(&value))
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?;
+            pins.push(pin);
+        }
+        Ok(pins)
+    }
+
+    /// Physical root and snapshot slots examined by complete-root traversal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_root_storage_extent(
+        &self,
+    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
+        let holder = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        Ok(holder
+            .roots
+            .slots
+            .len()
+            .saturating_add(holder.map_snapshots.slots.len()))
+    }
+
     /// Translate continuation-local root IDs into their category ordinals.
     ///
     /// This is the sole bridge into the scheduler's verified category-major
