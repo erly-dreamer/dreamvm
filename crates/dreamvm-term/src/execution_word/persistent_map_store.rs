@@ -19524,6 +19524,10 @@ mod tests {
                 _ => panic!("borrowed mixed comparison exceeded its one-step budget"),
             }
         }
+        drop(left);
+        drop(right);
+        drop(pair);
+        drop(store_root);
         drop(schedule);
         assert!(initial_probe.upgrade().is_none());
         assert!(foreign_probe.upgrade().is_none());
