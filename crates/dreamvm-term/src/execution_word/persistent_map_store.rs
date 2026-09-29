@@ -11554,6 +11554,257 @@ impl OwnedSemanticMapSorter {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OwnedSemanticNestedStoreCapacity {
+    stores: usize,
+    indices: usize,
+    store_starts: usize,
+    entry_checkpoints: usize,
+}
+
+pub(super) enum OwnedSemanticNestedStoreProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required: OwnedSemanticNestedStoreCapacity,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+/// First nested-Store preparation stage for detached Fragment maps. It
+/// records immutable physical checkpoints and nested Store dependencies one
+/// key or value at a time. The exact source remains in `discovery`, which is
+/// passed back on every continuation; this cursor holds only cloned Store
+/// edges and scalar checkpoints. Fragment roots inside Store entries require
+/// the later cross-backing stage before comparison can publish.
+pub(super) struct OwnedSemanticNestedStoreDiscovery {
+    source_identity: Option<UniqueFragmentIdentity>,
+    initial_index: usize,
+    stores: Vec<Arc<PersistentMapStore>>,
+    indices: SemanticTable<PersistentNestedStoreIdentity, usize>,
+    store_starts: Vec<usize>,
+    entry_checkpoints: Vec<OtpHamtCursorCheckpoint>,
+    current_store: usize,
+    current_checkpoint: Option<OtpHamtCursorCheckpoint>,
+    scan_started: bool,
+    side: u8,
+}
+
+impl OwnedSemanticNestedStoreDiscovery {
+    pub(super) fn new(
+        discovery: &OwnedSemanticMapDiscovery,
+    ) -> Result<Self, PersistentMapRejection> {
+        if !discovery.complete {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map discovery is incomplete",
+            });
+        }
+        Ok(Self {
+            source_identity: discovery.edge.as_ref().map(|edge| edge.identity()),
+            initial_index: 0,
+            stores: Vec::new(),
+            indices: SemanticTable::default(),
+            store_starts: Vec::new(),
+            entry_checkpoints: Vec::new(),
+            current_store: 0,
+            current_checkpoint: None,
+            scan_started: false,
+            side: 0,
+        })
+    }
+
+    pub(super) fn reserve_capacity(
+        &mut self,
+        required: OwnedSemanticNestedStoreCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        if required.stores > self.stores.len() {
+            let additional = required.stores - self.stores.len();
+            reserve_semantic_vec(
+                &mut self.stores,
+                additional,
+                false,
+                "owned semantic nested Stores",
+            )?;
+        }
+        if required.indices > self.indices.len() {
+            let additional = required.indices - self.indices.len();
+            reserve_semantic_table(
+                &mut self.indices,
+                additional,
+                "owned semantic nested Store indices",
+            )?;
+        }
+        if required.store_starts > self.store_starts.len() {
+            let additional = required.store_starts - self.store_starts.len();
+            reserve_semantic_vec(
+                &mut self.store_starts,
+                additional,
+                false,
+                "owned semantic nested Store ranges",
+            )?;
+        }
+        if required.entry_checkpoints > self.entry_checkpoints.len() {
+            let additional = required.entry_checkpoints - self.entry_checkpoints.len();
+            reserve_semantic_vec(
+                &mut self.entry_checkpoints,
+                additional,
+                false,
+                "owned semantic nested Store checkpoints",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn has_capacity(&self, required: OwnedSemanticNestedStoreCapacity) -> bool {
+        self.stores.capacity() >= required.stores
+            && self.indices.capacity() >= required.indices
+            && self.store_starts.capacity() >= required.store_starts
+            && self.entry_checkpoints.capacity() >= required.entry_checkpoints
+    }
+
+    fn required_for_store(&self) -> Result<OwnedSemanticNestedStoreCapacity, PersistentMapRejection> {
+        Ok(OwnedSemanticNestedStoreCapacity {
+            stores: self
+                .stores
+                .len()
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+            indices: self
+                .indices
+                .len()
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+            ..OwnedSemanticNestedStoreCapacity::default()
+        })
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        discovery: &OwnedSemanticMapDiscovery,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticNestedStoreProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store discovery needs work budget",
+            });
+        }
+        if !discovery.complete
+            || self.source_identity != discovery.edge.as_ref().map(|edge| edge.identity())
+        {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            if let Some(opaque) = discovery.opaque_maps.get(self.initial_index) {
+                let identity = PersistentNestedStoreIdentity::from_store(&opaque.store);
+                if !self.indices.contains_key(&identity) {
+                    let required = self.required_for_store()?;
+                    if !self.has_capacity(required) {
+                        return Ok(OwnedSemanticNestedStoreProgress::NeedCapacity {
+                            work_charged: charged,
+                            required,
+                        });
+                    }
+                    let index = self.stores.len();
+                    self.stores.push(Arc::clone(&opaque.store));
+                    self.indices.insert(identity, index);
+                }
+                self.initial_index += 1;
+                charged += 1;
+                continue;
+            }
+            let Some(store) = self.stores.get(self.current_store).cloned() else {
+                return Ok(OwnedSemanticNestedStoreProgress::Ready {
+                    work_charged: charged,
+                });
+            };
+            if !self.scan_started {
+                let required = OwnedSemanticNestedStoreCapacity {
+                    store_starts: self
+                        .store_starts
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    ..OwnedSemanticNestedStoreCapacity::default()
+                };
+                if !self.has_capacity(required) {
+                    return Ok(OwnedSemanticNestedStoreProgress::NeedCapacity {
+                        work_charged: charged,
+                        required,
+                    });
+                }
+                self.current_checkpoint = store.map.cursor().map_err(map_cursor_error)?.checkpoint();
+                self.store_starts.push(self.entry_checkpoints.len());
+                self.scan_started = true;
+                charged += 1;
+                continue;
+            }
+            let Some(checkpoint) = self.current_checkpoint else {
+                self.current_store += 1;
+                self.scan_started = false;
+                charged += 1;
+                continue;
+            };
+            let entry = store
+                .map
+                .entry_from_checkpoint(checkpoint)
+                .map_err(map_snapshot_resume_error)?;
+            if self.side < 2 {
+                let root = if self.side == 0 { entry.key() } else { entry.value() };
+                if let Some(child) = root.nested_store_edge() {
+                    let identity = child.identity();
+                    if !self.indices.contains_key(&identity) {
+                        let required = self.required_for_store()?;
+                        if !self.has_capacity(required) {
+                            return Ok(OwnedSemanticNestedStoreProgress::NeedCapacity {
+                                work_charged: charged,
+                                required,
+                            });
+                        }
+                        let index = self.stores.len();
+                        self.stores.push(Arc::clone(&child.0));
+                        self.indices.insert(identity, index);
+                    }
+                }
+                self.side += 1;
+                charged += 1;
+                continue;
+            }
+            let required = OwnedSemanticNestedStoreCapacity {
+                entry_checkpoints: self
+                    .entry_checkpoints
+                    .len()
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+                ..OwnedSemanticNestedStoreCapacity::default()
+            };
+            if !self.has_capacity(required) {
+                return Ok(OwnedSemanticNestedStoreProgress::NeedCapacity {
+                    work_charged: charged,
+                    required,
+                });
+            }
+            let mut cursor = store
+                .map
+                .cursor_from_checkpoint(checkpoint)
+                .map_err(map_snapshot_resume_error)?;
+            cursor.advance().map_err(map_snapshot_resume_error)?;
+            let next = cursor.checkpoint();
+            self.entry_checkpoints.push(checkpoint);
+            self.current_checkpoint = next;
+            self.side = 0;
+            charged += 1;
+        }
+        Ok(OwnedSemanticNestedStoreProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 fn fragment_object_field_count(
     owner: &impl FragmentSemanticOwner,
     backing: &FragmentBackingV1,
