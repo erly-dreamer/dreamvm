@@ -1,4 +1,4 @@
-//! Direct resource creation, size, and empty-buffer skip against pinned OTP.
+//! Direct buffer creation, size, skip, and iovec write against pinned OTP.
 
 mod support;
 
@@ -20,6 +20,19 @@ main(_) ->
     io:format("skip_negative|~p~n", [guard(fun() -> prim_buffer:skip(Buffer, -1) end)]),
     io:format("skip_overflow|~p~n", [guard(fun() -> prim_buffer:skip(Buffer, 18446744073709551616) end)]),
     io:format("skip_wrong_ref|~p~n", [guard(fun() -> prim_buffer:skip(make_ref(), 0) end)]),
+    Written = prim_buffer:new(),
+    io:format("write_flat|~p~n", [guard(fun() -> prim_buffer:write(Written, [<<"ab">>, <<>>, <<"cd">>]) end)]),
+    io:format("written_size|~p~n", [prim_buffer:size(Written)]),
+    io:format("skip_written|~p~n", [guard(fun() -> prim_buffer:skip(Written, 2) end)]),
+    io:format("remaining_size|~p~n", [prim_buffer:size(Written)]),
+    io:format("write_bare_binary|~p~n", [guard(fun() -> prim_buffer:write(Written, <<"x">>) end)]),
+    io:format("write_byte|~p~n", [guard(fun() -> prim_buffer:write(Written, [120]) end)]),
+    io:format("write_nested|~p~n", [guard(fun() -> prim_buffer:write(Written, [[<<"x">>]]) end)]),
+    io:format("write_improper|~p~n", [guard(fun() -> prim_buffer:write(Written, [<<"x">>|bad]) end)]),
+    io:format("after_invalid_size|~p~n", [prim_buffer:size(Written)]),
+    Partial = prim_buffer:new(),
+    io:format("write_late_badarg|~p~n", [guard(fun() -> prim_buffer:write(Partial, lists:duplicate(80, <<1>>) ++ [bad]) end)]),
+    io:format("partial_size|~p~n", [prim_buffer:size(Partial)]),
     halt(0).
 
 guard(Fun) ->
@@ -31,7 +44,7 @@ guard(Fun) ->
 "#;
 
 #[test]
-fn prim_buffer_new_size_skip_and_wrong_resource_match_otp() {
+fn prim_buffer_new_size_skip_write_and_wrong_resource_match_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -52,9 +65,25 @@ fn prim_buffer_new_size_skip_and_wrong_resource_match_otp() {
             "skip_negative|{exception,error,badarg}",
             "skip_overflow|{exception,error,badarg}",
             "skip_wrong_ref|{exception,error,badarg}",
+            "write_flat|{return,ok}",
+            "written_size|4",
+            "skip_written|{return,ok}",
+            "remaining_size|2",
+            "write_bare_binary|{exception,error,badarg}",
+            "write_byte|{exception,error,badarg}",
+            "write_nested|{exception,error,badarg}",
+            "write_improper|{exception,error,badarg}",
+            "after_invalid_size|2",
+            "write_late_badarg|{exception,error,badarg}",
+            "partial_size|64",
         ],
         "OTP prim_buffer oracle changed: {otp}"
     );
     let actual = result_lines(&dream);
-    assert_result_lines_match(&actual, &expected, &dream, "prim_buffer new/size/skip");
+    assert_result_lines_match(
+        &actual,
+        &expected,
+        &dream,
+        "prim_buffer new/size/skip/write",
+    );
 }

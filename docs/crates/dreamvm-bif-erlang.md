@@ -802,6 +802,8 @@ OTP's file layout exactly:
   Selected `prim_buffer:new/0` installs a typed buffer resource directly in
   the caller destination, and `size/1` reads its byte count from that resource.
   Selected `skip/2` prepares its fixed `ok` result before removing bytes.
+  Selected `write/2` consumes OTP's flat iovec chunks and retains partial
+  writes when a later chunk has a bad element.
   `io_format` converts DREAM terms through the generic erly formatter with an
   explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
   environments, and native-record fields do not consume native stack before

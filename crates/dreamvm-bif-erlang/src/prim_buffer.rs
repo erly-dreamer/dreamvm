@@ -35,6 +35,11 @@ use dreamvm_bif_traits::{
     NativeOutcome, TermIntegerSignMagnitude,
 };
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+};
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -210,12 +215,14 @@ where
 // iodata flattening (local copy; same pattern as checksum.rs / zlib_mod.rs)
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
     let mut out = Vec::new();
     append_iodata(term, &mut out)?;
     Ok(out)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     match term.view() {
         ReprView::Binary(v) => {
@@ -227,6 +234,7 @@ fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     let mut cursor = list;
     loop {
@@ -246,6 +254,7 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     match elem.view() {
         ReprView::Int(n) if (0..=255).contains(&n) => {
@@ -389,6 +398,7 @@ pub fn bif_prim_buffer_copying_read(buf: Term, size: Term) -> Result<Term, Excep
 ///
 /// OTP source: `prim_buffer_nif.c` `write_nif` --
 /// `enif_inspect_iovec` + `enif_ioq_enqv`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "write", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_write(buf: Term, iodata: Term) -> Result<Term, Exception> {
     let bytes = flatten_iodata(&iodata)?;
@@ -396,6 +406,256 @@ pub fn bif_prim_buffer_write(buf: Term, iodata: Term) -> Result<Term, Exception>
         v.extend_from_slice(&bytes);
         Ok(atom_ok())
     })
+}
+
+/// OTP's NIF accepts a flat, proper list of byte-aligned binaries. It
+/// validates and appends up to 64 list elements before scheduling the tail.
+/// A later bad element therefore leaves earlier complete chunks in the buffer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "write", arity = 2, cost = 1)]
+pub fn bif_prim_buffer_write_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferWriteSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferWriteSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for PrimBufferWriteSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match index {
+            0 | 1 => Some(YieldingRootSeed::Argument(index)),
+            _ => None,
+        }
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [buffer, source] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(PrimBufferWriteContinuation {
+            buffer: *buffer,
+            source: *source,
+            resource: None,
+            cursor: None,
+            head: None,
+            binary: None,
+            chunk: Vec::new(),
+            elements: 0,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const PRIM_BUFFER_WRITE_WORK_PER_SLICE: usize = 32_000;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferWriteContinuation {
+    buffer: YieldingRootId,
+    source: YieldingRootId,
+    resource: Option<ResourceRef>,
+    cursor: Option<YieldingRootId>,
+    head: Option<YieldingRootId>,
+    binary: Option<(usize, usize)>,
+    chunk: Vec<u8>,
+    elements: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrimBufferWriteContinuation {
+    fn reductions(work: usize) -> u32 {
+        u32::try_from(work.div_ceil(32)).expect("one buffer write slice has bounded work")
+    }
+
+    fn badarg(
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn system_limit(
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_system_limit()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn commit_chunk(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+        final_chunk: bool,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let resource = self
+            .resource
+            .as_ref()
+            .and_then(|resource| {
+                resource
+                    .as_erased_any()
+                    .downcast_ref::<PrimBufferResource>()
+            })
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let mut bytes = resource
+            .buf
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if bytes.len().checked_add(self.chunk.len()).is_none() {
+            drop(bytes);
+            return Self::system_limit(context, work);
+        }
+        bytes
+            .try_reserve(self.chunk.len())
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        if final_chunk {
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                builder.select_result(ok)
+            })
+            .map_err(|_| YieldingResumeFailure::Build)?;
+            context.return_prepared_term_plan(plan)?;
+        }
+        bytes.extend_from_slice(&self.chunk);
+        self.chunk.clear();
+        self.elements = 0;
+        Ok(if final_chunk {
+            YieldingBifStep::Complete {
+                reductions: Self::reductions(work),
+            }
+        } else {
+            YieldingBifStep::Yielded {
+                reductions: Self::reductions(work),
+            }
+        })
+    }
+
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0;
+        if self.resource.is_none() {
+            let Some(resource) = context.resource_ref(self.buffer)? else {
+                return Self::badarg(context, work);
+            };
+            if resource.type_name() != std::any::type_name::<PrimBufferResource>()
+                || resource
+                    .as_erased_any()
+                    .downcast_ref::<PrimBufferResource>()
+                    .is_none()
+            {
+                return Self::badarg(context, work);
+            }
+            self.resource = Some(resource);
+        }
+        if self.cursor.is_none() {
+            self.cursor = Some(context.retain_root(self.source)?);
+        }
+        let cursor = self.cursor.expect("buffer write retained its cursor");
+        loop {
+            if work >= PRIM_BUFFER_WRITE_WORK_PER_SLICE {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: Self::reductions(work),
+                });
+            }
+
+            if self.elements == 64 {
+                if self.head.is_none() {
+                    match context.pop_list_root(cursor)? {
+                        YieldingListCell::Nil => return self.commit_chunk(context, work, true),
+                        YieldingListCell::Improper => return Self::badarg(context, work),
+                        YieldingListCell::Cons { head } => self.head = Some(head),
+                    }
+                }
+                return self.commit_chunk(context, work, false);
+            }
+
+            if self.head.is_none() {
+                match context.pop_list_root(cursor)? {
+                    YieldingListCell::Nil => return self.commit_chunk(context, work, true),
+                    YieldingListCell::Improper => return Self::badarg(context, work),
+                    YieldingListCell::Cons { head } => self.head = Some(head),
+                }
+                work += 4;
+                continue;
+            }
+            let head = self.head.expect("buffer write retained a binary head");
+            if self.binary.is_none() {
+                let Some(len) = context.binary_len(head)? else {
+                    return Self::badarg(context, work);
+                };
+                self.binary = Some((len, 0));
+                work += 4;
+                continue;
+            }
+            let (len, offset) = self.binary.expect("buffer write classified a binary");
+            if offset == len {
+                context.release_root(head)?;
+                self.head = None;
+                self.binary = None;
+                self.elements += 1;
+                work += 4;
+                continue;
+            }
+            let take = (len - offset).min(PRIM_BUFFER_WRITE_WORK_PER_SLICE - work);
+            self.chunk
+                .try_reserve(take)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            let before = self.chunk.len();
+            match context.with_binary_window(head, offset, take, |window| {
+                self.chunk.extend_from_slice(window);
+            }) {
+                Ok(Some(())) => self.binary = Some((len, offset + take)),
+                Ok(None) => {
+                    self.chunk.truncate(before);
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                Err(error) => {
+                    self.chunk.truncate(before);
+                    return Err(error);
+                }
+            }
+            work += take;
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for PrimBufferWriteContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
