@@ -298,6 +298,7 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
                         OwnedTerm::portable_small(m as i64).expect("benchmark small integer"),
                         StagedToken::Preserve,
                         false,
+                        dreamvm_resources::SelectedMessageFrom::Process(receivers[src][0].clone()),
                     ),
                 });
                 assert!(routed, "a sibling-owned send must route through the inbox");

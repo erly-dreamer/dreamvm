@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_process::SpawnOpts;
-use dreamvm_resources::{DistEvent, OwnedMessageEnvelope, StagedToken};
+use dreamvm_resources::{DistEvent, OwnedMessageEnvelope, SelectedMessageFrom, StagedToken};
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{ProcessKernel, RootRustHostConfig, Scheduler};
 use dreamvm_term::OwnedTerm;
@@ -68,6 +68,7 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
             OwnedTerm::portable_atom(Atom::known("regsend_after_nodeup")),
             StagedToken::Preserve,
             false,
+            SelectedMessageFrom::Atom(peer.as_atom().clone()),
         ),
     });
 

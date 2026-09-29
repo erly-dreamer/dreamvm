@@ -22,7 +22,8 @@ use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::{DistSendTarget, ExitReason, ProcessStatus, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{
-    DistEvent, OwnedMessageEnvelope, OwnedSeqTraceToken as TransportSeqTraceToken, StagedToken,
+    DistEvent, OwnedMessageEnvelope, OwnedSeqTraceToken as TransportSeqTraceToken,
+    SelectedMessageFrom, StagedToken,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_sched::EntryPoint;
@@ -373,6 +374,7 @@ impl Scenario {
                 OwnedTerm::portable_atom(Atom::known("selected_send_go")),
                 StagedToken::Install(token),
                 false,
+                SelectedMessageFrom::Atom(Atom::known("peer@host")),
             ),
         });
     }

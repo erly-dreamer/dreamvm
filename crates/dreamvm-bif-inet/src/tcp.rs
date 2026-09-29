@@ -2967,25 +2967,6 @@ pub fn bif_prim_inet_async_accept_2(
                 ]);
                 inbox.push(to, OffHeapTerm::detach(&msg));
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                let result = match completion {
-                    Ok(socket) => InetAsyncResult::Accepted(socket),
-                    Err(reason) => InetAsyncResult::Error(reason),
-                };
-                inbox.push(
-                    to,
-                    OwnedMessageEnvelope::from_recipe(
-                        OwnedMessageBuildRecipe::InetAsync {
-                            listener: listener_resource,
-                            reference: i64::from(async_ref),
-                            result,
-                        },
-                        StagedToken::Preserve,
-                        false,
-                    ),
-                );
-            }
         }
     });
 

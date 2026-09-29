@@ -7,7 +7,7 @@ use dreamvm_resources::dist_inbox::{DistEvent, DistInbox};
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;
 use dreamvm_resources::{
     OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload, OwnedSeqTraceToken,
-    SocketRegistryAction, StagedToken,
+    SelectedMessageFrom, SocketRegistryAction, StagedToken,
 };
 use dreamvm_term::{OwnedTerm, Pid, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, Ref as ErlRef};
@@ -21,7 +21,12 @@ fn reference(id: u32) -> Ref {
 }
 
 fn message(tag: &'static str, token: StagedToken, priority: bool) -> OwnedMessageEnvelope {
-    OwnedMessageEnvelope::new(OwnedTerm::portable_atom(Atom::known(tag)), token, priority)
+    OwnedMessageEnvelope::new(
+        OwnedTerm::portable_atom(Atom::known(tag)),
+        token,
+        priority,
+        SelectedMessageFrom::Process(pid(2)),
+    )
 }
 
 #[test]
@@ -71,7 +76,8 @@ fn cross_scheduler_message_retains_typed_token_metadata_and_fifo() {
     assert!(matches!(message.token(), StagedToken::Reset));
 
     drop(drained);
-    let (payload, token, priority) = retained.into_parts();
+    let (payload, token, priority, from) = retained.into_parts();
+    assert_eq!(from, SelectedMessageFrom::Process(source.clone()));
     let OwnedMessagePayload::Owned(payload) = payload else {
         panic!("ordinary send retains an owned graph")
     };
@@ -98,6 +104,7 @@ fn native_recipe_clones_keep_exact_cancellation_identity_and_fifo() {
         },
         StagedToken::Preserve,
         false,
+        SelectedMessageFrom::Process(pid(8)),
     );
     let queued = first.clone();
     let distinct = OwnedMessageEnvelope::from_recipe(
@@ -107,6 +114,7 @@ fn native_recipe_clones_keep_exact_cancellation_identity_and_fifo() {
         },
         StagedToken::Preserve,
         false,
+        SelectedMessageFrom::Process(pid(8)),
     );
     assert!(first.same_publication(&queued));
     assert!(!first.same_publication(&distinct));
@@ -136,10 +144,12 @@ fn prim_tty_recipe_retains_exact_reader_identity_and_delivery_metadata() {
         },
         StagedToken::Preserve,
         false,
+        SelectedMessageFrom::Atom(Atom::known("system")),
     );
     assert!(matches!(envelope.token(), StagedToken::Preserve));
     assert!(!envelope.priority());
-    let (payload, _, _) = envelope.into_parts();
+    let (payload, _, _, from) = envelope.into_parts();
+    assert_eq!(from, SelectedMessageFrom::Atom(Atom::known("system")));
     let OwnedMessagePayload::Recipe(recipe) = payload else {
         panic!("prim_tty readiness must remain a destination recipe")
     };

@@ -36,7 +36,7 @@ use dreamvm_process::{ProcessTable, SeqTraceToken, Signal, SignalDispatch, Spawn
 use dreamvm_resources::{
     DistEvent as DreamDistEvent, DistInbox, OwnedMessageEnvelope, OwnedMessagePayload,
     SelectedEtfSeqTraceToken, SelectedInboundDistSpawnOptions, SelectedInboundDistSpawnRequest,
-    StagedToken,
+    SelectedMessageFrom, StagedToken,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
@@ -1217,9 +1217,19 @@ fn assert_selected_token(token: SelectedEtfSeqTraceToken, expected: (i64, i64)) 
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn assert_selected_message(message: OwnedMessageEnvelope, expected_token: Option<(i64, i64)>) {
-    let (payload, token, priority) = message.into_parts();
+fn assert_selected_message(
+    message: OwnedMessageEnvelope,
+    expected_token: Option<(i64, i64)>,
+    peer_node: &str,
+) {
+    let (payload, token, priority, from) = message.into_parts();
     assert!(!priority, "ordinary loopback sends are not priority sends");
+    assert_eq!(
+        from,
+        SelectedMessageFrom::Atom(
+            erly_symbols::Atom::from_utf8(peer_node.as_bytes()).expect("peer atom")
+        )
+    );
     let OwnedMessagePayload::Etf(payload) = payload else {
         panic!("selected wire payload must remain a compiled ETF recipe")
     };
@@ -1391,14 +1401,14 @@ async fn selected_acceptor_routes_typed_fifo_and_replies_to_spawn() {
         panic!("first selected head must be SEND")
     };
     assert_eq!(to.to_erly(), target.to_erly());
-    assert_selected_message(message, None);
+    assert_selected_message(message, None, remote_node);
 
     let DreamDistEvent::Send { to, message } = receiver.take_front().expect("traced SEND head")
     else {
         panic!("second selected head must be SEND_SENDER_TT")
     };
     assert_eq!(to.to_erly(), target.to_erly());
-    assert_selected_message(message, Some((6, 7)));
+    assert_selected_message(message, Some((6, 7)), remote_node);
 
     let DreamDistEvent::RegSend { to_name, message } =
         receiver.take_front().expect("registered SEND head")
@@ -1406,7 +1416,7 @@ async fn selected_acceptor_routes_typed_fifo_and_replies_to_spawn() {
         panic!("third selected head must be REG_SEND_TT")
     };
     assert_eq!(to_name, "selected_loopback_name");
-    assert_selected_message(message, Some((6, 7)));
+    assert_selected_message(message, Some((6, 7)), remote_node);
 
     let DreamDistEvent::Exit {
         to,

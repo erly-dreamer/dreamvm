@@ -13092,6 +13092,9 @@ impl Scheduler {
             SelectedTraceDeliveredMarkerState::Owned { route, message } => {
                 match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
                     message,
+                    dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                        "system",
+                    )),
                 ) {
                     Ok(message) => {
                         completion.state =
@@ -13301,6 +13304,7 @@ impl Scheduler {
                 message,
             } => match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
                 message,
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
             ) {
                 Ok(message) => {
                     pending.state = Some(PendingSelectedOsSignalState::Staged {

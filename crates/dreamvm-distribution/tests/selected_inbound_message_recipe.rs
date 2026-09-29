@@ -7,7 +7,8 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::collect_dist_events;
 use dreamvm_resources::{
-    DistEvent, DistInbox, OwnedMessagePayload, SelectedEtfSeqTraceToken, StagedToken,
+    DistEvent, DistInbox, OwnedMessagePayload, SelectedEtfSeqTraceToken, SelectedMessageFrom,
+    StagedToken,
 };
 use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
 use erly_erldist::AltactTarget;
@@ -57,8 +58,9 @@ fn trace_token() -> Term {
 }
 
 fn assert_compiled_message(message: dreamvm_resources::OwnedMessageEnvelope, priority: bool) {
-    let (payload, token, observed_priority) = message.into_parts();
+    let (payload, token, observed_priority, from) = message.into_parts();
     assert_eq!(observed_priority, priority);
+    assert_eq!(from, SelectedMessageFrom::Atom(Atom::known("peer@host")));
     let OwnedMessagePayload::Etf(payload) = payload else {
         panic!("selected inbound payload must remain a compiled ETF recipe")
     };

@@ -915,6 +915,10 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
                     OwnedMessageBuildRecipe::PrimTtySelect { tty, reader_ref },
                     StagedToken::Preserve,
                     false,
+                    // erl_check_io.c enqueues enif_select readiness from am_system.
+                    dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                        "system",
+                    )),
                 ),
             );
         }

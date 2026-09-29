@@ -614,6 +614,14 @@ fn notify_socket_registry(inbox: &NativeMessageInbox, tag: &str, sref: &dreamvm_
     }
     #[cfg(feature = "term-heap-kernel-migration")]
     {
+        // OTP's enif_send records the current NIF process as FROM, or
+        // undefined when socket cleanup runs without a calling process
+        // (erl_nif.c::enif_send). Resolve it at the actual send site: a
+        // socket's owner may differ from the process closing it.
+        let from = async_bif::owning_pid_attribution().map_or_else(
+            || dreamvm_resources::SelectedMessageFrom::Atom(Atom::known("undefined")),
+            dreamvm_resources::SelectedMessageFrom::Process,
+        );
         let action = match tag {
             "add" => SocketRegistryAction::Add,
             "del" => SocketRegistryAction::Delete,
@@ -628,6 +636,7 @@ fn notify_socket_registry(inbox: &NativeMessageInbox, tag: &str, sref: &dreamvm_
                 },
                 StagedToken::Preserve,
                 false,
+                from,
             ),
         );
     }
@@ -1715,6 +1724,8 @@ fn select_notification_message(
             OwnedMessageBuildRecipe::SocketSelect { socket, event },
             StagedToken::Preserve,
             false,
+            // erl_check_io.c sends enif_select readiness from am_system.
+            dreamvm_resources::SelectedMessageFrom::Atom(Atom::known("system")),
         )
     }
 }
