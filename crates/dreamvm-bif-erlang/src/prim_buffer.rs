@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
+    NativeOutcome, TermIntegerSignMagnitude,
 };
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
@@ -408,6 +408,7 @@ pub fn bif_prim_buffer_write(buf: Term, iodata: Term) -> Result<Term, Exception>
 /// them. Returns `badarg` if `Size` exceeds the buffer length.
 ///
 /// OTP source: `prim_buffer_nif.c` `skip_nif` -- `enif_ioq_deq`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "skip", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_skip(buf: Term, size: Term) -> Result<Term, Exception> {
     let n = match size.view() {
@@ -421,6 +422,55 @@ pub fn bif_prim_buffer_skip(buf: Term, size: Term) -> Result<Term, Exception> {
         v.drain(..n);
         Ok(atom_ok())
     })
+}
+
+/// Remove bytes only after the fixed `ok` destination has been prepared.
+/// OTP accepts an unsigned 64-bit count and rejects any count past the end.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "skip", arity = 2, cost = 1)]
+pub fn bif_prim_buffer_skip_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let size = args.with_term_ref(1, |value| value.integer_sign_magnitude());
+    let size = match size {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(size))) => size,
+        Ok(Ok(_)) => return selected_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) => return selected_raise(call, ExceptionSpec::RustPanic),
+        Err(rejection) => return selected_raise(call, selected_access_error(rejection)),
+    };
+    let result = args.with_term_ref(0, |value| {
+        value.with_resource(|resource| {
+            resource.with_downcast::<PrimBufferResource, _>(|resource| {
+                let mut bytes = resource
+                    .buf
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let size = usize::try_from(size).map_err(|_| ExceptionSpec::Badarg)?;
+                if size > bytes.len() {
+                    return Err(ExceptionSpec::Badarg);
+                }
+                let outcome = call
+                    .return_prepared_atom(args, erly_symbols::Atom::known("ok"))
+                    .map_err(selected_install_error)?;
+                drop(bytes.drain(..size));
+                Ok(outcome)
+            })
+        })
+    });
+    match result {
+        Ok(Ok(Some(Some(Ok(outcome))))) => outcome,
+        Ok(Ok(Some(Some(Err(reason))))) => selected_raise(call, reason),
+        Ok(Ok(Some(None))) | Ok(Ok(None)) => selected_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
+            selected_raise(call, ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) => selected_raise(call, ExceptionSpec::RustPanic),
+        Err(rejection) => selected_raise(call, selected_access_error(rejection)),
+    }
 }
 
 // ---------------------------------------------------------------------------

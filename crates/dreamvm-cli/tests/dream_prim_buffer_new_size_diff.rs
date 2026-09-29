@@ -1,4 +1,4 @@
-//! Direct resource creation and size behavior against pinned OTP.
+//! Direct resource creation, size, and empty-buffer skip against pinned OTP.
 
 mod support;
 
@@ -14,6 +14,12 @@ main(_) ->
     io:format("empty_size|~p~n", [prim_buffer:size(Buffer)]),
     io:format("wrong_atom|~p~n", [guard(fun() -> prim_buffer:size(nope) end)]),
     io:format("wrong_ref|~p~n", [guard(fun() -> prim_buffer:size(make_ref()) end)]),
+    io:format("skip_zero|~p~n", [guard(fun() -> prim_buffer:skip(Buffer, 0) end)]),
+    io:format("size_after_skip|~p~n", [prim_buffer:size(Buffer)]),
+    io:format("skip_excess|~p~n", [guard(fun() -> prim_buffer:skip(Buffer, 1) end)]),
+    io:format("skip_negative|~p~n", [guard(fun() -> prim_buffer:skip(Buffer, -1) end)]),
+    io:format("skip_overflow|~p~n", [guard(fun() -> prim_buffer:skip(Buffer, 18446744073709551616) end)]),
+    io:format("skip_wrong_ref|~p~n", [guard(fun() -> prim_buffer:skip(make_ref(), 0) end)]),
     halt(0).
 
 guard(Fun) ->
@@ -25,7 +31,7 @@ guard(Fun) ->
 "#;
 
 #[test]
-fn prim_buffer_new_size_and_wrong_resource_match_otp() {
+fn prim_buffer_new_size_skip_and_wrong_resource_match_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -40,9 +46,15 @@ fn prim_buffer_new_size_and_wrong_resource_match_otp() {
             "empty_size|0",
             "wrong_atom|{exception,error,badarg}",
             "wrong_ref|{exception,error,badarg}",
+            "skip_zero|{return,ok}",
+            "size_after_skip|0",
+            "skip_excess|{exception,error,badarg}",
+            "skip_negative|{exception,error,badarg}",
+            "skip_overflow|{exception,error,badarg}",
+            "skip_wrong_ref|{exception,error,badarg}",
         ],
         "OTP prim_buffer oracle changed: {otp}"
     );
     let actual = result_lines(&dream);
-    assert_result_lines_match(&actual, &expected, &dream, "prim_buffer new/size");
+    assert_result_lines_match(&actual, &expected, &dream, "prim_buffer new/size/skip");
 }

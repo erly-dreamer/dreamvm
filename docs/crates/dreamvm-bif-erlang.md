@@ -801,6 +801,7 @@ OTP's file layout exactly:
   stateful or host-facing runtime modules using explicit resources.
   Selected `prim_buffer:new/0` installs a typed buffer resource directly in
   the caller destination, and `size/1` reads its byte count from that resource.
+  Selected `skip/2` prepares its fixed `ok` result before removing bytes.
   `io_format` converts DREAM terms through the generic erly formatter with an
   explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
   environments, and native-record fields do not consume native stack before
