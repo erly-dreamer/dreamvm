@@ -1829,19 +1829,20 @@ apply/eval cleanup, port and resource teardown, relationship retirement, and
 physical PID close. Ordinary and contained exits use the same prepared
 process-tracer delivery. The scheduler retains the tracee's exact VM registry
 authority and snapshots ordered session routes and timestamps once, so retries
-cannot retarget an event or resample time. Process and IP-port tracers, including
-the built-in `erl_tracer` module's process or port State, share one preclose
-fanout. Each IP frame is admitted before any route publishes. A nonlocal port
-State is discarded for its own route, preserving other sessions' events.
+cannot retarget an event or resample time. Process and local Port tracers,
+including the built-in `erl_tracer` module's process or port State, share one
+preclose fanout. Every Port event is admitted before any route publishes. A
+nonlocal or closed port State is discarded for its own route, preserving other
+sessions' events.
 
 Selected local call tracing uses the same destination-owned publication law.
 The interpreter yields a move-only call recipe at the call instruction. The
 scheduler either commits it to the exact stable tracer producer and
 acknowledges that instruction, restores the exact recipe for retry, drops it
 when the tracer is already dead, or contains a fatal publication failure. The
-callee body cannot run until one of those terminal outcomes settles. For an IP
-tracer port, the scheduler encodes the frozen source-free call event in bounded
-slices, admits the complete ETF frame to the port queue, and only then
+callee body cannot run until one of those terminal outcomes settles. For a
+local Port tracer, the scheduler encodes the frozen source-free call event in
+bounded slices, admits the complete ETF frame to the port, and only then
 acknowledges the instruction and publishes deferred magic references.
 
 OTP authority: `erl_process.c` `schedule()` treats `ERTS_PSFLG_ACTIVE_SYS`
@@ -2454,15 +2455,16 @@ ordinary receive trace terminal consumes this
 origin after mailbox visibility and before the next arrival. The selected BEAM
 receiver now retains an exact inbox bookmark, typed origin, and frozen session
 routes while the next arrival waits. A read-only copied message source survives
-allocation retries. Process destinations preflight as one cohort; IP tracer
-frames encode in bounded windows under a per-PID scheduler batch, then reserve
+allocation retries. Process destinations preflight as one cohort; Port trace
+events encode in bounded windows under a per-PID scheduler batch, then reserve
 the full port fanout before route-order commit. BEAM, taskless, and Rust-host
 receivers prepare the same batch through their own resident heap scope, so the
 bookmarked message remains rooted through copying and every refusal. The
 batch retires on normal, contained, or halted process close, and the bookmark
-blocks a second arrival until its event completes. Nonempty receive match
-specs and module tracer callbacks remain pending without publishing a route
-prefix.
+blocks a second arrival until its event completes. The built-in `erl_tracer`
+module's process or local Port State uses the same cohort. Nonempty receive
+match specs and other module tracer callbacks remain pending without
+publishing a route prefix.
 
 Selected BEAM sends use one destination transaction for the `Send` opcode and
 `erlang:send/2,3`. It retains the authored target for ordinary tracing while
@@ -2474,14 +2476,15 @@ OTP's distinct drop, distribution, port, trace, and `badarg` laws. Invalid
 options and an unconnected `[noconnect]` return stop before trace, token, or
 distribution publication. Priority survives local pid, registered name, or
 eligible alias settlement and the corresponding remote target families.
-Ordinary trace routes may target process mailboxes or IP tracer ports. Each
+Ordinary trace routes may target process mailboxes or local Ports. Each
 port event retains its detached source while ETF encoding advances in bounded
 slices. The first port event owns a complete pre-admitted fanout batch through
 later payload and containment retries; admission refusal restores every exact
 frame before any process trace, port trace, sequential trace, or payload is
 published. The terminal commits the frozen process and port routes in order,
 then the sequential trace and payload. Rust-host sends use the same batch
-terminal when the scheduler supplies its port table. Module tracer callbacks
+terminal when the scheduler supplies its port table. The built-in `erl_tracer`
+module's process or local Port State uses this terminal; other module callbacks
 remain a selected trace terminal gap.
 
 The selected slot drives pending sends in a separate call frame from other
@@ -3241,7 +3244,7 @@ and the unclassified `other` remainder. Scheduler and runnable-process profile
 events are edge-triggered; a process that merely exhausts its reductions stays
 runnable and must not emit a false inactive/active pair.
 
-A custom `erl_tracer` module runs `enabled/3` and `trace/5` in separate
+The inverse native tracer path runs custom module `enabled/3` and `trace/5` in separate
 transient processes. The scheduler detaches the pending `trace/5` arguments
 once into heap-independent DREAM terms while `enabled/3` runs. That cross-slot
 owner preserves exact local identity provenance and opaque in-VM resources; it
