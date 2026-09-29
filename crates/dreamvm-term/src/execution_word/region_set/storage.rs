@@ -115,7 +115,8 @@ use super::super::persistent_map_store::{
     PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
     PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
     PersistentSemanticPlan, PersistentSemanticPlanBindingSession, PreparedSemanticObject,
-    PreparedSemanticOperation, ReachableSemanticBindingFamily, ReachableSemanticBindingNeed,
+    PreparedSemanticOperation, OwnedSemanticPairCursor, OwnedSemanticPairProgress,
+    ReachableSemanticBindingFamily, ReachableSemanticBindingNeed,
     SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality,
     SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
     SemanticWorkspaceScratchBudget, compare_scalars, hash_scalar, lexical_atom_map_scalar,
@@ -14557,45 +14558,7 @@ impl<'build> TermBuilder<'build> {
         pairs: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
         budget: CanonicalMapBuildBudget,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        if pairs.len() > budget.maximum_pairs {
-            return Err(RegionSetTermBuildRejection::Capacity);
-        }
-        for (key, value) in pairs.iter().copied() {
-            self.validate_value(key)?;
-            self.validate_value(value)?;
-        }
-
-        let comparison_bound = canonical_map_comparison_bound(pairs.len())?;
-        if comparison_bound > budget.maximum_comparisons {
-            return Err(RegionSetTermBuildRejection::Capacity);
-        }
-        let semantic_source_work = canonical_map_semantic_source_work(
-            &self.values,
-            &self.nodes,
-            pairs.iter().map(|(key, _value)| key.value),
-            budget.maximum_semantic_work,
-        )?;
-        let per_comparison_work = semantic_source_work
-            .checked_mul(semantic_source_work)
-            .map(|work| work.max(1))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let ordering_moves = pairs
-            .len()
-            .checked_mul(if pairs.len() <= 1 {
-                0
-            } else {
-                usize::BITS as usize - (pairs.len() - 1).leading_zeros() as usize
-            })
-            .and_then(|moves| moves.checked_add(pairs.len()))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let required_semantic_work = comparison_bound
-            .checked_mul(per_comparison_work)
-            .and_then(|work| work.checked_add(semantic_source_work))
-            .and_then(|work| work.checked_add(ordering_moves))
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if required_semantic_work > budget.maximum_semantic_work {
-            return Err(RegionSetTermBuildRejection::Capacity);
-        }
+        self.check_canonical_map_budget(pairs, budget)?;
 
         let mut indices = Vec::new();
         let mut scratch = Vec::new();
@@ -14711,6 +14674,64 @@ impl<'build> TermBuilder<'build> {
         for pair in indices {
             children.push(pairs[pair].0.value);
             children.push(pairs[pair].1.value);
+        }
+        self.canonical_map_from_prepared_children(children)
+    }
+
+    fn check_canonical_map_budget(
+        &self,
+        pairs: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
+        budget: CanonicalMapBuildBudget,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        if pairs.len() > budget.maximum_pairs {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        for (key, value) in pairs.iter().copied() {
+            self.validate_value(key)?;
+            self.validate_value(value)?;
+        }
+
+        let comparison_bound = canonical_map_comparison_bound(pairs.len())?;
+        if comparison_bound > budget.maximum_comparisons {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        let semantic_source_work = canonical_map_semantic_source_work(
+            &self.values,
+            &self.nodes,
+            pairs.iter().map(|(key, _value)| key.value),
+            budget.maximum_semantic_work,
+        )?;
+        let per_comparison_work = semantic_source_work
+            .checked_mul(semantic_source_work)
+            .map(|work| work.max(1))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let ordering_moves = pairs
+            .len()
+            .checked_mul(if pairs.len() <= 1 {
+                0
+            } else {
+                usize::BITS as usize - (pairs.len() - 1).leading_zeros() as usize
+            })
+            .and_then(|moves| moves.checked_add(pairs.len()))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let required_semantic_work = comparison_bound
+            .checked_mul(per_comparison_work)
+            .and_then(|work| work.checked_add(semantic_source_work))
+            .and_then(|work| work.checked_add(ordering_moves))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if required_semantic_work > budget.maximum_semantic_work {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        Ok(())
+    }
+
+    fn canonical_map_from_prepared_children(
+        &mut self,
+        children: Vec<usize>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let child_count = children.len();
+        if !child_count.is_multiple_of(2) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         let children = finish_exact_box(children, child_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -15274,6 +15295,7 @@ enum SelectedTermBuildPending {
         next: usize,
         pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
     },
+    MapSort(SelectedTermBuildMapSort),
     NativeRecord {
         start: usize,
         next: usize,
@@ -15282,6 +15304,355 @@ enum SelectedTermBuildPending {
         field_names: Vec<usize>,
         fields: Vec<usize>,
     },
+}
+
+struct SelectedTermBuildMapSort {
+    start: usize,
+    budget: CanonicalMapBuildBudget,
+    pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+    indices: Vec<usize>,
+    scratch: Vec<usize>,
+    comparisons: usize,
+    pair_cursor: OwnedSemanticPairCursor<usize>,
+    phase: SelectedTermBuildMapPhase,
+}
+
+enum SelectedTermBuildMapPhase {
+    Initialize { next: usize },
+    Merge {
+        width: usize,
+        start: usize,
+        left: usize,
+        right: usize,
+        output: usize,
+    },
+    Copy { width: usize, next: usize },
+    Dedup { read: usize, last: usize, write: usize },
+    Children {
+        next: usize,
+        unique: usize,
+        children: Vec<usize>,
+    },
+    Done,
+}
+
+enum SelectedTermBuildMapComparison {
+    Pending { work: usize },
+    Ready { work: usize, ordering: Ordering },
+}
+
+impl SelectedTermBuildMapSort {
+    fn new(
+        start: usize,
+        pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+        budget: CanonicalMapBuildBudget,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let mut indices = Vec::new();
+        let mut scratch = Vec::new();
+        indices
+            .try_reserve_exact(pairs.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        scratch
+            .try_reserve_exact(pairs.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        Ok(Self {
+            start,
+            budget,
+            pairs,
+            indices,
+            scratch,
+            comparisons: 0,
+            pair_cursor: OwnedSemanticPairCursor::new(),
+            phase: SelectedTermBuildMapPhase::Initialize { next: 0 },
+        })
+    }
+
+    fn compare(
+        &mut self,
+        builder: &TermBuilder<'static>,
+        left: usize,
+        right: usize,
+        budget: usize,
+    ) -> Result<SelectedTermBuildMapComparison, RegionSetTermBuildRejection> {
+        if self.comparisons >= self.budget.maximum_comparisons {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        let left = TermBuildSemanticSource {
+            values: &builder.values,
+            nodes: &builder.nodes,
+            root: self.pairs[left].0.value,
+        };
+        let right = TermBuildSemanticSource {
+            values: &builder.values,
+            nodes: &builder.nodes,
+            root: self.pairs[right].0.value,
+        };
+        match self
+            .pair_cursor
+            .resume(&left, &right, budget)
+            .map_err(map_term_build_semantic_rejection)?
+        {
+            OwnedSemanticPairProgress::Pending { work_charged } => {
+                Ok(SelectedTermBuildMapComparison::Pending { work: work_charged })
+            }
+            OwnedSemanticPairProgress::NeedCapacity {
+                work_charged,
+                required_tasks,
+                required_seen,
+            } => {
+                self.pair_cursor
+                    .reserve_capacity_with_limit(
+                        required_tasks,
+                        required_seen,
+                        self.budget.semantic_workspace_bytes,
+                    )
+                    .map_err(map_term_build_semantic_rejection)?;
+                Ok(SelectedTermBuildMapComparison::Pending {
+                    work: work_charged.max(1),
+                })
+            }
+            OwnedSemanticPairProgress::Ready {
+                work_charged,
+                ordering,
+            } => Ok(SelectedTermBuildMapComparison::Ready {
+                work: work_charged,
+                ordering,
+            }),
+        }
+    }
+
+    fn finish_comparison(&mut self) -> Result<(), RegionSetTermBuildRejection> {
+        self.comparisons = self
+            .comparisons
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        self.pair_cursor
+            .reset_after_ready()
+            .map_err(map_term_build_semantic_rejection)
+    }
+
+    fn resume(
+        &mut self,
+        builder: &mut TermBuilder<'static>,
+        budget: usize,
+    ) -> Result<(Option<BuiltTerm<'static>>, usize), RegionSetTermBuildRejection> {
+        let mut work = 0usize;
+        let count = self.pairs.len();
+        while work < budget {
+            let phase = std::mem::replace(&mut self.phase, SelectedTermBuildMapPhase::Done);
+            match phase {
+                SelectedTermBuildMapPhase::Initialize { mut next } => {
+                    let take = (count - next).min(budget - work);
+                    for index in next..next + take {
+                        self.indices.push(index);
+                        self.scratch.push(0);
+                    }
+                    next += take;
+                    work += take;
+                    self.phase = if next < count {
+                        SelectedTermBuildMapPhase::Initialize { next }
+                    } else if count <= 1 {
+                        SelectedTermBuildMapPhase::Dedup {
+                            read: 0,
+                            last: 0,
+                            write: 0,
+                        }
+                    } else {
+                        SelectedTermBuildMapPhase::Merge {
+                            width: 1,
+                            start: 0,
+                            left: 0,
+                            right: 1,
+                            output: 0,
+                        }
+                    };
+                    if count == 0 {
+                        work += 1;
+                    }
+                }
+                SelectedTermBuildMapPhase::Merge {
+                    width,
+                    mut start,
+                    mut left,
+                    mut right,
+                    mut output,
+                } => {
+                    if start >= count {
+                        self.phase = SelectedTermBuildMapPhase::Copy { width, next: 0 };
+                        continue;
+                    }
+                    let middle = start.saturating_add(width).min(count);
+                    let end = start.saturating_add(width.saturating_mul(2)).min(count);
+                    if left == middle && right == end {
+                        start = end;
+                        left = start;
+                        right = start.saturating_add(width).min(count);
+                        output = start;
+                        self.phase = SelectedTermBuildMapPhase::Merge {
+                            width,
+                            start,
+                            left,
+                            right,
+                            output,
+                        };
+                        continue;
+                    }
+                    if left < middle && right < end {
+                        match self.compare(builder, self.indices[left], self.indices[right], budget - work)? {
+                            SelectedTermBuildMapComparison::Pending { work: charged } => {
+                                work += charged.max(1);
+                                self.phase = SelectedTermBuildMapPhase::Merge {
+                                    width, start, left, right, output,
+                                };
+                                break;
+                            }
+                            SelectedTermBuildMapComparison::Ready {
+                                work: charged,
+                                ordering,
+                            } => {
+                                work += charged;
+                                if work >= budget {
+                                    self.phase = SelectedTermBuildMapPhase::Merge {
+                                        width, start, left, right, output,
+                                    };
+                                    break;
+                                }
+                                self.finish_comparison()?;
+                                let take_left = ordering != Ordering::Greater;
+                                self.scratch[output] = if take_left {
+                                    let chosen = self.indices[left];
+                                    left += 1;
+                                    chosen
+                                } else {
+                                    let chosen = self.indices[right];
+                                    right += 1;
+                                    chosen
+                                };
+                            }
+                        }
+                    } else if left < middle {
+                        self.scratch[output] = self.indices[left];
+                        left += 1;
+                    } else {
+                        self.scratch[output] = self.indices[right];
+                        right += 1;
+                    }
+                    output += 1;
+                    work += 1;
+                    self.phase = SelectedTermBuildMapPhase::Merge {
+                        width, start, left, right, output,
+                    };
+                }
+                SelectedTermBuildMapPhase::Copy { width, mut next } => {
+                    let end = count.min(next.saturating_add(budget - work));
+                    self.indices[next..end].copy_from_slice(&self.scratch[next..end]);
+                    work += end - next;
+                    next = end;
+                    self.phase = if next < count {
+                        SelectedTermBuildMapPhase::Copy { width, next }
+                    } else {
+                        let width = width
+                            .checked_mul(2)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        if width >= count {
+                            SelectedTermBuildMapPhase::Dedup {
+                                read: 0,
+                                last: 0,
+                                write: 0,
+                            }
+                        } else {
+                            SelectedTermBuildMapPhase::Merge {
+                                width,
+                                start: 0,
+                                left: 0,
+                                right: width,
+                                output: 0,
+                            }
+                        }
+                    };
+                }
+                SelectedTermBuildMapPhase::Dedup { mut read, mut last, mut write } => {
+                    if read >= count {
+                        let child_count = write
+                            .checked_mul(2)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        let mut children = Vec::new();
+                        children
+                            .try_reserve_exact(child_count)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        if !has_exact_capacity(&children, child_count) {
+                            return Err(RegionSetTermBuildRejection::Allocation);
+                        }
+                        self.phase = SelectedTermBuildMapPhase::Children {
+                            next: 0,
+                            unique: write,
+                            children,
+                        };
+                        work += 1;
+                        continue;
+                    }
+                    if last + 1 < count {
+                        match self.compare(builder, self.indices[last], self.indices[last + 1], budget - work)? {
+                            SelectedTermBuildMapComparison::Pending { work: charged } => {
+                                work += charged.max(1);
+                                self.phase = SelectedTermBuildMapPhase::Dedup { read, last, write };
+                                break;
+                            }
+                            SelectedTermBuildMapComparison::Ready {
+                                work: charged,
+                                ordering,
+                            } => {
+                                work += charged;
+                                if work >= budget {
+                                    self.phase = SelectedTermBuildMapPhase::Dedup { read, last, write };
+                                    break;
+                                }
+                                self.finish_comparison()?;
+                                if ordering == Ordering::Equal {
+                                    last += 1;
+                                    self.phase = SelectedTermBuildMapPhase::Dedup { read, last, write };
+                                    work += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    self.indices[write] = self.indices[last];
+                    write += 1;
+                    read = last + 1;
+                    last = read;
+                    self.phase = SelectedTermBuildMapPhase::Dedup { read, last, write };
+                    work += 1;
+                }
+                SelectedTermBuildMapPhase::Children {
+                    mut next,
+                    unique,
+                    mut children,
+                } => {
+                    while next < unique && work < budget {
+                        let pair = self.indices[next];
+                        children.push(self.pairs[pair].0.value);
+                        children.push(self.pairs[pair].1.value);
+                        next += 1;
+                        work += 1;
+                    }
+                    if next == unique {
+                        let value = builder.canonical_map_from_prepared_children(children)?;
+                        return Ok((Some(value), work.max(1)));
+                    }
+                    self.phase = SelectedTermBuildMapPhase::Children {
+                        next,
+                        unique,
+                        children,
+                    };
+                }
+                SelectedTermBuildMapPhase::Done => {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+            }
+        }
+        Ok((None, work.max(1)))
+    }
 }
 
 /// Progress after one bounded selected decoded-child staging slice.
@@ -15504,6 +15875,17 @@ impl SelectedTermBuildSession {
             .checked_mul(2)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let (start, mut next, mut pairs) = match self.pending.take() {
+            Some(SelectedTermBuildPending::MapSort(mut sort))
+                if sort.pairs.len() == pair_count && sort.budget == map_budget =>
+            {
+                let (value, work) = sort.resume(&mut self.builder, budget)?;
+                if let Some(value) = value {
+                    self.finish_stack_step(sort.start, value)?;
+                    return Ok(SelectedTermBuildProgress::Complete { work });
+                }
+                self.pending = Some(SelectedTermBuildPending::MapSort(sort));
+                return Ok(SelectedTermBuildProgress::Pending { work });
+            }
             Some(SelectedTermBuildPending::Map { start, next, pairs })
                 if next <= pair_count && pairs.len() == next =>
             {
@@ -15534,9 +15916,10 @@ impl SelectedTermBuildSession {
             self.pending = Some(SelectedTermBuildPending::Map { start, next, pairs });
             return Ok(SelectedTermBuildProgress::Pending { work });
         }
-        let value = self.builder.canonical_map(&pairs, map_budget)?;
-        self.finish_stack_step(start, value)?;
-        Ok(SelectedTermBuildProgress::Complete { work: work.max(1) })
+        self.builder.check_canonical_map_budget(&pairs, map_budget)?;
+        let sort = SelectedTermBuildMapSort::new(start, pairs, map_budget)?;
+        self.pending = Some(SelectedTermBuildPending::MapSort(sort));
+        Ok(SelectedTermBuildProgress::Pending { work: work.max(1) })
     }
 
     fn resume_native_record(
@@ -66917,6 +67300,88 @@ mod tests {
             Err(rejection) => rejection,
         };
         assert_eq!(semantic_work_limit, RegionSetTermBuildRejection::Capacity);
+    }
+
+    #[test]
+    fn selected_term_build_session_yields_inside_canonical_map_comparisons() {
+        let budget = CanonicalMapBuildBudget::new(
+            8,
+            64,
+            1_000_000,
+            MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+        );
+        let atom_b = Atom::known("b");
+        let atom_a = Atom::known("a");
+        let mut session = SelectedTermBuildSession::new();
+        for step in [
+            SelectedTermBuildStep::Atom(&atom_b),
+            SelectedTermBuildStep::Small(10),
+            SelectedTermBuildStep::Float(1.0),
+            SelectedTermBuildStep::Small(20),
+            SelectedTermBuildStep::Small(1),
+            SelectedTermBuildStep::Small(30),
+            SelectedTermBuildStep::Atom(&atom_a),
+            SelectedTermBuildStep::Small(40),
+            SelectedTermBuildStep::Atom(&atom_b),
+            SelectedTermBuildStep::Small(50),
+            SelectedTermBuildStep::Float(0.0),
+            SelectedTermBuildStep::Small(60),
+            SelectedTermBuildStep::Float(-0.0),
+            SelectedTermBuildStep::Small(70),
+        ] {
+            assert!(matches!(
+                session.apply_bounded(step, 3).unwrap(),
+                SelectedTermBuildProgress::Complete { .. }
+            ));
+        }
+        let mut paused_inside_comparison = false;
+        loop {
+            match session
+                .apply_bounded(
+                    SelectedTermBuildStep::Map {
+                        pair_count: 7,
+                        budget,
+                    },
+                    3,
+                )
+                .unwrap()
+            {
+                SelectedTermBuildProgress::Pending { work } => {
+                    assert!((1..=3).contains(&work));
+                    paused_inside_comparison |= matches!(
+                        session.pending.as_ref(),
+                        Some(SelectedTermBuildPending::MapSort(
+                            SelectedTermBuildMapSort {
+                                phase: SelectedTermBuildMapPhase::Merge { .. }
+                                    | SelectedTermBuildMapPhase::Dedup { .. },
+                                ..
+                            }
+                        ))
+                    );
+                }
+                SelectedTermBuildProgress::Complete { work } => {
+                    assert!((1..=3).contains(&work));
+                    break;
+                }
+            }
+        }
+        assert!(paused_inside_comparison);
+        let plan = session.finish().unwrap();
+        let TermBuildValue::Node(map_node) = plan.values[plan.root] else {
+            panic!("selected plan must hold a canonical map");
+        };
+        let TermBuildNode::FlatMap {
+            pair_count,
+            children,
+        } = &plan.nodes[map_node]
+        else {
+            panic!("selected plan must hold a flat map");
+        };
+        assert_eq!(*pair_count, 6);
+        assert!(matches!(
+            plan.values[children[11]],
+            TermBuildValue::Small(50)
+        ));
     }
 
     #[test]

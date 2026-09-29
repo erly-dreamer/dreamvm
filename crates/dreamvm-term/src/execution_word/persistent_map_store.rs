@@ -6754,7 +6754,7 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
         }
     }
 
-    fn reset_after_ready(&mut self) -> Result<(), PersistentMapRejection> {
+    pub(super) fn reset_after_ready(&mut self) -> Result<(), PersistentMapRejection> {
         if self.outcome.is_none() {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "owned semantic pair reset before result",
@@ -6784,6 +6784,44 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
         if required_seen > self.seen.len() {
             let additional = required_seen - self.seen.len();
             reserve_semantic_table(
+                &mut self.seen,
+                additional,
+                "owned semantic pair visits",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_capacity_with_limit(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+        known_payload_limit: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        let budget = SemanticWorkspaceBudget::new(known_payload_limit);
+        budget.commit_growth(
+            0,
+            self.tasks.capacity(),
+            size_of::<OwnedSemanticPairTask<Object>>(),
+        )?;
+        budget.commit_growth(
+            0,
+            self.seen.capacity(),
+            size_of::<((Object, Object), EqualityVisit)>(),
+        )?;
+        let mut scratch = budget.scratch();
+        if required_tasks > self.tasks.len() {
+            let additional = required_tasks - self.tasks.len();
+            scratch.reserve_vec(
+                &mut self.tasks,
+                additional,
+                false,
+                "owned semantic pair tasks",
+            )?;
+        }
+        if required_seen > self.seen.len() {
+            let additional = required_seen - self.seen.len();
+            scratch.reserve_table(
                 &mut self.seen,
                 additional,
                 "owned semantic pair visits",

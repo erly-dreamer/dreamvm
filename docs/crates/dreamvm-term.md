@@ -48,8 +48,10 @@ heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.
   retains its recipe for retry. Tuple, list, map-pair, and native-record
   children and binary payload bytes advance in slices. A completed binary
   buffer moves into its fallibly allocated shared owner without another byte
-  copy. Canonical-map comparison and final plan sealing still require bounded
-  cursors.
+  copy. Canonical-map merge ordering and exact key comparisons retain a
+  bounded pair cursor across yields, with last-input values winning exact
+  duplicate keys. Canonical-map source census and final plan sealing still
+  require bounded cursors.
 - `ResourceRef`, `MagicPayload`, native resource binary leases, and the
   external manifest retain typed payloads without granting an execution-word
   projection to a higher layer.
