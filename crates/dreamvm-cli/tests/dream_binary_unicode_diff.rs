@@ -228,6 +228,9 @@ main(_) ->
     Pr("b2l_zero", binary:bin_to_list(<<"hello">>, 0, 0)),
     Pr("b2l_badarg1", Bg(fun() -> binary:bin_to_list(<<"hi">>, {0, 10}) end)),
     Pr("b2l_badarg2", Bg(fun() -> binary:bin_to_list(<<"hi">>, 0, 10) end)),
+    <<_:1, Unaligned:24/bitstring, _:7>> = <<1:1, "abc", 0:7>>,
+    Pr("b2l3_unaligned", erlang:binary_to_list(Unaligned, 2, 3)),
+    Pr("b2l3_empty_badarg", Bg(fun() -> erlang:binary_to_list(<<>>, 1, 1) end)),
 
     %% --- binary:copy/{1,2} ---
     Pr("copy1",   binary:copy(<<"abc">>)),

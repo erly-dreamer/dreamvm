@@ -1369,6 +1369,12 @@ projection failure, plan rejection, or destination rejection therefore leaves
 both the accumulator and cursor ready for an exact retry, without a temporary
 byte vector.
 
+Selected `erlang:binary_to_list/3` uses that same continuation with a checked
+one-based inclusive range. It validates both unsigned indices and byte
+alignment before retaining the source, then stops the reverse cursor at the
+first included byte. OTP's `binary:bin_to_list/2,3` BEAM bodies call it, so
+their old native callbacks are inverse-only.
+
 `erlang:crc32/1,2` likewise follows OTP's checksum budget: ten bytes consume
 one reduction and an activation processes at most 40,000 bytes. Its
 checksum-specific continuation retains the unvisited iodata terms and any

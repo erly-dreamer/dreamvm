@@ -7416,11 +7416,25 @@ impl YieldingBifContinuation for BinaryToListContinuation {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn start_binary_to_list() -> YieldingBifStart {
-    YieldingBifStart::new(BinaryToListSeed)
+    YieldingBifStart::new(BinaryToListSeed {
+        floor: 0,
+        remaining: None,
+    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct BinaryToListSeed;
+fn start_binary_to_list_range(floor: usize, stop: usize) -> YieldingBifStart {
+    YieldingBifStart::new(BinaryToListSeed {
+        floor,
+        remaining: Some(stop),
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinaryToListSeed {
+    floor: usize,
+    remaining: Option<usize>,
+}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for BinaryToListSeed {
@@ -7448,7 +7462,8 @@ impl YieldingBifSeed for BinaryToListSeed {
         Ok(Box::new(BinaryToListContinuation {
             binary: *binary,
             acc: *acc,
-            remaining: None,
+            floor: self.floor,
+            remaining: self.remaining,
         }))
     }
 }
@@ -7457,6 +7472,7 @@ impl YieldingBifSeed for BinaryToListSeed {
 struct BinaryToListContinuation {
     binary: YieldingRootId,
     acc: YieldingRootId,
+    floor: usize,
     remaining: Option<usize>,
 }
 
@@ -7493,12 +7509,15 @@ impl YieldingBifContinuation for BinaryToListContinuation {
                 remaining
             }
         };
-        if remaining == 0 {
+        if remaining == self.floor {
             context.return_root(self.acc)?;
             return Ok(YieldingBifStep::Complete { reductions: 0 });
         }
 
-        let chunk_size = remaining.min(BINARY_TO_LIST_BYTES_PER_SLICE);
+        let chunk_size = remaining
+            .checked_sub(self.floor)
+            .ok_or(YieldingResumeFailure::BackendInvariant)?
+            .min(BINARY_TO_LIST_BYTES_PER_SLICE);
         let chunk_start = remaining - chunk_size;
         let acc = self.acc;
         let installed = context.replace_root_from_binary_window(
@@ -7525,7 +7544,7 @@ impl YieldingBifContinuation for BinaryToListContinuation {
         self.remaining = Some(chunk_start);
 
         let reductions = Self::reductions_for(chunk_size);
-        if chunk_start == 0 {
+        if chunk_start == self.floor {
             context.return_root(self.acc)?;
             Ok(YieldingBifStep::Complete { reductions })
         } else {
@@ -7579,6 +7598,7 @@ mod selected_binary_to_list_tests {
             BinaryToListContinuation {
                 binary: root(0),
                 acc: root(1),
+                floor: 0,
                 remaining: None,
             }
         }
@@ -7844,6 +7864,30 @@ mod selected_binary_to_list_tests {
         assert_eq!(destination.windows, [(0, 3), (0, 3)]);
         assert_eq!(destination.installed, 1);
     }
+
+    #[test]
+    fn selected_binary_to_list_range_stops_at_its_first_included_byte() {
+        let mut destination = Destination::new(b"abcdefgh".to_vec());
+        let mut continuation = BinaryToListContinuation {
+            binary: root(0),
+            acc: root(1),
+            floor: 2,
+            remaining: Some(6),
+        };
+        destination.reject_install = true;
+        assert!(matches!(
+            resume(&mut continuation, &mut destination),
+            Err(YieldingResumeFailure::RootInventory)
+        ));
+        assert_eq!(continuation.remaining, Some(6));
+        destination.reject_install = false;
+        let (step, terminal) = resume(&mut continuation, &mut destination).unwrap();
+        assert_complete(step, 1);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert_eq!(destination.windows, [(2, 4), (2, 4)]);
+        assert_eq!(continuation.remaining, Some(2));
+        assert_eq!(destination.installed, 1);
+    }
 }
 
 /// `erlang:binary_to_list/3` -- extract a sub-range of bytes as a list.
@@ -7853,10 +7897,10 @@ mod selected_binary_to_list_tests {
 /// 1-based; Stop is inclusive; Start must be >= 1; Stop must be <= byte_size(Bin);
 /// Start must be <= Stop.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `binary_to_list_3`:
-/// validates that `start >= 1`, `stop <= byte_size(bin)`, `start <= stop + 1`
-/// (the `start == stop + 1` case returns the empty list), then iterates the
-/// byte slice `[start-1..stop]` building the list.
+/// OTP source: `erts/emulator/beam/binary.c` `binary_to_list_3`:
+/// validates `1 <= Start <= Stop <= byte_size(Bin)` before converting the
+/// inclusive range. Unlike `binary:bin_to_list/3`, this BIF rejects an empty
+/// range even when `Start == Stop + 1`.
 ///
 /// Badarg cases (matching OTP `binary.c:binary_to_list_3` line 377):
 /// - Non-binary first argument.
@@ -7864,6 +7908,7 @@ mod selected_binary_to_list_tests {
 /// - Start < 1 or Start > byte_size(Bin).
 /// - Stop < 1 or Stop > byte_size(Bin).
 /// - Stop < Start.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 3, cost = 1)]
 pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Term, Exception> {
     // The payload is only read, and only within `[Start, Stop]`. Copying it
@@ -7898,6 +7943,61 @@ pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Ter
         acc = Term::cons(Term::int(b as i64), acc);
     }
     Ok(acc)
+}
+
+/// Selected `erlang:binary_to_list/3` uses the `/1` retained-root chunk
+/// builder with a validated one-based inclusive range.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "binary_to_list",
+    arity = 3,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_binary_to_list_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let range = (|| {
+        // OTP checks the bitstring family, converts both unsigned indices,
+        // then rejects a partial-byte tail and an out-of-range interval.
+        let bit_len = selected_binary_part_access(
+            args.with_term_ref(0, |binary| binary.bitstring_bit_len()),
+        )?
+        .ok_or(ExceptionSpec::Badarg)?;
+        let start = selected_binary_part_access(
+            args.with_term_ref(1, |value| value.integer_sign_magnitude()),
+        )?;
+        let stop = selected_binary_part_access(
+            args.with_term_ref(2, |value| value.integer_sign_magnitude()),
+        )?;
+        let (
+            TermIntegerSignMagnitude::Nonnegative(start),
+            TermIntegerSignMagnitude::Nonnegative(stop),
+        ) = (start, stop)
+        else {
+            return Err(ExceptionSpec::Badarg);
+        };
+        if !bit_len.is_multiple_of(8) {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let size = bit_len / 8;
+        if start == 0 || start > stop || stop > size {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let floor = usize::try_from(start - 1).map_err(|_| ExceptionSpec::SystemLimit)?;
+        let stop = usize::try_from(stop).map_err(|_| ExceptionSpec::SystemLimit)?;
+        Ok::<_, ExceptionSpec>((floor, stop))
+    })();
+    match range {
+        Ok((floor, stop)) => dreamvm_bif_traits::NativeOutcome::YieldingBifStart(
+            start_binary_to_list_range(floor, stop),
+        ),
+        Err(error) => call
+            .raise(error)
+            .expect("invalid binary_to_list range leaves the exception terminal available"),
+    }
 }
 
 /// Iolist accumulator.
@@ -12287,6 +12387,7 @@ mod phase4_iter_tests {
     /// `erlang:binary_to_list(<<"abc">>, 1, 3)` -> `[97, 98, 99]`.
     ///
     /// OTP `bif.c:binary_to_list_3`: full range returns all bytes.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_list_3_full_range() {
         let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(1), Term::int(3)).unwrap();
@@ -12296,6 +12397,7 @@ mod phase4_iter_tests {
     /// `erlang:binary_to_list(<<"abc">>, 2, 2)` -> `[98]`.
     ///
     /// OTP: single-byte slice at 1-based position 2.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_list_3_single_byte() {
         let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(2), Term::int(2)).unwrap();
@@ -12305,6 +12407,7 @@ mod phase4_iter_tests {
     /// `erlang:binary_to_list(<<"abcde">>, 2, 4)` -> `[98, 99, 100]`.
     ///
     /// OTP: mid-range slice.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_list_3_mid_range() {
         let r = bif_binary_to_list_3_inner(bin("abcde"), Term::int(2), Term::int(4)).unwrap();
@@ -12314,6 +12417,7 @@ mod phase4_iter_tests {
     /// `erlang:binary_to_list(<<"ab">>, 2, 1)` -- Stop < Start is badarg.
     ///
     /// OTP `binary.c:binary_to_list_3` line 377: `stop < start` -> `BADARG`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_list_3_start_gt_stop_badarg() {
         let r = bif_binary_to_list_3_inner(bin("ab"), Term::int(2), Term::int(1));
@@ -12323,6 +12427,7 @@ mod phase4_iter_tests {
     /// `erlang:binary_to_list(<<"abc">>, 3, 2)` -- Stop < Start is badarg.
     ///
     /// OTP: any `stop < start` is badarg, including this adjacent case.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_list_3_stop_just_below_start_is_badarg() {
         let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(3), Term::int(2));
@@ -12332,6 +12437,7 @@ mod phase4_iter_tests {
     /// `erlang:binary_to_list(<<"abc">>, 1, 5)` -- Stop > byte_size is badarg.
     ///
     /// OTP `bif.c:binary_to_list_3`: `stop > byte_size(Bin)` -> `BADARG`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_list_3_stop_out_of_range_badarg() {
         let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(1), Term::int(5));
@@ -12339,6 +12445,7 @@ mod phase4_iter_tests {
     }
 
     /// Non-binary first arg is badarg.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_list_3_non_binary_badarg() {
         let r = bif_binary_to_list_3_inner(Term::int(42), Term::int(1), Term::int(1));
@@ -12346,6 +12453,7 @@ mod phase4_iter_tests {
     }
 
     /// Start = 0 is badarg (must be >= 1).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_list_3_zero_start_badarg() {
         let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(0), Term::int(1));

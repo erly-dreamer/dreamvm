@@ -1865,8 +1865,8 @@ pub fn bif_binary_bin_to_list_1(subject: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 //
 // OTP source: `lib/stdlib/src/binary.erl` `bin_to_list/{2,3}` (~line 153-197).
-// Pure Erlang over `binary_to_list/3` (a BIF) -- DREAM implements it natively
-// to keep the whole `binary:` surface off the autoload path.
+// Selected execution runs these complete BEAM bodies over the lexical
+// `erlang:binary_to_list/3` BIF. The owning-term callbacks remain inverse-only.
 //
 // Semantics (verified against OTP 29.0.5):
 //   bin_to_list(Subject, {Pos, Len})    -> bin_to_list(Subject, Pos, Len).
@@ -1883,6 +1883,7 @@ pub fn bif_binary_bin_to_list_1(subject: Term) -> Result<Term, Exception> {
 /// the 3-arg form. A non-`{Pos, Len}` second argument is `badarg`.
 ///
 /// OTP source: `lib/stdlib/src/binary.erl` `bin_to_list/2` (~line 153).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "bin_to_list", arity = 2, cost = 1)]
 pub fn bif_binary_bin_to_list_2(subject: Term, pos_len: Term) -> Result<Term, Exception> {
     let (pos, len) = match pos_len.view() {
@@ -1903,6 +1904,7 @@ pub fn bif_binary_bin_to_list_2(subject: Term, pos_len: Term) -> Result<Term, Ex
 /// backwards from `Pos`, like `binary:part`). Out-of-range -> `badarg`.
 ///
 /// OTP source: `lib/stdlib/src/binary.erl` `bin_to_list/3` (~line 169).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "bin_to_list", arity = 3, cost = 1)]
 pub fn bif_binary_bin_to_list_3(subject: Term, pos: Term, len: Term) -> Result<Term, Exception> {
     let (ReprView::Int(p), ReprView::Int(l)) = (pos.view(), len.view()) else {
@@ -1916,6 +1918,7 @@ pub fn bif_binary_bin_to_list_3(subject: Term, pos: Term, len: Term) -> Result<T
 /// Mirrors OTP's `bin_to_list/3` clauses: `Len == 0` returns `[]` (after an
 /// in-range `Pos` check), `Len < 0` normalises to `(Pos+Len, -Len)`, and
 /// `Len > 0` extracts the 0-based half-open range `[Pos, Pos+Len)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bin_to_list_range(subject: &Term, pos: i64, len: i64) -> Result<Term, Exception> {
     let bytes = match subject.view() {
         ReprView::Binary(b) => b,
