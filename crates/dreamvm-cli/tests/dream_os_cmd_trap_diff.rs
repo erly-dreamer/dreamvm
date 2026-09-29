@@ -164,20 +164,3 @@ fn os_cmd_wait_and_caller_lifecycle_match_otp() {
         "os:cmd caller lifecycle",
     );
 }
-
-#[test]
-fn killed_quiet_os_cmd_releases_its_blocking_worker() {
-    let Some(otp) = canonical_otp() else {
-        return;
-    };
-    let fixture = dreamvm_test_fixtures::fixture_path("os_cmd_trap_parity");
-    let directory = support::tempdir("os-cmd-worker");
-    let dream_run = run_bounded(dream_command(&otp, &fixture, "worker", &directory));
-    let actual = require_complete("DREAM os:cmd worker cancellation", &dream_run, 2);
-    assert_eq!(
-        actual,
-        ["quiet_worker_released|true", "worker_stays_released|true"],
-        "quiet os:cmd retained a blocking worker:\n{}",
-        dream_run.output
-    );
-}

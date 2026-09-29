@@ -75,14 +75,9 @@
 //! `erlang:display_string/2` reports a failed stdout or stderr write as
 //! `badarg`, with the POSIX cause in the top frame's EEP-54 metadata.
 //!
-//! On Unix, native `os:cmd/1` validates its command, then traps while a
-//! blocking worker owns the shell and its output pipe. Standard output and
-//! standard error share one ordered pipe. OTP's EOT frame ends the read
-//! without waiting for background processes that inherited the writer.
-//! Killing the caller closes DREAM's reader promptly but does not kill the
-//! shell; a shared reaper collects it after natural exit. The pinned `os.erl`
-//! BEAM body owns `os:cmd/2`, including its option validation, output bound,
-//! and failure-status handling over the selected port path.
+//! The pinned `os.erl` BEAM bodies own `os:cmd/1,2`. Their command validation
+//! and output framing run through selected port open, command, monitor, and
+//! receive paths. The option map for `os:cmd/2` is validated by that wrapper.
 //!
 //! The scheduler owns process state; process-aware BIFs receive it through
 //! explicit traits and tables rather than reaching into the interpreter.

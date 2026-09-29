@@ -1,18 +1,13 @@
-//! Behavioural tests for native `os:cmd/1`, `os:type/0`, `os:getpid/0`,
-//! `os:version/0`, and `os:perf_counter/0`.
+//! Behavioural tests for `os:type/0`, `os:getpid/0`, `os:version/0`,
+//! and `os:perf_counter/0`.
 //!
 //! All tests run only on Unix (Linux / macOS), where `sh` is guaranteed.
 //! Windows is excluded via `#[cfg(unix)]`.
 //!
 //! Behaviour is pinned against OTP 29.0.5 (the `mise.toml` oracle); the
-//! native `os:cmd/1` runs the command under an absolute `/bin/sh` wrapped as
-//! `(<cmd>\n) </dev/null` with stdin closed. The wrapper's EOT frame bounds
-//! the output read independently of pipe closure, and both output streams
-//! share the same pipe.
+//! `os:cmd/1` is covered by the real BEAM command differentials.
 //!
 //! OTP sources consulted:
-//! - `lib/kernel/src/os.erl:521-529` -- `cmd/1` and `do_cmd/2`
-//! - `lib/kernel/src/os.erl::mk_cmd/3` -- shell wrapping + stdin redirect
 //! - `lib/kernel/src/os.erl:383-384` -- `type/0`
 //! - `lib/kernel/src/os.erl:153-155` -- `getpid/0`
 //! - `lib/kernel/src/os.erl:401-402` -- `version/0` (delegates to `erlang:system_info(os_version)`)
@@ -21,27 +16,10 @@
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_term::{ReprOwned, Term};
-use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-fn atom_term(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid atom"))
-}
-
-fn nil() -> Term {
-    Term::nil()
-}
-
-fn charlist(s: &str) -> Term {
-    let mut acc = nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
-    }
-    acc
-}
 
 fn call_os(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
     let bif_ref = table
@@ -70,250 +48,6 @@ fn flatten_charlist(t: &Term) -> Option<String> {
             _ => return None,
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// os:cmd/1
-// ---------------------------------------------------------------------------
-
-/// Basic smoke test: `os:cmd("echo hello")` returns a charlist containing
-/// "hello\n". The newline matches OTP behaviour (shell echo appends it).
-#[cfg(unix)]
-#[test]
-fn cmd_1_echo_hello_returns_charlist_with_newline() {
-    let t = BifTable::new();
-    let got = call_os(&t, "cmd", &[charlist("echo hello")]).expect("cmd/1");
-    let s = flatten_charlist(&got).expect("cmd result must be a charlist");
-    assert_eq!(s, "hello\n");
-}
-
-/// A binary is **not** a command. `os_command()` is `atom() | io_lib:chars()`,
-/// and `io_lib:chars()` has no binary alternative, so `validate1/1` has no
-/// clause for one. Verified against OTP 29.0.5: `os:cmd(<<"echo bin">>)`
-/// raises `error:badarg` with `*** argument 1: not a list of characters`.
-/// DREAM used to accept it, which was leniency, not compatibility.
-#[cfg(unix)]
-#[test]
-fn cmd_1_binary_command_arg_is_badarg() {
-    let t = BifTable::new();
-    let cmd = Term::binary(b"echo binary".to_vec());
-    let err = call_os(&t, "cmd", &[cmd]).expect_err("a binary command must be badarg");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
-}
-
-/// A binary *inside* the list is rejected the same way: `validate2/1` has no
-/// binary clause either. Verified against OTP 29.0.5:
-/// `os:cmd(["echo ", <<"nested">>])` raises `error:badarg`.
-#[cfg(unix)]
-#[test]
-fn cmd_1_nested_binary_is_badarg() {
-    let t = BifTable::new();
-    let cmd = Term::cons(
-        charlist("echo "),
-        Term::cons(Term::binary(b"nested".to_vec()), nil()),
-    );
-    let err = call_os(&t, "cmd", &[cmd]).expect_err("a nested binary must be badarg");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
-}
-
-/// `io_lib:chars()` is a **deep** list, so `os:cmd` flattens it. This is the
-/// shape `shell_test_lib:tmux/1` builds, and rejecting it cost every case of
-/// `io_ansi_SUITE`. Verified against OTP 29.0.5: `os:cmd(["echo ", "hi"])`
-/// returns `"hi\n"`.
-#[cfg(unix)]
-#[test]
-fn cmd_1_deep_charlist_is_flattened() {
-    let t = BifTable::new();
-    let cmd = Term::cons(charlist("echo "), Term::cons(charlist("hi"), nil()));
-    let got = call_os(&t, "cmd", &[cmd]).expect("cmd/1 with a deep list");
-    assert_eq!(flatten_charlist(&got).expect("charlist"), "hi\n");
-}
-
-/// Nesting is arbitrarily deep and `[]` may appear anywhere as an empty
-/// segment. Verified against OTP 29.0.5:
-/// `os:cmd([[],["echo"],[[" "]],["de",["ep"]]])` returns `"deep\n"`.
-#[cfg(unix)]
-#[test]
-fn cmd_1_arbitrary_nesting_and_empty_segments() {
-    let t = BifTable::new();
-    let cmd = Term::cons(
-        nil(),
-        Term::cons(
-            charlist("echo"),
-            Term::cons(
-                Term::cons(charlist(" "), nil()),
-                Term::cons(
-                    Term::cons(charlist("de"), Term::cons(charlist("ep"), nil())),
-                    nil(),
-                ),
-            ),
-        ),
-    );
-    let got = call_os(&t, "cmd", &[cmd]).expect("cmd/1 with nested segments");
-    assert_eq!(flatten_charlist(&got).expect("charlist"), "deep\n");
-}
-
-/// Trailing zero codepoints are stripped (`string:trim(List, trailing, [0])`),
-/// but a zero followed by a non-zero has no `validate3/1` clause. Verified
-/// against OTP 29.0.5: `os:cmd("echo t\0\0")` returns `"t\n"` and
-/// `os:cmd("echo a\0b")` raises `error:badarg`.
-#[cfg(unix)]
-#[test]
-fn cmd_1_trailing_zeros_trimmed_interior_zero_is_badarg() {
-    let t = BifTable::new();
-    let got = call_os(&t, "cmd", &[charlist("echo t\0\0")]).expect("trailing zeros are trimmed");
-    assert_eq!(flatten_charlist(&got).expect("charlist"), "t\n");
-
-    let err = call_os(&t, "cmd", &[charlist("echo a\0b")])
-        .expect_err("a zero followed by a non-zero must be badarg");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
-}
-
-/// An improper list has no clause in either walk. Verified against OTP 29.0.5:
-/// `os:cmd([$e,$c,$h,$o|foo])` raises `error:badarg`.
-#[cfg(unix)]
-#[test]
-fn cmd_1_improper_list_is_badarg() {
-    let t = BifTable::new();
-    let cmd = Term::cons(Term::from(i64::from(b'e')), atom_term("foo"));
-    let err = call_os(&t, "cmd", &[cmd]).expect_err("an improper list must be badarg");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
-}
-
-/// `os:cmd("echo hello")` accepts atom command argument (OTP os_command() type
-/// includes `atom()`).
-#[cfg(unix)]
-#[test]
-fn cmd_1_atom_command_arg_is_accepted() {
-    // The atom `pwd` exists as a valid shell command.
-    let t = BifTable::new();
-    let cmd = atom_term("pwd");
-    let got = call_os(&t, "cmd", &[cmd]).expect("cmd/1 with atom");
-    let s = flatten_charlist(&got).expect("charlist");
-    // pwd returns a path ending in newline; just check it is non-empty.
-    assert!(!s.is_empty(), "pwd output must be non-empty");
-    assert!(s.ends_with('\n'), "pwd output must end with newline");
-}
-
-/// Stderr is merged into the output (OTP: `stderr_to_stdout` port option).
-#[cfg(unix)]
-#[test]
-fn cmd_1_stderr_merged_into_output() {
-    let t = BifTable::new();
-    // Write to stderr via the shell; OTP merges it.
-    let got = call_os(&t, "cmd", &[charlist("echo err >&2")]).expect("cmd/1 stderr");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "err\n");
-}
-
-/// Empty command string yields a shell syntax error, not an empty charlist.
-///
-/// OTP wraps the command in a subshell `(<cmd>\n) </dev/null`; an empty body
-/// makes `(\n)` an empty subshell, which the shell reports as a syntax error.
-/// That diagnostic (merged from stderr) is the command output -- so the result
-/// is a non-empty charlist, matching C BEAM. Verified against OTP 29.0.5:
-/// `os:cmd("")` returns `"/bin/sh: line 2: syntax error ..."`.
-#[cfg(unix)]
-#[test]
-fn cmd_1_empty_command_yields_syntax_error_output() {
-    let t = BifTable::new();
-    let got = call_os(&t, "cmd", &[charlist("")]).expect("cmd/1 empty");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert!(
-        s.contains("syntax error"),
-        "empty command must produce a shell syntax error, got {s:?}"
-    );
-}
-
-/// Non-string argument raises error:badarg.
-#[cfg(unix)]
-#[test]
-fn cmd_1_integer_arg_is_badarg() {
-    let t = BifTable::new();
-    let err = call_os(&t, "cmd", &[Term::from(42i64)]).expect_err("integer must be badarg");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
-}
-
-/// A command that exits non-zero still returns its output; the exit code is
-/// discarded (OTP does not surface it without `exception_on_failure`).
-///
-/// Verified against OTP 29.0.5: `os:cmd("echo out; exit 3")` returns `"out\n"`.
-#[cfg(unix)]
-#[test]
-fn cmd_1_nonzero_exit_still_returns_output() {
-    let t = BifTable::new();
-    let got = call_os(&t, "cmd", &[charlist("echo out; exit 3")]).expect("cmd/1 nonzero");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "out\n");
-}
-
-/// Output larger than a pipe buffer (>64KB) is returned in full, not truncated
-/// at the OS pipe boundary. Exercises the port read loop equivalent.
-#[cfg(unix)]
-#[test]
-fn cmd_1_large_output_over_64k_is_returned_in_full() {
-    let t = BifTable::new();
-    // 100000 'a' bytes, no newlines, deterministic length.
-    let got = call_os(
-        &t,
-        "cmd",
-        &[charlist("yes a | tr -d '\\n' | head -c 100000")],
-    )
-    .expect("cmd/1 large output");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s.len(), 100000, "all 100000 bytes must be returned");
-    assert!(s.chars().all(|c| c == 'a'), "output must be all 'a'");
-}
-
-/// The command's stdin is closed (`</dev/null`), so a command that reads stdin
-/// gets EOF immediately and terminates instead of blocking on an inherited
-/// descriptor. OTP closes stdin via the same `</dev/null` redirect in mk_cmd.
-#[cfg(unix)]
-#[test]
-fn cmd_1_stdin_is_closed_so_reading_commands_terminate() {
-    let t = BifTable::new();
-    // `cat` with closed stdin reads EOF immediately and produces no output.
-    let got = call_os(&t, "cmd", &[charlist("cat")]).expect("cmd/1 cat with closed stdin");
-    assert_eq!(got, nil(), "cat on closed stdin must produce empty output");
-}
-
-/// A comment-only command produces a shell syntax error (the subshell body is
-/// empty), matching the empty-command case. Verified against OTP 29.0.5.
-#[cfg(unix)]
-#[test]
-fn cmd_1_comment_only_command_yields_syntax_error() {
-    let t = BifTable::new();
-    let got = call_os(&t, "cmd", &[charlist("# just a comment")]).expect("cmd/1 comment-only");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert!(
-        s.contains("syntax error"),
-        "comment-only command must produce a shell syntax error, got {s:?}"
-    );
-}
-
-/// A command ending in a `#` comment with no trailing newline still runs: the
-/// wrapper inserts a `\n` after the command so the comment does not swallow the
-/// closing paren. Verified against OTP 29.0.5: returns `"hi\n"`.
-#[cfg(unix)]
-#[test]
-fn cmd_1_trailing_comment_without_newline_runs() {
-    let t = BifTable::new();
-    let got = call_os(&t, "cmd", &[charlist("echo hi # trailing comment")])
-        .expect("cmd/1 trailing comment");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "hi\n");
-}
-
-/// `os:cmd` runs under an absolute `/bin/sh`, never a `$PATH`-resolved `sh`
-/// (OTP hard-codes the absolute path to avoid PATH/NFS shadowing). The shell
-/// builtin `cd` working proves a real shell ran the wrapped command.
-#[cfg(unix)]
-#[test]
-fn cmd_1_runs_shell_builtins_like_cd() {
-    let t = BifTable::new();
-    let got = call_os(&t, "cmd", &[charlist("cd / && pwd")]).expect("cmd/1 cd builtin");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "/\n");
 }
 
 // ---------------------------------------------------------------------------

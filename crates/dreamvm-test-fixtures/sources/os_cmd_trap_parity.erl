@@ -3,7 +3,7 @@
 %% Every command is finite or exits when os:cmd closes its output pipe. The
 %% outer Rust differential also places a wall bound around each VM process.
 -module(os_cmd_trap_parity).
--export([surface/0, lifecycle/0, worker/0]).
+-export([surface/0, lifecycle/0]).
 
 surface() ->
     Chunk = lists:duplicate(256, $x),
@@ -158,25 +158,6 @@ lifecycle() ->
     file:delete(Witness),
     ok.
 
-worker() ->
-    Self = self(),
-    {Parked, Ref} = spawn_monitor(fun() ->
-        Self ! worker_entered,
-        os:cmd("sleep 2")
-    end),
-    receive worker_entered -> ok after 2000 -> error(no_worker_entry) end,
-    true = wait_in_flight(fun(N) -> N > 0 end, 100),
-    exit(Parked, kill),
-    receive {'DOWN', Ref, process, Parked, killed} -> ok
-    after 2000 -> error(worker_caller_stuck)
-    end,
-    emit(quiet_worker_released,
-         wait_in_flight(fun(N) -> N =:= 0 end, 100)),
-    timer:sleep(2200),
-    emit(worker_stays_released,
-         maps:get(in_flight, dreamvm:blocking_pool_info()) =:= 0),
-    ok.
-
 cap(Tag, Command, Size) ->
     Started = erlang:monotonic_time(millisecond),
     Out = os:cmd(Command, #{max_size => Size}),
@@ -204,15 +185,6 @@ wait_file(Path, Left) ->
     case filelib:is_regular(Path) of
         true -> true;
         false -> timer:sleep(10), wait_file(Path, Left - 1)
-    end.
-
-wait_in_flight(_Predicate, 0) ->
-    false;
-wait_in_flight(Predicate, Left) ->
-    #{in_flight := InFlight} = dreamvm:blocking_pool_info(),
-    case Predicate(InFlight) of
-        true -> true;
-        false -> timer:sleep(10), wait_in_flight(Predicate, Left - 1)
     end.
 
 emit(Tag, Value) ->

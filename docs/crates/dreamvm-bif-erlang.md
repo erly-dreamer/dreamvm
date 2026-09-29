@@ -1003,8 +1003,9 @@ stable cross-runtime value to call portable.
 
 Selected `erlang:term_to_iovec/{1,2}` shares the bounded ETF encoder and
 builds the returned list from copied runs and scattered binary payload spans.
-Scattered elements retain the source binary lease; the copied runs are
-installed through bounded destination transactions. OTP's
+Scattered elements retain the source binary lease. Copied elements share one
+retained result binary, including small windows, and install through bounded
+destination transactions. OTP's
 `external.c::term_to_iovec_2` passes a null `iovecp` to `parse_t2b_opts`, so
 `[iovec]` raises `badarg` despite that parser accepting the atom for another
 caller.
@@ -1017,12 +1018,9 @@ vectors through `external.c::erts_iov_block_hash` and
 `erl_term_hashing.c`. The selected encoder now carries the source-qualified
 binary layout, records the final scattered segment boundary, and applies
 OTP's segmented hash rule. An unaligned retained window uses the flat hash.
-The real differential covers both cases; it runs through DREAM after the
-remaining selected BIF callbacks compile.
-OTP's copied list elements share one result binary backing. The selected
-copied runs currently use separate binary allocations, so their observable
-`binary:referenced_byte_size/1` parity remains open before retiring the
-inverse iovec callbacks.
+The real differential covers both cases and the exact referenced backing
+sizes; it runs through DREAM after the remaining selected BIF callbacks
+compile.
 
 The doc-hidden `decode_nif_external_term` helper adapts `dreamvm-etf` to
 Rustler 0.37.4's two `Env` decoders. It accepts one version-prefixed portable
@@ -1492,20 +1490,12 @@ Port-spawned children begin with the VM snapshot and then apply per-port
 overrides. This keeps child behavior consistent with BEAM environment changes
 without using process-global `set_var` in a multi-VM host.
 
-On Unix, native `os:cmd/1` validates command chardata before trapping to a
-blocking worker. The worker owns the shell and reads one pipe shared by
-standard output and standard error. OTP's EOT marker ends the read without
-waiting for a background process that inherited the pipe. Killing the parked
-caller closes its reader and retires the future; the child continues to its
-own exit and a shared reaper collects it. The destination recipe constructs
-the charlist when the caller is resident again. A worker failure raises
-`badarg` rather than fabricating an empty result.
-
-The pinned `os.erl` BEAM body owns `os:cmd/2`. It validates its option map
-and command, then uses the selected port open, command, and monitor path to
-run the shell. It accepts `max_size` and `exception_on_failure` and ignores
-unknown option keys as OTP does. The real BEAM differential covers the valid
-deep command and the argument-order failures. Port-open errors retain their
+The pinned `os.erl` BEAM bodies own `os:cmd/1,2`. They validate command
+chardata and use the selected port open, command, monitor, and receive path
+to run the shell and frame its output. The `os:cmd/2` wrapper accepts
+`max_size` and `exception_on_failure` and ignores unknown option keys as OTP
+does. Real BEAM differentials cover deep commands, validation order, output
+framing, and caller and child lifecycle. Port-open errors retain their
 private OTP result atoms before the public wrapper raises them.
 
 ## Stateful zlib streams
