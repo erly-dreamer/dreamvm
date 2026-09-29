@@ -538,8 +538,7 @@ pub use process::{
     EXIT_SIGNAL_COST,
     EXIT2_COST,
     FUNCTION_EXPORTED_COST,
-    // Process ownership and garbage-collection costs.
-    GARBAGE_COLLECT0_COST,
+    // Process ownership costs.
     GROUP_LEADER0_COST,
     GROUP_LEADER2_COST,
     LINK_COST,

@@ -8869,99 +8869,25 @@ pub fn bif_group_leader_2(
 }
 
 // ---------------------------------------------------------------------------
-// erlang:garbage_collect/0
-// ---------------------------------------------------------------------------
-
-/// Reduction cost for `erlang:garbage_collect/0`.
-pub const GARBAGE_COLLECT0_COST: u32 = 1;
-
-/// `erlang:garbage_collect/0` -- request a GC on the calling process.
-///
-/// Arms a major collection on the caller's process entry so the
-/// scheduler forces a heap collection at the next slot boundary (even if the
-/// young generation is otherwise below threshold), and arms the table-level
-/// `pending_self_gc` one-shot so the interpreter yields the slot IMMEDIATELY
-/// after this BIF returns.
-///
-/// OTP runs `erts_garbage_collect(BIF_P, 0, NULL, 0)` SYNCHRONOUSLY in the BIF
-/// body, with the caller's current live stack/registers as the root set. The
-/// BIF layer here cannot own the register file directly, so the synchronous
-/// semantics are reproduced by yielding back to the scheduler before the
-/// following `deallocate` / `return` opcodes run: the slot-boundary GC then
-/// collects with the caller's frame intact, so frame-rooted heap data
-/// survives -- exactly as in OTP. Without the immediate yield the slot runs on
-/// to `deallocate` (which drops `y_top` to 0) and the deferred GC would reap
-/// the live frame.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `erts_internal_garbage_collect_1`
-/// (the body `erlang:garbage_collect/0` expands to via `erlang.erl`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "garbage_collect",
-    arity = 0,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_garbage_collect_0(
-    caller: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let caller_erl = local_pid_key(caller, table)?;
-    table.request_self_gc(&caller_erl, dreamvm_process::GcRequest::Major);
-    Ok(cached_atom!("true"))
-}
-
-// ---------------------------------------------------------------------------
 // erts_internal:garbage_collect/1
 // ---------------------------------------------------------------------------
 
 /// `erts_internal:garbage_collect(Mode) -> true`.
 ///
-/// GC the calling process with the given mode. Called from
-/// `erlang.erl:garbage_collect/0` as `erts_internal:garbage_collect(major)`
-/// and from `erlang.erl:garbage_collect/2` for the synchronous self-GC path.
+/// The pinned `erlang.erl:garbage_collect/0` body calls this with `major`;
+/// `erlang.erl:garbage_collect/2` uses it for the synchronous self-GC path.
 ///
 /// `Mode` must be the atom `major` or `minor`; other values raise `badarg`.
 /// The scheduler honours `major` as a full sweep and `minor` as a young-
 /// generation request (which may still escalate under the collector's normal
 /// policy).
 ///
-/// Returns `true` in all cases (per OTP spec).
+/// Returns `true` for either valid mode (per OTP spec).
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:301`
 ///             (`-spec garbage_collect(Mode) -> 'true'`);
 ///             `erts/preloaded/src/erlang.erl:3047`
 ///             (`erlang:garbage_collect() -> erts_internal:garbage_collect(major)`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erts_internal",
-    name = "garbage_collect",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_erts_internal_garbage_collect_1(
-    caller: &Pid,
-    mode: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Validate mode: only `major` and `minor` are recognised.
-    let request = match mode.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "major" => dreamvm_process::GcRequest::Major,
-            "minor" => dreamvm_process::GcRequest::Minor,
-            _ => return Err(Exception::badarg_no_interner()),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let caller_erl = local_pid_key(caller, table)?;
-    table.request_self_gc(&caller_erl, request);
-    Ok(cached_atom!("true"))
-}
-
-/// Selected lexical `erts_internal:garbage_collect/1` implementation.
-///
 /// The body selects only a rootless post-call effect. The scheduler first
 /// commits the `true` terminal, then arms the requested collection and ends
 /// the slot so GC runs before the caller executes its next instruction.
@@ -21704,70 +21630,6 @@ mod tests {
             &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
         );
         assert!(err.is_err(), "non-integer IterRef must return badarg");
-    }
-
-    // -----------------------------------------------------------------------
-    // erts_internal:garbage_collect/1
-    // -----------------------------------------------------------------------
-
-    /// `erts_internal:garbage_collect(major)` requests a full sweep.
-    #[test]
-    fn erts_internal_gc_1_major_requests_full_sweep() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let mode = Term::atom(erly_symbols::Atom::from_utf8(b"major").unwrap());
-
-        let result = bif_erts_internal_garbage_collect_1_inner(
-            &caller,
-            mode,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(result, cached_atom!("true"), "gc/1 must return true");
-        assert!(
-            pt.get(&caller_erl).unwrap().flags.gc_request
-                == Some(dreamvm_process::GcRequest::Major),
-            "major mode must request a major collection"
-        );
-    }
-
-    /// `erts_internal:garbage_collect(minor)` requests a minor collection.
-    #[test]
-    fn erts_internal_gc_1_minor_requests_young_collection() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let mode = Term::atom(erly_symbols::Atom::from_utf8(b"minor").unwrap());
-
-        let result = bif_erts_internal_garbage_collect_1_inner(
-            &caller,
-            mode,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(result, cached_atom!("true"), "gc/1 must return true");
-        assert!(
-            pt.get(&caller_erl).unwrap().flags.gc_request
-                == Some(dreamvm_process::GcRequest::Minor),
-            "minor mode must request a minor collection"
-        );
-    }
-
-    /// Unknown mode atom raises badarg.
-    #[test]
-    fn erts_internal_gc_1_unknown_mode_is_badarg() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl;
-        let mode = Term::atom(erly_symbols::Atom::from_utf8(b"full").unwrap());
-
-        let err = bif_erts_internal_garbage_collect_1_inner(
-            &caller,
-            mode,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        assert!(err.is_err(), "unknown mode must raise badarg");
     }
 
     // -----------------------------------------------------------------------

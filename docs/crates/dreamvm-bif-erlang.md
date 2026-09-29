@@ -420,6 +420,8 @@ resident or backend state raises the isolated `rust_panic` terminal. The
 scheduler commits the result before the collection becomes visible and ends
 the slot immediately, preserving the caller's frame through the synchronous
 collection required by OTP's preloaded `erlang:garbage_collect/{0,2}` wrappers.
+The BEAM `/0` wrapper and selected lexical `erts_internal` row are the only
+live self-GC path; the former owning-Term `/0` and `/1` callbacks are removed.
 
 Selected `erlang:yield/0` likewise uses a rootless process-owned effect instead
 of the stateless BIF table. It publishes `true`, advances the exact ordinary
