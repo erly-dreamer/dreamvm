@@ -800,6 +800,10 @@ OTP's file layout exactly:
   owning-term BIF bodies are inverse-only; attach, instrumentation, and
   stack-inspection BIFs still need selected providers. Late debugger enablement
   and per-module instrumentation snapshots remain compatibility gaps.
+  Pinned `erts_internal.beam` owns `breakpoint/4`; the selected
+  `notify_breakpoint_hit/3` intercept serves enabled debugger calls. With
+  debugger support disabled, OTP's private NIF stub raises `undef` from that
+  BEAM body. There is no native `ok` fallback.
   The scheduler wall-time counters and enable state remain source-free in the
   selected build. Their former owning-Term statistics renderer is inverse-only;
   selected statistics publication must build the BEAM result at its destination.

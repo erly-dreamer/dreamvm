@@ -1707,50 +1707,15 @@ fn validate_monitor_session(session: &Term) -> Result<u64, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// erl_debugger breakpoint machinery (OTP 28+)  -- see [`crate::debugger`]
+// erl_debugger breakpoint machinery (OTP 28+)
 // ---------------------------------------------------------------------------
 //
-// `erts_internal:breakpoint/4` is PURE ERLANG in OTP (the compiler-inserted
-// hit-handler that creates a ResumeRef + closure, calls notify_breakpoint_hit,
-// and blocks in `receive ResumeRef`). DREAM cannot run that body -- it does not
-// execute `erts_internal.beam` bytecode (`code:ensure_loaded(erts_internal) ->
-// {error, nofile}`) and has no native-closure substrate to synthesise the
-// `Resume` fun. So the hit / suspend / resume is driven natively at the
-// interpreter's call choke-point (`dispatch_resolved_mfa` in `dreamvm-interp`):
-// when a debugger is attached, a call to `erts_internal:breakpoint/4` delivers
-// the `{debugger_event, Session, {breakpoint, Pid, MFA, Line, Resume}}` event
-// and PARKS the hitting process (a `DispatchStep::Wait`) until the debugger
-// fires `Resume()` (a marker closure whose application wakes the parked
-// process). The `#[bif]` below is the fallback for the no-debugger case: it
-// returns `ok` without suspending, matching OTP's `-spec breakpoint/4 -> ok`.
-//
-// `erts_internal:notify_breakpoint_hit/3` is the NIF that routes the same event
-// to the debugger; it lives as an interpreter intercept in
-// `dispatch/runtime_erts_internal.rs` (it needs the process table to deliver
-// the message). `is_builtin/3` reports it `true` via the canonical OTP
-// `bif.tab` set (`canonical_bifs.rs`), independent of the BIF registry.
-//
-// The public `erl_debugger:*` attach + install surface lives in
-// `crate::erl_debugger`; the shared registry in `crate::debugger`.
-
-/// `erts_internal:breakpoint(Module, Function, Arity, Line) -> ok`.
-///
-/// The no-debugger fallback. When a debugger IS attached, the interpreter's
-/// `dispatch_resolved_mfa` intercepts this call before the BIF table (delivers
-/// the debugger event + parks the caller); this body is reached only when no
-/// debugger is registered, where OTP's pure-Erlang body also returns `ok`
-/// without suspending (`notify_breakpoint_hit` -> `noproc` -> the `_` clause).
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl` `breakpoint/4`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "breakpoint", arity = 4, cost = 1)]
-pub fn bif_erts_internal_breakpoint(
-    _module: Term,
-    _function: Term,
-    _arity: Term,
-    _line: Term,
-) -> Result<Term, Exception> {
-    Ok(ok())
-}
+// Pinned erts_internal.beam owns breakpoint/4. Its body creates a resume
+// closure, invokes the private notify_breakpoint_hit/3 NIF, and waits for the
+// resume message only when notify returns ok. The selected interpreter owns
+// that private NIF while debugger support is enabled. With debugger support
+// disabled, the BEAM NIF stub raises undef, matching a direct OTP 29.0.5
+// probe. A native ok fallback would suppress both outcomes.
 
 // NOTE: erts_internal:mc_iterator/1 + mc_refill/1 are MAP-comprehension
 // iterators (OTP 26+, used by code generated from `[ ... || K := V <- Map ]`).
