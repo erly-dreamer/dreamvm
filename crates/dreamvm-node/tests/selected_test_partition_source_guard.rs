@@ -72,10 +72,10 @@ fn selected_public_integration_replacements_are_not_file_gated() {
     assert!(!pg.contains("flush_dist_send_batch"));
     assert!(call.contains("selected_public_node_call_crosses_a_live_two_vm_link"));
 
-    for retired in [
-        include_str!("daemon_busy_dist_drain.rs"),
-        include_str!("daemon_busy_dist_live_suspend.rs"),
-    ] {
-        assert!(retired.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]"));
-    }
+    let busy_drain = include_str!("daemon_busy_dist_drain.rs");
+    assert!(!busy_drain.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]"));
+    let busy_live_suspend = include_str!("daemon_busy_dist_live_suspend.rs");
+    assert!(
+        busy_live_suspend.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]")
+    );
 }
