@@ -294,6 +294,7 @@ pub struct CookieStore {
 /// The pair recorded by `erlang:trace(Pid, true, [{tracer, Module, State}])`:
 /// the behaviour module implementing `enabled/3` + `trace/5`, plus the immutable
 /// `TracerState` passed to every callback. See [`VmRegistries::module_tracers`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct ModuleTracer {
     /// The tracer module implementing the `erl_tracer` behaviour.
     pub module: erly_symbols::Atom,
@@ -789,6 +790,7 @@ pub struct VmRegistries {
     /// OTP analog: an `ErtsTracer` for a module tracer is the `{Module, State}`
     /// term itself (`erl_trace.h`); DREAM keeps the module case in this side map
     /// so the PCB hot field stays a bare `Option<Pid>`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub module_tracers: RwLock<HashMap<dreamvm_term::Pid, ModuleTracer>>,
 
     // -----------------------------------------------------------------------
@@ -1151,6 +1153,7 @@ impl VmRegistries {
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             port_tracers: RwLock::new(HashMap::new()),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             module_tracers: RwLock::new(HashMap::new()),
             io_input_bytes: AtomicU64::new(0),
             io_output_bytes: AtomicU64::new(0),

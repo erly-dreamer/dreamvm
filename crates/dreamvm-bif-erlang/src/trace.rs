@@ -1146,56 +1146,6 @@ struct ParsedTraceFlags {
     module_tracer: Option<(Atom, Term)>,
 }
 
-/// Selected process-exit trace route frozen before owner-exit preparation.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub enum SelectedExitTraceSnapshot {
-    /// `TRACE_PROCS` is disabled, the process tracer is self, or no process
-    /// tracer is installed.
-    None,
-    /// One supported process-mailbox trace destination.
-    Process(dreamvm_process::SelectedExitTraceRequest),
-    /// A custom `erl_tracer` module has route priority but no selected adapter.
-    UnsupportedModule,
-}
-
-/// Resolve and snapshot one selected exit trace against an explicit VM.
-///
-/// A module route retains OTP's priority over the PCB process tracer and is
-/// returned loudly as unsupported rather than silently falling through to a
-/// lower-priority mailbox route. Selected IP-tracer enablement is rejected
-/// before the VM can record a route.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub fn snapshot_selected_exit_trace(
-    vm: &crate::vm_registries::VmRegistries,
-    tracee: &DreamPid,
-    effective_flags: u32,
-    tracer: Option<DreamPid>,
-) -> SelectedExitTraceSnapshot {
-    if effective_flags & dreamvm_trace::flags::TRACE_PROCS == 0 {
-        return SelectedExitTraceSnapshot::None;
-    }
-    if vm
-        .module_tracers
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(tracee)
-    {
-        return SelectedExitTraceSnapshot::UnsupportedModule;
-    }
-    let Some(tracer) = tracer else {
-        return SelectedExitTraceSnapshot::None;
-    };
-    if tracer == *tracee {
-        return SelectedExitTraceSnapshot::None;
-    }
-    SelectedExitTraceSnapshot::Process(dreamvm_process::SelectedExitTraceRequest::new(
-        tracer,
-        dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(effective_flags)),
-    ))
-}
-
 /// One selected trace-pattern publication value.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
