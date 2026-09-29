@@ -2456,6 +2456,15 @@ OTP's distinct drop, distribution, port, trace, and `badarg` laws. Invalid
 options and an unconnected `[noconnect]` return stop before trace, token, or
 distribution publication. Priority survives local pid, registered name, or
 eligible alias settlement and the corresponding remote target families.
+Ordinary trace routes may target process mailboxes or IP tracer ports. Each
+port event retains its detached source while ETF encoding advances in bounded
+slices. The first port event owns a complete pre-admitted fanout batch through
+later payload and containment retries; admission refusal restores every exact
+frame before any process trace, port trace, sequential trace, or payload is
+published. The terminal commits the frozen process and port routes in order,
+then the sequential trace and payload. Rust-host sends use the same batch
+terminal when the scheduler supplies its port table. Module tracer callbacks
+remain a selected trace terminal gap.
 
 The selected slot drives pending sends in a separate call frame from other
 resident materialization. A local alias can publish a structured message and

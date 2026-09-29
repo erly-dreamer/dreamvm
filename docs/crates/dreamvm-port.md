@@ -362,9 +362,11 @@ Two OTP linked-in drivers have native DREAM implementations:
   every frame is ready. Duplicate routes to one port share that admission.
   A skipped closed tracer retains its exact input until the whole batch admits,
   so later refusal can restore every payload and commit statuses stay aligned
-  with source routes. The selected scheduler encodes call and exception events
-  through this terminal; send fanout and exit fanout remain upper integration
-  work. The inverse raw-term trace drain remains inverse-only.
+  with source routes. The owned batch releases the table borrow between
+  admission and commit, while one scheduler owner keeps the port table
+  exclusive for the complete send terminal. The selected scheduler encodes
+  call, send, and exception events through this terminal; exit fanout remains
+  upper integration work. The inverse raw-term trace drain remains inverse-only.
 
 Both drivers use ordinary port identities, ownership, introspection, control,
 close, and owner-exit cleanup even though they do not own OS child processes.

@@ -243,8 +243,9 @@ impl PreparedSelectedIpTrace<'_> {
     }
 }
 
-/// One fully admitted ordered IP trace fanout against an exclusively borrowed
-/// scheduler port table. No queue changes until [`Self::commit`].
+/// One fully admitted ordered IP trace fanout. It retains no port-table borrow,
+/// so the caller can prepare a send payload before committing the frozen trace
+/// batch under that same scheduler owner. No queue changes until commit.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a prepared IP trace batch must commit or retire"]
@@ -5798,8 +5799,13 @@ mod tests {
                 .expect("live selected tracer")
                 .commit()
         );
+        let skipped = table
+            .identity_domain
+            .mint_port(table.id_gen.next())
+            .expect("unused local port identity");
         let rejected = vec![
             (port.clone(), vec![97, 9]),
+            (skipped.clone(), vec![131, 97, 10]),
             (port.clone(), vec![131, 97, 8]),
         ];
         let (_error, restored) =
@@ -5816,13 +5822,17 @@ mod tests {
             .0
             .queued_record_count();
         assert_eq!(queued, 1, "refusal must not publish a prefix");
-        table
+        let mut admitted = table
             .prepare_selected_encoded_ip_trace_batch(vec![
+                (skipped, vec![131, 97, 10]),
                 (port.clone(), vec![131, 97, 8]),
                 (port.clone(), vec![131, 97, 9]),
             ])
-            .expect("admit the complete valid batch")
-            .commit(&mut table);
+            .expect("admit the complete valid batch");
+        assert_eq!(admitted.commit_next(&mut table), Some(false));
+        assert!(admitted.commit_next(&mut table).is_some());
+        assert!(admitted.commit_next(&mut table).is_some());
+        assert_eq!(admitted.commit_next(&mut table), None);
         let closed = table
             .close_port(&port, &local_handle())
             .expect("local selected close")
