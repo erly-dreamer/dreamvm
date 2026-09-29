@@ -395,20 +395,6 @@ pub fn bif_erlang_time_0_selected<'call>(
 ///
 /// OTP source: `bif.c` `localtime_0` (NIF stub in `erlang.erl:5097`). Uses
 /// `chrono::Local` for the host timezone.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "localtime", arity = 0, cost = 1)]
-pub fn bif_erlang_localtime_0() -> Result<Term, Exception> {
-    let dt = Local::now();
-    Ok(datetime_tuple(
-        dt.year() as i64,
-        dt.month() as i64,
-        dt.day() as i64,
-        dt.hour() as i64,
-        dt.minute() as i64,
-        dt.second() as i64,
-    ))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "localtime", arity = 0, cost = 1)]
 pub fn bif_erlang_localtime_0_selected<'call>(
@@ -1025,25 +1011,6 @@ mod tests {
             mega * 1_000_000_000_000 + secs * 1_000_000 + us
         }
         assert!(to_us(&t2) > to_us(&t1), "now/0 must be strictly increasing");
-    }
-
-    // -- localtime/0 --
-
-    #[test]
-    fn localtime_returns_nested_tuple() {
-        let t = bif_erlang_localtime_0_inner().expect("localtime ok");
-        let ReprView::Tuple(top) = t.view() else {
-            panic!("expected tuple")
-        };
-        assert_eq!(top.len(), 2, "localtime/0 must be {{Date,Time}}");
-        let ReprView::Tuple(date) = top[0].view() else {
-            panic!("expected date tuple")
-        };
-        let ReprView::Tuple(time) = top[1].view() else {
-            panic!("expected time tuple")
-        };
-        assert_eq!(date.len(), 3, "date must be 3-tuple");
-        assert_eq!(time.len(), 3, "time must be 3-tuple");
     }
 
     // -- universaltime/0 --
