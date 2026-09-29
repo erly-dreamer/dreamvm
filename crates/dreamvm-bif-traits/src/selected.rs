@@ -798,6 +798,29 @@ impl<'view> TermRef<'view> {
         let Some(bit_len) = byte_len.checked_mul(8) else {
             return Ok(None);
         };
+        self.prepare_bitstring_range(relative_bit_start, bit_len)
+    }
+
+    /// Prepare a checked bit range from a bitstring for one destination build.
+    /// The range is relative to the visible subject, including match cursors.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn prepare_bitstring_range(
+        self,
+        relative_bit_start: u64,
+        bit_len: u64,
+    ) -> Result<Option<NativeBinaryPartRange<'view>>, RegionSetTermProjectionRejection> {
+        let Some(subject_bit_len) = self.joined.bitstring_bit_len()? else {
+            return Ok(None);
+        };
+        let Some(relative_end) = relative_bit_start.checked_add(bit_len) else {
+            return Ok(None);
+        };
+        if relative_end > subject_bit_len {
+            return Ok(None);
+        }
         let Some(source) = self.joined.prepare_binary_match_source()? else {
             return Ok(None);
         };
@@ -2684,6 +2707,51 @@ mod tests {
             .unwrap()
             .exported_root;
         ResidentArgs { owner, lease, word }
+    }
+
+    fn resident_bitstring(bytes: Vec<u8>, bit_len: u64) -> ResidentArgs {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut owner = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let payload = dreamvm_term::OwnedBitstringBytes::try_from_vec(bytes, bit_len)
+                .expect("valid partial bitstring fixture");
+            let bitstring = builder.bitstring(payload)?;
+            builder.select_result(bitstring)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            term_crate::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let word = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        ResidentArgs { owner, lease, word }
+    }
+
+    #[test]
+    fn prepared_bitstring_ranges_keep_partial_tail_for_split_binary() {
+        let resident = resident_bitstring(vec![0xaa, 0xb8], 13);
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        args.with_term_ref(0, |value| {
+            assert!(value.prepare_binary_part_range(0, 1).unwrap().is_none());
+            assert!(value.prepare_bitstring_range(0, 8).unwrap().is_some());
+            assert!(value.prepare_bitstring_range(8, 5).unwrap().is_some());
+            assert!(value.prepare_bitstring_range(8, 6).unwrap().is_none());
+        })
+        .unwrap();
     }
 
     fn resident_pid() -> (ResidentArgs, Pid) {

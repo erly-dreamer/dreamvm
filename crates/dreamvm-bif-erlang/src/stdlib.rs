@@ -1405,8 +1405,9 @@ pub fn bif_make_tuple3_selected<'call>(
         return selected_make_tuple_install_failure(call, failure);
     }
     match second {
-        Ok(Ok(TermRefListVisit::Proper { elements: second_elements }))
-            if second_elements == elements => {}
+        Ok(Ok(TermRefListVisit::Proper {
+            elements: second_elements,
+        })) if second_elements == elements => {}
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
         | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
             return selected_make_tuple_exception(call, ExceptionSpec::SystemLimit);
@@ -5352,7 +5353,9 @@ pub fn bif_tuple_to_list_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let pins = args.with_term_ref(0, |tuple| {
-        let Some(arity) = tuple.tuple_arity().map_err(SelectedTupleToListRejection::Projection)?
+        let Some(arity) = tuple
+            .tuple_arity()
+            .map_err(SelectedTupleToListRejection::Projection)?
         else {
             return Err(SelectedTupleToListRejection::Badarg);
         };
@@ -11391,37 +11394,66 @@ fn selected_binary_part_exception<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::split_binary/2` (NIF stub);
 /// `erts/emulator/beam/binary.c::split_binary_2`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "split_binary", arity = 2, cost = 1)]
-pub fn bif_split_binary_2(bin: Term, pos: Term) -> Result<Term, Exception> {
-    // OTP checks the subject before converting the position
-    // (`is_bitstring(ARG1) && term_to_Uint(ARG2, ...)`).
-    let bit_len = bin
-        .bit_size()
-        .and_then(|bits| usize::try_from(bits).ok())
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let pos_i = match pos.view() {
-        ReprView::Int(n) if n >= 0 => {
-            usize::try_from(n).map_err(|_| Exception::badarg_no_interner())?
-        }
-        ReprView::BigInt(n) => {
-            use num_traits::ToPrimitive;
-            n.to_usize().ok_or_else(Exception::badarg_no_interner)?
-        }
-        _ => return Err(Exception::badarg_no_interner()),
+pub fn bif_split_binary_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    // binary.c::split_binary_2 classifies the bitstring before term_to_Uint.
+    let bit_len = match selected_binary_part_access(
+        args.with_term_ref(0, |subject| subject.bitstring_bit_len()),
+    ) {
+        Ok(Some(bit_len)) => bit_len,
+        Ok(None) => return selected_binary_part_exception(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_binary_part_exception(call, exception),
     };
-    if pos_i > bit_len / 8 {
-        return Err(Exception::badarg_no_interner());
+    let pos = match selected_binary_part_access(
+        args.with_term_ref(1, |position| position.integer_sign_magnitude()),
+    ) {
+        Ok(position) => position,
+        Err(exception) => return selected_binary_part_exception(call, exception),
+    };
+    let Some(pos) = selected_binary_part_start(pos) else {
+        return selected_binary_part_exception(call, ExceptionSpec::Badarg);
+    };
+    if pos > bit_len / 8 {
+        return selected_binary_part_exception(call, ExceptionSpec::Badarg);
     }
-    let split_bits = pos_i
-        .checked_mul(8)
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let first = bin
-        .bitstring_subrange(0, split_bits)
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let second = bin
-        .bitstring_subrange(split_bits, bit_len - split_bits)
-        .ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term::tuple(vec![first, second]))
+    let Some(split_bits) = pos.checked_mul(8) else {
+        return selected_binary_part_exception(call, ExceptionSpec::Badarg);
+    };
+    let terminal = args.with_term_ref(0, |subject| {
+        let first = subject.prepare_bitstring_range(0, split_bits);
+        let second = subject.prepare_bitstring_range(split_bits, bit_len - split_bits);
+        match (first, second) {
+            (Ok(Some(first)), Ok(Some(second))) => {
+                match call.return_built(args, &[], move |builder| {
+                    let first = builder.binary_part_range(first)?;
+                    let second = builder.binary_part_range(second)?;
+                    let pair = builder.tuple(&[first, second])?;
+                    builder.select(pair)
+                }) {
+                    Ok(outcome) => outcome,
+                    Err(failure) => selected_binary_part_install_failure(call, failure),
+                }
+            }
+            (Ok(None), _) | (_, Ok(None)) => {
+                selected_binary_part_exception(call, ExceptionSpec::Badarg)
+            }
+            (Err(failure), _) | (_, Err(failure)) => selected_binary_part_exception(
+                call,
+                selected_binary_part_projection_failure(failure),
+            ),
+        }
+    });
+    match terminal {
+        Ok(outcome) => outcome,
+        Err(BifArgAccessRejection::Projection(failure)) => {
+            selected_binary_part_exception(call, selected_binary_part_projection_failure(failure))
+        }
+        Err(_) => selected_binary_part_exception(call, ExceptionSpec::RustPanic),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -15167,7 +15199,6 @@ mod phase4_iter_tests {
     // OTP `erl_time_sup.c` `univ_to_local`: IN_RANGE(BASEYEAR=1902, year,
     // INT_MAX-1). Years below 1902 raise badarg -- the same bound
     // `localtime_to_universaltime` already enforces.
-
 }
 
 // ---------------------------------------------------------------------------
