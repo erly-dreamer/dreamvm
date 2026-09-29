@@ -93,6 +93,11 @@ only a validated prefix or projected scalar into a reserved buffer, then hand
 that buffer to the owner transaction. Writable binary growth and pinning are
 owned by the selected descriptor and `BinaryOwnerLease`, with a distinct
 semantic system limit and recoverable host allocation failure.
+
+The hidden resident bit-extent check lets yielding binary producers reject an
+oversized result before reserving a host output buffer; final publication
+applies the same limit in the owner build.
+
 The lexical referenced-size projection reports complete bytes for inline
 bitstrings and the retained allocation charge for leased windows, including
 subbinaries and active writable binaries. It does not lend the backing.

@@ -25,6 +25,13 @@ use crate::NativeResourceBinaryLease;
 /// bound before the source is moved or mutated.
 pub(crate) const BINARY_SYSTEM_LIMIT_BITS: u64 = 1 << 48;
 
+/// Check a proposed selected binary result before its destination allocates.
+#[doc(hidden)]
+#[must_use]
+pub const fn resident_binary_bit_extent_supported(bit_len: u64) -> bool {
+    bit_len <= BINARY_SYSTEM_LIMIT_BITS
+}
+
 /// OTP's `GROW_PROC_BIN_SIZE`: an accumulator that outgrows its allocation
 /// doubles, or grows by a fifth once it passes 16 MiB
 /// (`erts/emulator/beam/erl_bits.c`).

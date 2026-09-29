@@ -862,6 +862,13 @@ first buys nothing and costs the whole payload. `binary:split/2,3`,
 borrow. Where an owned value is genuinely the result (`binary:copy/1`), the
 copy stays on that arm alone.
 
+Selected `binary:copy/1,2` retains only its source binary as a resident root.
+The unsigned `/2` count and result bit extent are checked before allocating.
+Its continuation borrows bounded source windows, appends into a host-owned
+result buffer, and publishes one fresh resident binary at completion. A
+rejected projection restores the output length before the caller retries;
+canceling the continuation releases both source and unpublished bytes.
+
 OTP `binary.erl` implements `encode_hex/1,2`, `decode_hex/1`, and
 `replace/3,4` completely in BEAM code. The selected runtime loads those
 bodies, so the native inventory has no hex or replace callbacks. OTP's

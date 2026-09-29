@@ -72,6 +72,8 @@ pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 #[doc(hidden)]
 pub use binary_storage::BinaryRefcInfo;
 #[doc(hidden)]
+pub use binary_storage::resident_binary_bit_extent_supported;
+#[doc(hidden)]
 pub use execution_word::{
     ActivatedModuleLiteralCohort, ActivatedModuleLiteralRole, ActivatedModuleLiteralSelection,
     ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef, BuiltTerm,

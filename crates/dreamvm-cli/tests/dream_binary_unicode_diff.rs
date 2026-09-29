@@ -234,6 +234,8 @@ main(_) ->
     Pr("copy2_3", binary:copy(<<"ab">>, 3)),
     Pr("copy2_0", binary:copy(<<"ab">>, 0)),
     Pr("copy2_1", binary:copy(<<"ab">>, 1)),
+    LongCopy = binary:copy(<<"ab">>, 25001),
+    Pr("copy2_cross_window", {byte_size(LongCopy), binary:part(LongCopy, 39998, 6)}),
 
     %% --- binary:encode_unsigned/{1,2}, decode_unsigned/{1,2} ---
     Pr("enc_u1_zero",     binary:encode_unsigned(0)),

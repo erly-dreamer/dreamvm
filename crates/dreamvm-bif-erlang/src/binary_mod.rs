@@ -1584,6 +1584,7 @@ fn parse_match_scope(options: &Term) -> Result<Option<(i64, i64)>, Exception> {
 // ---------------------------------------------------------------------------
 
 /// `binary:copy(Subject) -> binary()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 1, cost = 1)]
 pub fn bif_binary_copy_1(subject: Term) -> Result<Term, Exception> {
     match subject.view() {
@@ -1612,6 +1613,7 @@ pub fn bif_binary_copy_1(subject: Term) -> Result<Term, Exception> {
 /// `binary:copy(<<0,1>>, 1 bsl 62)` is `system_limit`,
 /// `binary:copy(<<0,1>>, 1 bsl 70)` is `badarg` (past `Uint`),
 /// `binary:copy(<<>>, 99)` and `binary:copy(<<0>>, 0)` are both `<<>>`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 2, cost = 1)]
 pub fn bif_binary_copy_2(subject: Term, n: Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
@@ -1645,6 +1647,200 @@ pub fn bif_binary_copy_2(subject: Term, n: Term) -> Result<Term, Exception> {
         out.extend_from_slice(bytes);
     }
     Ok(Term::binary(out))
+}
+
+/// Maximum byte work in one selected copy resume. OTP charges one reduction
+/// per cache line copied; the fixed slice bounds work even for a huge result.
+#[cfg(feature = "term-heap-kernel-migration")]
+const COPY_BYTES_PER_SLICE: usize = 40_000;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const COPY_BYTES_PER_REDUCTION: usize = 64;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CopySeed {
+    source_len: usize,
+    result_len: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for CopySeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [source] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(CopyContinuation {
+            source: *source,
+            source_len: self.source_len,
+            result_len: self.result_len,
+            output: Vec::new(),
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CopyContinuation {
+    source: YieldingRootId,
+    source_len: usize,
+    result_len: usize,
+    output: Vec<u8>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for CopyContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut copied = 0usize;
+        while copied < COPY_BYTES_PER_SLICE && self.output.len() < self.result_len {
+            let before = self.output.len();
+            let source_offset = before % self.source_len;
+            let take = (self.result_len - before).min(COPY_BYTES_PER_SLICE - copied);
+            let source_window = (self.source_len - source_offset).min(take);
+            let whole_repetitions = if source_offset == 0 && source_window == self.source_len {
+                take / self.source_len
+            } else {
+                0
+            };
+            let trailing = take % self.source_len;
+            let appended = if whole_repetitions > 0 {
+                take
+            } else {
+                source_window
+            };
+            self.output
+                .try_reserve(appended)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            let projected =
+                context.with_binary_window(self.source, source_offset, source_window, |bytes| {
+                    if whole_repetitions > 0 {
+                        for _ in 0..whole_repetitions {
+                            self.output.extend_from_slice(bytes);
+                        }
+                        self.output.extend_from_slice(&bytes[..trailing]);
+                    } else {
+                        self.output.extend_from_slice(bytes);
+                    }
+                });
+            match projected {
+                Ok(Some(())) => copied += appended,
+                Ok(None) => {
+                    self.output.truncate(before);
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                Err(rejection) => {
+                    self.output.truncate(before);
+                    return Err(rejection);
+                }
+            }
+        }
+        let reductions = u32::try_from(copied.div_ceil(COPY_BYTES_PER_REDUCTION))
+            .expect("one selected copy slice has bounded work");
+        if self.output.len() < self.result_len {
+            return Ok(YieldingBifStep::Yielded { reductions });
+        }
+        let bytes = std::mem::take(&mut self.output);
+        context.return_term(&[], move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+            builder.select_result(binary)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_copy_body<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    counted: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let prepared = (|| {
+        let source_bits = args
+            .with_term_ref(0, |source| source.bitstring_bit_len())
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        if !source_bits.is_multiple_of(8) {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let count = if counted {
+            match args
+                .with_term_ref(1, |value| value.integer_sign_magnitude())
+                .map_err(crate::arith::selected_access_exception)?
+                .map_err(crate::arith::selected_projection_exception)?
+            {
+                TermIntegerSignMagnitude::Nonnegative(count) => count,
+                _ => return Err(ExceptionSpec::Badarg),
+            }
+        } else {
+            1
+        };
+        let source_len =
+            usize::try_from(source_bits / 8).map_err(|_| ExceptionSpec::SystemLimit)?;
+        let result_len = if count == 0 || source_bits == 0 {
+            0
+        } else {
+            if count >= u64::MAX / source_bits {
+                return Err(ExceptionSpec::SystemLimit);
+            }
+            let result_bits = source_bits
+                .checked_mul(count)
+                .ok_or(ExceptionSpec::SystemLimit)?;
+            if !dreamvm_term::resident_binary_bit_extent_supported(result_bits) {
+                return Err(ExceptionSpec::SystemLimit);
+            }
+            usize::try_from(result_bits / 8).map_err(|_| ExceptionSpec::SystemLimit)?
+        };
+        Ok::<_, ExceptionSpec>(CopySeed {
+            source_len,
+            result_len,
+        })
+    })();
+    match prepared {
+        Ok(seed) => {
+            dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(seed))
+        }
+        Err(error) => call
+            .raise(error)
+            .expect("rejected binary copy leaves the exception terminal available"),
+    }
+}
+
+/// Copy one whole-byte binary into fresh destination storage.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 1, cost = 1)]
+pub fn bif_binary_copy_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_copy_body(call, args, false)
+}
+
+/// Repeat one whole-byte binary, using OTP's unsigned count and size bounds.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 2, cost = 1)]
+pub fn bif_binary_copy_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_copy_body(call, args, true)
 }
 
 // ---------------------------------------------------------------------------
