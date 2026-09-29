@@ -231,14 +231,41 @@ pub struct PreparedPortOpenCommit<'table> {
 #[doc(hidden)]
 #[must_use = "a prepared IP trace must commit or retire"]
 pub struct PreparedSelectedIpTrace<'table> {
-    frame: crate::ip_tracer::PreparedEncodedIpTrace<'table>,
+    tracer: &'table mut IpTracerPort,
+    frame: crate::ip_tracer::PreparedEncodedIpTrace,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedIpTrace<'_> {
     /// Publish the complete ETF frame or OTP drop notice without allocation.
     pub fn commit(self) -> bool {
-        self.frame.commit()
+        self.frame.commit(self.tracer)
+    }
+}
+
+/// One fully admitted ordered IP trace fanout against an exclusively borrowed
+/// scheduler port table. No queue changes until [`Self::commit`].
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared IP trace batch must commit or retire"]
+pub struct PreparedSelectedIpTraceBatch<'table> {
+    table: &'table mut PortTable,
+    // Built in reverse by popping input; commit restores source order.
+    entries: Vec<(DreamPort, u64, crate::ip_tracer::PreparedEncodedIpTrace)>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedIpTraceBatch<'_> {
+    /// Publish each frozen frame or drop notice in source order without growth.
+    pub fn commit(self) {
+        let Self { table, entries } = self;
+        for (_port, id, frame) in entries.into_iter().rev() {
+            let (tracer, _, _, _) = table
+                .ip_tracers
+                .get_mut(&id)
+                .expect("an exclusively borrowed table retains admitted tracer slots");
+            frame.commit(tracer);
+        }
     }
 }
 
@@ -2006,8 +2033,74 @@ impl PortTable {
         };
         tracer
             .prepare_encoded(payload)
-            .map(|frame| Some(PreparedSelectedIpTrace { frame }))
+            .map(|frame| Some(PreparedSelectedIpTrace { tracer, frame }))
             .map_err(|payload| (PortIdentityError::Storage, payload))
+    }
+
+    /// Admit a complete ordered selected IP trace fanout before any queue
+    /// mutation. A refusal returns every exact versioned payload in source
+    /// order, including frames already prepared during this attempt.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_encoded_ip_trace_batch(
+        &mut self,
+        mut payloads: Vec<(DreamPort, Vec<u8>)>,
+    ) -> Result<PreparedSelectedIpTraceBatch<'_>, (PortIdentityError, Vec<(DreamPort, Vec<u8>)>)>
+    {
+        let mut counts = HashMap::<u64, usize>::new();
+        if counts.try_reserve(payloads.len()).is_err() {
+            return Err((PortIdentityError::Storage, payloads));
+        }
+        for (port, _) in &payloads {
+            let id = match self.require_local_port(port) {
+                Ok(id) => id,
+                Err(error) => return Err((error, payloads)),
+            };
+            if !self.ip_tracers.contains_key(&id) {
+                continue;
+            }
+            let count = counts.entry(id).or_default();
+            let Some(next) = count.checked_add(1) else {
+                return Err((PortIdentityError::Storage, payloads));
+            };
+            *count = next;
+        }
+        for (id, count) in counts {
+            let (tracer, _, _, _) = self
+                .ip_tracers
+                .get_mut(&id)
+                .expect("a preflighted tracer remains in the borrowed table");
+            if tracer.reserve_encoded_batch(count).is_err() {
+                return Err((PortIdentityError::Storage, payloads));
+            }
+        }
+        let mut entries = Vec::new();
+        if entries.try_reserve_exact(payloads.len()).is_err() {
+            return Err((PortIdentityError::Storage, payloads));
+        }
+        while let Some((port, payload)) = payloads.pop() {
+            let id = self
+                .require_local_port(&port)
+                .expect("one preflighted port keeps its local identity");
+            let Some((tracer, _, _, _)) = self.ip_tracers.get_mut(&id) else {
+                // A closed tracer consumes its event without queue publication.
+                continue;
+            };
+            match tracer.prepare_encoded(payload) {
+                Ok(frame) => entries.push((port, id, frame)),
+                Err(payload) => {
+                    payloads.push((port, payload));
+                    while let Some((port, _, frame)) = entries.pop() {
+                        payloads.push((port, frame.into_payload()));
+                    }
+                    return Err((PortIdentityError::Storage, payloads));
+                }
+            }
+        }
+        Ok(PreparedSelectedIpTraceBatch {
+            table: self,
+            entries,
+        })
     }
 
     /// `true` if the VM-owned identifier names a registered IP-tracer port.
@@ -5689,6 +5782,31 @@ mod tests {
                 .expect("live selected tracer")
                 .commit()
         );
+        let rejected = vec![
+            (port.clone(), vec![97, 9]),
+            (port.clone(), vec![131, 97, 8]),
+        ];
+        let (_error, restored) =
+            match table.prepare_selected_encoded_ip_trace_batch(rejected.clone()) {
+                Ok(_) => panic!("one invalid ETF frame rejects the full fanout"),
+                Err(failure) => failure,
+            };
+        assert_eq!(restored, rejected);
+        let queued = table
+            .ip_tracers
+            .values()
+            .next()
+            .expect("selected tracer remains open")
+            .0
+            .queued_record_count();
+        assert_eq!(queued, 1, "refusal must not publish a prefix");
+        table
+            .prepare_selected_encoded_ip_trace_batch(vec![
+                (port.clone(), vec![131, 97, 8]),
+                (port.clone(), vec![131, 97, 9]),
+            ])
+            .expect("admit the complete valid batch")
+            .commit();
         let closed = table
             .close_port(&port, &local_handle())
             .expect("local selected close")

@@ -177,6 +177,16 @@ impl TraceIpMessage {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn into_unframed_payload(mut self) -> Vec<u8> {
+        debug_assert!(matches!(self.frame, QueuedFrame::Binary));
+        debug_assert_eq!(self.written, 0);
+        let len = self.wire.len() - 5;
+        self.wire.copy_within(5.., 0);
+        self.wire.truncate(len);
+        self.wire
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_drop() -> Option<Self> {
         let mut wire = Vec::new();
         wire.try_reserve_exact(5).ok()?;
@@ -322,21 +332,21 @@ pub struct IpTracerPort {
 /// Source-free selected IP trace held before its queue mutation.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[must_use = "an admitted encoded trace must commit or retire"]
-pub(crate) struct PreparedEncodedIpTrace<'tracer> {
-    tracer: &'tracer mut IpTracerPort,
+pub(crate) struct PreparedEncodedIpTrace {
     binary: TraceIpMessage,
     drop_frame: TraceIpMessage,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl PreparedEncodedIpTrace<'_> {
+impl PreparedEncodedIpTrace {
+    /// Recover the exact versioned payload before any queue publication.
+    pub(crate) fn into_payload(self) -> Vec<u8> {
+        self.binary.into_unframed_payload()
+    }
+
     /// Publish one complete frame or one coalesced drop without allocation.
-    pub(crate) fn commit(self) -> bool {
-        let Self {
-            tracer,
-            binary,
-            drop_frame,
-        } = self;
+    pub(crate) fn commit(self, tracer: &mut IpTracerPort) -> bool {
+        let Self { binary, drop_frame } = self;
         if tracer.client.is_none() && !tracer.fill_always {
             return false;
         }
@@ -423,7 +433,7 @@ impl IpTracerPort {
     pub(crate) fn prepare_encoded(
         &mut self,
         payload: Vec<u8>,
-    ) -> Result<PreparedEncodedIpTrace<'_>, Vec<u8>> {
+    ) -> Result<PreparedEncodedIpTrace, Vec<u8>> {
         if payload.first() != Some(&131) || self.queue.try_reserve(1).is_err() {
             return Err(payload);
         }
@@ -431,11 +441,18 @@ impl IpTracerPort {
             return Err(payload);
         };
         let binary = TraceIpMessage::try_binary(payload)?;
-        Ok(PreparedEncodedIpTrace {
-            tracer: self,
-            binary,
-            drop_frame,
-        })
+        Ok(PreparedEncodedIpTrace { binary, drop_frame })
+    }
+
+    /// Reserve all queue slots needed by one frozen trace fanout.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn reserve_encoded_batch(&mut self, count: usize) -> Result<(), ()> {
+        self.queue.try_reserve(count).map_err(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_record_count(&self) -> usize {
+        self.queue.len()
     }
 
     /// The TCP port the listener (or connected socket's local end) is bound to.
@@ -990,9 +1007,19 @@ mod selected_tests {
             "abandoned preparation publishes nothing"
         );
 
-        assert!(tracer.prepare_encoded(encoded.clone()).unwrap().commit());
-        assert!(!tracer.prepare_encoded(encoded.clone()).unwrap().commit());
-        assert!(!tracer.prepare_encoded(encoded).unwrap().commit());
+        assert!(
+            tracer
+                .prepare_encoded(encoded.clone())
+                .unwrap()
+                .commit(&mut tracer)
+        );
+        assert!(
+            !tracer
+                .prepare_encoded(encoded.clone())
+                .unwrap()
+                .commit(&mut tracer)
+        );
+        assert!(!tracer.prepare_encoded(encoded).unwrap().commit(&mut tracer));
         assert_eq!(tracer.queued(), 2);
         assert_eq!(tracer.queue[0].wire, frame_binary(&[131, 97, 7]));
         assert_eq!(tracer.queue[1].wire, frame_drop(2));

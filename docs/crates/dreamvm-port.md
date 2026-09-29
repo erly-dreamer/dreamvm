@@ -357,6 +357,9 @@ Two OTP linked-in drivers have native DREAM implementations:
   paths share the ordinary port table. Selected trace delivery accepts a
   source-free complete ETF payload, prepares its binary frame and possible
   drop notice before queue mutation, and commits the frame without allocation.
+  A multi-route batch reserves every referenced live tracer queue, retains
+  exact payloads on refusal, and commits frames in source order only after
+  every frame is ready. Duplicate routes to one port share that admission.
   The upper trace emitter still needs to encode its selected event and retain
   the prepared delivery through the scheduler's multi-route terminal. The
   inverse raw-term trace drain remains inverse-only.
