@@ -1455,40 +1455,6 @@ pub fn drain_connect_requests_on(
     state.drain()
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn net_ticktime_u64(term: &Term) -> Option<u64> {
-    match term.view() {
-        ReprView::Int(value) => u64::try_from(value).ok(),
-        ReprView::BigInt(value) => u64::try_from(value).ok(),
-        _ => None,
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn net_ticktime_integer(value: u64) -> Term {
-    Term::bigint_or_int(num_bigint::BigInt::from(value))
-}
-
-/// Read the live net tick time in OTP's internal millisecond shape.
-///
-/// stability: internal -- VM plumbing behind `net_kernel:get_net_ticktime/0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "dreamvm_internal",
-    name = "get_net_ticktime",
-    arity = 0,
-    cost = 1
-)]
-pub fn bif_dreamvm_internal_get_net_ticktime() -> Result<Term, Exception> {
-    Ok(match current_or_fallback().net_ticktime_state.snapshot() {
-        NetTicktimeSnapshot::Stable(milliseconds) => net_ticktime_integer(milliseconds),
-        NetTicktimeSnapshot::ChangingTo(milliseconds) => Term::tuple(vec![
-            atom(b"ongoing_change_to"),
-            net_ticktime_integer(milliseconds),
-        ]),
-    })
-}
-
 /// Read the per-VM ticktime snapshot into the selected destination.
 ///
 /// The internal result remains in milliseconds; OTP's `net_kernel.beam`
@@ -1524,36 +1490,6 @@ pub fn bif_dreamvm_internal_get_net_ticktime_selected<'call>(
             .raise(crate::arith::selected_install_exception(rejection))
             .expect("rejected ticktime result leaves the exception terminal available"),
     }
-}
-
-/// Ask the distribution owner to execute OTP's live ticktime transition.
-///
-/// stability: internal -- VM plumbing behind `net_kernel:set_net_ticktime/1,2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "dreamvm_internal",
-    name = "set_net_ticktime",
-    arity = 2,
-    cost = 2
-)]
-pub fn bif_dreamvm_internal_set_net_ticktime(
-    milliseconds: Term,
-    transition_period_ms: Term,
-) -> Result<NativeOutcome, Exception> {
-    let milliseconds = net_ticktime_u64(&milliseconds)
-        .filter(|value| *value > 0)
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let transition_period_ms =
-        net_ticktime_u64(&transition_period_ms).ok_or_else(Exception::badarg_no_interner)?;
-    let receiver = current_or_fallback()
-        .net_ticktime_state
-        .request(milliseconds, transition_period_ms);
-    Ok(NativeOutcome::Trap(Box::pin(async move {
-        let reply = tokio::task::unconstrained(receiver)
-            .await
-            .unwrap_or(NetTicktimeReply::SystemLimit);
-        net_ticktime_reply_term(reply)
-    })))
 }
 
 /// Queue a validated ticktime mutation only after the selected trap is armed.
@@ -1603,19 +1539,6 @@ fn selected_net_ticktime_u64(args: BifArgs<'_>, index: usize) -> Result<u64, Exc
         TermIntegerSignMagnitude::Nonnegative(value) => Ok(value),
         _ => Err(ExceptionSpec::Badarg),
     }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn net_ticktime_reply_term(reply: NetTicktimeReply) -> Result<Term, Exception> {
-    Ok(match reply {
-        NetTicktimeReply::Unchanged => atom(b"unchanged"),
-        NetTicktimeReply::ChangeInitiated => atom(b"change_initiated"),
-        NetTicktimeReply::OngoingChangeTo(milliseconds) => Term::tuple(vec![
-            atom(b"ongoing_change_to"),
-            net_ticktime_integer(milliseconds),
-        ]),
-        NetTicktimeReply::SystemLimit => return Err(Exception::system_limit_no_interner()),
-    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
