@@ -20760,11 +20760,10 @@ mod tests {
     }
 
     #[test]
-    fn fresh_ref_keeps_dynamic_internal_identity_after_naming() {
+    fn fresh_ref_keeps_internal_identity_after_naming() {
         let mut pt = make_table();
         let vm = Arc::new(crate::vm_registries::VmRegistries::new());
         crate::lifecycle::seed_live_node(&vm, "dynamic-name@host");
-        crate::lifecycle::seed_dynamic_node_name(&vm, true);
         crate::vm_registries::set_current_vm(vm);
 
         let r = fresh_ref(&dreamvm_process::ResidentOps::bind(&mut pt, None));

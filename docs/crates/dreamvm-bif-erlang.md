@@ -167,8 +167,11 @@ clock values in the caller's destination. Unit-converting `/1` forms retain
 their separate validation and conversion contracts.
 Selected `io:printable_range/0` reads the VM's `+pc` setting and installs
 `latin1` or `unicode` as a scalar atom in the caller's destination.
-Selected `erts_internal:dynamic_node_name/{0,1}` reads and updates the
-per-VM dynamic-name flag; `/1` installs `ok` before changing the flag.
+The pinned preloaded `erts_internal:dynamic_node_name/{0,1}` BEAM bodies own
+the `{erts_internal, dynamic_node_name}` persistent-term key. Their native
+overrides and the duplicate per-VM dynamic flag are removed. Host dynamic
+startup and teardown publish or erase the same key through the scheduler's
+resident term lease and persistent-term table.
 
 Selected `erlang:pre_loaded/0` installs the pinned OTP image's exact list
 order, including the reverse preload-table construction order observed by
@@ -722,8 +725,9 @@ OTP's file layout exactly:
   this crate does not run EPMD or distribution sockets. The native-child BIF
   detaches its initialization term before handing it to host-runtime and turns
   the returned owned reason directly into `{error, Reason}`.
-  Selected `erlang:is_alive/0` reads this VM's live node name and dynamic-name
-  state and builds its boolean atom in the caller's destination.
+  The pinned `erlang:is_alive/0` BEAM body reads `node/0` and the preloaded
+  dynamic-name body. The separate host liveness flag gates actual distribution
+  ingress and does not mirror the BEAM-visible dynamic-name key.
   Selected `erlang:get_cookie/{0,1}` reads the same per-VM cookie store; before
   distribution starts it returns `nocookie`, including when boot has seeded
   a cookie for later use. The node-specific form checks its atom argument

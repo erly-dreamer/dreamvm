@@ -331,9 +331,9 @@ pub struct VmRegistries {
     /// Cookie store consulted by `erlang:get_cookie/{0,1}` and written by
     /// `erlang:set_cookie/{1,2}`.
     pub cookies: RwLock<CookieStore>,
-    /// `true` once the daemon has signalled `seed_node_alive(true)`. Read
-    /// by `erlang:is_alive/0` and by the disconnect-queue gate inside
-    /// `erlang:disconnect_node/1`.
+    /// `true` once the host distribution owner has activated ingress. This
+    /// gates disconnect and connection requests; OTP's BEAM `is_alive/0`
+    /// derives its answer from `node/0` and the persistent-term dynamic key.
     pub is_alive: std::sync::atomic::AtomicBool,
     /// Whether this VM enabled OTP's process debugger at boot with `+D`.
     /// Independent VMs retain independent debugger capability state.
@@ -358,11 +358,6 @@ pub struct VmRegistries {
     /// absent" coherent across dispatch and introspection. Set once at
     /// construction; read on the (cold) introspection paths only.
     pub test_capabilities: RwLock<Vec<&'static str>>,
-    /// Whether this VM's node name was assigned by a remote peer.
-    ///
-    /// This is distinct from [`Self::is_alive`]: ordinary statically named
-    /// nodes are alive but do not use OTP's dynamic-name mode.
-    pub dynamic_node_name: std::sync::atomic::AtomicBool,
     /// The live node atom assigned by `seed_live_node` at daemon boot.
     /// `None` for non-distributed VMs (`nonode@nohost` semantics). Read
     /// by `term_to_binary/{1,2}`, `make_ref/0`, `trace_delivered/1` and
@@ -1092,7 +1087,6 @@ impl VmRegistries {
             virtual_clock: std::sync::Arc::new(dreamvm_timer::VirtualClock::new()),
             virtual_clock_capable: std::sync::atomic::AtomicBool::new(false),
             test_capabilities: RwLock::new(Vec::new()),
-            dynamic_node_name: std::sync::atomic::AtomicBool::new(false),
             live_node: RwLock::new(None),
             node_name_domain: std::sync::atomic::AtomicU8::new(0),
             trace: RwLock::new(SessionMap::default()),

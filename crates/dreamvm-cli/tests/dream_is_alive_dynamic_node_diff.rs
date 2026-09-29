@@ -18,22 +18,12 @@
 //!
 //! ## What this guards (and what it does not)
 //!
-//! DREAM's `bif_is_alive` is derived from the same node-identity sources
-//! `node/0` and `erts_internal:dynamic_node_name/0` read. This battery pins the
-//! whole truth table (baseline non-distributed, dynamic-name enabled,
-//! dynamic-name cleared) so `is_alive/0` tracks OTP across the toggle and cannot
-//! silently drift -- e.g. if a future change breaks the `orelse` clause, swaps
-//! the BIF back to a parallel flag that stops tracking node identity, or the
-//! `node/0` / `dynamic_node_name/0` path regresses.
+//! DREAM runs the pinned `is_alive/0` and `dynamic_node_name/{0,1}` BEAM bodies.
+//! This battery pins their truth table and the shared persistent-term key,
+//! including a value other than `false` written directly by BEAM code.
 //!
-//! It is a regression guard, not a bug reproduction: the toggle above is the
-//! only escript-reachable state, and DREAM already matches OTP here (the old
-//! flag-based `is_alive/0` tracked the dynamic-name flag in lockstep, so this
-//! passes on both the old and new implementation). The divergence the parity
-//! register anticipated -- a live node name seeded without the gate flag -- is
-//! not reachable from an escript, so no escript differential can exhibit it;
-//! the code change that removes that latent fragility is a
-//! correctness-by-construction hardening, verified behavior-preserving here.
+//! A native flag can pass the boolean toggle while disagreeing with a direct
+//! `persistent_term:get/2`. The key checks cover that authority boundary.
 //!
 //! Skips when the mise-pinned OTP 29.0.5 is not installed (CI without
 //! `mise install`).
@@ -57,15 +47,25 @@ const PROBE_BODY: &str = r#"
     Pr("base_is_alive", is_alive()),
     Pr("base_node", node()),
     Pr("base_dyn", erts_internal:dynamic_node_name()),
+    Key = {erts_internal, dynamic_node_name},
+    Pr("base_key", persistent_term:get(Key, missing)),
     %% --- dynamic naming enabled, no name assigned yet ---
     ok = erts_internal:dynamic_node_name(true),
     Pr("dyn_is_alive", is_alive()),
     Pr("dyn_node", node()),
     Pr("dyn_dnn", erts_internal:dynamic_node_name()),
+    Pr("dyn_key", persistent_term:get(Key, missing)),
     %% --- dynamic naming cleared again ---
     ok = erts_internal:dynamic_node_name(false),
     Pr("off_is_alive", is_alive()),
     Pr("off_dnn", erts_internal:dynamic_node_name()),
+    Pr("off_key", persistent_term:get(Key, missing)),
+    %% The getter treats every value except false as enabled.
+    ok = persistent_term:put(Key, marker),
+    Pr("other_dnn", erts_internal:dynamic_node_name()),
+    Pr("other_is_alive", is_alive()),
+    ok = erts_internal:dynamic_node_name(false),
+    Pr("cleared_key", persistent_term:get(Key, missing)),
     ok.
 "#;
 
@@ -107,6 +107,9 @@ fn dream_is_alive_matches_otp_dynamic_node() {
         "OTP sanity: clearing dynamic naming drops is_alive back to false; \
          got:\n{otp:#?}"
     );
+    assert!(otp.iter().any(|l| l == "dyn_key|true"));
+    assert!(otp.iter().any(|l| l == "other_dnn|true"));
+    assert!(otp.iter().any(|l| l == "cleared_key|missing"));
 
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &[]));
 

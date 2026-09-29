@@ -4337,7 +4337,9 @@ mod tests {
         let mut scheduler = new_test_scheduler();
         dreamvm_bif_erlang::lifecycle::seed_live_node(&scheduler.vm_registries(), local_node);
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&scheduler.vm_registries(), true);
-        dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&scheduler.vm_registries(), true);
+        scheduler
+            .set_dynamic_node_name_key(true)
+            .expect("test scheduler publishes dynamic node mode");
         activate_test_identity(&scheduler, local_node, 0);
         let module = lower_monitor_failure_probe(bytes);
         let parent = scheduler.test_admit_resident(SpawnOpts::default());

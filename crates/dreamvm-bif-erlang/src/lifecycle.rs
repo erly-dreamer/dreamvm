@@ -1015,72 +1015,6 @@ pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// erlang:is_alive/0
-// ---------------------------------------------------------------------------
-
-/// `erlang:is_alive/0` -- `true` once the node is distributed.
-///
-/// OTP: `is_alive() -> erlang:node() =/= nonode@nohost orelse
-/// erts_internal:dynamic_node_name()` (`erts/preloaded/src/erlang.erl`).
-///
-/// DREAM computes this straight from the SAME per-VM sources `erlang:node/0`
-/// and `erts_internal:dynamic_node_name/0` read, so the three BIFs are
-/// consistent by construction and cannot drift:
-///
-/// - `live_node_atom()` carries the started node name (seeded at daemon boot
-///   for `-name`/`-sname` and by the on-demand `net_kernel:start` path). It is
-///   `None` exactly when the node is non-distributed, which is where `node/0`
-///   reports `nonode@nohost` -- so `Some(name)` with `name =/= nonode@nohost`
-///   is OTP's `node() =/= nonode@nohost` clause.
-/// - `dynamic_node_name()` is OTP's `orelse` clause: a dynamic node that has
-///   enabled dynamic naming (`erts_internal:dynamic_node_name(true)`, as
-///   `net_kernel` does) but not yet been assigned a concrete name still reports
-///   itself alive while `node() =:= nonode@nohost` holds.
-///
-/// The prior implementation read the standalone `is_alive` gate flag
-/// (`is_alive_override()`) that also guards the distribution front doors
-/// (`disconnect_node`, `set_cookie`, ...). That flag happens to track node
-/// identity today -- every writer sets it alongside the node name / dynamic
-/// flag -- so the observable result is unchanged. Reading node identity
-/// directly removes the dependency on that parallel-state invariant: a future
-/// path that seeds a live node name without also flipping the gate flag would
-/// have made `is_alive/0` disagree with `node/0`, and now cannot. The gate flag
-/// keeps its own job for the front doors.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(module = "erlang", name = "is_alive", arity = 0, cost = 1)]
-pub fn bif_is_alive() -> Result<Term, Exception> {
-    let named = live_node_atom().is_some_and(|node| node.as_bytes() != b"nonode@nohost");
-    if named || dynamic_node_name() {
-        Ok(atom_true())
-    } else {
-        Ok(atom(b"false"))
-    }
-}
-
-/// Return the VM's live node state through the selected destination owner.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[bif(module = "erlang", name = "is_alive", arity = 0, cost = 1)]
-pub fn bif_is_alive_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let named = live_node_atom().is_some_and(|node| node.as_bytes() != b"nonode@nohost");
-    let value = if named || dynamic_node_name() {
-        "true"
-    } else {
-        "false"
-    };
-    call.return_built(args, &[], move |builder| {
-        let value = builder.atom(erly_symbols::Atom::known(value))?;
-        builder.select(value)
-    })
-    .unwrap_or_else(|_| {
-        call.raise(ExceptionSpec::SystemLimit)
-            .expect("a rejected is_alive result leaves the exception terminal available")
-    })
-}
-
-// ---------------------------------------------------------------------------
 // erlang:setnode/2 -- older distribution-setup form (local node activation)
 // ---------------------------------------------------------------------------
 
@@ -1231,26 +1165,6 @@ pub(crate) fn set_is_alive_override(alive: bool) {
 pub fn seed_node_alive(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, alive: bool) {
     vm.is_alive
         .store(alive, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Record whether the VM is using a peer-assigned dynamic node name.
-///
-/// OTP keeps this separately from node liveness in
-/// `erts_internal:dynamic_node_name/0`. Dynamic `erl -remsh` clients use it to
-/// report `name_type => dynamic` even after the target has assigned a name.
-pub fn seed_dynamic_node_name(
-    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
-    dynamic: bool,
-) {
-    vm.dynamic_node_name
-        .store(dynamic, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Return whether the current VM uses a peer-assigned dynamic node name.
-pub(crate) fn dynamic_node_name() -> bool {
-    current_or_fallback()
-        .dynamic_node_name
-        .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // The live node atom, seeded by the daemon at boot for distributed nodes.
@@ -1411,9 +1325,8 @@ pub fn node_creation_value() -> u32 {
 /// push succeeded (i.e. distribution is running and the queue is live),
 /// `false` otherwise. Routes through [`current_or_fallback`].
 fn push_disconnect_request(node_name: &str) -> bool {
-    // Distribution is "running" when IS_ALIVE_OVERRIDE is set: the daemon
-    // has set it just before starting the dist handshake loop. This is the
-    // same flag `erlang:is_alive/0` checks.
+    // Distribution ingress is running after the daemon sets its host gate.
+    // OTP's BEAM is_alive/0 reads node identity and dynamic naming separately.
     if !is_alive_override() {
         return false;
     }
@@ -2204,7 +2117,6 @@ pub fn dynamic_distribution_stop_allowed(
 pub fn reset_distribution_incarnation(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>) {
     seed_dynamic_distribution_stop_allowed(vm, false);
     seed_node_alive(vm, false);
-    seed_dynamic_node_name(vm, false);
     // OTP's `net_kernel:stop/0` terminates the process holding `put(longnames,
     // ...)`, so `net_kernel:longnames/0` falls back to `ignored`. Clearing the
     // domain here keeps a stopped node from claiming a name domain it no
@@ -3326,7 +3238,6 @@ mod tests {
     fn distribution_reset_restores_bif_visible_nonode_state() {
         let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
         seed_node_alive(&vm, true);
-        seed_dynamic_node_name(&vm, true);
         seed_live_node(&vm, "active@host");
         seed_node_creation(&vm, 17);
         seed_dynamic_distribution_stop_allowed(&vm, true);
@@ -3339,10 +3250,6 @@ mod tests {
         reset_distribution_incarnation(&vm);
 
         assert!(!vm.is_alive.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(
-            !vm.dynamic_node_name
-                .load(std::sync::atomic::Ordering::Relaxed)
-        );
         assert!(vm.live_node.read().unwrap().is_none());
         assert_eq!(
             vm.node_creation.load(std::sync::atomic::Ordering::Relaxed),

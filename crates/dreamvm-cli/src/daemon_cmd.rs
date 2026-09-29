@@ -4038,7 +4038,6 @@ async fn start_dynamic_remsh_distribution(
     let vm_regs = scheduler.vm_registries();
     dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
     dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
-    dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&vm_regs, true);
     dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
     // A peer-named remote-shell client takes its name domain from the target,
@@ -4047,6 +4046,9 @@ async fn start_dynamic_remsh_distribution(
     install_native_net_kernel_host(scheduler, &node_name, false);
     #[cfg(feature = "term-heap-kernel-migration")]
     install_selected_pg_runtime(scheduler, &mut node)?;
+    scheduler
+        .set_dynamic_node_name_key(true)
+        .map_err(|error| DaemonError::load(format!("dynamic node mode setup failed: {error}")))?;
     daemon_note!(
         "dreamvm daemon: remote shell connected to {target} as hidden dynamic node {node_name}"
     );
@@ -12312,6 +12314,13 @@ fn stop_on_demand_dist(
         }
     }
 
+    if let Err(error) = scheduler.set_dynamic_node_name_key(false) {
+        fail_closed_on_demand_dist(
+            distribution,
+            handle,
+            format!("dynamic node mode reset failed: {error}"),
+        );
+    }
     dreamvm_bif_erlang::lifecycle::reset_distribution_incarnation(&vm_regs);
     handle.block_on(distribution.runtime.finish_shutdown());
     if let Some(workers) = &distribution.workers {

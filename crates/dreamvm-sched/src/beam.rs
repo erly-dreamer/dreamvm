@@ -67,6 +67,27 @@ pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, StagedToken};
 pub use scheduler_set::{SchedulerSet, home_index};
 pub use task::Task;
 
+/// Failure to publish OTP's dynamic-name key in this VM's persistent-term table.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, thiserror::Error)]
+pub enum DynamicNodeNameKeyError {
+    /// One of the two fixed key atoms could not be admitted.
+    #[error("dynamic-name key atom admission failed")]
+    AtomAdmission,
+    /// The same-VM tuple key could not be detached.
+    #[error("dynamic-name key construction failed")]
+    KeyBuild,
+    /// The immutable persistent-term replacement could not be published.
+    #[error("dynamic-name key publication failed")]
+    Put,
+    /// The current value could not be read before OTP's conditional erase.
+    #[error("dynamic-name key lookup failed")]
+    Lookup,
+    /// The immutable persistent-term erase could not be published.
+    #[error("dynamic-name key erase failed")]
+    Erase,
+}
+
 /// Recommended stack size for any OS thread that drives `Scheduler::run_one`
 /// against a real-world Phoenix/Elixir workload.
 ///
@@ -2810,6 +2831,60 @@ impl Scheduler {
     /// `dreamvm_persistent_term::reset_for_test` without going through the interpreter.
     pub fn persistent_term_table(&self) -> &PtTable {
         &self.env.persistent_term_table
+    }
+
+    /// Publish the host's dynamic node mode through OTP's persistent-term key.
+    ///
+    /// `erts_internal:dynamic_node_name/{0,1}` are preloaded BEAM functions.
+    /// Host startup and shutdown use this same key instead of a second flag.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn set_dynamic_node_name_key(
+        &self,
+        enabled: bool,
+    ) -> Result<(), DynamicNodeNameKeyError> {
+        let module = self
+            .atom_table()
+            .intern("erts_internal")
+            .map_err(|_| DynamicNodeNameKeyError::AtomAdmission)?;
+        let name = self
+            .atom_table()
+            .intern("dynamic_node_name")
+            .map_err(|_| DynamicNodeNameKeyError::AtomAdmission)?;
+        let build_key = || {
+            self.kernel
+                .state()
+                .term_domain_lease()
+                .build_trap_return_tuple2_atoms(&module, &name)
+                .map_err(|_| DynamicNodeNameKeyError::KeyBuild)?
+                .into_owned()
+                .map_err(|_| DynamicNodeNameKeyError::KeyBuild)
+        };
+        if enabled {
+            self.persistent_term_table()
+                .put(
+                    build_key()?,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("true")),
+                )
+                .map_err(|_| DynamicNodeNameKeyError::Put)
+        } else {
+            let current = self
+                .persistent_term_table()
+                .lookup(build_key()?)
+                .map_err(|_| DynamicNodeNameKeyError::Lookup)?;
+            // The pinned BEAM body retains an explicitly stored `false` and
+            // erases the key only when its getter observes a non-false value.
+            if current.as_ref().is_none_or(|value| {
+                value
+                    .as_portable_atom()
+                    .is_some_and(|atom| atom.as_str() == "false")
+            }) {
+                return Ok(());
+            }
+            self.persistent_term_table()
+                .erase(build_key()?)
+                .map(|_| ())
+                .map_err(|_| DynamicNodeNameKeyError::Erase)
+        }
     }
 
     /// Access the runtime code search path.
@@ -6727,6 +6802,42 @@ mod tests {
     use dreamvm_process::{OffVmRemoteAction, ProcessPriority, SpawnOpts};
     use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
     use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, Term};
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn host_dynamic_name_uses_otp_persistent_term_key() {
+        let scheduler = Scheduler::new(AtomTable::default(), BifTable::default());
+        let key = || {
+            let module = scheduler.atom_table().intern("erts_internal").unwrap();
+            let name = scheduler.atom_table().intern("dynamic_node_name").unwrap();
+            scheduler
+                .kernel
+                .state()
+                .term_domain_lease()
+                .build_trap_return_tuple2_atoms(&module, &name)
+                .unwrap()
+                .into_owned()
+                .unwrap()
+        };
+        scheduler.set_dynamic_node_name_key(true).unwrap();
+        let value = scheduler.persistent_term_table().lookup(key()).unwrap().unwrap();
+        assert_eq!(value.as_portable_atom().map(|atom| atom.as_str()), Some("true"));
+
+        scheduler
+            .persistent_term_table()
+            .put(key(), OwnedTerm::portable_atom(erly_symbols::Atom::known("false")))
+            .unwrap();
+        scheduler.set_dynamic_node_name_key(false).unwrap();
+        let value = scheduler.persistent_term_table().lookup(key()).unwrap().unwrap();
+        assert_eq!(value.as_portable_atom().map(|atom| atom.as_str()), Some("false"));
+
+        scheduler
+            .persistent_term_table()
+            .put(key(), OwnedTerm::portable_atom(erly_symbols::Atom::known("marker")))
+            .unwrap();
+        scheduler.set_dynamic_node_name_key(false).unwrap();
+        assert!(scheduler.persistent_term_table().lookup(key()).unwrap().is_none());
+    }
 
     static LIVE_PORT_OWNER_PROBES: AtomicUsize = AtomicUsize::new(0);
 
