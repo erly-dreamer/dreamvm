@@ -1796,6 +1796,50 @@ pub struct RegionSetOwner {
     handle: Option<B5Handle>,
 }
 
+/// Scratch owner for materializing one retained nested Store as a detached
+/// Fragment. The root stays inside this term-owned carrier while the original
+/// Store edge remains with the caller across build rejection.
+pub(in crate::execution_word) struct RegionSetNestedDetachmentSource {
+    owner: RegionSetOwner,
+    root: ExecutionWord,
+}
+
+impl RegionSetNestedDetachmentSource {
+    pub(in crate::execution_word) fn build(
+        lease: &SchedulerTermLease,
+        edge: &PersistentNestedStoreEdge,
+    ) -> Result<Self, B5BuildRejection> {
+        let root = ExecutionWord::external(ExternalKind::Boxed, 1, 0)
+            .map_err(|_| B5BuildRejection::InvalidAllocationLayout)?;
+        let mut hamt_descriptors = Vec::new();
+        hamt_descriptors
+            .try_reserve_exact(1)
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        hamt_descriptors.push(FreshHamtDescriptorInput {
+            slot_index: 0,
+            descriptor: Some(
+                HamtDescriptor::fresh(edge.clone_for_root().into_map_pair_store()).map_err(
+                    |error| B5BuildRejection::PersistentMapStore {
+                        one_based_slot: 1,
+                        error,
+                    },
+                )?,
+            ),
+        });
+        let owner = RegionSetOwner::build(
+            lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: hamt_descriptors.into_boxed_slice(),
+                descriptor_capacity: 1,
+            },
+        )?;
+        Ok(Self { owner, root })
+    }
+}
+
 // SAFETY: `RegionSetOwner` is the sole published owner of the allocation named
 // by its optional handle. Moving the owner transfers that unique destruction
 // authority without moving the allocation or changing the provenance retained
@@ -18186,7 +18230,7 @@ enum LayoutControlRejection {
 }
 
 #[derive(Debug)]
-enum B5BuildRejection {
+pub(in crate::execution_word) enum B5BuildRejection {
     TermDomain(TermDomainClockRejection),
     DirectStartCount {
         space: DirectSpace,
@@ -74697,6 +74741,27 @@ mod tests {
             .collect::<Vec<_>>();
         pairs.sort_unstable();
         pairs
+    }
+
+    #[test]
+    fn nested_detach_source_retains_exact_store_after_rejected_build() {
+        let domain = Domain::new();
+        let foreign = Domain::new();
+        let store = persistent_store(&domain);
+        let probe = Arc::downgrade(&store);
+        let edge = PersistentNestedStoreEdge::from_shared(Arc::clone(&store));
+        assert!(matches!(
+            RegionSetNestedDetachmentSource::build(&foreign.lease, &edge),
+            Err(B5BuildRejection::ForeignPersistentMapStore { one_based_slot: 1 })
+        ));
+        let source = RegionSetNestedDetachmentSource::build(&domain.lease, &edge).unwrap();
+        drop(edge);
+        drop(store);
+        assert!(probe.upgrade().is_some());
+        let RegionSetNestedDetachmentSource { owner, root } = source;
+        assert_eq!(root, external_word(1));
+        owner.close();
+        assert!(probe.upgrade().is_none());
     }
 
     #[test]
