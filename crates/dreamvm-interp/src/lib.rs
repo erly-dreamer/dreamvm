@@ -6736,7 +6736,7 @@ mod selected_trace_pattern_call_cost_tests {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedCallTracePendingEmission {
-    tracer: Pid,
+    destination: dreamvm_trace::registry::SelectedTraceDestination,
     recipe: dreamvm_process::ResidentCallTraceRecipe,
 }
 
@@ -37876,7 +37876,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: &SelectedCallTraceEmissionRequest,
         current_provider_generation: u64,
-    ) -> Result<(Pid, dreamvm_process::ResidentCallTraceRecipe), SelectedCallTraceEmissionFailure>
+    ) -> Result<
+        (
+            dreamvm_trace::registry::SelectedTraceDestination,
+            dreamvm_process::ResidentCallTraceRecipe,
+        ),
+        SelectedCallTraceEmissionFailure,
+    >
     {
         self.validate_selected_call_trace_request(request)?;
         if self
@@ -37896,7 +37902,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .pending_emission
             .take()
             .expect("a validated call-trace request retains its recipe");
-        Ok((pending.tracer, pending.recipe))
+        Ok((pending.destination, pending.recipe))
     }
 
     /// Restore an unpublished recipe before yielding the exact call boundary.
@@ -37905,7 +37911,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn restore_selected_call_trace_emission(
         &mut self,
         request: &SelectedCallTraceEmissionRequest,
-        tracer: Pid,
+        destination: dreamvm_trace::registry::SelectedTraceDestination,
         recipe: dreamvm_process::ResidentCallTraceRecipe,
     ) -> Result<
         (),
@@ -37923,7 +37929,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err((SelectedCallTraceEmissionFailure::StaleRequest, recipe));
         }
-        holder.pending_emission = Some(SelectedCallTracePendingEmission { tracer, recipe });
+        holder.pending_emission = Some(SelectedCallTracePendingEmission {
+            destination,
+            recipe,
+        });
         Ok(())
     }
 
@@ -57197,15 +57206,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let Some(vm) = ctx.vm_registries else {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             };
-            let (pcb_flags, pcb_tracer) = ctx
-                .resident_ops
-                .raw_process_trace_pair(&self.process.pid)
-                .unwrap_or((self.process.trace_flags, None));
             let routes: Vec<_> = dreamvm_bif_erlang::trace::snapshot_selected_call_routes(
                 vm,
                 &self.process.pid,
-                pcb_tracer.as_ref(),
-                pcb_flags,
                 module.as_str(),
                 name.as_str(),
                 arity,
@@ -57451,7 +57454,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     exception_from: Some(
                         dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark::new(
                             holder.provider_generation,
-                            route.tracer.clone(),
+                            route.destination.clone(),
                             holder.module.clone(),
                             holder.function.clone(),
                             holder.arity,
@@ -57463,7 +57466,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }));
             }
             holder.pending_emission = Some(SelectedCallTracePendingEmission {
-                tracer: route.tracer,
+                destination: route.destination,
                 recipe: dreamvm_process::ResidentCallTraceRecipe::new(
                     holder.tracee.clone(),
                     holder.module.clone(),
@@ -64138,6 +64141,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(self.selected_trace_badarg());
         }
         let current = self.process.pid.clone();
+        let vm = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.vm_registries)
+            .expect("selected trace retains its checked VM registry");
+        let mut sessions = vm
+            .trace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(rejection) = sessions.reserve_selected_tracee(
+            dreamvm_trace::registry::SESSION_DEFAULT,
+            1,
+        ) {
+            drop(sessions);
+            return Err(InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: matches!(
+                    rejection,
+                    dreamvm_trace::registry::SelectedTraceePublicationRejection::Allocation
+                ),
+            });
+        }
         let mutation = self
             .proc_ctx
             .as_deref_mut()
@@ -64145,6 +64170,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .resident_ops
             .update_process_trace(&target, parsed.flags, parsed.tracer.clone(), enable);
         if mutation.is_none() {
+            drop(sessions);
             return Err(self.selected_trace_badarg());
         }
         let Some((effective_flags, effective_tracer)) = self
@@ -64154,26 +64180,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .resident_ops
             .raw_process_trace_pair(&target)
         else {
+            drop(sessions);
             return Err(self.selected_trace_badarg());
         };
         let effective_tracer = effective_tracer.unwrap_or_else(|| parsed.tracer.clone());
-        let vm = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.vm_registries)
-            .expect("selected trace retains its checked VM registry");
-        if !dreamvm_bif_erlang::trace::publish_selected_tracee(
-            vm,
+        let publication = if effective_flags == 0 {
+            dreamvm_trace::registry::SelectedTraceePublication::Remove
+        } else {
+            dreamvm_trace::registry::SelectedTraceePublication::Set {
+                flags: effective_flags,
+                association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
+                    dreamvm_trace::registry::SelectedTraceDestination::Process(effective_tracer),
+                ),
+            }
+        };
+        let publication = sessions.publish_selected_tracee(
             dreamvm_trace::registry::SESSION_DEFAULT,
             target.clone(),
-            effective_flags,
-            effective_tracer,
-        ) {
-            return Err(InterpError::SelectedTraceSemanticService {
-                resume_ip: self.process.ip,
-                allocation_retry: false,
-            });
-        }
+            publication,
+        );
+        drop(sessions);
+        let displaced = match publication {
+            Ok(displaced) => displaced,
+            Err(failure) => {
+                drop(failure.publication);
+                return Err(InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: false,
+                });
+            }
+        };
+        drop(displaced);
         if target == current {
             self.process.trace_flags = effective_flags;
         }
@@ -77101,15 +77138,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let target = target.ok_or(SelectedSendFailure::StaleRequest)?;
         let policy = policy.ok_or(SelectedSendFailure::StaleRequest)?;
-        let (pcb_flags, pcb_tracer) = ctx
-            .resident_ops
-            .raw_process_trace_pair(&self.process.pid)
-            .unwrap_or((self.process.trace_flags, None));
         let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
             vm,
             &self.process.pid,
-            pcb_tracer.as_ref(),
-            pcb_flags,
             dreamvm_trace::registry::SelectedMessageTraceClass::Send,
         );
         if routes.iter().any(|route| route.program.is_some()) {
