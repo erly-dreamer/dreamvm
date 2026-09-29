@@ -1400,6 +1400,15 @@ static native attempts and completions. Focused tests cover the complete
 predicate and mid-flight takeover; the generated cases are representative
 semantic proofs rather than an exhaustive authority cross-product.
 
+The selected debugger capability follows the VM's exact `+D` boot flag.
+`erl_debugger:supported/0` reports that value. Without `+D`, selected
+breakpoint and enumeration intercepts fall
+through to the preloaded `undef` body before argument validation, matching
+OTP's disabled debugger mode. Late
+`erts_debug:set_internal_state(debugger_support, true)` and
+per-module instrumentation snapshots require a separate module-load
+transaction and remain unsupported.
+
 The separate nondefault `test-observability` feature also exposes exact
 interpreter-side native-boundary attribution. `CallExt` and `CallExtOnly`
 derive a definition identity from the loaded module generation and containing

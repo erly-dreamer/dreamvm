@@ -63137,6 +63137,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if module_name == "erts_internal" && func_name == "notify_breakpoint_hit" && arity == 3 {
+            if !self.proc_ctx.as_deref()?.vm_registries?.debugger_enabled() {
+                return None;
+            }
             let resident_site = if is_tail {
                 ResidentStatelessBifSite::CallExtOnly
             } else {
@@ -69934,6 +69937,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.proc_ctx.as_ref()?;
 
         #[cfg(feature = "term-heap-kernel-migration")]
+        if !self.proc_ctx.as_deref()?.vm_registries?.debugger_enabled() {
+            // OTP's BIF checks ERTS_DEBUGGER_ENABLED before argument shape.
+            return None;
+        }
+
+        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let site = if is_tail {
                 ResidentStatelessBifSite::CallExtOnly
@@ -70090,6 +70099,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // No process context means no code table to enumerate; fall through to
         // the preloaded `nif_error(undef)` body rather than invent an answer.
         self.proc_ctx.as_ref()?;
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if !self.proc_ctx.as_deref()?.vm_registries?.debugger_enabled() {
+            // OTP's BIF checks ERTS_DEBUGGER_ENABLED before argument shape.
+            return None;
+        }
 
         #[cfg(feature = "term-heap-kernel-migration")]
         {

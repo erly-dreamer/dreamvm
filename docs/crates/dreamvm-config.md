@@ -125,6 +125,8 @@ are range-checked against the pinned OTP implementation rather than clamped to
 another value. Startup uses `parse_vm_flags_checked`, so malformed or
 out-of-range values for those recognized capacity flags are usage errors,
 matching OTP; they do not fall through to a default limit.
+The exact `+D` flag carries an enabled debugger mode to VM startup; absent
+`+D` leaves the debugger disabled, as in OTP.
 
 Unknown or malformed `+` flags are returned to the caller. Normal startup logs
 a warning; `DREAM_STRICT_VM_FLAGS=1` turns the first one into a startup error.

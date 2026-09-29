@@ -287,6 +287,9 @@ pub struct VmRegistries {
     /// by `erlang:is_alive/0` and by the disconnect-queue gate inside
     /// `erlang:disconnect_node/1`.
     pub is_alive: std::sync::atomic::AtomicBool,
+    /// Whether this VM enabled OTP's process debugger at boot with `+D`.
+    /// Independent VMs retain independent debugger capability state.
+    debugger_enabled: AtomicBool,
     /// This VM's virtual clock (testing-experience pillar 3). Disabled by
     /// default, so time reads fall through to the real OS clock. A
     /// test-capability VM freezes/advances it; the scheduler installs it into
@@ -860,6 +863,17 @@ impl VmRegistries {
             .contains(&tag)
     }
 
+    /// Set the debugger mode before the first BEAM dispatch slot starts.
+    pub fn set_debugger_enabled(&self, enabled: bool) {
+        self.debugger_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Report OTP's `ERTS_DEBUGGER_ENABLED` VM capability bit.
+    #[must_use]
+    pub fn debugger_enabled(&self) -> bool {
+        self.debugger_enabled.load(Ordering::Acquire)
+    }
+
     /// Create registries around an explicitly owned spawn-default store.
     pub fn with_spawn_defaults(spawn_defaults: Arc<SpawnDefaultsStore>) -> Self {
         Self::with_spawn_defaults_and_environment(
@@ -906,6 +920,7 @@ impl VmRegistries {
             spawn_defaults,
             cookies: RwLock::new(CookieStore::default()),
             is_alive: std::sync::atomic::AtomicBool::new(false),
+            debugger_enabled: AtomicBool::new(false),
             virtual_clock: std::sync::Arc::new(dreamvm_timer::VirtualClock::new()),
             virtual_clock_capable: std::sync::atomic::AtomicBool::new(false),
             test_capabilities: RwLock::new(Vec::new()),
@@ -1149,6 +1164,17 @@ pub fn spawn_defaults_snapshot() -> dreamvm_process::SpawnDefaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debugger_boot_mode_is_isolated_per_vm() {
+        let enabled = VmRegistries::new();
+        let default = VmRegistries::new();
+        assert!(!enabled.debugger_enabled());
+        assert!(!default.debugger_enabled());
+        enabled.set_debugger_enabled(true);
+        assert!(enabled.debugger_enabled());
+        assert!(!default.debugger_enabled());
+    }
 
     #[test]
     fn registry_and_vm_context_slots_move_together() {

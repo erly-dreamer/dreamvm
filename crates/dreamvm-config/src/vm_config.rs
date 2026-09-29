@@ -1016,6 +1016,9 @@ pub struct HealthConfig {
 /// emulator side in `erl_init.c`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VmFlags {
+    /// `+D` enables OTP's process debugger for this VM at startup.
+    pub debugger_enabled: bool,
+
     /// `+P <N>`, maximum number of simultaneously existing processes.
     ///
     /// OTP default: 1 048 576 (2^20). The OTP range is 1 024 to 134 217 727

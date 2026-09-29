@@ -198,3 +198,46 @@ fn no_epmd_environment_flag_matches_pinned_otp_when_distribution_stays_down() {
         assert_eq!(actual.stderr, expected.stderr, "launcher stderr");
     }
 }
+
+#[test]
+fn debugger_boot_mode_matches_pinned_otp() {
+    let Some((otp_erl, otp_root)) = pinned_erl() else {
+        return;
+    };
+    let directory = support::tempdir("erl-debugger-mode");
+    let dream_erl = dream_erl(&directory);
+    let expression = "Verdict = try erl_debugger:breakpoint(foo,1,true) of {error,{badkey,foo}} -> badkey; _ -> other catch error:undef -> undef end, io:format(\"~p ~p~n\", [erl_debugger:supported(), Verdict]), halt().";
+    let run = |launcher: &Path, prefix: &[&str], debugger: bool| {
+        let mut command = Command::new(launcher);
+        command.args(prefix);
+        if debugger {
+            command.arg("+D");
+        }
+        command
+            .args(["-noshell", "-eval", expression])
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off")
+            .output()
+            .expect("run debugger mode probe")
+    };
+
+    for (debugger, expected_line) in [(false, "false undef"), (true, "true badkey")] {
+        let expected = run(&otp_erl, &[], debugger);
+        assert!(
+            expected.status.success(),
+            "OTP debugger probe: {expected:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&expected.stdout).trim(),
+            expected_line
+        );
+        for actual in [
+            run(&dream_erl, &[], debugger),
+            run(&dream_bin(), &["erl"], debugger),
+        ] {
+            assert_eq!(actual.status.code(), expected.status.code());
+            assert_eq!(actual.stdout, expected.stdout);
+        }
+    }
+}

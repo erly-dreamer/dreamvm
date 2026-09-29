@@ -10,17 +10,16 @@
 //!
 //! ## Implemented (attach + install + auto-hit + enumeration + full taxonomy)
 //!
-//! - `supported/0` - DREAM models the debugger as always available (it has no
-//!   `+D` emulator-flag layer to gate on). OTP returns `false` unless started
-//!   with `+D`; a differential comparison therefore runs the reference with
-//!   `erl +D`, under which OTP also returns `true`.
+//! - `supported/0` - the selected runtime reads the per-VM `+D` boot mode,
+//!   returning `false` by default and `true` with `+D`, as OTP does. The inverse
+//!   profile retains its older always-enabled debugger behavior.
 //! - `instrumentations/0` / `toggle_instrumentations/1` - the
 //!   `line_breakpoint` instrumentation, which DREAM applies to every module it
 //!   loads. OTP snapshots the flag into each module's code header at load
 //!   (`erts/emulator/beam/emu/emu_load.c`, `hdr->debugger_flags =
 //!   erts_debugger_flags`), so toggling it off affects only modules loaded
-//!   afterwards. DREAM has no off state to snapshot, so the toggle validates its
-//!   argument exactly as OTP does and is otherwise a no-op.
+//!   afterwards. DREAM has no per-module off state to snapshot, so late
+//!   instrumentation changes remain outside the selected debugger mode cut.
 //! - `register/1`, `unregister/2`, `whereis/0` - the single-debugger
 //!   registration, mirroring OTP's `debugger_pid` / `debugger_ref` globals.
 //! - `breakpoint/3` - install or remove a line breakpoint at `(Module, Line)`.
@@ -52,8 +51,8 @@
 //! `{unsupported, Module}` is the one verdict DREAM does not produce. OTP
 //! raises it when a module's code-header snapshot of the global
 //! line-breakpoint instrumentation flag was off at load time, which needs the
-//! `+D` / `toggle_instrumentations` substrate DREAM does not model. It is NOT
-//! the verdict for a module compiled without `+beam_debug_info`: OTP answers
+//! module-load / `toggle_instrumentations` substrate DREAM does not model.
+//! It is NOT the verdict for a module compiled without `+beam_debug_info`: OTP answers
 //! that with `{badkey, Line}` / `{unsupported, Line}` off the module's location
 //! table, which is what DREAM answers too.
 //!
@@ -98,15 +97,16 @@ use erly_symbols::Atom;
 
 /// Report the debugger capability through the selected lexical BIF boundary.
 ///
-/// DREAM enables its line breakpoint interpreter path for every loaded module.
-/// OTP returns the same value when its debugger flag is enabled (`+D`).
+/// OTP starts with debugger support disabled and enables it with `+D`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erl_debugger", name = "supported", arity = 0, cost = 1)]
 pub fn bif_erl_debugger_supported_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    call.return_atom(args, Atom::known("true"))
+    let enabled = crate::vm_registries::with_current_or_fallback(|vm| vm.debugger_enabled());
+    let value = if enabled { "true" } else { "false" };
+    call.return_atom(args, Atom::known(value))
         .unwrap_or_else(|_| {
             call.raise(ExceptionSpec::SystemLimit)
                 .expect("a rejected debugger capability leaves an exception terminal")

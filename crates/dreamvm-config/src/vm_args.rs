@@ -48,6 +48,7 @@ const MAX_DIST_BUFFER_KB: u64 = (i32::MAX as u64) / 1_024;
 /// DREAM does not implement them, and an unrecognised-flag warning for a stock
 /// OTP `vm.args` entry is the correct signal.
 pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
+    "+D",     // debugger support
     "+P",     // max_processes
     "+Q",     // max_ports
     "+S",     // schedulers (N or N:M)
@@ -395,6 +396,7 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
         }
 
         match flag.name.as_str() {
+            "+D" => flags.debugger_enabled = true,
             "+P" => {
                 if let Some(value) = flag.args.first() {
                     flags.max_processes = parse_bounded_u64(
@@ -1314,6 +1316,7 @@ mod tests {
         // RECOGNIZED_VM_FLAGS. Parse a vm.args containing each known flag and
         // confirm the unknown list is empty for all of them.
         let sample = "\
+            +D\n\
             +P 1024\n\
             +Q 1024\n\
             +S 4\n\
@@ -1340,6 +1343,17 @@ mod tests {
             unknown.is_empty(),
             "all RECOGNIZED_VM_FLAGS must parse without entering unknown: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn debugger_mode_is_disabled_by_default_and_enabled_by_exact_plus_d() {
+        let (default, unknown) = parse_vm_flags(&parse(""));
+        assert!(!default.debugger_enabled);
+        assert!(unknown.is_empty());
+
+        let (enabled, unknown) = parse_vm_flags(&parse("+D\n"));
+        assert!(enabled.debugger_enabled);
+        assert!(unknown.is_empty());
     }
 
     #[test]

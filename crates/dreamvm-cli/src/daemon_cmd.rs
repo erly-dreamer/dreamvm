@@ -1652,7 +1652,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
 
     let support = match tok {
         // VM/runtime flags DREAM applies or deliberately accepts today.
-        "+P" | "+Q" | "+S" | "+t" | "+A" | "+e" | "+zdbbl" | "+Bd" | "+Bi" | "+Bc" | "+B"
+        "+P" | "+Q" | "+S" | "+t" | "+A" | "+e" | "+zdbbl" | "+Bd" | "+Bi" | "+Bc" | "+B" | "+D"
         | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" | "+C" => Supported,
         t if is_supported_glued_scheduler_bind_type(t) => Supported,
         t if is_supported_glued_numeric_vm_flag(t) => Supported,
@@ -8521,6 +8521,7 @@ fn invalid_atom_table_size(requested: u64) -> DaemonError {
 /// | `+t`       | Yes. Wired at scheduler construction via `extract_atom_table_size`. |
 /// | `+A`       | Yes. Wired at runtime construction in `run_inner`.         |
 /// | `+zdbbl`   | Yes. Wires into `set_dist_buf_busy_limit`.                 |
+/// | `+D`       | Yes. Enables this VM's selected debugger capability.       |
 /// | `+Bd/i/c`  | No. Logged; Ctrl-C handler shape fixed at v0.5.            |
 /// | `+W`       | Yes. Sets the legacy `error_logger` warning map.           |
 fn configure_vm_flags(
@@ -8555,6 +8556,11 @@ fn configure_vm_flags(
     // starting; with DREAM_STRICT_VM_FLAGS=1 the first unknown flag is a hard
     // error so operator typos are caught before the node starts.
     report_unrecognized_vm_flags(&unknown).map_err(|e| DaemonError::usage(e.to_string()))?;
+
+    // OTP's exact +D bit is installed before the first BEAM dispatch slot.
+    scheduler
+        .vm_registries()
+        .set_debugger_enabled(vm_flags.debugger_enabled);
 
     // `+S`: scheduler count wins over `dream.toml [scheduler] schedulers` when
     // supplied on the command line (the highest-precedence source). It flows into
@@ -18880,6 +18886,21 @@ mod tests {
         // does not treat `multi_time_warp` as a stray flag.
         check_compat_flag_support("erl", &["+C".to_string(), "multi_time_warp".to_string()])
             .expect("`+C multi_time_warp` must pass the compat gate");
+    }
+
+    #[test]
+    fn plus_d_seeds_this_vms_debugger_mode() {
+        assert_eq!(
+            compat_flag_support("+D"),
+            Some(CompatFlagSupport::Supported)
+        );
+        let mut args = bare_daemon_args();
+        args.erl_flags.push("+D".to_owned());
+        let mut scheduler = test_scheduler();
+        assert!(!scheduler.vm_registries().debugger_enabled());
+        configure_vm_flags(&mut scheduler, &args, None)
+            .unwrap_or_else(|error| panic!("+D configuration failed: {}", error.message));
+        assert!(scheduler.vm_registries().debugger_enabled());
     }
 
     /// Recognized capacity flags with invalid values fail startup even when

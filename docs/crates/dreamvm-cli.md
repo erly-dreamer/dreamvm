@@ -831,9 +831,10 @@ The generated release also certifies the native observability boundary with
 real fixtures and pinned C BEAM outputs. Initial `save_calls`, call-count
 profiling, and an OTP line-debugger session with an installed breakpoint all
 run retained candidates through typed bytecode with zero static native
-attempts and completions. The OTP debugger oracle starts `erl +D`; DREAM uses
-the same fixture through its ordinary runtime composition. These cases are
-representative authority proofs, not an exhaustive mode cross-product.
+attempts and completions. An enabled-mode debugger oracle must start both
+engines with `+D`; an ordinary DREAM launch leaves debugger support disabled.
+These cases are representative authority proofs, not an exhaustive mode
+cross-product.
 
 Non-ejected builds use a self-cleaning workspace under
 `$XDG_CACHE_HOME/dreamvm/build` or `$HOME/.cache/dreamvm/build`; they never
