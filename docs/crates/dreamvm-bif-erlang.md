@@ -1904,6 +1904,16 @@ selected continuation currently charges the former copying rate; its yielding
 destination has no heap free-word query, so the allocation-path charge remains
 a correctness gap before this provider can be accepted as BEAM-compatible.
 
+Selected `erlang:'--'/2` validates both proper list spines, retains each
+working value in the interpreter's root slab, and removes the first exact
+occurrence of each right-side value while preserving left-side order. Its
+bounded merge sort and binary search use the selected total term comparison,
+so integer and floating-point keys remain distinct. Grouped right-side counts
+avoid quadratic repeated list scans or vector removal on large operands.
+Deep comparisons yield through the same semantic-pair authority as comparison
+BIFs. Bounded destination chunks install the result before source roots retire;
+allocation and terminal refusal retain the exact continuation without replay.
+
 The selected `erts_internal:list_to_integer/2` provider retains only its
 resident list cursor and base root. It implements OTP's private reply protocol:
 `{Small, Rest}`, `big`, `no_integer`, `not_a_list`, or `badarg`. The real

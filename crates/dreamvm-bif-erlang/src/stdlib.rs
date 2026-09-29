@@ -5432,90 +5432,481 @@ impl YieldingBifContinuation for AppendContinuation {
     }
 }
 
-/// `erlang:--/2` -- list subtraction operator.
+/// Remove the first exact occurrence of each right-list element.
 ///
-/// OTP: `erts/emulator/beam/bif.c` `subtract_2`. Removes the first
-/// occurrence in `list1` of each element of `list2`, in order. Raises
-/// `badarg` if either argument is not a proper list.
-///
-/// Cost is size-proportional (K3 Gap B): the C `subtract` charges
-/// `ELEMENTS_PER_RED = 32` per reduction over the left-hand list and traps
-/// when out of budget (`erl_bif_lists.c:574-595`). `len(arg1)` is the LHS
-/// length, the dominant cost (matching `lists:subtract/2` and the `++` n/32).
-#[dreamvm_bif_macro::bif(module = "erlang", name = "--", arity = 2, cost = "len(arg1) / 32")]
-pub fn bif_subtract_op(list1: Term, list2: Term) -> Result<Term, Exception> {
-    // Collect both into Vecs.
-    let mut left: Vec<Term> = Vec::new();
-    let mut cur = list1.clone();
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(pair_h, pair_t) => {
-                let (h, t) = (pair_h, pair_t);
-                left.push(h);
-                cur = t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
+/// Both operands must be proper lists. Surviving elements keep their source
+/// order; integer and floating-point values compare distinctly. OTP's
+/// `erl_bif_lists.c::subtract_set_build` similarly counts exact RHS keys.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "--",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_subtract_op_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(SubtractSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const SUBTRACT_WORK_PER_SLICE: usize = 128;
+#[cfg(feature = "term-heap-kernel-migration")]
+const SUBTRACT_BUILD_CHUNK: usize = 64;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SubtractSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SubtractSeed {
+    fn root_seed_count(&self) -> usize {
+        4
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [
+            YieldingRootSeed::Argument(0),
+            YieldingRootSeed::Argument(0),
+            YieldingRootSeed::Argument(1),
+            YieldingRootSeed::Nil,
+        ]
+        .get(index)
+        .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [original, left_cursor, right_cursor, result] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SubtractContinuation {
+            original: *original,
+            left_cursor: *left_cursor,
+            right_cursor: *right_cursor,
+            result: *result,
+            left: Vec::new(),
+            right: Vec::new(),
+            scratch: Vec::new(),
+            groups: Vec::new(),
+            phase: SubtractPhase::Left,
+            pending: [0; SUBTRACT_BUILD_CHUNK],
+            pending_len: 0,
+            work_remainder: 0,
+            reductions_pending: 0,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SubtractPhase {
+    Left,
+    Right,
+    Prepare,
+    Sort {
+        width: usize,
+        start: usize,
+        left: usize,
+        right: usize,
+    },
+    Group {
+        next: usize,
+    },
+    Filter {
+        next: usize,
+        low: usize,
+        high: usize,
+    },
+    Build {
+        next: usize,
+    },
+    Return {
+        root: YieldingRootId,
+    },
+    Badarg,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SubtractGroup {
+    key: YieldingRootId,
+    remaining: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SubtractContinuation {
+    original: YieldingRootId,
+    left_cursor: YieldingRootId,
+    right_cursor: YieldingRootId,
+    result: YieldingRootId,
+    left: Vec<Option<YieldingRootId>>,
+    right: Vec<YieldingRootId>,
+    scratch: Vec<YieldingRootId>,
+    groups: Vec<SubtractGroup>,
+    phase: SubtractPhase,
+    pending: [usize; SUBTRACT_BUILD_CHUNK],
+    pending_len: usize,
+    work_remainder: usize,
+    reductions_pending: u32,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SubtractContinuation {
+    fn charge_work(&mut self) {
+        self.work_remainder += 1;
+        if self.work_remainder == 32 {
+            self.work_remainder = 0;
+            self.reductions_pending += 1;
         }
     }
-    let mut right: Vec<Term> = Vec::new();
-    let mut cur = list2.clone();
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(pair_h, pair_t) => {
-                let (h, t) = (pair_h, pair_t);
-                right.push(h);
-                cur = t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
+
+    fn charged_step(&mut self, complete: bool) -> YieldingBifStep {
+        let reductions = core::mem::take(&mut self.reductions_pending);
+        if complete {
+            YieldingBifStep::Complete { reductions }
+        } else {
+            YieldingBifStep::Yielded { reductions }
         }
     }
-    // For each element of right, remove the first occurrence in left.
-    // OTP `erl_bif_lists.c` `subtract_2` matches elements with `EQ`
-    // (the naive path) / `CMP_TERM` (the set path) -- both are exact
-    // `=:=` semantics, so an integer never matches a numerically-equal
-    // float (`[1.0] -- [1]` keeps the `1.0`). Use strict `==` on Term
-    // (which maps to `=:=`), NOT the loose `cmp_equiv_eq` (`==`).
-    //
-    // Two paths, as OTP has: a scan for small inputs and a set above a
-    // threshold. The scan alone is O(|right| x |left|) *plus* an O(|left|)
-    // shift per hit, which is what made `lists_SUITE:subtract` take 224s
-    // against C BEAM's 1.9s -- 262k-element operands measured ~40-90x slower
-    // before this. `Hash for Term` is documented consistent with `Eq`
-    // (`=:=`), so a count map decides membership with the same semantics the
-    // scan does.
-    const SET_THRESHOLD: usize = 16;
-    if right.len() > SET_THRESHOLD {
-        // Counting is equivalent to "remove the first occurrence of each
-        // right element": an element of `left` is dropped exactly while
-        // budget for its value remains, and `left` is walked in order.
-        let mut budget: std::collections::HashMap<Term, usize> =
-            std::collections::HashMap::with_capacity(right.len());
-        for r in right {
-            *budget.entry(r).or_insert(0) += 1;
-        }
-        let mut kept = Vec::with_capacity(left.len());
-        for elem in left {
-            match budget.get_mut(&elem) {
-                Some(remaining) if *remaining > 0 => *remaining -= 1,
-                _ => kept.push(elem),
+
+    fn compare(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        left: YieldingRootId,
+        right: YieldingRootId,
+    ) -> Result<Option<core::cmp::Ordering>, YieldingResumeFailure> {
+        use dreamvm_error::{
+            YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
+        };
+        match context.advance_semantic_pair(
+            left,
+            right,
+            YieldingSemanticPurpose::TotalOrder,
+            SUBTRACT_WORK_PER_SLICE as u32,
+        )? {
+            YieldingSemanticStep::Pending { reductions } => {
+                self.reductions_pending += reductions;
+                Ok(None)
             }
-        }
-        left = kept;
-    } else {
-        for r in right {
-            if let Some(pos) = left.iter().position(|l| *l == r) {
-                left.remove(pos);
+            YieldingSemanticStep::Ready {
+                result: YieldingSemanticResult::Ordering(order),
+                reductions,
+            } => {
+                self.reductions_pending += reductions;
+                Ok(Some(order))
             }
+            _ => Err(YieldingResumeFailure::BackendInvariant),
         }
     }
-    // Rebuild a proper list from the remaining elements.
-    let mut acc = Term::nil();
-    for elem in left.into_iter().rev() {
-        acc = Term::cons(elem, acc);
+
+    fn filter_next(&mut self, next: usize) {
+        self.phase = SubtractPhase::Filter {
+            next: next + 1,
+            low: 0,
+            high: self.groups.len(),
+        };
+        self.charge_work();
     }
-    Ok(acc)
+
+    fn flush(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<(), YieldingResumeFailure> {
+        if self.pending_len == 0 {
+            return Ok(());
+        }
+        let len = self.pending_len;
+        let mut roots = [self.result; SUBTRACT_BUILD_CHUNK + 1];
+        for (slot, index) in self.pending[..len].iter().enumerate() {
+            roots[slot + 1] = self.left[*index].ok_or(YieldingResumeFailure::InvalidRoot)?;
+        }
+        context.replace_root(self.result, &roots[..len + 1], move |builder, cohort| {
+            let tail = cohort
+                .get(0)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let mut result = builder.existing(tail)?;
+            for index in 1..=len {
+                let head = cohort
+                    .get(index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let head = builder.existing(head)?;
+                result = builder.cons(head, result)?;
+            }
+            builder.select_result(result)
+        })?;
+        for index in &self.pending[..len] {
+            context.release_root(
+                self.left[*index]
+                    .take()
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?,
+            )?;
+        }
+        self.pending_len = 0;
+        Ok(())
+    }
+
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        for _ in 0..SUBTRACT_WORK_PER_SLICE {
+            match self.phase {
+                SubtractPhase::Left => {
+                    if matches!(
+                        context.etf_term_class(self.left_cursor)?,
+                        LexicalTermClass::ListCell
+                    ) {
+                        self.left
+                            .try_reserve(1)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    }
+                    match context.pop_list_root(self.left_cursor)? {
+                        YieldingListCell::Cons { head } => {
+                            self.left.push(Some(head));
+                            self.charge_work();
+                        }
+                        YieldingListCell::Nil => self.phase = SubtractPhase::Right,
+                        YieldingListCell::Improper => self.phase = SubtractPhase::Badarg,
+                    }
+                }
+                SubtractPhase::Right => {
+                    if matches!(
+                        context.etf_term_class(self.right_cursor)?,
+                        LexicalTermClass::ListCell
+                    ) {
+                        self.right
+                            .try_reserve(1)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    }
+                    match context.pop_list_root(self.right_cursor)? {
+                        YieldingListCell::Cons { head } => {
+                            self.right.push(head);
+                            self.charge_work();
+                        }
+                        YieldingListCell::Nil => {
+                            self.phase = if self.right.is_empty() || self.left.is_empty() {
+                                SubtractPhase::Return {
+                                    root: self.original,
+                                }
+                            } else {
+                                SubtractPhase::Prepare
+                            };
+                        }
+                        YieldingListCell::Improper => self.phase = SubtractPhase::Badarg,
+                    }
+                }
+                SubtractPhase::Prepare => {
+                    self.scratch
+                        .try_reserve(self.right.len())
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    self.groups
+                        .try_reserve(self.right.len())
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    self.phase = if self.right.len() == 1 {
+                        SubtractPhase::Group { next: 0 }
+                    } else {
+                        SubtractPhase::Sort {
+                            width: 1,
+                            start: 0,
+                            left: 0,
+                            right: 1,
+                        }
+                    };
+                }
+                SubtractPhase::Sort {
+                    width,
+                    start,
+                    left,
+                    right,
+                } => {
+                    let middle = start.saturating_add(width).min(self.right.len());
+                    let end = middle.saturating_add(width).min(self.right.len());
+                    if left == middle && right == end {
+                        if end == self.right.len() {
+                            core::mem::swap(&mut self.right, &mut self.scratch);
+                            self.scratch.clear();
+                            let width = width.saturating_mul(2);
+                            self.phase = if width >= self.right.len() {
+                                SubtractPhase::Group { next: 0 }
+                            } else {
+                                SubtractPhase::Sort {
+                                    width,
+                                    start: 0,
+                                    left: 0,
+                                    right: width,
+                                }
+                            };
+                        } else {
+                            self.phase = SubtractPhase::Sort {
+                                width,
+                                start: end,
+                                left: end,
+                                right: end.saturating_add(width).min(self.right.len()),
+                            };
+                        }
+                        continue;
+                    }
+                    let take_left = if left == middle {
+                        false
+                    } else if right == end {
+                        true
+                    } else {
+                        let Some(order) =
+                            self.compare(context, self.right[left], self.right[right])?
+                        else {
+                            return Ok(self.charged_step(false));
+                        };
+                        order != core::cmp::Ordering::Greater
+                    };
+                    let (left, right) = if take_left {
+                        self.scratch.push(self.right[left]);
+                        (left + 1, right)
+                    } else {
+                        self.scratch.push(self.right[right]);
+                        (left, right + 1)
+                    };
+                    self.phase = SubtractPhase::Sort {
+                        width,
+                        start,
+                        left,
+                        right,
+                    };
+                    self.charge_work();
+                }
+                SubtractPhase::Group { next } => {
+                    if next == self.right.len() {
+                        self.phase = SubtractPhase::Filter {
+                            next: 0,
+                            low: 0,
+                            high: self.groups.len(),
+                        };
+                        continue;
+                    }
+                    let key = self.right[next];
+                    let duplicate = if let Some(group) = self.groups.last() {
+                        let previous = group.key;
+                        let Some(order) = self.compare(context, previous, key)? else {
+                            return Ok(self.charged_step(false));
+                        };
+                        order == core::cmp::Ordering::Equal
+                    } else {
+                        false
+                    };
+                    if duplicate {
+                        context.release_root(key)?;
+                        let group = self
+                            .groups
+                            .last_mut()
+                            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                        group.remaining += 1;
+                    } else {
+                        self.groups.push(SubtractGroup { key, remaining: 1 });
+                    }
+                    self.phase = SubtractPhase::Group { next: next + 1 };
+                    self.charge_work();
+                }
+                SubtractPhase::Filter { next, low, high } => {
+                    if next == self.left.len() {
+                        self.phase = SubtractPhase::Build {
+                            next: self.left.len(),
+                        };
+                        continue;
+                    }
+                    if low == high {
+                        self.filter_next(next);
+                        continue;
+                    }
+                    let middle = low + (high - low) / 2;
+                    let key = self.left[next].ok_or(YieldingResumeFailure::InvalidRoot)?;
+                    let Some(order) = self.compare(context, key, self.groups[middle].key)? else {
+                        return Ok(self.charged_step(false));
+                    };
+                    match order {
+                        core::cmp::Ordering::Less => {
+                            self.phase = SubtractPhase::Filter {
+                                next,
+                                low,
+                                high: middle,
+                            };
+                        }
+                        core::cmp::Ordering::Greater => {
+                            self.phase = SubtractPhase::Filter {
+                                next,
+                                low: middle + 1,
+                                high,
+                            };
+                        }
+                        core::cmp::Ordering::Equal => {
+                            if self.groups[middle].remaining != 0 {
+                                context.release_root(key)?;
+                                self.left[next] = None;
+                                self.groups[middle].remaining -= 1;
+                            }
+                            self.filter_next(next);
+                        }
+                    }
+                }
+                SubtractPhase::Build { next } => {
+                    if self.pending_len == SUBTRACT_BUILD_CHUNK || next == 0 {
+                        self.flush(context)?;
+                        if next == 0 {
+                            self.phase = SubtractPhase::Return { root: self.result };
+                        }
+                        continue;
+                    }
+                    let next = next - 1;
+                    if self.left[next].is_some() {
+                        self.pending[self.pending_len] = next;
+                        self.pending_len += 1;
+                    }
+                    self.phase = SubtractPhase::Build { next };
+                    self.charge_work();
+                }
+                SubtractPhase::Return { root } => {
+                    context.return_root(root)?;
+                    return Ok(self.charged_step(true));
+                }
+                SubtractPhase::Badarg => {
+                    context.raise_badarg()?;
+                    return Ok(self.charged_step(true));
+                }
+            }
+        }
+        Ok(self.charged_step(false))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SubtractContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => {
+                let step = self.charged_step(false);
+                Ok(match step {
+                    YieldingBifStep::Yielded { reductions } => YieldingBifStep::Yielded {
+                        reductions: reductions.max(1),
+                    },
+                    _ => unreachable!("an incomplete subtraction always yields"),
+                })
+            }
+            result => result,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -13283,60 +13674,6 @@ mod phase4_iter_tests {
             panic!("binary append left operand must fail");
         };
         assert_eq!(raw_cost, 2);
-    }
-
-    // ---- erlang:'--'/2 element equality is `=:=`, not `==` ----
-    //
-    // OTP `erl_bif_lists.c` `subtract_2`: the naive path uses `EQ(...)`
-    // (`=:=`) and the set path uses `CMP_TERM` (term order). Both treat
-    // an integer and a numerically-equal float as DISTINCT, so
-    // `[1.0] -- [1]` does NOT remove the element. DREAM previously used
-    // the loose `==` (`cmp_equiv_eq`) here, which wrongly matched
-    // `1.0` against `1`.
-
-    #[test]
-    fn subtract_float_not_equal_to_int() {
-        // OTP 29.0.5: `[1.0] -- [1]` -> `[1.0]` (1.0 =/= 1 under =:=).
-        let r =
-            bif_subtract_op_inner(list_of(&[Term::float(1.0)]), list_of(&[Term::int(1)])).unwrap();
-        assert_eq!(r, list_of(&[Term::float(1.0)]));
-    }
-
-    #[test]
-    fn subtract_int_not_equal_to_float() {
-        // OTP 29.0.5: `[1,1.0,1] -- [1.0]` -> `[1,1]` (only the 1.0 is
-        // removed; the integer 1s do not match the float 1.0).
-        let r = bif_subtract_op_inner(
-            list_of(&[Term::int(1), Term::float(1.0), Term::int(1)]),
-            list_of(&[Term::float(1.0)]),
-        )
-        .unwrap();
-        assert_eq!(r, list_of(&[Term::int(1), Term::int(1)]));
-    }
-
-    #[test]
-    fn subtract_exact_int_match_still_works() {
-        // OTP 29.0.5: `[1,2,1] -- [1]` -> `[2,1]` (first occurrence removed).
-        let r = bif_subtract_op_inner(
-            list_of(&[Term::int(1), Term::int(2), Term::int(1)]),
-            list_of(&[Term::int(1)]),
-        )
-        .unwrap();
-        assert_eq!(r, list_of(&[Term::int(2), Term::int(1)]));
-    }
-
-    #[test]
-    fn subtract_improper_list1_is_badarg() {
-        // OTP 29.0.5: `[1|2] -- [1]` -> badarg (improper first list).
-        let improper = Term::cons(Term::int(1), Term::int(2));
-        assert!(bif_subtract_op_inner(improper, list_of(&[Term::int(1)])).is_err());
-    }
-
-    #[test]
-    fn subtract_improper_list2_is_badarg() {
-        // OTP 29.0.5: `[1,2] -- [2|3]` -> badarg (improper second list).
-        let improper = Term::cons(Term::int(2), Term::int(3));
-        assert!(bif_subtract_op_inner(list_of(&[Term::int(1), Term::int(2)]), improper).is_err());
     }
 
     // ---- erlang:universaltime_to_localtime/1 year lower bound ----

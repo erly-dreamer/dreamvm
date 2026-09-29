@@ -151,3 +151,71 @@ main(_) ->
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }
+
+/// List subtraction uses exact element equality and removes first occurrences.
+/// OTP's `erl_bif_lists.c` validates both list spines and uses counted keys for
+/// large RHS operands. Deep values and resources exercise the selected rooted
+/// comparison boundary rather than a detached-term callback.
+#[test]
+fn list_subtraction_matches_pinned_otp() {
+    use support::{run_dream_escript, run_otp_escript};
+
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let body = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Pr = fun(Tag, V) -> io:format("~s=~0tp~n", [Tag, V]) end,
+    Bg = fun(L, R) -> try L -- R catch error:badarg -> badarg end end,
+    Pr("subtract_exact", [1, 1.0, 2, 1] -- [1, 1.0]),
+    Pr("subtract_duplicate", [a,b,a,c,a,b] -- [a,b,a,z]),
+    Pr("subtract_signed_zero", [-0.0,0.0] -- [0.0]),
+    K = #{k => [1,{a,<<1:3>>}]},
+    Pr("subtract_nested", [K,#{1 => a},K,#{1.0 => a}] -- [K,#{1.0 => a}]),
+    Resource = atomics:new(1, []),
+    Pr("subtract_resource", ([Resource,Resource] -- [Resource]) =:= [Resource]),
+    Deep = fun() -> lists:foldl(fun(_, V) -> {V} end, leaf, lists:seq(1,4096)) end,
+    D1 = Deep(), D2 = Deep(),
+    Pr("subtract_deep", ([D1,D2] -- [D2]) =:= [D1]),
+    Pr("subtract_bad", {Bg([1|tail], [1]), Bg([1], [1|tail]),
+                         Bg([1|tail], []), Bg([], [1|tail]),
+                         Bg([], bad), Bg(bad, [])}),
+    Pr("subtract_empty", {[] -- [], [1,2] -- [], [] -- [1,2]}),
+    Large = lists:reverse(lists:seq(1,8192)) -- lists:seq(4096,12288),
+    Pr("subtract_large", {length(Large), hd(Large), lists:last(Large)}),
+    Pr("subtract_large_duplicate", length(lists:duplicate(10240, x) -- lists:duplicate(2048, x))).
+"#;
+    let script = write_escript("subtraction", body);
+    let otp_out = run_otp_escript(&otp_root, &script, &[]);
+    let dream_out = run_dream_escript(&otp_root, &script, &[]);
+    let lines = |output: String| {
+        output
+            .lines()
+            .filter(|line| line.starts_with("subtract_"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let otp_lines = lines(otp_out);
+    assert_eq!(
+        otp_lines,
+        [
+            "subtract_exact=[2,1]",
+            "subtract_duplicate=[c,a,b]",
+            "subtract_signed_zero=[-0.0]",
+            "subtract_nested=[#{1 => a},#{k => [1,{a,<<1:3>>}]}]",
+            "subtract_resource=true",
+            "subtract_deep=true",
+            "subtract_bad={badarg,badarg,badarg,badarg,badarg,badarg}",
+            "subtract_empty={[],[1,2],[]}",
+            "subtract_large={4095,4095,1}",
+            "subtract_large_duplicate=8192",
+        ],
+        "pinned OTP subtraction probe must complete"
+    );
+    assert_eq!(
+        lines(dream_out),
+        otp_lines,
+        "selected list subtraction diverges from pinned OTP"
+    );
+}
