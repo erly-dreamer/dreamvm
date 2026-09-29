@@ -60,3 +60,43 @@ fn prim_tty_wcswidth_matches_pinned_native_wchar_iolist() {
     let actual = result_lines(&dream);
     assert_result_lines_match(&actual, &expected, &dream, "prim_tty:wcswidth/1");
 }
+
+// `~w` emits the complete host ncurses inventory on one line without the
+// pretty printer wrapping it. Comparing every row also checks the C NIF's
+// forward-scan/prepend list order and each name/code/full_name charlist.
+// The padding probe has no tparm parameters, so it isolates tputs' `$<...>`
+// processing from capability expansion.
+const TERMCAP_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    io:format("tinfo|~w~n", [prim_tty:tinfo()]),
+    io:format("padding|~w~n", [prim_tty:tputs(<<"a$<5>b">>, [])]),
+    halt(0).
+"#;
+
+#[test]
+fn prim_tty_termcap_inventory_and_padding_match_pinned_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile("prim-tty-termcap", ".escript", TERMCAP_DRIVER);
+    let otp = run_otp_escript(&otp_root, &script, &[]);
+    let dream = run_dream_escript(&otp_root, &script, &[]);
+    let expected = result_lines(&otp);
+    assert_eq!(expected.len(), 2, "OTP termcap oracle changed: {otp}");
+    assert!(
+        expected[0].starts_with("tinfo|#{bool => [#{"),
+        "OTP capability inventory changed: {otp}"
+    );
+    assert_eq!(
+        expected[1], "padding|{ok,<<97,98>>}",
+        "OTP tputs padding oracle changed: {otp}"
+    );
+    let actual = result_lines(&dream);
+    assert_result_lines_match(
+        &actual,
+        &expected,
+        &dream,
+        "prim_tty termcap inventory/padding",
+    );
+}
