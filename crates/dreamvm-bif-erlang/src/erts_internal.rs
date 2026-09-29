@@ -1263,15 +1263,22 @@ pub fn bif_erts_internal_check_process_code_self_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:820`;
 /// `erts/emulator/beam/erl_bif_info.c:5715`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "gather_alloc_histograms",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_gather_alloc_histograms(_arg: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_gather_alloc_histograms_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     // 0 = no messages; instrument:allocations/1 returns {error, not_enabled}.
-    Ok(Term::int(0))
+    match call.return_small(args, 0) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 /// `erts_internal:gather_carrier_info(ArgTuple) -> MsgCount`.
@@ -1282,15 +1289,22 @@ pub fn bif_erts_internal_gather_alloc_histograms(_arg: Term) -> Result<Term, Exc
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:831`;
 /// `erts/emulator/beam/erl_bif_info.c:5721`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "gather_carrier_info",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_gather_carrier_info(_arg: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_gather_carrier_info_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     // 0 = no messages; instrument:carriers/1 returns {error, not_enabled}.
-    Ok(Term::int(0))
+    match call.return_small(args, 0) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
