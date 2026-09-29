@@ -1997,6 +1997,17 @@ parsing its C-string prefix. It accepts OTP's dot and comma radix spellings,
 including signed zero and exponent forms. Malformed lists and nonlists raise
 `badarg`; the raw owning-Term callback has been deleted.
 
+Selected `string:list_to_float/1` retains its advancing list cursor and the
+original exponent-marker cons for rollback. The parser stores only numeric
+prefix bytes and scalar state; successful replies join the exact unconsumed
+suffix root into `{Float, Rest}`, including improper tails and noncharacter
+heads. It accepts comma and dot radix spellings and returns error tuples for
+invalid prefixes or nonlist arguments. Allocation and root-inventory refusals
+retain the pending head, original cons, or completed reply for publication
+retry. The normal scan does not introduce an interleaving point or add a
+reduction charge, matching `bif.c::string_list_to_float_1`. Its owning-Term
+callback and callback-only tests are deleted.
+
 Selected `erlang:float_to_binary/{1,2}` and `float_to_list/{1,2}` read lexical
 floats, parse proper option lists, and build OTP binary or charlist results in
 the destination. Their raw owning-Term callbacks are deleted.

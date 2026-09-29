@@ -248,6 +248,11 @@ const VALUE_CASES: &[&str] = &[
     "begin F = fun(B) -> try <<(binary_to_float(B)):64/float>> catch error:badarg -> badarg end end, [F(<<\"1.5\">>), F(<<\"1,5\">>), F(<<\"-0,0\">>), F(<<\"1.5\",0,\"junk\">>), F(<<\"1\">>), F(<<\"1.5\",1:1>>), F(<<>>), F(3)] end.",
     // list_to_float/1 validates the full byte list before parsing its prefix.
     "begin F = fun(L) -> try <<(list_to_float(L)):64/float>> catch error:badarg -> badarg end end, [F(\"1.0e10\"), F(\"1,5\"), F(\"-0,0\"), F([$1,$.,$5,0,$j]), F([$1,$.,$5,0|bad]), F([49,46,53,256]), F(\"1\"), F([]), F(3)] end.",
+    // string's prefix parser keeps invalid or incomplete exponent cells in
+    // the original Rest, and reports failures as tuples rather than raises.
+    r#"begin F=fun(L)->try string:list_to_float(L) of {V,R} when is_float(V)->{<<V:64/float>>,R};Other->Other catch C:E->{raised,C,E} end end,[F("3.14 rest"),F("abc"),F([]),F(42),F("3 is int"),F(".5"),F("3.e1"),F("-1.5e2 tail"),F("+0.0"),F("1.2e10"),F("1,2"),F("+1,2e2"),F("-1,2e+2"),F("-1,53e-1+2"),F("-1,53foo"),F("-0,0"),F("7.9e"),F("7.9ee"),F("7.9e+"),F("7.9e-"),F("1.0e foo"),F("7.9e++"),F("7.9e+."),F("7.9E+10 t"),F("7.9e-2suffix"),F("1.0e9999"),F([$1,$.,$5|tail]),F([$1,$.,$5,{marker,1}|tail]),F([$1,$.,$5,1 bsl 100]),F([$1,$.,$5,256]),F([$1,$.,$5,0,$x]),F(<<"1.5">>),F(lists:duplicate(160,$0)++"1.25e+2rest")] end."#,
+    // Return the exact existing suffix, including exponent rollback at e.
+    r#"begin Tail=[{suffix,7}|improper],{V,R}=string:list_to_float([$1,$.,$5|Tail]),E=[$e,$+|Tail],{VE,RE}=string:list_to_float([$1,$.,$5|E]),{<<V:64/float>>,erts_debug:same(R,Tail),R,<<VE:64/float>>,erts_debug:same(RE,E),RE} end."#,
     "integer_to_list(255, 16).",
     "list_to_integer(\"-42\").",
     "list_to_integer(\"ff\", 16).",

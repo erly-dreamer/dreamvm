@@ -11368,250 +11368,247 @@ fn atom_named(s: &str) -> Term {
 // string:list_to_float/1 -- strtod-style prefix parse
 // ---------------------------------------------------------------------------
 
-/// `string:list_to_float/1` -- parse a leading float prefix from a charlist.
+/// Parse a leading float from a list and return `{Float, Rest}`.
 ///
-/// Returns `{Float, Rest}` where `Rest` is the unconsumed tail, or
-/// `{error, no_float}` / `{error, not_a_list}` on failure.
+/// `Rest` is the original unconsumed tail, including an improper tail.
+/// The prefix requires integer and fractional digits separated by `.` or
+/// `,`, with an optional sign and exponent. An incomplete exponent remains
+/// in `Rest`, starting at its `e` or `E` cell.
 ///
-/// This is the BIF behind `string:to_float/1`. Unlike `erlang:list_to_float/1`
-/// it accepts trailing garbage and uses strtod-style prefix parsing:
-///   - Leading `+` or `-` sign is accepted.
-///   - Integer part (one or more digits) is required.
-///   - Decimal point (`.`) is required.
-///   - Fractional part (one or more digits) is required.
-///   - Optional exponent (`e` or `E`), sign, digits. If an `e`/`E` is seen
-///     but is not followed by an optional sign and at least one digit, the
-///     `e`/`E` (and any consumed sign) is rolled back -- the float ends before
-///     it and the `e`/`E` stays in the `Rest` list.
-///
-/// Error returns:
-///   - `{error, not_a_list}` -- argument is not a list at all.
-///   - `{error, no_float}` -- nil, improper tail, leading whitespace, or
-///     first non-sign/digit character, missing fractional digits, etc.
-///
-/// OTP source: `erts/emulator/beam/bif.c::string_list_to_float_1`.
-/// OTP probe (OTP 29.0.5):
+/// Empty lists and invalid prefixes return `{error, no_float}`. A nonlist
+/// argument returns `{error, not_a_list}`. Neither error raises an exception.
 ///
 /// ```text
-/// string:list_to_float("3.14 rest")  -> {3.14," rest"}
-/// string:list_to_float("abc")        -> {error,no_float}
-/// string:list_to_float("")           -> {error,no_float}
-/// string:list_to_float("-1.5e2 t")   -> {-150.0," t"}
-/// string:list_to_float("+0.0")       -> {0.0,[]}
-/// string:list_to_float("3 is int")   -> {error,no_float}
-/// string:list_to_float(".5")         -> {error,no_float}
-/// string:list_to_float("1.0e foo")   -> {1.0,"e foo"}  (e rolled back)
-/// string:list_to_float("3.e1")       -> {error,no_float}
-/// string:list_to_float(42)           -> {error,not_a_list}
+/// string:list_to_float("3.14 rest") -> {3.14," rest"}
+/// string:list_to_float("1.0e+")    -> {1.0,"e+"}
+/// string:list_to_float("-1,5e2")   -> {-150.0,[]}
+/// string:list_to_float("3")        -> {error,no_float}
 /// ```
-#[dreamvm_bif_macro::bif(module = "string", name = "list_to_float", arity = 1, cost = 1)]
-pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
-    // Non-list argument -> {error, not_a_list}.
-    match list.view() {
-        ReprView::Nil => {
-            return Ok(Term::tuple(vec![
-                atom_named("error"),
-                atom_named("no_float"),
-            ]));
-        }
-        ReprView::Cons(_, _) => {}
-        _ => {
-            return Ok(Term::tuple(vec![
-                atom_named("error"),
-                atom_named("not_a_list"),
-            ]));
-        }
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "string",
+    name = "list_to_float",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_string_list_to_float_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(
+        SelectedStringListToFloatSeed,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedStringListToFloatSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedStringListToFloatSeed {
+    fn root_seed_count(&self) -> usize {
+        1
     }
 
-    // Walk the charlist collecting bytes for the float prefix.
-    // States mirror the OTP C state machine (bif.c::string_list_to_float_1):
-    //   SIGN -> INT -> FRAC -> EXP_SIGN -> EXP0 -> EXP1 -> END
-    //
-    // `+` is accepted as a sign but must NOT be pushed to buf (OTP: goto skip).
-    // The numeric value is the same; OTP just doesn't include `+` in the buffer.
-    #[derive(PartialEq, Eq, Clone, Copy)]
-    enum State {
-        Sign,
-        Int,
-        Frac,
-        ExpSign,
-        Exp0,
-        Exp1,
-        End,
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
     }
 
-    // Roll back to the saved SAVE_E position. `saved_e` holds (buf_len, rest_tail)
-    // recorded just before pushing the `e`/`E` character.
-    fn rollback_exp(buf: &mut Vec<u8>, rest: &mut Term, saved_e: &mut Option<(usize, Term)>) {
-        if let Some((saved_len, saved_tail)) = saved_e.take() {
-            buf.truncate(saved_len);
-            *rest = saved_tail;
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        maps: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [cursor] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !maps.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
         }
+        Ok(Box::new(SelectedStringListToFloat {
+            cursor: *cursor,
+            initial: true,
+            phase: StringFloatPhase::Sign,
+            prefix: Vec::new(),
+            before: None,
+            head: None,
+            saved_e: None,
+            result: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum StringFloatPhase {
+    Sign,
+    Integer,
+    Fraction,
+    ExponentSign,
+    ExponentFirstDigit,
+    ExponentDigits,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum StringFloatResult {
+    Error(&'static str),
+    Number(f64, YieldingRootId),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedStringListToFloat {
+    cursor: YieldingRootId,
+    initial: bool,
+    phase: StringFloatPhase,
+    prefix: Vec<u8>,
+    before: Option<YieldingRootId>,
+    head: Option<YieldingRootId>,
+    saved_e: Option<(usize, YieldingRootId)>,
+    result: Option<StringFloatResult>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedStringListToFloat {
+    fn finish(&mut self, mut rest: YieldingRootId) {
+        // OTP bif.c SAVE_E retains the cons whose head is the exponent marker.
+        // Rolling back never rebuilds its suffix or copies its children.
+        if matches!(
+            self.phase,
+            StringFloatPhase::ExponentSign | StringFloatPhase::ExponentFirstDigit
+        ) && let Some((length, exponent)) = self.saved_e
+        {
+            self.prefix.truncate(length);
+            rest = exponent;
+        }
+        self.result = Some(match parse_selected_float_c_string(&self.prefix) {
+            Ok(value) => StringFloatResult::Number(value, rest),
+            Err(_) => StringFloatResult::Error("no_float"),
+        });
     }
 
-    let mut buf: Vec<u8> = Vec::new();
-    let mut state = State::Sign;
-    // SAVE_E / LOAD_E rollback: saved when we see `e`/`E` in FRAC state.
-    let mut saved_e: Option<(usize, Term)> = None;
-    let mut cur = list.clone();
-    let mut rest: Term = Term::nil();
-
-    'outer: loop {
-        // The cell we are looking at, kept for `SAVE_E` (see the `e`/`E` arm).
-        let here = cur.clone();
-        let (head_cp, tail) = match cur.into_repr_owned() {
-            ReprOwned::Nil => {
-                // End of list: roll back ambiguous exponent if needed.
-                if matches!(state, State::ExpSign | State::Exp0) {
-                    rollback_exp(&mut buf, &mut rest, &mut saved_e);
-                    state = State::Frac;
+    fn advance(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.initial {
+            self.result = match context.etf_term_class(self.cursor)? {
+                LexicalTermClass::Nil => Some(StringFloatResult::Error("no_float")),
+                LexicalTermClass::ListCell => None,
+                _ => Some(StringFloatResult::Error("not_a_list")),
+            };
+            self.initial = false;
+        }
+        while self.result.is_none() {
+            if self.before.is_none() {
+                if context.etf_term_class(self.cursor)? != LexicalTermClass::ListCell {
+                    self.finish(self.cursor);
+                    break;
                 }
-                break 'outer;
+                self.before = Some(context.retain_root(self.cursor)?);
             }
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                let cp = match head.view() {
-                    ReprView::Int(n) => n,
-                    _ => {
-                        if matches!(state, State::ExpSign | State::Exp0) {
-                            rollback_exp(&mut buf, &mut rest, &mut saved_e);
-                        }
-                        break 'outer;
-                    }
+            if self.head.is_none() {
+                let YieldingListCell::Cons { head } = context.pop_list_root(self.cursor)? else {
+                    return Err(YieldingResumeFailure::BackendInvariant);
                 };
-                (cp, tail)
+                self.head = Some(head);
             }
-            _ => {
-                // Improper list tail.
-                if matches!(state, State::ExpSign | State::Exp0) {
-                    rollback_exp(&mut buf, &mut rest, &mut saved_e);
+            let head = self.head.ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let before = self.before.ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let character = context
+                .small_integer(head)?
+                .and_then(|value| u8::try_from(value).ok());
+            use StringFloatPhase as Phase;
+            let next = match (self.phase, character) {
+                (Phase::Sign, Some(b'+')) => Some((Phase::Integer, None)),
+                (Phase::Sign, Some(b'-')) => Some((Phase::Integer, Some(b'-'))),
+                (Phase::Sign, Some(digit @ b'0'..=b'9')) => Some((Phase::Integer, Some(digit))),
+                (Phase::Integer, Some(digit @ b'0'..=b'9')) => Some((Phase::Integer, Some(digit))),
+                (Phase::Integer, Some(b'.' | b',')) => Some((Phase::Fraction, Some(b'.'))),
+                (Phase::Fraction, Some(digit @ b'0'..=b'9')) => {
+                    Some((Phase::Fraction, Some(digit)))
                 }
-                break 'outer;
-            }
-        };
-
-        let c = match u8::try_from(head_cp) {
-            Ok(b) => b,
-            Err(_) => {
-                if matches!(state, State::ExpSign | State::Exp0) {
-                    rollback_exp(&mut buf, &mut rest, &mut saved_e);
+                (Phase::Fraction, Some(marker @ (b'e' | b'E'))) => {
+                    Some((Phase::ExponentSign, Some(marker)))
                 }
-                break 'outer;
-            }
-        };
-
-        match (state, c) {
-            (State::Sign, b'+') => {
-                // `+` consumed but not pushed (OTP: goto skip skips the push).
-                state = State::Int;
-                rest = tail.clone();
-                cur = tail;
-                continue 'outer;
-            }
-            (State::Sign, b'-') => {
-                state = State::Int;
-                buf.push(c);
-            }
-            (State::Sign, b'0'..=b'9') => {
-                state = State::Int;
-                buf.push(c);
-            }
-            (State::Int, b'0'..=b'9') => {
-                buf.push(c);
-            }
-            // `.` OR `,`: OTP's `IS_DOT` macro is
-            // `(x == '.' || x == ',')` (bif.c), and `sys_chars_to_double`
-            // accepts either radix character, retrying `strtod` with the other
-            // one when the first does not consume the whole buffer. The comma
-            // is normalised to `.` here because Rust's `f64::from_str` only
-            // accepts a point -- the accepted INPUT is what has to match OTP,
-            // not the intermediate buffer.
-            (State::Int, b'.' | b',') => {
-                state = State::Frac;
-                buf.push(b'.');
-            }
-            (State::Frac, b'0'..=b'9') => {
-                buf.push(c);
-            }
-            (State::Frac, b'e' | b'E') => {
-                // OTP's `SAVE_E` records `list` -- the cell whose CAR is the
-                // `e` -- so a later `LOAD_E` leaves the `e` itself in the
-                // unconsumed tail. Saving `tail` instead swallowed it:
-                // `string:to_float("7.9e")` answered `{7.9, ""}` where OTP
-                // answers `{7.9, "e"}`, and `"7.9ee"` lost one of its two.
-                saved_e = Some((buf.len(), here.clone()));
-                state = State::ExpSign;
-                buf.push(c);
-            }
-            (State::ExpSign, b'+' | b'-') => {
-                state = State::Exp0;
-                buf.push(c);
-            }
-            (State::ExpSign | State::Exp0, b'0'..=b'9') => {
-                state = State::Exp1;
-                buf.push(c);
-            }
-            (State::Exp1, b'0'..=b'9') => {
-                buf.push(c);
-            }
-            _ => {
-                // Stop; roll back ambiguous exponent if needed.
-                if matches!(state, State::ExpSign | State::Exp0) {
-                    rollback_exp(&mut buf, &mut rest, &mut saved_e);
+                (Phase::ExponentSign, Some(sign @ (b'+' | b'-'))) => {
+                    Some((Phase::ExponentFirstDigit, Some(sign)))
                 }
-                state = State::End;
-                break 'outer;
+                (
+                    Phase::ExponentSign | Phase::ExponentFirstDigit | Phase::ExponentDigits,
+                    Some(digit @ b'0'..=b'9'),
+                ) => Some((Phase::ExponentDigits, Some(digit))),
+                _ => None,
+            };
+            let Some((phase, byte)) = next else {
+                self.finish(before);
+                break;
+            };
+            if let Some(byte) = byte {
+                // A failed reserve retains the already popped head and its
+                // exact original cons; retry cannot skip or append it twice.
+                self.prefix
+                    .try_reserve(1)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                if matches!(phase, Phase::ExponentSign) {
+                    self.saved_e = Some((self.prefix.len(), before));
+                    self.before = None;
+                }
+                self.prefix.push(byte);
+            }
+            self.phase = phase;
+            context.release_root(head)?;
+            self.head = None;
+            if let Some(before) = self.before.take() {
+                context.release_root(before)?;
+            }
+            if matches!(phase, Phase::ExponentDigits)
+                && let Some((_, exponent)) = self.saved_e.take()
+            {
+                context.release_root(exponent)?;
             }
         }
-
-        rest = tail.clone();
-        cur = tail;
-    }
-
-    // A well-formed float needs INT + '.' + at least one FRAC digit.
-    // The dot and at least one digit after it must be in buf.
-    let frac_ok = buf
-        .iter()
-        .position(|&b| b == b'.')
-        .is_some_and(|dot| dot + 1 < buf.len() && buf[dot + 1].is_ascii_digit());
-
-    let reached_valid_end = matches!(state, State::Frac | State::End | State::Exp1);
-
-    if !reached_valid_end || !frac_ok {
-        return Ok(Term::tuple(vec![
-            atom_named("error"),
-            atom_named("no_float"),
-        ]));
-    }
-
-    // buf contains only ASCII bytes; from_utf8 cannot fail here.
-    let s = match std::str::from_utf8(&buf) {
-        Ok(s) => s,
-        Err(_) => {
-            return Ok(Term::tuple(vec![
-                atom_named("error"),
-                atom_named("no_float"),
-            ]));
+        match self.result.ok_or(YieldingResumeFailure::BackendInvariant)? {
+            StringFloatResult::Error(reason) => {
+                context.return_term(&[], move |builder, _roots| {
+                    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                    let reason = builder.atom(erly_symbols::Atom::known(reason))?;
+                    let result = builder.tuple(&[error, reason])?;
+                    builder.select_result(result)
+                })?
+            }
+            StringFloatResult::Number(value, rest) => {
+                context.return_term(&[rest], move |builder, roots| {
+                    let value = builder.float(value)?;
+                    let rest = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let result = builder.tuple(&[value, rest])?;
+                    builder.select_result(result)
+                })?
+            }
         }
-    };
-    let f: f64 = match s.parse() {
-        Ok(v) => v,
-        Err(_) => {
-            return Ok(Term::tuple(vec![
-                atom_named("error"),
-                atom_named("no_float"),
-            ]));
-        }
-    };
-
-    if !f.is_finite() {
-        return Ok(Term::tuple(vec![
-            atom_named("error"),
-            atom_named("no_float"),
-        ]));
+        Ok(YieldingBifStep::Complete { reductions: 0 })
     }
+}
 
-    Ok(Term::tuple(vec![Term::from(f), rest]))
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedStringListToFloat {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.advance(context) {
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
+            result => result,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -13441,200 +13438,6 @@ mod phase4_iter_tests {
             table.get(&pid).unwrap().flags.seq_trace_token.is_none(),
             "every process's seq_trace token must be cleared"
         );
-    }
-
-    // ---- string:list_to_float/1 ----
-    // OTP source: erts/emulator/beam/bif.c::string_list_to_float_1.
-    // OTP probe (OTP 29.0.5):
-    //   string:list_to_float("3.14 rest") -> {3.14," rest"}
-    //   string:list_to_float("abc")       -> {error,no_float}
-    //   string:list_to_float("")           -> {error,no_float}
-    //   string:list_to_float("3.14")       -> {3.14,[]}
-    //   string:list_to_float("-1.5e2 tail") -> {-150.0," tail"}
-    //   string:list_to_float("+0.0")        -> {0.0,[]}
-    //   string:list_to_float("3 is int")    -> {error,no_float}
-    //   string:list_to_float(".5")          -> {error,no_float}
-    //   string:list_to_float("1.2e10")      -> {1.2e10,[]}
-    //   string:list_to_float(42)            -> {error,not_a_list}
-    //   string:list_to_float("3.e1")        -> {error,no_float}
-    //   string:list_to_float("-3.14 foo")   -> {-3.14," foo"}
-    //   string:list_to_float("1.0e foo")    -> {1.0,"e foo"}
-
-    #[test]
-    fn string_list_to_float_basic_with_rest() {
-        // Use 1.25 (not close to any named math constant).
-        let input = list_of_ints(&"1.25 rest".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match r.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(elems[0].view(), ReprView::Float(f) if (f - 1.25).abs() < 1e-10));
-                // rest is " rest"
-                assert!(matches!(elems[1].view(), ReprView::Cons(_, _)));
-            }
-            _ => panic!("expected {{1.25, rest}}, got {:?}", r),
-        }
-    }
-
-    #[test]
-    fn string_list_to_float_no_float_on_alpha() {
-        let input = list_of_ints(&"abc".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
-    }
-
-    #[test]
-    fn string_list_to_float_empty_list_no_float() {
-        let r = bif_string_list_to_float_1_inner(Term::nil()).unwrap();
-        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
-    }
-
-    #[test]
-    fn string_list_to_float_exact_match_empty_rest() {
-        // Use 1.25 (not close to any named math constant).
-        let input = list_of_ints(&"1.25".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match r.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(elems[0].view(), ReprView::Float(f) if (f - 1.25).abs() < 1e-10));
-                assert!(matches!(elems[1].view(), ReprView::Nil));
-            }
-            _ => panic!("expected {{1.25,[]}}, got {:?}", r),
-        }
-    }
-
-    #[test]
-    fn string_list_to_float_negative_exponent() {
-        let input = list_of_ints(&"-1.5e2 tail".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match r.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                assert!(
-                    matches!(elems[0].view(), ReprView::Float(f) if (f - (-150.0)).abs() < 1e-10)
-                );
-                assert!(matches!(elems[1].view(), ReprView::Cons(_, _)));
-            }
-            _ => panic!("expected {{-150.0, \" tail\"}}, got {:?}", r),
-        }
-    }
-
-    #[test]
-    fn string_list_to_float_positive_sign() {
-        let input = list_of_ints(&"+0.0".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match r.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(elems[0].view(), ReprView::Float(f) if f.abs() < 1e-15));
-                assert!(matches!(elems[1].view(), ReprView::Nil));
-            }
-            _ => panic!("expected {{0.0,[]}}, got {:?}", r),
-        }
-    }
-
-    #[test]
-    fn string_list_to_float_integer_only_is_no_float() {
-        let input = list_of_ints(&"3 is int".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
-    }
-
-    #[test]
-    fn string_list_to_float_leading_dot_is_no_float() {
-        let input = list_of_ints(&".5".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
-    }
-
-    #[test]
-    fn string_list_to_float_exponent_form() {
-        let input = list_of_ints(&"1.2e10".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        match r.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                assert!(matches!(elems[0].view(), ReprView::Float(f) if (f - 1.2e10).abs() < 1e5));
-                assert!(matches!(elems[1].view(), ReprView::Nil));
-            }
-            _ => panic!("expected {{1.2e10,[]}}, got {:?}", r),
-        }
-    }
-
-    #[test]
-    fn string_list_to_float_non_list_returns_not_a_list() {
-        let r = bif_string_list_to_float_1_inner(Term::int(42)).unwrap();
-        assert_eq!(r, Term::tuple(vec![atom("error"), atom("not_a_list")]));
-    }
-
-    /// `string:list_to_float(S)` as `(Float, Rest)`; panics unless it matched.
-    fn to_float_parts(input: &str) -> (f64, String) {
-        let term = list_of_ints(&input.chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(term).unwrap();
-        let ReprView::Tuple(elems) = r.view() else {
-            panic!("expected a 2-tuple for {input:?}, got {r:?}");
-        };
-        assert_eq!(
-            elems.len(),
-            2,
-            "expected a 2-tuple for {input:?}, got {r:?}"
-        );
-        let ReprView::Float(f) = elems[0].view() else {
-            panic!("expected a float for {input:?}, got {r:?}");
-        };
-        let mut rest = String::new();
-        let mut cur = elems[1].clone();
-        while let ReprOwned::Cons(head, tail) = cur.into_repr_owned() {
-            match head.view() {
-                ReprView::Int(n) => {
-                    rest.push(char::from_u32(n as u32).expect("charlist codepoint"));
-                }
-                other => panic!("rest element is not an integer: {other:?}"),
-            }
-            cur = tail;
-        }
-        (f, rest)
-    }
-
-    /// The rolled-back `e` must stay in the REST, not be swallowed.
-    ///
-    /// OTP's `SAVE_E` records the cell whose CAR is the `e`, so `LOAD_E`
-    /// restores the position of the `e` itself. Saving the tail after it
-    /// instead still produced a plausible `{Float, Cons}` shape, which is why
-    /// the previous assertion (rest is a cons) could not see the defect.
-    ///
-    /// OTP 29.0.5: `string:to_float("7.9e")` -> `{7.9, "e"}`,
-    /// `string:to_float("7.9ee")` -> `{7.9, "ee"}`,
-    /// `string:to_float("1.0e foo")` -> `{1.0, "e foo"}`.
-    #[test]
-    fn string_list_to_float_rolled_back_exponent_stays_in_the_rest() {
-        assert_eq!(to_float_parts("1.0e foo"), (1.0, "e foo".to_owned()));
-        assert_eq!(to_float_parts("7.9e"), (7.9, "e".to_owned()));
-        assert_eq!(to_float_parts("7.9ee"), (7.9, "ee".to_owned()));
-        assert_eq!(to_float_parts("7.9e+"), (7.9, "e+".to_owned()));
-        assert_eq!(to_float_parts("7.9e-"), (7.9, "e-".to_owned()));
-    }
-
-    /// The helper answers `big` rather than producing the value, because that
-    /// atom is half of a contract whose other half lives in OTP's Erlang.
-    ///
-    /// A comma is a decimal separator, exactly like a point.
-    ///
-    /// OTP's `IS_DOT` macro is `(x == '.' || x == ',')`
-    /// (`erts/emulator/beam/bif.c`), and `sys_chars_to_double` retries `strtod`
-    /// with the other radix character when the first does not consume the whole
-    /// buffer. DREAM rejected every comma form as `{error, no_float}`.
-    #[test]
-    fn string_list_to_float_accepts_a_comma_decimal_separator() {
-        assert_eq!(to_float_parts("1,2"), (1.2, String::new()));
-        assert_eq!(to_float_parts("+1,2e2"), (120.0, String::new()));
-        assert_eq!(to_float_parts("-1,2e+2"), (-120.0, String::new()));
-        assert_eq!(to_float_parts("-1,53e-1+2"), (-0.153, "+2".to_owned()));
-        assert_eq!(to_float_parts("-1,53foo"), (-1.53, "foo".to_owned()));
-    }
-
-    #[test]
-    fn string_list_to_float_dot_then_e_is_no_float() {
-        // OTP: "3.e1" -> {error,no_float}  (frac part must have >= 1 digit)
-        let input = list_of_ints(&"3.e1".chars().map(|c| c as i64).collect::<Vec<_>>());
-        let r = bif_string_list_to_float_1_inner(input).unwrap();
-        assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
     }
 
     // erlang:'++'/2 helper preserves concat semantics.
