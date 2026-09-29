@@ -4,8 +4,9 @@ use std::fmt;
 
 use dreamvm_term::{
     BuiltTerm, CanonicalMapBuildBudget, IdentityClassificationError, OwnedBinaryBytes,
-    OwnedBitstringBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection, TermBuilder,
-    VmIdentityDomain, VmIdentityError,
+    OwnedBitstringBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection,
+    SelectedTermBuildSession, SelectedTermBuildStep, TermBuilder, VmIdentityDomain,
+    VmIdentityError,
 };
 use erly_etf::{Sign, Term};
 use erly_symbols::{Atom, ConstructionError, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
@@ -1630,6 +1631,17 @@ pub struct SelectedEtfTermBuildRecipe {
     scalar_bytes: usize,
 }
 
+/// Private rootless plan holder resumed by the selected decoder BIF.
+///
+/// The term crate owns every branded build handle; this holder records only
+/// the next immutable recipe instruction. A rejected step retires the partial
+/// term session while the recipe remains available for a complete retry.
+#[doc(hidden)]
+pub struct SelectedEtfPlanSession {
+    term: Option<SelectedTermBuildSession>,
+    next: usize,
+}
+
 enum CompileWork<'a> {
     Visit(&'a Term),
     Tuple(usize),
@@ -1680,6 +1692,147 @@ fn retain_atom(
 }
 
 impl SelectedEtfTermBuildRecipe {
+    /// Start one rootless decoded-graph plan attempt.
+    #[must_use]
+    pub fn start_plan_session(&self) -> SelectedEtfPlanSession {
+        SelectedEtfPlanSession {
+            term: Some(SelectedTermBuildSession::new()),
+            next: 0,
+        }
+    }
+
+    /// Apply a bounded count of postfix graph instructions to one plan attempt.
+    ///
+    /// The completed plan remains destination-independent. The caller keeps
+    /// this immutable recipe across an allocation or destination refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns a term build rejection. The caller must discard this partial
+    /// session and restart from the retained recipe.
+    pub fn resume_plan_session(
+        &self,
+        session: &mut SelectedEtfPlanSession,
+        max_ops: usize,
+    ) -> Result<(Option<PreparedTermBuildPlan>, usize), RegionSetTermBuildRejection> {
+        let mut work = 0;
+        while session.next < self.ops.len() && work < max_ops.max(1) {
+            let term = session
+                .term
+                .as_mut()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let step = match &self.ops[session.next] {
+                BuildOp::Nil => SelectedTermBuildStep::Nil,
+                BuildOp::Small(value) => SelectedTermBuildStep::Small(*value),
+                BuildOp::BigInt(sign, digits) => {
+                    let limbs = build_magnitude_limbs(digits)?;
+                    term.apply(SelectedTermBuildStep::IntegerMagnitude {
+                        negative: *sign == Sign::Negative,
+                        limbs: &limbs,
+                    })?;
+                    session.next += 1;
+                    work += 1;
+                    continue;
+                }
+                BuildOp::Float(value) => SelectedTermBuildStep::Float(*value),
+                BuildOp::Atom(atom) => SelectedTermBuildStep::Atom(atom),
+                BuildOp::Binary(bytes) => SelectedTermBuildStep::Binary(bytes),
+                BuildOp::BitBinary(bytes, bit_len) => SelectedTermBuildStep::BitBinary {
+                    bytes,
+                    bit_len: *bit_len,
+                },
+                BuildOp::Pid(pid) => SelectedTermBuildStep::Pid(pid),
+                BuildOp::Port(port) => SelectedTermBuildStep::Port(port),
+                BuildOp::Reference(reference) => SelectedTermBuildStep::Reference(reference),
+                BuildOp::MagicReference(reference, payload) => {
+                    SelectedTermBuildStep::MagicReference { reference, payload }
+                }
+                BuildOp::Tuple(count) => SelectedTermBuildStep::Tuple(*count),
+                BuildOp::List(count) => SelectedTermBuildStep::List(*count),
+                BuildOp::Map(count) => SelectedTermBuildStep::Map {
+                    pair_count: *count,
+                    budget: self.map_budget(*count)?,
+                },
+                BuildOp::NativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    field_names,
+                } => SelectedTermBuildStep::NativeRecord {
+                    module,
+                    name,
+                    is_exported: *is_exported,
+                    field_names,
+                },
+                BuildOp::ExternalFun {
+                    module,
+                    function,
+                    arity,
+                } => SelectedTermBuildStep::ExternalFun {
+                    module,
+                    function,
+                    arity: *arity,
+                },
+                BuildOp::LocalFun {
+                    module,
+                    creator,
+                    arity,
+                    index,
+                    old_index,
+                    old_uniq,
+                    new_uniq,
+                    environment_count,
+                } => SelectedTermBuildStep::LocalFun {
+                    module,
+                    creator,
+                    arity: *arity,
+                    index: *index,
+                    old_index: *old_index,
+                    old_uniq: *old_uniq,
+                    new_uniq: *new_uniq,
+                    environment_count: *environment_count,
+                },
+            };
+            term.apply(step)?;
+            session.next += 1;
+            work += 1;
+        }
+        if session.next != self.ops.len() {
+            return Ok((None, work));
+        }
+        let term = session
+            .term
+            .take()
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        Ok((Some(term.finish()?), work))
+    }
+
+    fn map_budget(
+        &self,
+        count: usize,
+    ) -> Result<CanonicalMapBuildBudget, RegionSetTermBuildRejection> {
+        let comparisons = count
+            .checked_mul(usize::BITS as usize)
+            .and_then(|work| work.checked_add(count))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let semantic_work = self
+            .semantic_work
+            .checked_mul(self.semantic_work)
+            .and_then(|work| work.checked_mul(comparisons.max(1)))
+            .and_then(|work| work.checked_add(self.semantic_work))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let workspace = self
+            .semantic_work
+            .checked_mul(256)
+            .and_then(|bytes| bytes.checked_add(self.scalar_bytes))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        Ok(CanonicalMapBuildBudget::new(
+            count,
+            comparisons,
+            semantic_work,
+            workspace,
+        ))
+    }
     fn wrap_used_result(mut self, used: usize) -> Result<Self, SelectedEtfTermBuildRecipeFailure> {
         let used = i64::try_from(used).map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
         let mut ops = self.ops.into_vec();
@@ -2037,19 +2190,7 @@ impl SelectedEtfTermBuildRecipe {
                 BuildOp::Nil => builder.nil()?,
                 BuildOp::Small(value) => builder.small(*value)?,
                 BuildOp::BigInt(sign, digits) => {
-                    let mut len = digits.len();
-                    while len != 0 && digits[len - 1] == 0 {
-                        len -= 1;
-                    }
-                    let mut limbs = Vec::new();
-                    limbs
-                        .try_reserve_exact(len.div_ceil(8))
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    for bytes in digits[..len].chunks(8) {
-                        let mut limb = [0_u8; 8];
-                        limb[..bytes.len()].copy_from_slice(bytes);
-                        limbs.push(u64::from_le_bytes(limb));
-                    }
+                    let limbs = build_magnitude_limbs(digits)?;
                     builder.integer_from_magnitude(*sign == Sign::Negative, &limbs)?
                 }
                 BuildOp::Float(value) => builder.float(*value)?,
@@ -2092,25 +2233,7 @@ impl SelectedEtfTermBuildRecipe {
                     for pair in children.chunks_exact(2) {
                         pairs.push((pair[0], pair[1]));
                     }
-                    let comparisons = count
-                        .checked_mul(usize::BITS as usize)
-                        .and_then(|work| work.checked_add(*count))
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let semantic_work = self
-                        .semantic_work
-                        .checked_mul(self.semantic_work)
-                        .and_then(|work| work.checked_mul(comparisons.max(1)))
-                        .and_then(|work| work.checked_add(self.semantic_work))
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let workspace = self
-                        .semantic_work
-                        .checked_mul(256)
-                        .and_then(|bytes| bytes.checked_add(self.scalar_bytes))
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    builder.canonical_map(
-                        &pairs,
-                        CanonicalMapBuildBudget::new(*count, comparisons, semantic_work, workspace),
-                    )?
+                    builder.canonical_map(&pairs, self.map_budget(*count)?)?
                 }
                 BuildOp::NativeRecord {
                     module,
@@ -2189,6 +2312,23 @@ fn clone_build_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildRejectio
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     copy.extend_from_slice(bytes);
     Ok(copy)
+}
+
+fn build_magnitude_limbs(digits: &[u8]) -> Result<Vec<u64>, RegionSetTermBuildRejection> {
+    let mut len = digits.len();
+    while len != 0 && digits[len - 1] == 0 {
+        len -= 1;
+    }
+    let mut limbs = Vec::new();
+    limbs
+        .try_reserve_exact(len.div_ceil(8))
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    for bytes in digits[..len].chunks(8) {
+        let mut limb = [0_u8; 8];
+        limb[..bytes.len()].copy_from_slice(bytes);
+        limbs.push(u64::from_le_bytes(limb));
+    }
+    Ok(limbs)
 }
 
 #[derive(Clone)]
@@ -2857,6 +2997,17 @@ mod tests {
             SelectedEtfTermBuildRecipe::from_structurally_validated(&source, &domain, limits())
                 .unwrap();
         assert!(recipe.prepare_plan().is_ok());
+        let mut session = recipe.start_plan_session();
+        let mut slices = 0;
+        loop {
+            let (plan, work) = recipe.resume_plan_session(&mut session, 1).unwrap();
+            assert_eq!(work, 1);
+            slices += 1;
+            if plan.is_some() {
+                break;
+            }
+        }
+        assert!(slices > 1);
         let mut names = Vec::new();
         recipe
             .try_for_each_atom(|atom| {

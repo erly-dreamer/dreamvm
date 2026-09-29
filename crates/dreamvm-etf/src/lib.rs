@@ -170,8 +170,9 @@ pub use selected_decode::{
     SelectedEtfDecodeAdmission, SelectedEtfDecodeEffect, SelectedEtfDecodeEffectRequest,
     SelectedEtfDecodeEffectResolution, SelectedEtfDecodeFailure, SelectedEtfDecodeOptions,
     SelectedEtfDecodeProgress, SelectedEtfDecodeProtocolFailure, SelectedEtfDecodeSession,
-    SelectedEtfDecodedTerm, SelectedEtfTermBuildLimits, SelectedEtfTermBuildRecipe,
-    SelectedEtfTermBuildRecipeFailure, selected_nif_first_term_prefix_len,
+    SelectedEtfDecodedTerm, SelectedEtfPlanSession, SelectedEtfTermBuildLimits,
+    SelectedEtfTermBuildRecipe, SelectedEtfTermBuildRecipeFailure,
+    selected_nif_first_term_prefix_len,
 };
 pub use selected_encode::{
     SelectedEtfCompression, SelectedEtfEncodeEvent, SelectedEtfEncodeFailure,

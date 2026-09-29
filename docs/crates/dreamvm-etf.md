@@ -26,6 +26,11 @@ borrow a process heap after its destination scope ends.
 - `SelectedEtfDecodeSession` parses one version-prefixed ETF term and
   produces `SelectedEtfTermBuildRecipe`. The receiving scheduler admits
   atoms and identities and builds the result under its root inventory.
+- The selected decoder BIF resumes plan construction one postfix recipe
+  operation per slice. Its term-owned builder session retains only opaque
+  portable handles across yields. A wide child operation, canonical-map
+  comparison, or final plan seal still runs within one resume; these need
+  bounded term-owned cursors before unrestricted scheduler fairness holds.
 - `owned_to_etf` consumes an `OwnedTerm` into an `erly_etf::Term` for
   distribution. It retires the owner on both success and failure.
 - `DecodeLimits` bounds version-prefixed input and declared inflated size.

@@ -521,7 +521,10 @@ enum SelectedEtfRuntime {
         target_len: usize,
     },
     Decoding(dreamvm_etf::SelectedEtfDecodeSession),
-    DecodeReady(dreamvm_etf::SelectedEtfTermBuildRecipe),
+    DecodeReady {
+        recipe: dreamvm_etf::SelectedEtfTermBuildRecipe,
+        session: dreamvm_etf::SelectedEtfPlanSession,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2340,7 +2343,8 @@ impl SelectedEtfContinuation {
                         work_charged,
                     } => {
                         let (recipe, _) = decoded.into_parts();
-                        self.runtime = SelectedEtfRuntime::DecodeReady(recipe);
+                        let session = recipe.start_plan_session();
+                        self.runtime = SelectedEtfRuntime::DecodeReady { recipe, session };
                         Ok(YieldingBifStep::Yielded {
                             reductions: self.reductions_for(work_charged, 128, false),
                         })
@@ -2364,17 +2368,38 @@ impl SelectedEtfContinuation {
                     }
                 }
             }
-            SelectedEtfRuntime::DecodeReady(recipe) => {
-                let plan = match recipe.prepare_plan() {
-                    Ok(plan) => plan,
+            SelectedEtfRuntime::DecodeReady {
+                recipe,
+                mut session,
+            } => {
+                let (plan, work) = match recipe
+                    .resume_plan_session(&mut session, SELECTED_ETF_WORK_PER_SLICE as usize)
+                {
+                    Ok(progress) => progress,
                     Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
-                        self.runtime = SelectedEtfRuntime::DecodeReady(recipe);
+                        let session = recipe.start_plan_session();
+                        self.runtime = SelectedEtfRuntime::DecodeReady { recipe, session };
                         return Ok(YieldingBifStep::Yielded { reductions: 1 });
                     }
                     Err(_) => {
-                        context.raise_badarg()?;
-                        return Ok(YieldingBifStep::Complete { reductions: 1 });
+                        let session = recipe.start_plan_session();
+                        self.runtime = SelectedEtfRuntime::DecodeReady { recipe, session };
+                        return match context.raise_badarg() {
+                            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+                            Err(
+                                YieldingResumeFailure::Allocation
+                                | YieldingResumeFailure::Build
+                                | YieldingResumeFailure::RootInventory,
+                            ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                            Err(error) => Err(error),
+                        };
                     }
+                };
+                let Some(plan) = plan else {
+                    self.runtime = SelectedEtfRuntime::DecodeReady { recipe, session };
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: self.reductions_for(work, 32, true).max(1),
+                    });
                 };
                 if let Err(error) = context.return_prepared_term_plan(plan) {
                     if matches!(
@@ -2383,12 +2408,15 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::Build
                             | YieldingResumeFailure::RootInventory
                     ) {
-                        self.runtime = SelectedEtfRuntime::DecodeReady(recipe);
+                        let session = recipe.start_plan_session();
+                        self.runtime = SelectedEtfRuntime::DecodeReady { recipe, session };
                         return Ok(YieldingBifStep::Yielded { reductions: 1 });
                     }
                     return Err(error);
                 }
-                Ok(YieldingBifStep::Complete { reductions: 0 })
+                Ok(YieldingBifStep::Complete {
+                    reductions: self.reductions_for(work, 32, true).max(1),
+                })
             }
         }
     }

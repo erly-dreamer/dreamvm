@@ -15157,6 +15157,256 @@ impl<'build> TermBuilder<'build> {
     }
 }
 
+/// One portable decoded-graph instruction. Built handles remain inside the
+/// term-owned session and never cross a yielding boundary as raw indices.
+#[doc(hidden)]
+#[allow(missing_docs, reason = "private selected ETF instruction carrier")]
+pub enum SelectedTermBuildStep<'a> {
+    Nil,
+    Small(i64),
+    IntegerMagnitude {
+        negative: bool,
+        limbs: &'a [u64],
+    },
+    Float(f64),
+    Atom(&'a Atom),
+    Binary(&'a [u8]),
+    BitBinary {
+        bytes: &'a [u8],
+        bit_len: u64,
+    },
+    Pid(&'a Pid),
+    Port(&'a Port),
+    Reference(&'a Ref),
+    MagicReference {
+        reference: &'a Ref,
+        payload: &'a MagicPayload,
+    },
+    Tuple(usize),
+    List(usize),
+    Map {
+        pair_count: usize,
+        budget: CanonicalMapBuildBudget,
+    },
+    NativeRecord {
+        module: &'a Atom,
+        name: &'a Atom,
+        is_exported: bool,
+        field_names: &'a [Atom],
+    },
+    ExternalFun {
+        module: &'a Atom,
+        function: &'a Atom,
+        arity: u32,
+    },
+    LocalFun {
+        module: &'a Atom,
+        creator: &'a Pid,
+        arity: u32,
+        index: u32,
+        old_index: i32,
+        old_uniq: u32,
+        new_uniq: [u8; 16],
+        environment_count: usize,
+    },
+}
+
+/// Rootless portable build holder for one yielded decoded graph.
+///
+/// The private builder and its branded handles live in the same owner. A
+/// rejected step invalidates this partial holder; the caller retains its
+/// immutable recipe and starts a fresh holder on retry.
+#[doc(hidden)]
+pub struct SelectedTermBuildSession {
+    builder: TermBuilder<'static>,
+    stack: Vec<BuiltTerm<'static>>,
+}
+
+impl SelectedTermBuildSession {
+    /// Start one zero-root decoded graph build.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            builder: TermBuilder::new(0),
+            stack: Vec::new(),
+        }
+    }
+
+    /// Apply one portable postfix instruction without publishing a word.
+    ///
+    /// # Errors
+    ///
+    /// Returns a plan rejection. The caller must discard this holder on
+    /// rejection and retry from its retained immutable source.
+    pub fn apply(
+        &mut self,
+        step: SelectedTermBuildStep<'_>,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(bytes.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            copy.extend_from_slice(bytes);
+            Ok(copy)
+        }
+
+        let mut consumed = 0;
+        let value = match step {
+            SelectedTermBuildStep::Nil => self.builder.nil()?,
+            SelectedTermBuildStep::Small(value) => self.builder.small(value)?,
+            SelectedTermBuildStep::IntegerMagnitude { negative, limbs } => {
+                self.builder.integer_from_magnitude(negative, limbs)?
+            }
+            SelectedTermBuildStep::Float(value) => self.builder.float(value)?,
+            SelectedTermBuildStep::Atom(atom) => self.builder.atom(atom.clone())?,
+            SelectedTermBuildStep::Binary(bytes) => self
+                .builder
+                .binary(OwnedBinaryBytes::from_vec(copy_bytes(bytes)?))?,
+            SelectedTermBuildStep::BitBinary { bytes, bit_len } => {
+                let bytes = OwnedBitstringBytes::try_from_vec(copy_bytes(bytes)?, bit_len)
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                self.builder.bitstring(bytes)?
+            }
+            SelectedTermBuildStep::Pid(pid) => self.builder.pid(pid.clone())?,
+            SelectedTermBuildStep::Port(port) => self.builder.port(port.clone())?,
+            SelectedTermBuildStep::Reference(reference) => {
+                self.builder.reference(reference.clone())?
+            }
+            SelectedTermBuildStep::MagicReference { reference, payload } => self
+                .builder
+                .magic_reference(reference.clone(), payload.clone())?,
+            SelectedTermBuildStep::Tuple(count) => {
+                let start = self
+                    .stack
+                    .len()
+                    .checked_sub(count)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                consumed = count;
+                self.builder.tuple(&self.stack[start..])?
+            }
+            SelectedTermBuildStep::List(count) => {
+                let tail_index = self
+                    .stack
+                    .len()
+                    .checked_sub(1)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let start = tail_index
+                    .checked_sub(count)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let mut tail = self.stack[tail_index];
+                for head in self.stack[start..tail_index].iter().copied().rev() {
+                    tail = self.builder.cons(head, tail)?;
+                }
+                consumed = count + 1;
+                tail
+            }
+            SelectedTermBuildStep::Map { pair_count, budget } => {
+                let child_count = pair_count
+                    .checked_mul(2)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let start = self
+                    .stack
+                    .len()
+                    .checked_sub(child_count)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let mut pairs = Vec::new();
+                pairs
+                    .try_reserve_exact(pair_count)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for pair in self.stack[start..].chunks_exact(2) {
+                    pairs.push((pair[0], pair[1]));
+                }
+                consumed = child_count;
+                self.builder.canonical_map(&pairs, budget)?
+            }
+            SelectedTermBuildStep::NativeRecord {
+                module,
+                name,
+                is_exported,
+                field_names,
+            } => {
+                let start = self
+                    .stack
+                    .len()
+                    .checked_sub(field_names.len())
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let module = self.builder.atom(module.clone())?;
+                let name = self.builder.atom(name.clone())?;
+                let mut fields = Vec::new();
+                fields
+                    .try_reserve_exact(field_names.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for (field_name, field_value) in field_names.iter().zip(&self.stack[start..]) {
+                    fields.push((self.builder.atom(field_name.clone())?, *field_value));
+                }
+                consumed = field_names.len();
+                self.builder
+                    .native_record(module, name, is_exported, &fields)?
+            }
+            SelectedTermBuildStep::ExternalFun {
+                module,
+                function,
+                arity,
+            } => self
+                .builder
+                .external_fun(module.clone(), function.clone(), arity)?,
+            SelectedTermBuildStep::LocalFun {
+                module,
+                creator,
+                arity,
+                index,
+                old_index,
+                old_uniq,
+                new_uniq,
+                environment_count,
+            } => {
+                let start = self
+                    .stack
+                    .len()
+                    .checked_sub(environment_count)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                consumed = environment_count;
+                self.builder.local_fun(
+                    module.clone(),
+                    creator.clone(),
+                    arity,
+                    index,
+                    old_index,
+                    old_uniq,
+                    new_uniq,
+                    &self.stack[start..],
+                )?
+            }
+        };
+        self.stack
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.stack.truncate(self.stack.len() - consumed);
+        self.stack.push(value);
+        Ok(())
+    }
+
+    /// Seal the completed graph as one atomic destination plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns the term builder's reachability, capacity, or allocation
+    /// rejection; the caller retains its recipe for a complete retry.
+    pub fn finish(mut self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        if self.stack.len() != 1 {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        self.builder.select_result(self.stack[0])?;
+        self.builder.prepare()
+    }
+}
+
+impl Default for SelectedTermBuildSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PreparedTermBuildPlan {
     /// Build one move-only semantic plan against an exact local root cohort.
     ///

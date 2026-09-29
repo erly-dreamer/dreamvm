@@ -42,6 +42,11 @@ heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.
 - `BinaryBuilder`, `BuildError`, `BuildFlags`, and `ValueFail` assemble bit
   construction through the selected owner. The builder returns offset-zero
   bits; only the owner publishes a resident binary or bitstring.
+- `SelectedTermBuildSession` retains one rootless builder and its branded
+  handles across selected ETF decode yields. Handles never leave the term
+  crate; an allocation rejection discards the partial session while ETF
+  retains its recipe for retry. Wide nodes, canonical maps, and final plan
+  sealing still require bounded cursors.
 - `ResourceRef`, `MagicPayload`, native resource binary leases, and the
   external manifest retain typed payloads without granting an execution-word
   projection to a higher layer.

@@ -74,8 +74,9 @@ pub use storage::{
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
     RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags,
-    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort,
-    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
+    SelectedTermBuildSession, SelectedTermBuildStep, TermBuildAtomResolver,
+    TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort, TermBuildRootMap,
+    TermBuildRootMapRejection, TermBuilder,
 };
 pub use storage::{
     RegionSetWritableAppendCommit, RegionSetWritableAppendFailure, RegionSetWritableAppendMode,
