@@ -1175,6 +1175,8 @@ The selected `isatty/1` leaf keeps that three-way result. Selected
 `prim_tty:sizeof_wchar/0` installs the host C `wchar_t` width as a scalar.
 Selected `prim_tty:isprint/1` reads the host libc byte classification in the
 same locale that the terminal NIF uses for width calculations.
+Selected `prim_tty:wcwidth/1` reads the host libc column width and installs
+either the scalar width or `{error, not_printable}` in the caller destination.
 
 Under the selected heap, the readiness watcher carries only the exact TTY
 resource and reader reference. It publishes a preserve-token

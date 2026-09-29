@@ -1188,6 +1188,7 @@ pub fn bif_prim_tty_isprint_selected<'call>(
 /// OTP-faithful `LC_CTYPE` locale, so the width comes from the SAME glibc tables
 /// the host's C BEAM uses -- not a Rust-side UAX#11 table, which disagrees with
 /// glibc on regional-indicator / heavy-heart / combining codepoints.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcwidth", arity = 1, cost = 1)]
 pub fn bif_prim_tty_wcwidth(cp: Term) -> Result<Term, Exception> {
     let ReprView::Int(n) = cp.view() else {
@@ -1202,6 +1203,49 @@ pub fn bif_prim_tty_wcwidth(cp: Term) -> Result<Term, Exception> {
     match crate::wcwidth_ffi::wcwidth(i) {
         -1 => Ok(err_tuple(cached_atom!(NOT_PRINTABLE, b"not_printable"))),
         w => Ok(Term::int(w as i64)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcwidth", arity = 1, cost = 1)]
+pub fn bif_prim_tty_wcwidth_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let i = match args.with_term_ref(0, |value| {
+        value.as_small().and_then(|n| i32::try_from(n).ok())
+    }) {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("invalid wcwidth input leaves a terminal");
+        }
+        Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("wcwidth projection failure leaves a terminal");
+        }
+    };
+    let width = crate::wcwidth_ffi::wcwidth(i);
+    if width >= 0 {
+        return match call.return_small(args, i64::from(width)) {
+            Ok(outcome) => outcome,
+            Err(rejection) => call
+                .raise(crate::arith::selected_install_exception(rejection))
+                .expect("rejected width leaves a terminal"),
+        };
+    }
+    match call.return_built(args, &[], |builder| {
+        let error = builder.atom(erly_symbols::Atom::known("error"))?;
+        let reason = builder.atom(erly_symbols::Atom::known("not_printable"))?;
+        let tuple = builder.tuple(&[error, reason])?;
+        builder.select(tuple)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected width error leaves a terminal"),
     }
 }
 
