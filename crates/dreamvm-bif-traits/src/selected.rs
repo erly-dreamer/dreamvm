@@ -145,7 +145,7 @@ pub struct TermRef<'view> {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
-/// Move-only prepared range for one `binary_part` return build.
+/// Move-only prepared bitstring range for one return build.
 ///
 /// The lower source authority and source-relative coordinates remain private.
 /// The call brand prevents another native call from consuming the recipe,
@@ -1525,7 +1525,7 @@ impl<'build> NativeBuild<'_, 'build> {
             .map(|inner| NativeBuilt { inner })
     }
 
-    /// Stage one prepared whole-byte binary range from this exact call.
+    /// Stage one prepared bitstring range from this exact call.
     ///
     /// The lower builder applies OTP's small-copy versus retained-root
     /// boundary, including canonical repacking for an unaligned retained
