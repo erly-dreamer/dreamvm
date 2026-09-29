@@ -430,6 +430,10 @@ and its source timestamp until the scheduler commits delivery. The producer
 bound is 1024 pending or reserved edges; exhaustion refuses a new command
 before its worker or descriptor effect starts. Scheduler delivery and linked-in
 driver activity are separate joins in the system-profile cut.
+Selected trace Port commands share the same bounded activity reservation and
+per-port worker count. A mixed trace fanout records no runnable-port edge until
+its whole batch admits; the committed OS worker then records its queue edge
+before the child descriptor can receive ETF bytes.
 Selected stdout readers reserve an activity token after a completed host read
 and before publishing its data or EOF. A full profile FIFO parks the reader
 with the bytes still private until a scheduler consumes an older edge. The

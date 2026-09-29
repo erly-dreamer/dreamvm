@@ -7133,10 +7133,21 @@ mod tests {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_mixed_trace_port_batch_restores_sources_and_orders_os_output() {
+        use std::sync::atomic::AtomicU64;
         use std::time::{Duration, Instant};
 
         let handle = local_handle();
         let mut table = PortTable::new(VmIdentityDomain::new());
+        let sequence = Arc::new(AtomicU64::new(0));
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(move || {
+                Some((
+                    sequence.fetch_add(1, Ordering::Relaxed),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ))
+            }),
+            Arc::new(|_| {}),
+        );
         let owner = make_pid(&table, 1);
         let mut config = cat_config();
         config.packet = crate::port::PacketMode::N1;
@@ -7179,6 +7190,7 @@ mod tests {
             "framed OS and IP sources restore exactly"
         );
         assert_eq!(table.get(&os).unwrap().unwrap().queue_size(), 0);
+        assert!(table.selected_port_profile_front().is_none());
         assert_eq!(
             table
                 .ip_tracers
@@ -7198,7 +7210,13 @@ mod tests {
                 (os.clone(), vec![131, 97, 6]),
             ])
             .expect("admit OS, RAM, and IP before any publication");
+        assert!(table.selected_port_profile_front().is_none());
         assert_eq!(batch.commit_next(&mut table), Some(true));
+        assert!(
+            table
+                .selected_port_profile_front()
+                .is_some_and(|edge| edge.port == os && edge.active)
+        );
         assert_eq!(batch.commit_next(&mut table), Some(true));
         assert_eq!(batch.commit_next(&mut table), Some(true));
         assert_eq!(batch.commit_next(&mut table), Some(true));
@@ -7230,6 +7248,23 @@ mod tests {
             }
         }
         assert_eq!(os_output, vec![vec![131, 97, 3], vec![131, 97, 6]]);
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut activity = Vec::new();
+        while Instant::now() < deadline {
+            while let Some(edge) = table.selected_port_profile_front() {
+                if edge.port == os {
+                    activity.push(edge.active);
+                }
+                table.selected_port_profile_pop();
+            }
+            if activity.last() == Some(&false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(activity.first(), Some(&true));
+        assert_eq!(activity.last(), Some(&false));
 
         for port in [os, ram, ip] {
             table

@@ -304,6 +304,7 @@ pub(crate) struct PreparedSelectedTraceOsWrite {
     out_queue_bytes: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
     limits: BusyLimits,
+    profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -329,6 +330,7 @@ impl PreparedSelectedTraceOsWrite {
             out_queue_bytes,
             busy,
             limits,
+            profile_activity,
         } = self;
         let queued_len = framed.len() as u64;
         let turn = turn.commit(&order);
@@ -336,6 +338,9 @@ impl PreparedSelectedTraceOsWrite {
         let queued = out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
         if !limits.is_disabled() && queued > limits.high {
             busy.store(true, Ordering::Release);
+        }
+        if let Some(activity) = &profile_activity {
+            activity.activate();
         }
         if start.send((turn, framed)).is_err() {
             let remaining = out_queue_bytes
@@ -1032,7 +1037,18 @@ impl Port {
         let busy_notify = Arc::clone(&self.busy_notify);
         let command_closed = Arc::clone(&self.command_closed);
         let limits = self.busy_limits;
+        let profile_activity = match self.profile_activity.as_ref() {
+            Some(journal) => {
+                match journal.reserve(self.id.clone(), Arc::clone(&self.profile_active_workers)) {
+                    Ok(activity) => Some(activity),
+                    Err(()) => return Err((SelectedPortWriteError::SystemLimit, payload)),
+                }
+            }
+            None => None,
+        };
+        let worker_profile_activity = profile_activity.clone();
         self.close_handle.spawn(async move {
+            let _profile_activity = worker_profile_activity;
             let Ok((mut turn, framed)) = ready.await else {
                 return;
             };
@@ -1069,6 +1085,7 @@ impl Port {
             out_queue_bytes: Arc::clone(&self.out_queue_bytes),
             busy: Arc::clone(&self.busy),
             limits,
+            profile_activity,
         })
     }
 
