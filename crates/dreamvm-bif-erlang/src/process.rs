@@ -2018,6 +2018,8 @@ fn bif_erts_internal_is_system_process(
 // erlang:spawn_opt/4
 // ---------------------------------------------------------------------------
 
+const SPAWN_OPT4_COST: u32 = 5;
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedSpawnParseFailure {
@@ -2413,155 +2415,6 @@ fn bif_spawn_opt_4_selected<'call>(
     outcome
 }
 
-/// `erlang:spawn_opt/4` -- spawn a process with options.
-///
-/// Parses the `SpawnOpts` list for the `link` and `monitor` atoms. Returns
-/// `{Pid, Ref}` when `monitor` is present, `Pid` otherwise.
-///
-/// Supported options at v0.4:
-/// - `link` -- atomically link the caller to the new process.
-/// - `monitor` -- place a monitor on the new process from the caller.
-///
-/// Heap, priority, message-queue, monitor, link, async-distribution, and
-/// scheduler options follow OTP's strict option grammar. Unknown or malformed
-/// entries raise `badarg` before a child is created.
-///
-/// Current limitation: `{scheduler, N}` is validated for syntax and range, but
-/// the validated `N` is discarded and the child uses its ordinary static
-/// admission home. Direct selection of the requested scheduler is not
-/// implemented by resident child admission.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `spawn_opt_4`. Returns
-/// `{Pid, MonitorRef}` when `SPO_MONITOR` is set, `Pid` otherwise.
-///
-/// OTP: `bif.c:1017` `spawn_opt_4`:
-///   ```c
-///   if (so.flags & SPO_MONITOR) {
-///       res = TUPLE2(hp, pid, so.mref);
-///   } else {
-///       res = pid;
-///   }
-///   ```
-const SPAWN_OPT4_COST: u32 = 5;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "spawn_opt",
-    arity = 4,
-    cost = SPAWN_OPT4_COST,
-    wants_process = true
-)]
-fn bif_spawn_opt_4(
-    caller: &Pid,
-    module: Term,
-    function: Term,
-    args_term: Term,
-    opts_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Validate M, F, A.
-    if !matches!(module.view(), ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    if !matches!(function.view(), ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    if !is_list_or_nil(&args_term) {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // Parse SpawnOpts list.
-    let mut do_link = false;
-    let mut do_monitor = false;
-    let mut spawn_opts = SpawnOpts::default();
-    let mut cur = &opts_term;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(pair_h, pair_t) => {
-                let head = &pair_h;
-                if is_atom_named(head, "link") || opt_is_link_request(head)? {
-                    do_link = true;
-                } else if opt_is_monitor_request(head)? {
-                    do_monitor = true;
-                } else {
-                    parse_heap_spawn_opt(head, &mut spawn_opts)?;
-                }
-                cur = pair_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-
-    let module_idx = match module.view() {
-        ReprView::Atom(idx) => idx.clone(),
-        _ => unreachable!("validated above"),
-    };
-    let func_idx = match function.view() {
-        ReprView::Atom(idx) => idx.clone(),
-        _ => unreachable!("validated above"),
-    };
-    let intent = SpawnIntent::mfa(module_idx, func_idx, collect_list(&args_term));
-
-    // Admit the child with the MFA already owned by its Created record.
-    let child_erl = if do_link {
-        match table.try_spawn_beam_link(caller, spawn_opts, intent) {
-            Ok(Some(pid)) => pid,
-            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-            Ok(None) => return Err(Exception::badarg_no_interner()),
-        }
-    } else {
-        // No link, but the spawner is still recorded so the child inherits
-        // the caller's group leader (OTP `erl_create_process`).
-        match table.try_spawn_beam_from(caller, spawn_opts, intent) {
-            Ok(pid) => pid,
-            Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-        }
-    };
-
-    let child_pid = child_erl.clone();
-    let child_pid_term = Term::pid(child_pid.clone());
-
-    // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
-    // the `link` option is present): propagate parent trace flags + tracer.
-    inherit_spawn_trace(table, caller, &child_pid, do_link);
-
-    // Chain B: emit spawn trace event (+ paired `link` on a linked spawn) if
-    // the parent has TRACE_PROCS set.
-    maybe_emit_spawn_trace(
-        table,
-        caller,
-        &child_pid,
-        &module,
-        &function,
-        args_term.clone(),
-        do_link,
-    );
-    // Child-side `spawned` (+ `getting_linked` when linked) when the child
-    // inherited TRACE_PROCS via set_on_spawn.
-    maybe_emit_spawned_trace(
-        table,
-        caller,
-        &child_pid,
-        &module,
-        &function,
-        args_term.clone(),
-        do_link,
-    );
-
-    if do_monitor {
-        // Place a monitor from caller onto the child.
-        let mref = fresh_ref(table);
-        let mref_term = Term::reference(mref.clone());
-        table.monitor(caller, &child_pid, mref);
-        // Return {Pid, Ref}.
-        Ok(Term::tuple(vec![child_pid_term, mref_term]))
-    } else {
-        Ok(child_pid_term)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // erlang:spawn_opt/2
 // ---------------------------------------------------------------------------
@@ -2789,55 +2642,6 @@ fn bif_spawn_monitor_1(
     );
     let opts = Term::cons(monitor_atom, Term::nil());
     bif_spawn_opt_2_inner(caller, fun_arg, opts, table)
-}
-
-// ---------------------------------------------------------------------------
-// erlang:spawn_monitor/3
-// ---------------------------------------------------------------------------
-
-/// `erlang:spawn_monitor/3` -- spawn `Module:Function(Args)` and monitor it
-/// atomically. Returns `{Pid, MonitorRef}`.
-///
-/// OTP body (`erts/preloaded/src/erlang.erl`):
-///
-/// ```erlang
-/// spawn_monitor(M, F, A) when erlang:is_atom(M),
-///                             erlang:is_atom(F),
-///                             erlang:is_list(A) ->
-///     erlang:spawn_opt(M, F, A, [monitor]);
-/// spawn_monitor(M, F, A) ->
-///     badarg_with_info([M, F, A]).
-/// ```
-///
-/// Implemented as a thin shim over `bif_spawn_opt_4_inner` with a synthetic
-/// `[monitor]` options list, so the MFA-spawn + atomic-monitor wiring is
-/// shared with `spawn_opt/4` (and the monitor is established at PCB creation,
-/// closing the spawn-monitor race: an immediate child exit still delivers a
-/// DOWN carrying the returned ref). Non-atom `M`/`F` or non-list `A` raise
-/// `error:badarg` via `bif_spawn_opt_4_inner`'s validation, matching OTP's
-/// `badarg_with_info` fallthrough.
-const SPAWN_MONITOR_3_COST: u32 = 5;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "spawn_monitor",
-    arity = 3,
-    cost = SPAWN_MONITOR_3_COST,
-    wants_process = true
-)]
-fn bif_spawn_monitor_3(
-    caller: &Pid,
-    module: Term,
-    function: Term,
-    args: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let monitor_atom = Term::atom(
-        erly_symbols::Atom::from_utf8(b"monitor").expect("monitor is a valid ASCII atom"),
-    );
-    let opts = Term::cons(monitor_atom, Term::nil());
-    bif_spawn_opt_4_inner(caller, module, function, args, opts, table)
 }
 
 // ---------------------------------------------------------------------------

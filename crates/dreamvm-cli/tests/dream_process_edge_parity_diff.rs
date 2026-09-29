@@ -1,5 +1,6 @@
 //! Focused OTP differential for monitor flushing, PID locality, registration
-//! liveness, default process information, and timer-access option validation.
+//! liveness, default process information, local MFA spawn monitoring, and
+//! timer-access option validation.
 
 mod support;
 
@@ -77,6 +78,19 @@ main(_) ->
               [{DefaultKeys, proplists:get_value(trap_exit, DefaultInfo),
                 RegisteredFirst, RegisteredName, process_info(DeadInfoPid), BadInfo}]),
 
+    {MfaPid, MfaRef} = spawn_monitor(erlang, self, []),
+    MfaDown = receive
+        {'DOWN', MfaRef, process, MfaPid, Reason} -> Reason
+    after 2000 -> timeout
+    end,
+    InvalidMfa = try spawn_monitor(42, self, []) of
+        _ -> unexpected_success
+    catch
+        error:badarg -> badarg
+    end,
+    io:format("spawn_monitor_mfa|~p~n",
+              [{is_pid(MfaPid), is_reference(MfaRef), MfaDown, InvalidMfa}]),
+
     Timer = erlang:start_timer(60000, self(), never),
     Read = try erlang:read_timer(Timer, [{info, false}]) of
         _ -> unexpected_success
@@ -118,6 +132,7 @@ fn process_edge_semantics_match_otp() {
 message_queue_len,links,dictionary,trap_exit,error_handler,priority,\
 group_leader,total_heap_size,heap_size,stack_size,reductions,\
 garbage_collection,suspending],false,registered_name,process_info_probe,undefined,badarg}",
+            "spawn_monitor_mfa|{true,true,normal,badarg}",
             "timer_option_split|{badarg,ok}",
             "read_timer_async|true",
         ],

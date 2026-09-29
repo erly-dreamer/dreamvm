@@ -231,6 +231,8 @@ link/monitor relationships, replaces the private result with `Pid` or
 `Term` or exposes a PID before that transaction. Pinned OTP authority is
 `erts/emulator/beam/bif.c::spawn_opt_4` and
 `erts/emulator/beam/erl_process.c::erts_parse_spawn_opts`.
+The pinned `erlang.beam` body for `spawn_monitor/3` validates the MFA and
+delegates to this row with `[monitor]`; it has no separate native callback.
 
 The selected `monitor/2` and `demonitor/{1,2}` rows currently settle live
 local-PID relationships through the process-owned monitor maps. This enables
