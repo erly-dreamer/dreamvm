@@ -11200,6 +11200,8 @@ struct FragmentMapDiscoveryFrame {
 /// edge. The caller may reserve it and retry the same edge after refusal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct OwnedSemanticMapDiscoveryCapacity {
+    roots: usize,
+    root_indices: usize,
     visits: usize,
     frames: usize,
     maps: usize,
@@ -11247,6 +11249,9 @@ pub(super) struct OwnedSemanticMapDiscovery {
     source: OwnedTerm,
     root: PersistentRoot,
     edge: Option<PersistentFragmentSemanticEdge>,
+    additional_roots: Vec<ResolvedFragmentRoot>,
+    additional_root_indices: SemanticTable<ResolvedFragmentRoot, ()>,
+    next_additional_root: usize,
     started: bool,
     complete: bool,
     visits: SemanticTable<ResolvedFragmentRoot, NestedVisitState>,
@@ -11266,6 +11271,9 @@ impl OwnedSemanticMapDiscovery {
             source,
             root,
             edge,
+            additional_roots: Vec::new(),
+            additional_root_indices: SemanticTable::default(),
+            next_additional_root: 0,
             started: false,
             complete: false,
             visits: SemanticTable::default(),
@@ -11282,12 +11290,71 @@ impl OwnedSemanticMapDiscovery {
         self.source
     }
 
+    /// Register another retained root in the same Fragment backing. One
+    /// backing may be reached through multiple Store entries, so its map
+    /// schedule must cover the union of all independently rooted subgraphs.
+    /// Reserve failures leave the new root unregistered and retryable.
+    pub(super) fn register_same_backing_root(
+        &mut self,
+        root: &PersistentRoot,
+    ) -> Result<(), PersistentMapRejection> {
+        let edge = self
+            .edge
+            .as_ref()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if root.fragment_storage_identity() != Some(edge.identity()) {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let resolved = root
+            .resolve_fragment()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        if self.visits.contains_key(&resolved)
+            || self.additional_root_indices.contains_key(&resolved)
+            || self.root.resolve_fragment().is_some_and(|result| result.ok() == Some(resolved))
+        {
+            return Ok(());
+        }
+        reserve_semantic_vec(
+            &mut self.additional_roots,
+            1,
+            false,
+            "owned semantic additional Fragment roots",
+        )?;
+        reserve_semantic_table(
+            &mut self.additional_root_indices,
+            1,
+            "owned semantic additional Fragment root indices",
+        )?;
+        self.additional_roots.push(resolved);
+        self.additional_root_indices.insert(resolved, ());
+        self.complete = false;
+        Ok(())
+    }
+
     /// Grow only host scratch. The source, current edge, and discovery state
     /// remain retained if any individual reserve is refused.
     pub(super) fn reserve_capacity(
         &mut self,
         required: OwnedSemanticMapDiscoveryCapacity,
     ) -> Result<(), PersistentMapRejection> {
+        if required.roots > self.additional_roots.len() {
+            let additional = required.roots - self.additional_roots.len();
+            reserve_semantic_vec(
+                &mut self.additional_roots,
+                additional,
+                false,
+                "owned semantic additional Fragment roots",
+            )?;
+        }
+        if required.root_indices > self.additional_root_indices.len() {
+            let additional = required.root_indices - self.additional_root_indices.len();
+            reserve_semantic_table(
+                &mut self.additional_root_indices,
+                additional,
+                "owned semantic additional Fragment root indices",
+            )?;
+        }
         if required.visits > self.visits.len() {
             let additional = required.visits - self.visits.len();
             reserve_semantic_table(
@@ -11382,6 +11449,8 @@ impl OwnedSemanticMapDiscovery {
         let structural = usize::from(matches!(&object.kind, OwnedSemanticMapKind::Structural));
         let opaque = usize::from(matches!(&object.kind, OwnedSemanticMapKind::Opaque(_)));
         Ok(OwnedSemanticMapDiscoveryCapacity {
+            roots: self.additional_roots.len(),
+            root_indices: self.additional_root_indices.len(),
             visits: add(self.visits.len(), 1)?,
             frames: add(self.frames.len(), 1)?,
             maps: add(self.maps.len(), structural)?,
@@ -11392,7 +11461,9 @@ impl OwnedSemanticMapDiscovery {
     }
 
     fn has_capacity(&self, required: OwnedSemanticMapDiscoveryCapacity) -> bool {
-        self.visits.capacity() >= required.visits
+        self.additional_roots.capacity() >= required.roots
+            && self.additional_root_indices.capacity() >= required.root_indices
+            && self.visits.capacity() >= required.visits
             && self.frames.capacity() >= required.frames
             && self.maps.capacity() >= required.maps
             && self.map_indices.capacity() >= required.map_indices
@@ -11472,6 +11543,29 @@ impl OwnedSemanticMapDiscovery {
                 continue;
             }
             let Some(frame_index) = self.frames.len().checked_sub(1) else {
+                if let Some(root) = self
+                    .additional_roots
+                    .get(self.next_additional_root)
+                    .copied()
+                {
+                    if self.visits.contains_key(&root) {
+                        self.next_additional_root += 1;
+                        charged += 1;
+                        continue;
+                    }
+                    let prepared = Self::prepare_object(edge, root)?;
+                    let required = self.required_for_object(&prepared)?;
+                    if !self.has_capacity(required) {
+                        return Ok(OwnedSemanticMapDiscoveryProgress::NeedCapacity {
+                            work_charged: charged,
+                            required,
+                        });
+                    }
+                    self.publish_object(prepared);
+                    self.next_additional_root += 1;
+                    charged += 1;
+                    continue;
+                }
                 self.complete = true;
                 return Ok(OwnedSemanticMapDiscoveryProgress::Ready {
                     work_charged: charged.max(1),
@@ -17834,6 +17928,86 @@ mod tests {
         };
         assert!(pending >= 4);
         assert_eq!(ordering, Ordering::Less);
+    }
+
+    #[test]
+    fn owned_semantic_discovery_unions_separate_roots_in_one_backing() {
+        let domains = TestDomains::new();
+        let proof = execution_word_proof();
+        let segment = SegmentId::new(1).unwrap();
+        let structural = proof.structural_fragment_segment(
+            segment,
+            WordCount::new(6).unwrap(),
+            vec![
+                proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+                proof.fragment_small(1).unwrap(),
+                proof.fragment_small(10).unwrap(),
+                proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+                proof.fragment_small(2).unwrap(),
+                proof.fragment_small(20).unwrap(),
+            ],
+            vec![
+                proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::FlatMap,
+                ),
+                proof.fragment_object_start(
+                    WordOffset::new(3).unwrap(),
+                    FragmentObjectShape::FlatMap,
+                ),
+            ],
+        );
+        let roots = vec![
+            proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            ),
+            proof.fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment,
+                WordOffset::new(3).unwrap(),
+            ),
+        ];
+        let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+        let (storage, _) = candidate.seal().unwrap().into_parts();
+        let shared = domains
+            .fragment_domain
+            .begin_local(storage, domains.fragment_domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        let mut roots = shared.publish_roots().unwrap().into_roots();
+        drop(shared);
+        let second = PersistentRoot::from_owned_semantic_fragment(roots.pop().unwrap());
+        let first = OwnedTerm::from_persistent_map_pair_fragment(roots.pop().unwrap());
+        let mut discovery = OwnedSemanticMapDiscovery::new(first);
+        loop {
+            match discovery.resume(1).unwrap() {
+                OwnedSemanticMapDiscoveryProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticMapDiscoveryProgress::NeedCapacity { required, .. } => {
+                    discovery.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticMapDiscoveryProgress::Ready { .. } => break,
+                _ => panic!("Fragment discovery exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(discovery.maps.len(), 1);
+        discovery.register_same_backing_root(&second).unwrap();
+        loop {
+            match discovery.resume(1).unwrap() {
+                OwnedSemanticMapDiscoveryProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticMapDiscoveryProgress::NeedCapacity { required, .. } => {
+                    discovery.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticMapDiscoveryProgress::Ready { .. } => break,
+                _ => panic!("additional Fragment root exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(discovery.maps.len(), 2);
+        assert_eq!(discovery.postorder.len(), 2);
     }
 
     #[test]
