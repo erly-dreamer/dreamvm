@@ -58,7 +58,8 @@ use std::sync::atomic::AtomicI64;
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
+    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome, TermRefListItem,
+    TermRefListVisit,
 };
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -748,48 +749,98 @@ pub fn bif_erts_internal_map_hashmap_children_selected<'call>(
 // erts_internal:beamfile_chunk/2  +  erts_internal:beamfile_module_md5/1
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:beamfile_chunk(Binary, Chunk) -> binary() | undefined`.
+/// `erts_internal:beamfile_chunk(Binary, ChunkName) -> binary() | undefined`.
 ///
-/// Extracts a named chunk (e.g. `<<"Atom">>`, `<<"Code">>`) from a .beam
+/// Extracts a named chunk (e.g. `"Atom"`, `"Code"`) from a .beam
 /// binary, returning the chunk payload or `undefined` if absent.
 ///
 /// Used by `code:get_doc/1`, `code:chunk/2`, etc.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_info.c` (or `bif.c`);
-/// `erts/preloaded/src/erts_internal.erl:1134` NIF stub.
+/// OTP source: `erts/emulator/beam/beam_bif_load.c::erts_internal_beamfile_chunk_2`;
+/// `erts/preloaded/src/erts_internal.erl` NIF stub.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "beamfile_chunk", arity = 2, cost = 5)]
-pub fn bif_erts_internal_beamfile_chunk(
-    beam_binary: Term,
-    chunk_name: Term,
-) -> Result<Term, Exception> {
+pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     use erly_beam_format::ParsedBeam;
 
-    let bytes = match beam_binary.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // Chunk name: binary (e.g. <<"Abst">>) or atom. Must be exactly 4 bytes.
-    let chunk_id: erly_beam_format::ChunkId = {
-        let name_bytes: &[u8] = match chunk_name.view() {
-            ReprView::Binary(b) => b,
-            ReprView::Atom(a) => a.atom().as_str().as_bytes(),
-            _ => return Err(Exception::badarg_no_interner()),
-        };
-        if name_bytes.len() != 4 {
-            return Err(Exception::badarg_no_interner());
+    let chunk_id = match args.with_term_ref(1, |term| {
+        let mut id = [0; 4];
+        let mut valid = true;
+        let mut index = 0;
+        let walk = term.visit_list(4, |item| match item {
+            TermRefListItem::Element(value) => {
+                if let Some(octet) = value.as_small().and_then(|value| u8::try_from(value).ok()) {
+                    id[index] = octet;
+                    index += 1;
+                    true
+                } else {
+                    valid = false;
+                    false
+                }
+            }
+            TermRefListItem::ImproperTail(_) => {
+                valid = false;
+                false
+            }
+        })?;
+        Ok((valid && matches!(walk, TermRefListVisit::Proper { elements: 4 })).then_some(id))
+    }) {
+        Ok(Ok(Some(id))) => id,
+        Ok(Ok(None)) => return call.raise(ExceptionSpec::Badarg).expect("badarg terminal"),
+        Ok(Err(failure)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(failure))
+                .expect("projection terminal");
         }
-        [name_bytes[0], name_bytes[1], name_bytes[2], name_bytes[3]]
+        Err(failure) => {
+            return call
+                .raise(crate::arith::selected_access_exception(failure))
+                .expect("access terminal");
+        }
     };
 
-    let beam = match ParsedBeam::parse(bytes) {
+    let bytes = match args.with_term_ref(0, |term| term.as_binary_bytes()) {
+        Ok(Ok(Some(bytes))) => bytes,
+        Ok(Ok(None)) => return call.raise(ExceptionSpec::Badarg).expect("badarg terminal"),
+        Ok(Err(failure)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(failure))
+                .expect("projection terminal");
+        }
+        Err(failure) => {
+            return call
+                .raise(crate::arith::selected_access_exception(failure))
+                .expect("access terminal");
+        }
+    };
+
+    let beam = match ParsedBeam::parse(&bytes) {
         Ok(b) => b,
-        Err(_) => return Ok(atom_undefined()),
+        Err(_) => {
+            return call
+                .return_atom(args, Atom::known("undefined"))
+                .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection));
+        }
     };
 
     match beam.chunk(&chunk_id) {
-        Some(raw) => Ok(Term::binary(raw.data.to_vec())),
-        None => Ok(atom_undefined()),
+        Some(raw) if !raw.data.is_empty() => {
+            let mut result = Vec::new();
+            if result.try_reserve_exact(raw.data.len()).is_err() {
+                return call
+                    .raise(ExceptionSpec::SystemLimit)
+                    .expect("beamfile chunk allocation terminal");
+            }
+            result.extend_from_slice(raw.data);
+            call.return_binary(args, result)
+                .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection))
+        }
+        _ => call
+            .return_atom(args, Atom::known("undefined"))
+            .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection)),
     }
 }
 

@@ -10,13 +10,32 @@ main([Path]) ->
     {ok, Beam} = file:read_file(Path),
     Digest = erts_internal:beamfile_module_md5(Beam),
     io:format("md5=~s~n", [binary:encode_hex(Digest)]),
-    io:format("invalid=~p~n", [erts_internal:beamfile_module_md5(<<"bad">>)]).
+    io:format("invalid=~p~n", [erts_internal:beamfile_module_md5(<<"bad">>)]),
+    Chunk = erts_internal:beamfile_chunk(Beam, "Code"),
+    io:format("chunk=~s~n", [binary:encode_hex(Chunk)]),
+    io:format("missing=~p~n", [erts_internal:beamfile_chunk(Beam, "Nope")]),
+    io:format("invalid_chunk=~p~n",
+              [erts_internal:beamfile_chunk(<<"bad">>, "Code")]),
+    InvalidName = try erts_internal:beamfile_chunk(Beam, <<"Code">>)
+                  catch error:badarg -> badarg end,
+    io:format("invalid_name=~p~n", [InvalidName]).
 "#;
 
 fn result_lines(output: &str) -> Vec<&str> {
     output
         .lines()
-        .filter(|line| line.starts_with("md5=") || line.starts_with("invalid="))
+        .filter(|line| {
+            [
+                "md5=",
+                "invalid=",
+                "chunk=",
+                "missing=",
+                "invalid_chunk=",
+                "invalid_name=",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        })
         .collect()
 }
 
@@ -35,9 +54,21 @@ fn dream_beamfile_module_md5_matches_pinned_otp() {
     let otp = run_otp_escript(&otp_root, &script, &[fixture]);
     let dream = run_dream_escript(&otp_root, &script, &[fixture]);
     let expected = result_lines(&otp);
-    assert_eq!(expected.len(), 2, "pinned OTP oracle was incomplete: {otp}");
+    assert_eq!(expected.len(), 6, "pinned OTP oracle was incomplete: {otp}");
     assert_eq!(
         expected[1], "invalid=undefined",
+        "pinned OTP oracle drifted: {otp}"
+    );
+    assert_eq!(
+        expected[3], "missing=undefined",
+        "pinned OTP oracle drifted: {otp}"
+    );
+    assert_eq!(
+        expected[4], "invalid_chunk=undefined",
+        "pinned OTP oracle drifted: {otp}"
+    );
+    assert_eq!(
+        expected[5], "invalid_name=badarg",
         "pinned OTP oracle drifted: {otp}"
     );
     assert_eq!(

@@ -1911,7 +1911,11 @@ compatibility gap for callers that inspect internal storage shape.
 Selected `erts_internal:beamfile_module_md5/1` borrows one binary view into
 checked host storage, parses the same BEAM chunk set as the loader, and returns
 the module digest or `undefined` for malformed bytes. Its raw callback is
-retired; `beamfile_chunk/2` still has a separate inverse owner.
+retired. Selected `erts_internal:beamfile_chunk/2` reads the four-byte
+chunk name as an Erlang string, following OTP's `read_iff_list`, and
+returns a checked copy of a nonempty chunk or `undefined` when it is
+absent, empty, or the BEAM bytes are malformed. Its raw callback is
+retired too.
 
 ## Verification
 
