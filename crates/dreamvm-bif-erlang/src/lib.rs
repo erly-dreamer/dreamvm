@@ -191,6 +191,7 @@ pub(crate) mod stdlib;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub mod system_profile;
 mod term_to_binary;
+mod termcap_ffi;
 pub(crate) mod time_calendar;
 #[cfg(unix)]
 mod time_calendar_ffi;
