@@ -275,6 +275,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_get_creation_selected_shim as *const (),
         erts_internal::bif_erts_internal_port_call_selected_shim as *const (),
         erts_internal::bif_erts_internal_binary_to_integer_selected_shim as *const (),
+        trace::bif_erts_internal_trace_session_create_selected_shim as *const (),
+        trace::bif_erts_internal_trace_session_destroy_selected_shim as *const (),
         trace::bif_erts_internal_system_monitor_1_selected_shim as *const (),
         trace::bif_erts_internal_system_monitor_3_selected_shim as *const (),
         lifecycle::bif_is_alive_selected_shim as *const (),
