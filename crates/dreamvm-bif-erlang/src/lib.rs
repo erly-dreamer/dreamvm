@@ -453,6 +453,7 @@ pub use lifecycle::{
     request_net_kernel_stop, update_node_pool,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use lifecycle::{parse_halt_options, parse_halt_status};
 /// The scheduler-callable OS-signal watcher arming used by `Env::trap_signal`.
 pub use stdlib::arm_signal_watcher;

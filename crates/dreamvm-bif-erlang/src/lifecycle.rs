@@ -93,13 +93,16 @@ use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
 pub use dreamvm_resources::net_ticktime::{
     NetTicktimeReply, NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState,
 };
-use dreamvm_term::{Pid, ReprView, Term};
+use dreamvm_term::Pid;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{RegionSetListItem, RegionSetListVisit, RegionSetNumber, RegionSetTermRef};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
 
 use crate::vm_registries::current_or_fallback;
 
@@ -458,6 +461,7 @@ pub fn drain_node_flag_changes_on(
 // ---------------------------------------------------------------------------
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_true() -> Term {
     static TRUE: OnceLock<erly_symbols::Atom> = OnceLock::new();
     let a = TRUE
@@ -467,6 +471,7 @@ fn atom_true() -> Term {
 }
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom(s: &'static [u8]) -> Term {
     // Caller is responsible for passing a valid atom byte string.
     Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom is valid"))
@@ -698,6 +703,7 @@ pub fn parse_selected_halt_status(
 /// outside the valid Unicode scalar value range (surfaced from
 /// `collect_halt_charlist`), or any `status` shape other than integer,
 /// bignum, the atom `abort`, or a charlist/`[]`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
     match status.view() {
         ReprView::Int(code) => {
@@ -767,6 +773,7 @@ pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
 /// value other than the atoms `true`/`false`, or a `flush_timeout` value
 /// other than a non-negative integer in `0..=2_147_483_647` or the atom
 /// `infinity`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn parse_halt_options(options: &Term) -> Result<bool, Exception> {
     // OTP's `halt_2` initialises `int flush = 1` before the option loop.
     let mut flush = true;
@@ -1118,6 +1125,7 @@ fn is_node_name(name: &str) -> bool {
 
 /// `true` when `creation` is a non-negative integer that fits in a `u32`
 /// (OTP `term_to_Uint32`). A valid EPMD creation is always `< 2^32`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn valid_creation_u32(creation: &Term) -> bool {
     match creation.view() {
         ReprView::Int(n) => (0..=(u32::MAX as i64)).contains(&n),
@@ -3119,6 +3127,7 @@ pub fn bif_get_cookie_1_selected<'call>(
 /// charlists, not binaries.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `halt_2`, lines 4363-4377.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn collect_halt_charlist(term: &Term) -> Result<String, Exception> {
     let mut buf = String::new();
     let mut cur = term;
@@ -3146,7 +3155,7 @@ fn collect_halt_charlist(term: &Term) -> Result<String, Exception> {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_error::Class;
