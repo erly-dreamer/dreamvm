@@ -242,6 +242,8 @@ pub mod code_service_observation;
 pub mod cpu_topology;
 mod dispatch;
 mod dispatch_trace;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_receive_trace_match;
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub mod map_update_observation;
