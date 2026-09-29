@@ -2657,137 +2657,13 @@ pub fn bif_io_get_chars_3(
     send_input_request_to_device(caller, &device, table, request_inner)
 }
 
-// ---------------------------------------------------------------------------
-// io:rows/0,1 and io:columns/0,1 -- terminal geometry BIFs
-// ---------------------------------------------------------------------------
-//
-// OTP source: `lib/stdlib/src/io.erl::rows/0,1` and `columns/0,1`.
-// In OTP, these send `{get_geometry, rows|columns}` to the group leader and
-// return `{ok, N}` when the io_server is a real terminal, or `{error, enotsup}`
-// otherwise. DREAM sends the same request through the existing io_request trap
-// path, then wraps a positive integer as `{ok, N}`. A missing, self, or
-// non-terminal device returns `{error, enotsup}`.
-//
-// OTP type specs:
-//   rows()  -> {ok, pos_integer()} | {error, enotsup}.
-//   rows(IoDevice) -> {ok, pos_integer()} | {error, enotsup}.
-//   columns()  -> {ok, pos_integer()} | {error, enotsup}.
-//   columns(IoDevice) -> {ok, pos_integer()} | {error, enotsup}.
-
+/// Construct the io_protocol fallback when a geometry request has no terminal.
 fn enotsup_tuple() -> Term {
     // Build {error, enotsup}.
     let error = Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("error is valid atom"));
     let enotsup =
         Term::atom(erly_symbols::Atom::from_utf8(b"enotsup").expect("enotsup is valid atom"));
     Term::tuple(vec![error, enotsup])
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn request_geometry(
-    caller: &Pid,
-    device: &Term,
-    what: &str,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    let target = match device.view() {
-        ReprView::Pid(pid) if pid != caller => Some(device.clone()),
-        ReprView::Pid(_) => None,
-        ReprView::Atom(atom) if atom.atom().as_str() == "standard_io" => {
-            match resolve_gl_device(caller, table) {
-                Device::IoServer(pid) if &pid != caller => Some(Term::pid(pid)),
-                _ => None,
-            }
-        }
-        ReprView::Atom(atom) => match table.whereis_name(atom) {
-            Some(dreamvm_process::RegName::Pid(pid)) if pid != *caller => {
-                table.resident_pid(&pid).map(Term::pid)
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-
-    let Some(target) = target else {
-        return Ok(NativeOutcome::Return(enotsup_tuple()));
-    };
-    let request = Term::tuple(vec![term_atom("get_geometry"), term_atom(what)]);
-    send_io_request_to_pid(caller, &target, request, IoReplyMode::Geometry, table)
-}
-
-/// `io:rows/0` -- ask the caller's group leader for terminal height.
-///
-/// OTP source: `lib/stdlib/src/io.erl::rows/0` -- sends `{get_geometry, rows}`
-/// to the group leader and returns `{ok, N}` for a real tty, `{error, enotsup}`
-/// otherwise.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "io",
-    name = "rows",
-    arity = 0,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_io_rows_0(
-    caller: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    request_geometry(caller, &term_atom("standard_io"), "rows", table)
-}
-
-/// `io:rows/1` -- ask `device` for terminal height.
-///
-/// OTP source: `lib/stdlib/src/io.erl::rows/1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "io",
-    name = "rows",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_io_rows_1(
-    caller: &Pid,
-    device: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    request_geometry(caller, &device, "rows", table)
-}
-
-/// `io:columns/0` -- ask the caller's group leader for terminal width.
-///
-/// OTP source: `lib/stdlib/src/io.erl::columns/0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "io",
-    name = "columns",
-    arity = 0,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_io_columns_0(
-    caller: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    request_geometry(caller, &term_atom("standard_io"), "columns", table)
-}
-
-/// `io:columns/1` -- ask `device` for terminal width.
-///
-/// OTP source: `lib/stdlib/src/io.erl::columns/1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "io",
-    name = "columns",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_io_columns_1(
-    caller: &Pid,
-    device: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    request_geometry(caller, &device, "columns", table)
 }
 
 // ---------------------------------------------------------------------------

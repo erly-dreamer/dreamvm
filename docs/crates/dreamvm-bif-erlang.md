@@ -505,6 +505,9 @@ use `dreamvm-error`'s consuming owned-return adapter. The shared
 `owned_trap_reply` seam is the first consumer. Destination-specific geometry,
 sibling acknowledgement, and process-pole argument recipes remain explicit
 until their complete producer and consumer boundaries migrate.
+The pinned OTP `io.beam` body owns `io:rows/{0,1}` and
+`io:columns/{0,1}`. Their native geometry overrides are removed; the BEAM
+body sends its `get_geometry` request through the ordinary I/O protocol.
 
 The feature selects the same term boundary in every normal dependency that
 owns one: file BIFs, BIF traits, errors, GC, processes, resources, and terms.
