@@ -74,32 +74,6 @@ fn ascii_atom(name: &'static [u8]) -> Term {
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-fn proper_list_from_vec(elems: Vec<Term>) -> Term {
-    let mut acc = Term::nil();
-    for elem in elems.into_iter().rev() {
-        acc = Term::cons(elem, acc);
-    }
-    acc
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn erl_erts_errors_info_map() -> Term {
-    Term::map_from_pairs(vec![(
-        ascii_atom(b"module"),
-        ascii_atom(b"erl_erts_errors"),
-    )])
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn term_to_binary_2_badarg(term: &Term, opts: &Term) -> Exception {
-    Exception::error_3(
-        ascii_atom(b"badarg"),
-        proper_list_from_vec(vec![term.clone(), opts.clone()]),
-        erl_erts_errors_info_map(),
-    )
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn binary_to_term_2_badopt() -> Exception {
     Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
         (ascii_atom(b"cause"), ascii_atom(b"badopt")),
@@ -213,12 +187,11 @@ fn check_t2b_option_combo(opts: &T2bOptions) -> Result<(), Exception> {
 
 /// Parse a full `term_to_binary/2`-style option list into [`T2bOptions`].
 ///
-/// This is the single source of truth for the `term_to_binary/2`,
-/// `term_to_iovec/2`, and `external_size/2` option surfaces (OTP's
-/// `parse_t2b_opts` is shared the same way across `term_to_binary_2`,
-/// `term_to_iovec_2`, and `external_size_2`). It enforces the proper-list
-/// requirement, per-option validation, and the `deterministic`/`local`
-/// mutual-exclusion. `badarg` on any malformed input.
+/// The inverse `term_to_iovec/2` and `external_size/2` owners share this
+/// parser, matching OTP's common `parse_t2b_opts`. The selected ETF
+/// continuation validates its own rooted option list. This parser enforces
+/// proper-list shape, option values, and `deterministic`/`local` exclusion.
+/// It returns `badarg` on malformed input.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn parse_t2b_option_list(opts: &Term) -> Result<T2bOptions, Exception> {
     let options = proper_list(opts).ok_or_else(Exception::badarg_no_interner)?;
@@ -420,11 +393,10 @@ pub fn term_to_external(term: &Term, opts: &EncodeOptions) -> Result<Vec<u8>, En
 /// charges 0 extra (the flat base cost still applies), matching OTP's baseline
 /// for tiny terms.
 ///
-/// The inverse-cfg legacy `term_to_binary/1,2` body retains its historical
-/// flat charge. The selected resident continuation instead charges bounded
-/// semantic traversal, bulk-copy, and compression work as each phase advances.
-/// That selected charge is owned by the continuation, so retrying a published
-/// phase never charges or executes the phase twice.
+/// The selected `term_to_binary/1,2` resident continuation charges bounded
+/// traversal, bulk-copy, and compression work as each phase advances. Its
+/// continuation owns the charge, so retrying a published phase never executes
+/// or charges the phase twice.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 const B2T_BYTES_PER_REDUCTION: usize = 128;
 
@@ -2377,45 +2349,6 @@ fn charge_b2t_reductions(byte_len: usize) {
     dreamvm_error::extra_reductions::charge_extra_reductions(reds);
 }
 
-/// `erlang:term_to_binary/1` -- serialise to the external term format.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "term_to_binary", arity = 1, cost = 1)]
-pub fn bif_term_to_binary_1(term: Term) -> Result<Term, Exception> {
-    let opts = T2bOptions::default();
-    let bytes = encode_term(&term, &opts, None)?;
-    Ok(Term::binary(bytes))
-}
-
-/// `erlang:term_to_binary/2` -- serialise with options.
-///
-/// Recognised options: `compressed`, `{compressed, Level}`, `{minor_version,
-/// V}`, `deterministic`, and `local`. Compression uses real zlib deflate when
-/// Level > 0; `local` emits VM-bound `LOCAL_EXT`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "term_to_binary",
-    arity = 2,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_term_to_binary_2_process(
-    _caller: &Pid,
-    term: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let options = proper_list(&opts).ok_or_else(|| term_to_binary_2_badarg(&term, &opts))?;
-    let mut parsed = T2bOptions::default();
-    for opt in &options {
-        parse_t2b_option(opt, &mut parsed).map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
-    }
-    check_t2b_option_combo(&parsed).map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
-    let bytes = encode_term(&term, &parsed, Some(table.identity_domain()))
-        .map_err(|_| term_to_binary_2_badarg(&term, &opts))?;
-    Ok(Term::binary(bytes))
-}
-
 // ---------------------------------------------------------------------------
 // erlang:term_to_iovec/1,2
 // ---------------------------------------------------------------------------
@@ -3678,10 +3611,15 @@ mod tests {
         )
     }
 
-    fn bif_term_to_binary_2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
-        with_test_process(|caller, table| {
-            bif_term_to_binary_2_process_inner(caller, term, opts, table)
-        })
+    fn encode_default_for_test(term: Term) -> Result<Term, Exception> {
+        let bytes = encode_term(&term, &T2bOptions::default(), None)?;
+        Ok(Term::binary(bytes))
+    }
+
+    fn encode_with_options_for_test(term: Term, opts: Term) -> Result<Term, Exception> {
+        let parsed = parse_t2b_option_list(&opts)?;
+        let bytes = encode_term(&term, &parsed, None)?;
+        Ok(Term::binary(bytes))
     }
 
     fn bif_term_to_iovec_2_inner(term: Term, opts: Term) -> Result<Term, Exception> {
@@ -3844,7 +3782,7 @@ mod tests {
     fn nif_decoder_rejects_compressed_etf_in_safe_and_trusted_modes() {
         let atoms = AtomTable::default();
         let term = list((0..256).map(|_| atom("ok")).collect());
-        let encoded = bif_term_to_binary_2_inner(
+        let encoded = encode_with_options_for_test(
             term,
             list(vec![tuple(vec![atom("compressed"), Term::from(9_i64)])]),
         )
@@ -4288,7 +4226,7 @@ mod tests {
     // --- term_to_binary/1 round-trips through binary_to_term/1 ---
 
     fn rt(term: Term) {
-        let bin = bif_term_to_binary_1_inner(term.clone()).unwrap();
+        let bin = encode_default_for_test(term.clone()).unwrap();
         let ReprView::Binary(bytes) = bin.view() else {
             panic!("term_to_binary must return a binary, got {:?}", bin);
         };
@@ -4367,7 +4305,8 @@ mod tests {
             119, 1, 99, 97, 3, // c => 3
         ];
 
-        let det = bif_term_to_binary_2_inner(m.clone(), list(vec![atom("deterministic")])).unwrap();
+        let det =
+            encode_with_options_for_test(m.clone(), list(vec![atom("deterministic")])).unwrap();
         let ReprView::Binary(det_bytes) = det.view() else {
             panic!("term_to_binary/2 must return a binary");
         };
@@ -4378,7 +4317,7 @@ mod tests {
 
         // The default (no-option) form is already canonical, so it must equal the
         // deterministic form: DREAM never emits OTP's non-reproducible plain order.
-        let plain = bif_term_to_binary_1_inner(m).unwrap();
+        let plain = encode_default_for_test(m).unwrap();
         let ReprView::Binary(plain_bytes) = plain.view() else {
             panic!("term_to_binary/1 must return a binary");
         };
@@ -4388,12 +4327,10 @@ mod tests {
         );
     }
 
-    /// The Rust-callable [`term_to_external`] with `deterministic` must produce
-    /// the SAME bytes as the `term_to_binary/2 [deterministic]` BIF -- it shares
-    /// the encoder -- so it byte-matches OTP 29.0.5's canonical map order (the
-    /// golden pinned in `t2b_2_deterministic_matches_otp_canonical_map_order`).
+    /// The Rust-callable [`term_to_external`] with `deterministic` must match
+    /// OTP 29.0.5's canonical map order.
     #[test]
-    fn term_to_external_deterministic_matches_the_bif_and_otp() {
+    fn term_to_external_deterministic_matches_otp() {
         let m = Term::map_from_pairs(vec![
             (atom("c"), Term::from(3i64)),
             (atom("a"), Term::from(1i64)),
@@ -4413,25 +4350,6 @@ mod tests {
             super::term_to_external(&m, &opts).unwrap(),
             otp_golden,
             "term_to_external([deterministic]) must byte-match OTP's canonical map order"
-        );
-
-        // Byte-identical to the BIF path on the same term/options.
-        let via_bif = bif_term_to_binary_1_inner(m).unwrap();
-        let ReprView::Binary(bif_bytes) = via_bif.view() else {
-            panic!("term_to_binary/1 must return a binary");
-        };
-        assert_eq!(
-            super::term_to_external(
-                &Term::map_from_pairs(vec![
-                    (atom("a"), Term::from(1i64)),
-                    (atom("b"), Term::from(2i64)),
-                    (atom("c"), Term::from(3i64)),
-                ]),
-                &opts
-            )
-            .unwrap(),
-            bif_bytes,
-            "the Rust encode surface shares the BIF encoder byte-for-byte"
         );
     }
 
@@ -4517,7 +4435,7 @@ mod tests {
             list(vec![tuple(vec![atom("minor_version"), Term::from(2i64)])]),
         ] {
             assert!(
-                bif_term_to_binary_2_inner(term.clone(), opts).is_ok(),
+                encode_with_options_for_test(term.clone(), opts).is_ok(),
                 "valid option list rejected"
             );
         }
@@ -4534,7 +4452,7 @@ mod tests {
             Term::cons(atom("compressed"), atom("x")),
         ] {
             assert!(
-                bif_term_to_binary_2_inner(term.clone(), opts).is_err(),
+                encode_with_options_for_test(term.clone(), opts).is_err(),
                 "bad option list accepted"
             );
         }
@@ -4565,47 +4483,10 @@ mod tests {
             list(vec![tuple(vec![atom("zstd"), Term::from(3i64)])]),
         ] {
             assert!(
-                bif_term_to_binary_2_inner(term.clone(), opts).is_err(),
+                encode_with_options_for_test(term.clone(), opts).is_err(),
                 "zstd compression is not an OTP 29 term_to_binary option; must be badarg"
             );
         }
-    }
-
-    #[test]
-    fn term_to_binary_2_badarg_carries_erl_erts_error_info() {
-        let term = atom("foo");
-        let opts = atom("bar");
-        let expected_args = list(vec![term.clone(), opts.clone()]);
-        let expected_info = Term::map_from_pairs(vec![(atom("module"), atom("erl_erts_errors"))]);
-
-        let err = bif_term_to_binary_2_inner(term, opts)
-            .expect_err("bad second argument must raise badarg");
-
-        assert_eq!(err.value, atom("badarg"));
-        assert_eq!(err.top_frame_args.as_deref(), Some(&expected_args));
-        assert_eq!(err.top_frame_error_info.as_deref(), Some(&expected_info));
-    }
-
-    #[test]
-    fn term_to_binary_2_dispatch_badarg_carries_erl_erts_error_info() {
-        let bifs = crate::process::ProcessBifTable::new();
-        let bif = bifs
-            .lookup("erlang", "term_to_binary", 2)
-            .expect("term_to_binary/2 must be registered");
-        let term = atom("foo");
-        let opts = atom("bar");
-        let expected_args = list(vec![term.clone(), opts.clone()]);
-        let expected_info = Term::map_from_pairs(vec![(atom("module"), atom("erl_erts_errors"))]);
-
-        let err = with_test_process(|caller, table| {
-            bifs.dispatch(bif, caller, &[term, opts], table)
-                .into_sync_result()
-                .expect_err("bad second argument must raise badarg")
-        });
-
-        assert_eq!(err.value, atom("badarg"));
-        assert_eq!(err.top_frame_args.as_deref(), Some(&expected_args));
-        assert_eq!(err.top_frame_error_info.as_deref(), Some(&expected_info));
     }
 
     #[test]
@@ -4615,7 +4496,7 @@ mod tests {
         // Use a large repeated binary to ensure compression actually wins.
         let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
         let term = Term::binary(big);
-        let bin = bif_term_to_binary_2_inner(
+        let bin = encode_with_options_for_test(
             term.clone(),
             list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
         )
@@ -4639,7 +4520,8 @@ mod tests {
     fn t2b_2_small_term_uncompressed_fallback() {
         // Very small terms don't compress meaningfully; output stays uncompressed.
         let term = atom("ok");
-        let bin = bif_term_to_binary_2_inner(term.clone(), list(vec![atom("compressed")])).unwrap();
+        let bin =
+            encode_with_options_for_test(term.clone(), list(vec![atom("compressed")])).unwrap();
         let out = bif_binary_to_term_1_inner(bin.clone()).unwrap();
         assert_eq!(
             out, term,
@@ -4655,7 +4537,7 @@ mod tests {
     fn b2t_2_accepts_empty_opts_list() {
         // Empty options list behaves identically to binary_to_term/1.
         // Use a non-atom payload (integer) so no atom-table check is involved.
-        let bin = bif_term_to_binary_1_inner(Term::from(42i64)).unwrap();
+        let bin = encode_default_for_test(Term::from(42i64)).unwrap();
         assert!(b2t_2(bin.clone(), list(vec![])).is_ok());
     }
 
@@ -4666,7 +4548,7 @@ mod tests {
         let mut pt = make_proc_table();
         let pid = spawn_caller(&mut pt);
         pt.atom_table().intern("ok").unwrap();
-        let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
+        let bin = encode_default_for_test(atom("ok")).unwrap();
         assert!(
             bif_binary_to_term_2_inner(
                 &pid,
@@ -4680,7 +4562,7 @@ mod tests {
 
     #[test]
     fn b2t_2_rejects_unknown_option() {
-        let bin = bif_term_to_binary_1_inner(Term::from(42i64)).unwrap();
+        let bin = encode_default_for_test(Term::from(42i64)).unwrap();
         assert!(b2t_2(bin, list(vec![atom("unsafe_opt")])).is_err());
     }
 
@@ -4693,7 +4575,7 @@ mod tests {
     #[test]
     fn b2t_2_used_returns_term_and_byte_count() {
         let term = tuple(vec![atom("hello"), Term::from(1i64)]);
-        let bin = bif_term_to_binary_1_inner(term.clone()).unwrap();
+        let bin = encode_default_for_test(term.clone()).unwrap();
         let ReprView::Binary(plain) = bin.view() else {
             panic!("term_to_binary must return a binary");
         };
@@ -4724,7 +4606,7 @@ mod tests {
         // A large repeated binary so compression actually fires.
         let big: Vec<u8> = std::iter::repeat_n(b'a', 200).collect();
         let term = Term::binary(big);
-        let bin = bif_term_to_binary_2_inner(
+        let bin = encode_with_options_for_test(
             term.clone(),
             list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
         )
@@ -4755,7 +4637,7 @@ mod tests {
         for _ in 0..6 {
             term = tuple(vec![term]);
         }
-        let bin = bif_term_to_binary_1_inner(term).unwrap();
+        let bin = encode_default_for_test(term).unwrap();
         let opts = list(vec![
             atom("used"),
             tuple(vec![atom("max_term_depth"), Term::from(5i64)]),
@@ -4766,7 +4648,7 @@ mod tests {
 
     #[test]
     fn b2t_2_used_honours_inflated_size_limit() {
-        let bin = bif_term_to_binary_2_inner(
+        let bin = encode_with_options_for_test(
             Term::binary(vec![b'a'; 4 * 1024]),
             list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
         )
@@ -4787,7 +4669,7 @@ mod tests {
     fn non_safe_decode_reports_atom_table_capacity() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::new(0)));
         let pid = spawn_caller(&mut table);
-        let bin = bif_term_to_binary_1_inner(atom("new_atom")).unwrap();
+        let bin = encode_default_for_test(atom("new_atom")).unwrap();
 
         let error = super::bif_binary_to_term_1_inner(
             &pid,
@@ -4805,7 +4687,7 @@ mod tests {
         let mut pt = make_proc_table();
         let pid = spawn_caller(&mut pt);
         pt.atom_table().intern("ok").unwrap();
-        let bin = bif_term_to_binary_1_inner(atom("ok")).unwrap();
+        let bin = encode_default_for_test(atom("ok")).unwrap();
         let ReprView::Binary(plain) = bin.view() else {
             panic!("expected binary");
         };
@@ -4825,7 +4707,7 @@ mod tests {
         assert_eq!(elems[1], Term::from(plain_len));
 
         // A novel atom is still rejected under [safe, used].
-        let novel = bif_term_to_binary_1_inner(atom("novel_used_safe_xyzzy")).unwrap();
+        let novel = encode_default_for_test(atom("novel_used_safe_xyzzy")).unwrap();
         assert!(
             bif_binary_to_term_2_inner(
                 &pid,
@@ -4846,7 +4728,7 @@ mod tests {
     #[test]
     fn b2t_2_safe_rejects_novel_atom() {
         // Encode an atom that the fresh ProcessTable has never seen.
-        let bin = bif_term_to_binary_1_inner(atom("totally_novel_atom_xyzzy")).unwrap();
+        let bin = encode_default_for_test(atom("totally_novel_atom_xyzzy")).unwrap();
         let result = b2t_2(bin, list(vec![atom("safe")]));
         assert!(
             result.is_err(),
@@ -5350,7 +5232,7 @@ mod tests {
     fn non_safe_decode_interns_atom_for_later_safe_decode() {
         let mut pt = make_proc_table();
         let pid = spawn_caller(&mut pt);
-        let bin = bif_term_to_binary_1_inner(atom("novel_then_safe_xyzzy")).unwrap();
+        let bin = encode_default_for_test(atom("novel_then_safe_xyzzy")).unwrap();
 
         // [safe] up front rejects -- the atom is not yet in the node table.
         assert!(
@@ -5399,7 +5281,7 @@ mod tests {
             elems.push(atom(name));
         }
         let term = list(elems);
-        let bin = bif_term_to_binary_2_inner(
+        let bin = encode_with_options_for_test(
             term,
             list(vec![tuple(vec![atom("compressed"), Term::from(6i64)])]),
         )
@@ -5452,7 +5334,7 @@ mod tests {
         let pid = spawn_caller(&mut pt);
         // Pre-intern the atom into the process table.
         pt.atom_table().intern("pre_interned_atom").unwrap();
-        let bin = bif_term_to_binary_1_inner(atom("pre_interned_atom")).unwrap();
+        let bin = encode_default_for_test(atom("pre_interned_atom")).unwrap();
         let result = bif_binary_to_term_2_inner(
             &pid,
             bin,
@@ -5492,7 +5374,7 @@ mod tests {
     fn b2t_2_extension_options_are_badarg_on_a_default_vm() {
         install_extensions_vm(false);
         for key in ["max_term_depth", "max_term_size"] {
-            let bin = bif_term_to_binary_1_inner(atom("hello")).unwrap();
+            let bin = encode_default_for_test(atom("hello")).unwrap();
             let result = b2t_2(bin, list(vec![tuple(vec![atom(key), Term::from(64i64)])]));
             assert!(
                 result.is_err(),
@@ -5544,7 +5426,7 @@ mod tests {
         install_extensions_vm(true);
         // 100 KB binary.
         let big: Vec<u8> = vec![0u8; 100 * 1024];
-        let bin = bif_term_to_binary_1_inner(Term::binary(big)).unwrap();
+        let bin = encode_default_for_test(Term::binary(big)).unwrap();
         let result = b2t_2(
             bin,
             list(vec![tuple(vec![atom("max_term_size"), Term::from(64i64)])]),
@@ -5587,7 +5469,7 @@ mod tests {
         // A Pid (e.g. from `self()`) must survive term_to_binary -> binary_to_term
         // unchanged. OTP: `NEW_PID_EXT` tag (88) in erl_ext_dist.
         let pid = test_pid();
-        let bin = bif_term_to_binary_1_inner(pid.clone()).unwrap();
+        let bin = encode_default_for_test(pid.clone()).unwrap();
         let ReprView::Binary(bytes) = bin.view() else {
             panic!("term_to_binary must return a binary");
         };
@@ -5604,7 +5486,7 @@ mod tests {
         // A Ref (e.g. from `make_ref()` or a monitor) must survive the roundtrip.
         // OTP: `NEWER_REFERENCE_EXT` tag (90) in erl_ext_dist.
         let r = test_ref();
-        let bin = bif_term_to_binary_1_inner(r.clone()).unwrap();
+        let bin = encode_default_for_test(r.clone()).unwrap();
         let ReprView::Binary(bytes) = bin.view() else {
             panic!("term_to_binary must return a binary");
         };
@@ -5621,7 +5503,7 @@ mod tests {
     #[test]
     fn round_trip_port() {
         let port = test_port();
-        let bin = bif_term_to_binary_1_inner(port.clone()).unwrap();
+        let bin = encode_default_for_test(port.clone()).unwrap();
         let ReprView::Binary(bytes) = bin.view() else {
             panic!("term_to_binary must return a binary");
         };
@@ -5647,7 +5529,7 @@ mod tests {
         // handles Ports recursively (e.g. an `{ok, Port}` reply).
         let port = test_port();
         let tup = Term::tuple(vec![atom("ok"), port]);
-        let bin = bif_term_to_binary_1_inner(tup.clone()).unwrap();
+        let bin = encode_default_for_test(tup.clone()).unwrap();
         let out = bif_binary_to_term_1_inner(bin).unwrap();
         assert_eq!(out, tup);
     }
@@ -5658,7 +5540,7 @@ mod tests {
         // handles Pids recursively (important for monitor DOWN messages etc.).
         let pid = test_pid();
         let tup = Term::tuple(vec![atom("ok"), pid]);
-        let bin = bif_term_to_binary_1_inner(tup.clone()).unwrap();
+        let bin = encode_default_for_test(tup.clone()).unwrap();
         let out = bif_binary_to_term_1_inner(bin).unwrap();
         assert_eq!(out, tup);
     }
@@ -5702,7 +5584,7 @@ mod tests {
             Term::binary(vec![1, 2, 3]),
             tuple(vec![Term::from(1i64), atom("ok")]),
         ] {
-            let expected = bif_term_to_binary_1_inner(term.clone()).unwrap();
+            let expected = encode_default_for_test(term.clone()).unwrap();
             let ReprView::Binary(expected_bytes) = expected.view() else {
                 panic!("term_to_binary must return a binary");
             };
@@ -5724,7 +5606,7 @@ mod tests {
         let big: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
         let term = Term::binary(big);
         let opts = list(vec![atom("compressed")]);
-        let expected = bif_term_to_binary_2_inner(term.clone(), opts.clone()).unwrap();
+        let expected = encode_with_options_for_test(term.clone(), opts.clone()).unwrap();
         let ReprView::Binary(expected_bytes) = expected.view() else {
             panic!("expected binary");
         };
@@ -5760,7 +5642,7 @@ mod tests {
     /// already-deterministic output. OTP source: `external.c::parse_t2b_opts`.
     #[test]
     fn term_to_binary_2_deterministic_option_accepted() {
-        let bin = bif_term_to_binary_2_inner(
+        let bin = encode_with_options_for_test(
             tuple(vec![atom("a"), atom("b")]),
             list(vec![
                 tuple(vec![atom("minor_version"), Term::from(2i64)]),
@@ -5782,9 +5664,11 @@ mod tests {
         with_test_process(|caller, table| {
             let source = tuple(vec![atom("ok"), Term::pid(caller.clone())]);
             let opts = list(vec![atom("local")]);
-            let bin =
-                bif_term_to_binary_2_process_inner(caller, source.clone(), opts.clone(), table)
-                    .expect("term_to_binary/2 must accept the local option");
+            let parsed = parse_t2b_option_list(&opts).unwrap();
+            let bin = Term::binary(
+                encode_term(&source, &parsed, Some(table.identity_domain()))
+                    .expect("local ETF encoding must accept the local option"),
+            );
             let ReprView::Binary(bytes) = bin.view() else {
                 panic!("term_to_binary must return a binary");
             };
@@ -5809,7 +5693,7 @@ mod tests {
     /// 0;`). Verified against OTP 29.0.5.
     #[test]
     fn term_to_binary_2_deterministic_and_local_is_badarg() {
-        let r = bif_term_to_binary_2_inner(
+        let r = encode_with_options_for_test(
             atom("ok"),
             list(vec![atom("deterministic"), atom("local")]),
         );
