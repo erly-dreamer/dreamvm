@@ -10900,6 +10900,194 @@ impl OwnedSemanticMapDiscovery {
     }
 }
 
+/// Requested scratch for the physical pair-index pass. The pass records an
+/// immutable map's pairs one at a time, including a separate loader order
+/// that later sorting can change without altering ordinary exact semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OwnedSemanticMapOrderCapacity {
+    orders: usize,
+    pair_indices: usize,
+    loader_pair_indices: usize,
+}
+
+pub(super) enum OwnedSemanticMapOrderProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required: OwnedSemanticMapOrderCapacity,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+/// Retains the detached source while building source-relative pair loci.
+/// An arbitrarily large map costs one charged step per pair, and allocation
+/// refusal cannot consume the pair whose scratch capacity was denied.
+pub(super) struct OwnedSemanticMapOrderBuilder {
+    discovery: OwnedSemanticMapDiscovery,
+    orders: Vec<CanonicalFragmentMapOrder>,
+    pair_indices: Vec<usize>,
+    loader_pair_indices: Vec<usize>,
+    map: usize,
+    pair: usize,
+    maximum_pair_count: usize,
+}
+
+impl OwnedSemanticMapOrderBuilder {
+    pub(super) fn new(
+        discovery: OwnedSemanticMapDiscovery,
+    ) -> Result<Self, PersistentMapRejection> {
+        if !discovery.complete {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map discovery is incomplete",
+            });
+        }
+        Ok(Self {
+            discovery,
+            orders: Vec::new(),
+            pair_indices: Vec::new(),
+            loader_pair_indices: Vec::new(),
+            map: 0,
+            pair: 0,
+            maximum_pair_count: 0,
+        })
+    }
+
+    pub(super) fn into_source(self) -> OwnedTerm {
+        self.discovery.into_source()
+    }
+
+    pub(super) fn reserve_capacity(
+        &mut self,
+        required: OwnedSemanticMapOrderCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        if required.orders > self.orders.len() {
+            let additional = required.orders - self.orders.len();
+            reserve_semantic_vec(
+                &mut self.orders,
+                additional,
+                false,
+                "owned semantic map order ranges",
+            )?;
+        }
+        if required.pair_indices > self.pair_indices.len() {
+            let additional = required.pair_indices - self.pair_indices.len();
+            reserve_semantic_vec(
+                &mut self.pair_indices,
+                additional,
+                false,
+                "owned semantic map pair indices",
+            )?;
+        }
+        if required.loader_pair_indices > self.loader_pair_indices.len() {
+            let additional = required.loader_pair_indices - self.loader_pair_indices.len();
+            reserve_semantic_vec(
+                &mut self.loader_pair_indices,
+                additional,
+                false,
+                "owned semantic loader pair indices",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn has_capacity(&self, required: OwnedSemanticMapOrderCapacity) -> bool {
+        self.orders.capacity() >= required.orders
+            && self.pair_indices.capacity() >= required.pair_indices
+            && self.loader_pair_indices.capacity() >= required.loader_pair_indices
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticMapOrderProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map order needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            let Some(&object) = self.discovery.maps.get(self.map) else {
+                return Ok(OwnedSemanticMapOrderProgress::Ready {
+                    work_charged: charged,
+                });
+            };
+            let edge = self
+                .discovery
+                .edge
+                .as_ref()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let pair_count = edge
+                .fragment_backing()?
+                .structural_map_projection(object)?
+                .pair_count();
+            if self.orders.len() == self.map {
+                let required = OwnedSemanticMapOrderCapacity {
+                    orders: self
+                        .orders
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    ..OwnedSemanticMapOrderCapacity::default()
+                };
+                if !self.has_capacity(required) {
+                    return Ok(OwnedSemanticMapOrderProgress::NeedCapacity {
+                        work_charged: charged,
+                        required,
+                    });
+                }
+                let field_count = pair_count
+                    .checked_mul(2)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.orders.push(CanonicalFragmentMapOrder {
+                    order_start: self.pair_indices.len(),
+                    pair_count,
+                    field_count,
+                });
+                self.maximum_pair_count = self.maximum_pair_count.max(pair_count);
+                charged += 1;
+                continue;
+            }
+            if self.pair < pair_count {
+                let required = OwnedSemanticMapOrderCapacity {
+                    pair_indices: self
+                        .pair_indices
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    loader_pair_indices: self
+                        .loader_pair_indices
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    ..OwnedSemanticMapOrderCapacity::default()
+                };
+                if !self.has_capacity(required) {
+                    return Ok(OwnedSemanticMapOrderProgress::NeedCapacity {
+                        work_charged: charged,
+                        required,
+                    });
+                }
+                self.pair_indices.push(self.pair);
+                self.loader_pair_indices.push(self.pair);
+                self.pair += 1;
+                charged += 1;
+                continue;
+            }
+            self.map += 1;
+            self.pair = 0;
+            charged += 1;
+        }
+        Ok(OwnedSemanticMapOrderProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 fn fragment_object_field_count(
     owner: &impl FragmentSemanticOwner,
     backing: &FragmentBackingV1,
