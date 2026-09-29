@@ -30360,7 +30360,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 operation,
                 data_argument,
             } => {
-                const INET_REQ_BIND_CONTROL: u32 = 0x03f1_a303;
+                const INET_REQ_BIND_CONTROL: u32 = 0x03f1_a306;
                 let port = match target {
                     dreamvm_interp::ResidentPortTarget::Port(port) => port,
                     dreamvm_interp::ResidentPortTarget::Registered(name) => {
