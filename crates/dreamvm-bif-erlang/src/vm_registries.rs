@@ -757,6 +757,15 @@ pub struct VmRegistries {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub system_profile: RwLock<Option<SelectedSystemProfileConfig>>,
 
+    /// Unique source order across scheduler slots and selected port workers.
+    /// Only captured profile events consume an ordinal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    system_profile_capture_sequence: AtomicU64,
+    /// Serializes timestamp sampling with ordinal assignment, like OTP's
+    /// system-message queue lock around `write_ts` and enqueue.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    system_profile_capture_lock: std::sync::Mutex<()>,
+
     /// Cheap "is any system_profile target registered" gate mirroring the
     /// `Option` in [`Self::system_profile`]. The scheduler consults
     /// `runnable_procs_active` / `emit_scheduler` on EVERY schedule event;
@@ -923,6 +932,26 @@ pub struct VmRegistries {
 pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 impl VmRegistries {
+    /// Assign one global order after a selected profile event is captured.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn capture_selected_system_profile_stamp(
+        &self,
+        timestamp_flag: u32,
+    ) -> (u64, dreamvm_trace::message::TraceTimestampSnapshot) {
+        let _guard = self
+            .system_profile_capture_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let timestamp = dreamvm_trace::message::snapshot_timestamp(timestamp_flag);
+        let sequence = self
+            .system_profile_capture_sequence
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .expect("a VM cannot capture u64::MAX system-profile events");
+        (sequence, timestamp)
+    }
+
     /// Mint the next VM-local unique integer without wrapping or reuse.
     pub(crate) fn next_unique_integer(&self) -> Option<i64> {
         self.unique_integer_counter
@@ -1229,6 +1258,10 @@ impl VmRegistries {
             #[cfg(feature = "term-heap-kernel-migration")]
             system_profile_port_liveness: OnceLock::new(),
             system_profile: RwLock::new(None),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            system_profile_capture_sequence: AtomicU64::new(0),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            system_profile_capture_lock: std::sync::Mutex::new(()),
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),

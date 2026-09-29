@@ -265,6 +265,8 @@ pub enum SelectedProfileKind {
 pub struct SelectedProfileEvent {
     /// Event body, captured at the transition.
     pub kind: SelectedProfileKind,
+    /// VM-wide capture order, shared with selected port workers.
+    pub sequence: u64,
     /// Timestamp captured at the transition.
     pub timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
@@ -354,9 +356,10 @@ pub fn selected_runnable_process_event(
     active: bool,
     mfa: Option<SelectedProfileMfa>,
 ) -> Option<SelectedProfileEvent> {
-    let timestamp = selected_timestamp_for(vm, |config| config.runnable_procs)?;
+    let (sequence, timestamp) = selected_timestamp_for(vm, |config| config.runnable_procs)?;
     Some(SelectedProfileEvent {
         kind: SelectedProfileKind::RunnableProcess { pid, active, mfa },
+        sequence,
         timestamp,
     })
 }
@@ -370,13 +373,14 @@ pub fn selected_scheduler_event(
     active: bool,
     active_count: u32,
 ) -> Option<SelectedProfileEvent> {
-    let timestamp = selected_timestamp_for(vm, |config| config.scheduler)?;
+    let (sequence, timestamp) = selected_timestamp_for(vm, |config| config.scheduler)?;
     Some(SelectedProfileEvent {
         kind: SelectedProfileKind::Scheduler {
             id,
             active,
             active_count,
         },
+        sequence,
         timestamp,
     })
 }
@@ -389,9 +393,10 @@ pub fn selected_runnable_port_event(
     port: dreamvm_term::Port,
     active: bool,
 ) -> Option<SelectedProfileEvent> {
-    let timestamp = selected_timestamp_for(vm, |config| config.runnable_ports)?;
+    let (sequence, timestamp) = selected_timestamp_for(vm, |config| config.runnable_ports)?;
     Some(SelectedProfileEvent {
         kind: SelectedProfileKind::RunnablePort { port, active },
+        sequence,
         timestamp,
     })
 }
@@ -401,7 +406,7 @@ pub fn selected_runnable_port_event(
 #[must_use]
 pub fn selected_runnable_port_timestamp(
     vm: &VmRegistries,
-) -> Option<dreamvm_trace::message::TraceTimestampSnapshot> {
+) -> Option<(u64, dreamvm_trace::message::TraceTimestampSnapshot)> {
     selected_timestamp_for(vm, |config| config.runnable_ports)
 }
 
@@ -409,7 +414,7 @@ pub fn selected_runnable_port_timestamp(
 fn selected_timestamp_for(
     vm: &VmRegistries,
     enabled: impl FnOnce(&crate::vm_registries::SelectedSystemProfileConfig) -> bool,
-) -> Option<dreamvm_trace::message::TraceTimestampSnapshot> {
+) -> Option<(u64, dreamvm_trace::message::TraceTimestampSnapshot)> {
     if !crate::trace::system_profile_is_active_on(vm) {
         return None;
     }
@@ -432,7 +437,7 @@ fn selected_timestamp_for(
             dreamvm_trace::flags::TRACE_TS_STRICT_MONOTONIC
         }
     };
-    Some(dreamvm_trace::message::snapshot_timestamp(flag))
+    Some(vm.capture_selected_system_profile_stamp(flag))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

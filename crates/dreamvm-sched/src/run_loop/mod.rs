@@ -2500,9 +2500,36 @@ impl Scheduler {
     fn drain_selected_profile_events(&mut self) -> bool {
         use dreamvm_bif_erlang::vm_registries::SelectedSystemProfileTarget;
 
-        while let Some(event) = self.pending_profile_events.front().cloned() {
+        loop {
+            let port_edge = self.io.port_table.selected_port_profile_front();
+            let port_first = match (self.pending_profile_events.front(), port_edge.as_ref()) {
+                (None, None) => break,
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (Some(local), Some(port)) => port.sequence < local.sequence,
+            };
+            let event = if port_first {
+                let edge = port_edge.expect("one selected port profile front was observed");
+                dreamvm_bif_erlang::system_profile::SelectedProfileEvent {
+                    kind: dreamvm_bif_erlang::system_profile::SelectedProfileKind::RunnablePort {
+                        port: edge.port,
+                        active: edge.active,
+                    },
+                    sequence: edge.sequence,
+                    timestamp: edge.timestamp,
+                }
+            } else {
+                self.pending_profile_events
+                    .front()
+                    .cloned()
+                    .expect("one selected slot profile front was observed")
+            };
             let Some(receiver) = event.receiver(&self.env.vm_registries) else {
-                self.pending_profile_events.pop();
+                if port_first {
+                    self.io.port_table.selected_port_profile_pop();
+                } else {
+                    self.pending_profile_events.pop();
+                }
                 continue;
             };
             match receiver {
@@ -2541,7 +2568,11 @@ impl Scheduler {
                     batch.commit(&mut self.io.port_table);
                 }
             }
-            self.pending_profile_events.pop();
+            if port_first {
+                self.io.port_table.selected_port_profile_pop();
+            } else {
+                self.pending_profile_events.pop();
+            }
         }
         true
     }

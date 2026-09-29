@@ -14,7 +14,7 @@ use dreamvm_term::Port;
 use dreamvm_trace::message::TraceTimestampSnapshot;
 use tokio::sync::Notify;
 
-type TimestampSource = dyn Fn() -> Option<TraceTimestampSnapshot> + Send + Sync;
+type TimestampSource = dyn Fn() -> Option<(u64, TraceTimestampSnapshot)> + Send + Sync;
 
 /// One source-captured transition in the selected port task queue.
 #[doc(hidden)]
@@ -23,6 +23,8 @@ pub struct PortProfileEdge {
     pub port: Port,
     /// `true` on empty to nonempty, `false` when the last task finishes.
     pub active: bool,
+    /// VM-wide source capture order across process, scheduler, and port edges.
+    pub sequence: u64,
     /// Timestamp captured at the producer transition.
     pub timestamp: TraceTimestampSnapshot,
 }
@@ -84,11 +86,12 @@ impl PortProfileJournal {
     }
 
     fn record(&self, state: &mut JournalState, port: &Port, active: bool) {
-        if let Some(timestamp) = self.timestamp.get().and_then(|source| source()) {
+        if let Some((sequence, timestamp)) = self.timestamp.get().and_then(|source| source()) {
             debug_assert!(state.events.len() < state.events.capacity());
             state.events.push_back(PortProfileEdge {
                 port: port.clone(),
                 active,
+                sequence,
                 timestamp,
             });
             self.notify.notify_one();
@@ -103,6 +106,7 @@ impl PortProfileJournal {
         state.events.front().map(|edge| PortProfileEdge {
             port: edge.port.clone(),
             active: edge.active,
+            sequence: edge.sequence,
             timestamp: edge.timestamp,
         })
     }
@@ -173,12 +177,17 @@ mod tests {
         let domain = VmIdentityDomain::new();
         let port = domain.mint_port(1).expect("local port");
         let journal = PortProfileJournal::new(Arc::new(Notify::new()));
-        journal.bind_timestamp(Arc::new(|| {
-            Some(TraceTimestampSnapshot::Now {
-                mega_seconds: 0,
-                seconds: 0,
-                microseconds: 0,
-            })
+        let capture_order = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        journal.bind_timestamp(Arc::new(move || {
+            let sequence = capture_order.fetch_add(1, Ordering::Relaxed);
+            Some((
+                sequence,
+                TraceTimestampSnapshot::Now {
+                    mega_seconds: 0,
+                    seconds: 0,
+                    microseconds: 0,
+                },
+            ))
         }));
         let active = Arc::new(AtomicUsize::new(0));
         let token = journal

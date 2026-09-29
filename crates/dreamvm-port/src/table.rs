@@ -2216,7 +2216,7 @@ impl PortTable {
     pub fn bind_selected_port_profile_timestamp(
         &self,
         source: Arc<
-            dyn Fn() -> Option<dreamvm_trace::message::TraceTimestampSnapshot> + Send + Sync,
+            dyn Fn() -> Option<(u64, dreamvm_trace::message::TraceTimestampSnapshot)> + Send + Sync,
         >,
     ) {
         self.profile_activity.bind_timestamp(source);
