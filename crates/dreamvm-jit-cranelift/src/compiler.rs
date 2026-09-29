@@ -2260,16 +2260,12 @@ impl JitCompiler {
         // targets, native-record opcodes (module-agnostic constraint), a nested
         // (non-head-level) cross-module call, or a callee not co-resident in this
         // thread's cache at compile time.
-        let head_has_ext = instrs.iter().enumerate().any(|(index, i)| {
+        let head_has_ext = instrs.iter().any(|i| {
             matches!(
                 i,
                 Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
             ) && !is_static_append_call_ext(module, i)
                 && !is_never_returning_error_call(module, i)
-                && !static_counters_add_tail_window(module, instrs, index, self.bif_table.as_ref())
-                    .is_some_and(|window| {
-                        window.tail_label == func_ir.entry.0 && window.tail_arity == func_ir.arity
-                    })
         });
         if head_has_ext && let Some(code_load_epoch) = code_load_epoch {
             match plan_ext_caller(
@@ -6400,9 +6396,6 @@ fn static_external_call_rejection(
     module: &DreamModule,
     instructions: &[Instruction],
     start: usize,
-    entry_label: u32,
-    arity: u32,
-    bif_table: &BifTable,
 ) -> Option<StaticEntryRejection> {
     instructions
         .iter()
@@ -6410,11 +6403,7 @@ fn static_external_call_rejection(
         .find_map(|(index, instruction)| match instruction {
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }
                 if !is_static_append_call_ext(module, instruction)
-                    && !is_never_returning_error_call(module, instruction)
-                    && !static_counters_add_tail_window(module, instructions, index, bif_table)
-                        .is_some_and(|window| {
-                            window.tail_label == entry_label && window.tail_arity == arity
-                        }) =>
+                    && !is_never_returning_error_call(module, instruction) =>
             {
                 Some(StaticEntryRejection {
                     phase: NativeRejectionPhase::Admission,
@@ -6548,14 +6537,7 @@ impl ArtifactModulePlanner<'_> {
     fn plan_ordinary(&mut self, function: &FunctionIr) {
         let (start, end) = function_instruction_range(self.module, function);
         let instrs = &self.module.instructions[start..end];
-        if let Some(rejection) = static_external_call_rejection(
-            self.module,
-            instrs,
-            start,
-            function.entry.0,
-            function.arity,
-            self.bif_table,
-        ) {
+        if let Some(rejection) = static_external_call_rejection(self.module, instrs, start) {
             self.reject(function.entry.0, rejection);
             return;
         }
@@ -9520,109 +9502,6 @@ fn is_static_append_call_ext(module: &DreamModule, instr: &Instruction) -> bool 
         && module
             .atom(dest.function)
             .is_some_and(|atom| atom.as_str() == "++")
-}
-
-/// True iff this call names the checked stateful BIF selected by Gate C-1.
-fn is_static_counters_add_call_ext(module: &DreamModule, instr: &Instruction) -> bool {
-    let Instruction::CallExt { arity, dest } = instr else {
-        return false;
-    };
-    *arity == 3
-        && dest.arity == 3
-        && dest.bif_ref().is_some()
-        && module
-            .atom(dest.module)
-            .is_some_and(|atom| atom.as_str() == "counters")
-        && module
-            .atom(dest.function)
-            .is_some_and(|atom| atom.as_str() == "add")
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StaticCountersAddTailWindow {
-    iteration_y: usize,
-    tail_label: u32,
-    tail_arity: u32,
-}
-
-/// Match the exact compiler-produced `subsys_counters:add_loop/2` effect window.
-///
-/// `counters:add/3` is not safe in a replayable leaf: after its atomic update,
-/// any later deopt would repeat the update. This window proves the saved loop
-/// counter is the only failable post-effect operand and that the remaining path
-/// is a local tail backedge. Lowering guards that counter before the update and
-/// makes the subtraction's later type guard and result store infallible, so
-/// every post-effect op is non-deoptimizing. Other `counters:add/3` shapes
-/// retain ordinary dispatch.
-fn static_counters_add_tail_window(
-    module: &DreamModule,
-    instrs: &[Instruction],
-    idx: usize,
-    bif_table: &BifTable,
-) -> Option<StaticCountersAddTailWindow> {
-    let prefix_start = idx.checked_sub(6)?;
-    let [
-        Instruction::Allocate {
-            stack_need: 2,
-            live: 2,
-        },
-        Instruction::Move {
-            src: Operand::Register(Register::X(1)),
-            dst: Register::Y(0),
-        },
-        Instruction::Move {
-            src: Operand::Register(Register::X(0)),
-            dst: Register::Y(1),
-        },
-        Instruction::Move {
-            src: Operand::Literal(incr),
-            dst: Register::X(2),
-        },
-        Instruction::Move {
-            src: Operand::Literal(index),
-            dst: Register::X(1),
-        },
-        Instruction::Line { .. },
-    ] = instrs.get(prefix_start..idx)?
-    else {
-        return None;
-    };
-    if incr.as_small() != Some(1)
-        || index.as_small() != Some(1)
-        || !is_static_counters_add_call_ext(module, instrs.get(idx)?)
-    {
-        return None;
-    }
-
-    let end = idx.checked_add(6)?;
-    let [
-        Instruction::Line { .. },
-        Instruction::GcBif2 {
-            fail,
-            live: 0,
-            bif,
-            a: Operand::Register(Register::Y(0)),
-            b: Operand::Literal(one),
-            dst: Register::X(1),
-        },
-        Instruction::Move {
-            src: Operand::Register(Register::Y(1)),
-            dst: Register::X(0),
-        },
-        Instruction::Deallocate { n: 2 },
-        Instruction::CallOnly { arity, label },
-    ] = instrs.get(idx + 1..end)?
-    else {
-        return None;
-    };
-    (fail.0 == 0
-        && one.as_small() == Some(1)
-        && matches!(bif_table.int_fast_op(*bif), Some(IntFastOp::Sub)))
-    .then_some(StaticCountersAddTailWindow {
-        iteration_y: 0,
-        tail_label: label.0,
-        tail_arity: *arity,
-    })
 }
 
 /// True for a `call_ext` / `call_ext_only` to `erlang:error/1` or
@@ -15188,64 +15067,6 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                if let Some(window) =
-                    static_counters_add_tail_window(module, instrs, idx, bif_table)
-                    && window.tail_label == self_loop.label
-                    && window.tail_arity == self_loop.arity
-                {
-                    // The update is observable and cannot use whole-region replay.
-                    // Guard the saved loop counter before calling the checked BIF
-                    // seam. The post-effect subtract may repeat the same type
-                    // predicate, but this preflight proves it cannot miss; the
-                    // lower bound also proves decrement stays a fixnum. The exact
-                    // window proves the remaining move/deallocate/backedge cannot
-                    // deopt after the atomic update.
-                    let (iteration, is_fixnum) = fixnum_operand_value(
-                        builder,
-                        frame_ptr,
-                        deopt_block,
-                        &FixnumOperand::YReg(window.iteration_y),
-                        &lattice,
-                        None,
-                    );
-                    let fixnum_ok = builder.create_block();
-                    builder.ins().brif(
-                        is_fixnum.expect("a Y-register preflight has a fixnum guard"),
-                        fixnum_ok,
-                        &[],
-                        deopt_block,
-                        &[],
-                    );
-                    builder.seal_block(fixnum_ok);
-                    builder.switch_to_block(fixnum_ok);
-                    let decrement_stays_i64 =
-                        builder
-                            .ins()
-                            .icmp_imm(IntCC::SignedGreaterThan, iteration, FIXNUM_MIN);
-                    let effect_safe = builder.create_block();
-                    builder
-                        .ins()
-                        .brif(decrement_stays_i64, effect_safe, &[], deopt_block, &[]);
-                    builder.seal_block(effect_safe);
-                    builder.switch_to_block(effect_safe);
-                    STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let ret = call_helper!(
-                        builder,
-                        helper_abi,
-                        NativeHelper::CountersAddCallExt,
-                        frame_ptr,
-                        ctx_ptr,
-                        zero,
-                        zero,
-                        zero
-                    );
-                    let cont_block = builder.create_block();
-                    builder.ins().brif(ret, deopt_block, &[], cont_block, &[]);
-                    builder.switch_to_block(cont_block);
-                    builder.seal_block(cont_block);
-                    block_terminated = false;
-                    continue;
-                }
                 // W3b: a never-returning erlang:error/1 / nif_error/1 call-out can
                 // only raise. Jump to the deopt/unwind block (no lattice flush --
                 // same convention as the fixnum-guard-miss deopt): the interpreter
@@ -15748,7 +15569,7 @@ fn region_inlinable(
     // linear scan. Used only to prove the Y-stack is empty at a self-tail backedge
     // (S3b): the region-local scratch Y is not preserved across a yield.
     let mut y_open: usize = 0;
-    for (index, instr) in slice.iter().enumerate() {
+    for instr in slice {
         if let Instruction::Call { label, .. } = instr {
             // S3d: a `native`-marked callee is reached by a native JIT->JIT call,
             // NOT inlined -- it is a separate compiled function (validated + built
@@ -15857,17 +15678,6 @@ fn region_inlinable(
             } else {
                 return Err("CallOnly");
             }
-        } else if static_counters_add_tail_window(module, slice, index, bif_table).is_some_and(
-            |window| {
-                inline_stack.len() == 1
-                    && window.tail_arity == inline_stack[0].1
-                    && label_map.get(&window.tail_label).is_some_and(|callee| {
-                        callee.name == inline_stack[0].0 && callee.arity == inline_stack[0].1
-                    })
-            },
-        ) {
-            // The exact stateful tail window preflights every post-effect exit.
-            // Its self-tail `CallOnly` is validated separately below.
         } else if is_static_append_call_ext(module, instr) {
             // Static `erlang:++/2` is a BIF call_ext shape, not a user-module
             // cross-module call. The emitter lowers it through the dedicated

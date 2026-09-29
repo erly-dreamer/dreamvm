@@ -394,6 +394,11 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         math_selected::bif_math_floor_selected_shim as *const (),
         math_selected::bif_math_fmod_selected_shim as *const (),
         counters::bif_counters_new_selected_shim as *const (),
+        counters::bif_counters_get_selected_shim as *const (),
+        counters::bif_counters_add_selected_shim as *const (),
+        counters::bif_counters_sub_selected_shim as *const (),
+        counters::bif_counters_put_selected_shim as *const (),
+        counters::bif_counters_info_selected_shim as *const (),
         decode_packet::bif_decode_packet_3_shim as *const (),
         dist_ctrl::bif_dist_ctrl_input_handler_2_selected_shim as *const (),
         dist_ctrl::bif_dist_ctrl_put_data_2_selected_shim as *const (),
@@ -497,9 +502,6 @@ pub use stdlib::test_take_selected_map_size_invocations;
 #[doc(hidden)]
 pub use stdlib::{SelectedRaise3Decision, selected_raise_3_decision};
 
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use counters::counters_add_checked;
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dispatch::StatelessDispatchFault;
 #[cfg(not(feature = "term-heap-kernel-migration"))]

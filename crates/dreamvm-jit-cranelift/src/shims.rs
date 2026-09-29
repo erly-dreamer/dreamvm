@@ -1188,49 +1188,6 @@ mod shims_impl {
         }
     }
 
-    /// Checked `call_ext counters:add/3` over X0 through X2.
-    ///
-    /// The shared BIF seam validates every term before its atomic update. A
-    /// validation failure therefore deopts with no observable progress, so the
-    /// interpreter can re-run the call and build the canonical exception frame.
-    /// Success installs the shared canonical `ok` result and charges the BIF
-    /// body's flat raw reduction cost. The generated caller separately charges
-    /// the `CallExt` instruction itself.
-    pub extern "C" fn shim_counters_add_call_ext(
-        frame: *mut JitFrame,
-        _code_ctx: u64,
-        _unused0: u64,
-        _unused1: u64,
-        _unused2: u64,
-    ) -> u64 {
-        let result = unsafe {
-            let x_ptr = (*frame).x_regs;
-            dreamvm_bif_erlang::counters_add_checked(&*x_ptr.add(0), &*x_ptr.add(1), &*x_ptr.add(2))
-        };
-
-        match result {
-            Ok(ok) => {
-                unsafe {
-                    charge_raw_reductions(frame, 1);
-                    x_write(frame, 0, ok);
-                }
-                0
-            }
-            Err(_exc) => {
-                unsafe {
-                    (*frame).status = JITFRAME_DEOPT;
-                }
-                1
-            }
-        }
-    }
-
-    /// Static `call_ext erlang:++/2` with a known nil RHS and unchanged
-    /// accumulator register.
-    ///
-    /// Validates `X[src] ++ []`, charges the append walk cost, and leaves the
-    /// source register unchanged on the usual keep-left result. Failure deopts so
-    /// the interpreter re-run raises through the canonical `CallExt` path.
     pub extern "C" fn shim_append_nil_rhs_x(
         frame: *mut JitFrame,
         _code_ctx: u64,
@@ -3085,7 +3042,6 @@ mod shims_impl {
     pub use shim_bs_get_binary2 as shim_bs_get_binary2_impl;
     pub use shim_bs_match as shim_bs_match_impl;
     pub use shim_bs_start_match as shim_bs_start_match_impl;
-    pub use shim_counters_add_call_ext as shim_counters_add_call_ext_impl;
     pub use shim_deallocate as shim_deallocate_impl;
     pub use shim_filter_rem_ne_zero as shim_filter_rem_ne_zero_impl;
     pub use shim_get_hd as shim_get_hd_impl;
@@ -3195,7 +3151,6 @@ mod shims_safe {
     safe_stub!(shim_append_call_ext_impl);
     safe_stub!(shim_append_nil_rhs_cached_x_impl);
     safe_stub!(shim_append_nil_rhs_x_impl);
-    safe_stub!(shim_counters_add_call_ext_impl);
     safe_stub!(shim_bif2_impl);
     safe_stub!(shim_bif1_impl);
     safe_stub!(shim_bs_get_binary2_impl);
@@ -3268,7 +3223,6 @@ pub use shims_impl::{
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
     shim_bif2_impl as shim_bif2, shim_bs_get_binary2_impl as shim_bs_get_binary2,
     shim_bs_match_impl as shim_bs_match, shim_bs_start_match_impl as shim_bs_start_match,
-    shim_counters_add_call_ext_impl as shim_counters_add_call_ext,
     shim_deallocate_impl as shim_deallocate,
     shim_filter_rem_ne_zero_impl as shim_filter_rem_ne_zero, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
@@ -3316,7 +3270,6 @@ pub use shims_safe::{
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
     shim_bif2_impl as shim_bif2, shim_bs_get_binary2_impl as shim_bs_get_binary2,
     shim_bs_match_impl as shim_bs_match, shim_bs_start_match_impl as shim_bs_start_match,
-    shim_counters_add_call_ext_impl as shim_counters_add_call_ext,
     shim_deallocate_impl as shim_deallocate,
     shim_filter_rem_ne_zero_impl as shim_filter_rem_ne_zero, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
@@ -3452,7 +3405,6 @@ fn helper_address(helper: dreamvm_native_code::NativeHelper) -> usize {
         NativeHelper::ProcessSend => shim_process_send as *const () as usize,
         NativeHelper::ProcessRemoveMessage => shim_process_remove_message as *const () as usize,
         NativeHelper::ProcessWaitDrain => shim_process_wait_drain as *const () as usize,
-        NativeHelper::CountersAddCallExt => shim_counters_add_call_ext as *const () as usize,
     }
 }
 
@@ -3471,24 +3423,9 @@ mod tests {
 
     use super::shim_bs_match;
     use super::{
-        shim_bif1, shim_bs_get_binary2, shim_counters_add_call_ext, shim_filter_rem_ne_zero,
-        shim_process_exit_wait, shim_store_bool, shim_store_int,
+        shim_bif1, shim_bs_get_binary2, shim_filter_rem_ne_zero, shim_process_exit_wait,
+        shim_store_bool, shim_store_int,
     };
-
-    fn dispatch_test_bif(
-        bif_table: &dreamvm_bif_erlang::BifTable,
-        module: &str,
-        function: &str,
-        args: &[Term],
-    ) -> Term {
-        let bif = bif_table
-            .lookup(module, function, args.len() as u32)
-            .unwrap_or_else(|| panic!("missing {module}:{function}/{}", args.len()));
-        match bif_table.dispatch(bif, args) {
-            dreamvm_error::NativeOutcome::Return(result) => result,
-            other => panic!("{module}:{function}/{} returned {other:?}", args.len()),
-        }
-    }
 
     fn frame_for(x_regs: &mut [Term]) -> JitFrame {
         JitFrame {
@@ -3597,63 +3534,6 @@ mod tests {
         assert_eq!(frame.status, JITFRAME_OK);
         assert_eq!(x[0].as_match_context().unwrap().bit_pos(), 0);
         assert_eq!(x[1], Term::int(11));
-    }
-
-    #[test]
-    fn counters_add_helper_commits_only_after_all_checks() {
-        let bif_table = dreamvm_bif_erlang::BifTable::new();
-        let counter =
-            dispatch_test_bif(&bif_table, "counters", "new", &[Term::int(1), Term::nil()]);
-        let total = |counter: &Term| {
-            dispatch_test_bif(
-                &bif_table,
-                "counters",
-                "get",
-                &[counter.clone(), Term::int(1)],
-            )
-            .as_int()
-            .expect("counter total remains a fixnum")
-        };
-
-        let mut success_x = vec![Term::nil(); X_REG_COUNT];
-        success_x[0] = counter.clone();
-        success_x[1] = Term::int(1);
-        success_x[2] = Term::int(7);
-        let mut success_frame = frame_for(&mut success_x);
-        let success_budget = success_frame.fcalls;
-        assert_eq!(
-            shim_counters_add_call_ext(&mut success_frame, 0, 0, 0, 0),
-            0
-        );
-        assert_eq!(success_frame.status, JITFRAME_OK);
-        assert_eq!(success_frame.fcalls, success_budget - 1);
-        assert!(matches!(
-            success_x[0].view(),
-            dreamvm_term::ReprView::Atom(atom) if atom.atom().as_str() == "ok"
-        ));
-        assert_eq!(total(&counter), 7);
-
-        let invalid = vec![
-            vec![Term::int(0), Term::int(1), Term::int(1)],
-            vec![counter.clone(), Term::int(0), Term::int(1)],
-            vec![
-                counter.clone(),
-                Term::int(1),
-                Term::atom("not_an_increment".parse().expect("test atom")),
-            ],
-        ];
-        for mut x_regs in invalid {
-            x_regs.resize(X_REG_COUNT, Term::nil());
-            let mut frame = frame_for(&mut x_regs);
-            let budget = frame.fcalls;
-            assert_eq!(shim_counters_add_call_ext(&mut frame, 0, 0, 0, 0), 1);
-            assert_eq!(frame.status, JITFRAME_DEOPT);
-            assert_eq!(
-                frame.fcalls, budget,
-                "failed validation must not charge the BIF body"
-            );
-            assert_eq!(total(&counter), 7, "failed validation cannot update");
-        }
     }
 
     #[cfg(all(feature = "test-observability", feature = "unsafe-arena"))]

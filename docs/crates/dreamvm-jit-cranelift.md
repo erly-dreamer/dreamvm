@@ -983,14 +983,10 @@ existing `IsInteger` fact-elision branch reads them.
 
 The observed live entry point can also use the same `ExtView`, code-load epoch,
 and persistent dispatch table as scheduled cross-module JIT compilation. The
-`subsys_counters:add_loop/2` diagnostic proves the exact boundary case. Static
-artifact planning records an admission rejection at the BEAM offset of
-`counters:add/3`, while live compilation emits the caller's dispatch-slot
-`call_indirect` and its typed deopt exit. An empty external-target view leaves
-the slot on the existing interpreter trampoline. Replay then resolves the
-already-lowered static BIF reference through the interpreter's BIF table. This
-is route evidence only; it does not admit `counters:add/3` into static lowering
-or add a counters-specific telemetry path.
+`subsys_counters:add_loop/2` fixture marks a stateful external-call boundary.
+Static artifact planning records an admission rejection at the BEAM offset of
+`counters:add/3`. The selected runtime runs the lexical BIF through the
+interpreter, outside generated execution.
 
 The backend observer runs after `define_function` and before context clear. It
 owns the raw completed CLIF, a comparison CLIF whose definition name and every
@@ -1165,12 +1161,9 @@ helper still shares command semantics with the interpreter and fails or deopts
 without partial writes. `lattice_loop:run/2` separately proves that the packet
 counts the two emitted one-word X-home synchronization sites rather than
 mistaking the four static `StoreInt` helper callsites for dynamic invocations.
-The `subsys_counters:add_loop/2` runtime probe compiles a static packet for the
-same raw-BEAM entry and joins it to one actual native entry and completion. Its
-one emitted `CountersAddCallExt` site remains distinct from focused warmup
-callsite counts and the unavailable generic native-helper execution count.
-The retained fixture values and interpretation live in
-[current-native statepoint observation](../perf/experiments/current-native-statepoint-observation.md).
+The selected counters BIFs execute through lexical interpreter dispatch. The
+older checked `counters:add/3` helper and its generated call-site lowering were
+retired with the raw counters callbacks.
 
 ### Running-register storage tournament
 
@@ -1563,12 +1556,10 @@ rejects zero or multiple sites, static helpers, error-only deopt arms, and raw
 fixnum lowerings. A scheduler-thread-local trampoline generation proves that
 the direct native invocation reached that site without using the process-wide
 diagnostic counter. Native-to-native slot calls remain unattributed because
-they provide no equally exact runtime hit signal. The real
-`subsys_counters:add_loop/2` probe proves cold interpreter execution, dynamic
-native entry, trampoline deoptimization, and complete interpreter replay at
-its sole `counters:add/3` site. A target mismatch retains definition-level
-route events but masks callsite and body phases; a definition mismatch records
-nothing.
+they provide no equally exact runtime hit signal. The
+`subsys_counters:add_loop/2` fixture retains a stateful external call that
+static artifact planning rejects. Its selected execution uses the interpreter
+and the lexical counters BIFs.
 
 ## Current boundaries
 

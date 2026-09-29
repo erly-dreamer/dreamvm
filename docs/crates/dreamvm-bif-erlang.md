@@ -425,15 +425,16 @@ The complete selected local `counters` BIF surface uses that lexical boundary
 for `new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. Each returned
 tuple carries a canonical VM-minted MagicRef whose private payload retains the
 `CountersAllocation`; arguments borrow that payload without cloning its owner.
-Mutators
-validate every argument and install the prebuilt `ok` terminal before one
-infallible atomic update. Term-building and exception rows retain one
+Mutators validate every argument and install the prebuilt `ok` terminal before
+one infallible atomic update. Term-building and exception rows retain one
 callback-complete, zero-execution-root plan or exception decision across
 inventory retry, so cost, allocation construction, snapshots, and validation
-run once. The real-BEAM differential covers every MFA, exact OTP error frames,
-cross-owner sharing, moving collection, retry, and unpublished-MagicRef
-teardown. Direct ETF encode and VM-bound decode recover equal identity and
-shared state only while the original allocation remains live; expired or
+run once. The pinned-OTP Elixir differential exercises both backends, all six
+operations, signed wrap, and stable `info/1` fields; the error-info differential
+exercises invalid calls. The selected mutation-admission probe checks that a
+refused result cannot update a cell. Raw callbacks and their specialized JIT
+helper are retired. Direct ETF encode and VM-bound decode recover equal identity
+and shared state only while the original allocation remains live; expired or
 foreign shells remain ordinary references. The four selected ETF MFAs are
 ordinary lexical stateless BIF entries that return a process-owned
 `YieldingBifStart`; they never enter the selected process-BIF registry.

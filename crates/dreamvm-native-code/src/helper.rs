@@ -199,13 +199,11 @@ pub enum NativeHelper {
     ProcessRemoveMessage = 67,
     /// The signal-drain prelude a `wait` performs before parking.
     ProcessWaitDrain = 68,
-    /// Checked `counters:add/3` over X0 through X2.
-    CountersAddCallExt = 69,
 }
 
 impl NativeHelper {
     /// Number of operations in the 1.0 catalog.
-    pub const COUNT: usize = 70;
+    pub const COUNT: usize = 69;
 
     /// Pinned catalog audit order. This list is deliberately explicit rather
     /// than derived from declaration or source traversal order.
@@ -279,7 +277,6 @@ impl NativeHelper {
         Self::ProcessSend,
         Self::ProcessRemoveMessage,
         Self::ProcessWaitDrain,
-        Self::CountersAddCallExt,
     ];
 
     /// Stable typed ordinal of this operation.
@@ -367,7 +364,6 @@ impl TryFrom<HelperOrdinal> for NativeHelper {
             66 => Self::ProcessSend,
             67 => Self::ProcessRemoveMessage,
             68 => Self::ProcessWaitDrain,
-            69 => Self::CountersAddCallExt,
             raw => return Err(UnknownHelperOrdinal { raw }),
         };
         Ok(helper)
@@ -605,15 +601,15 @@ mod tests {
 
     #[test]
     fn catalog_ordinals_and_audit_order_are_pinned() {
-        assert_eq!(NativeHelper::COUNT, 70);
+        assert_eq!(NativeHelper::COUNT, 69);
         for (raw, helper) in NativeHelper::ALL.into_iter().enumerate() {
             assert_eq!(helper.ordinal().get(), raw as u32);
             assert_eq!(NativeHelper::try_from(helper.ordinal()), Ok(helper));
             assert_eq!(helper.signature(), FRAME_CODE_3_U64_TO_U64);
         }
         assert_eq!(
-            NativeHelper::try_from(HelperOrdinal::new(70)),
-            Err(UnknownHelperOrdinal { raw: 70 })
+            NativeHelper::try_from(HelperOrdinal::new(69)),
+            Err(UnknownHelperOrdinal { raw: 69 })
         );
     }
 

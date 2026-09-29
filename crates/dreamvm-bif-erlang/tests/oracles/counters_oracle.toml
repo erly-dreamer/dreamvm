@@ -38,9 +38,9 @@
 #   builds a fresh ref, mutates it, and evaluates to the projected scalar. The
 #   generator drives this through the pinned OTP and authors `expected_value`
 #   from OTP's actual output via `dream_oracle_fmt:fmt/1` (FULL REGENERATOR).
-# - `oracle_tag`: the DREAM-side dispatch key. The consuming test
-#   (tests/counters_oracle.rs) maps the tag to the equivalent BifTable call
-#   sequence and compares DREAM's projection against `expected_value`.
+# - `oracle_tag`: a retained case label for xtask regeneration and verification.
+#   Selected runtime behavior is checked by real-BEAM CLI differentials that
+#   exercise both backends, wraparound, stable info fields, and errors.
 # - `expected_value` (driveable) OR `expected_exception` (curated, value-only
 #   harness cannot author raises).
 #
