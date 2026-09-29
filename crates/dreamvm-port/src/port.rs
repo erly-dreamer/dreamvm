@@ -42,6 +42,8 @@
 
 use std::process::Stdio;
 use std::sync::Arc;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(unix)]
@@ -223,7 +225,7 @@ pub struct PortWrite {
 #[must_use = "a prepared selected port write must install or retire its trap"]
 pub(crate) struct PreparedSelectedPortWrite {
     future: Option<dreamvm_error::TrapFuture>,
-    start: Option<oneshot::Sender<()>>,
+    start: Option<oneshot::Sender<SelectedPortWriteStart>>,
     io_accounting: Arc<IoAccounting>,
     out_queue_bytes: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
@@ -231,6 +233,8 @@ pub(crate) struct PreparedSelectedPortWrite {
     queued_len: u64,
     payload_len: usize,
     already_busy: bool,
+    order: Arc<SelectedPortWriteOrder>,
+    turn: PreparedSelectedPortWriteTurn,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -271,7 +275,82 @@ impl PreparedSelectedPortWrite {
             .start
             .take()
             .expect("one prepared selected write releases its worker once");
-        let _ = start.send(());
+        let turn = if self.already_busy {
+            SelectedPortWriteStart::Deferred(self.turn, self.order)
+        } else {
+            SelectedPortWriteStart::Admitted(self.turn.commit(&self.order))
+        };
+        let _ = start.send(turn);
+    }
+}
+
+/// A source-free ordering link shared by ordinary commands and NIF trace
+/// commands to the same OS port. Only the short tail swap takes the mutex;
+/// descriptor I/O happens after the predecessor has completed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Default)]
+struct SelectedPortWriteOrder {
+    tail: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PreparedSelectedPortWriteTurn {
+    completed: oneshot::Sender<()>,
+    successor: oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedPortWriteTurn {
+    fn new() -> Self {
+        let (completed, successor) = oneshot::channel();
+        Self {
+            completed,
+            successor,
+        }
+    }
+
+    fn commit(self, order: &SelectedPortWriteOrder) -> SelectedPortWriteTurn {
+        let predecessor = order
+            .tail
+            .lock()
+            .expect("the port write tail swap cannot poison")
+            .replace(self.successor);
+        SelectedPortWriteTurn {
+            predecessor,
+            _completed: self.completed,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedPortWriteTurn {
+    predecessor: Option<oneshot::Receiver<()>>,
+    // Dropping this sender releases the next write even on close or failure.
+    _completed: oneshot::Sender<()>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedPortWriteStart {
+    Admitted(SelectedPortWriteTurn),
+    Deferred(PreparedSelectedPortWriteTurn, Arc<SelectedPortWriteOrder>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedPortWriteStart {
+    fn after_busy(self) -> SelectedPortWriteTurn {
+        match self {
+            Self::Admitted(turn) => turn,
+            Self::Deferred(turn, order) => turn.commit(&order),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedPortWriteTurn {
+    async fn wait(&mut self) {
+        if let Some(predecessor) = self.predecessor.take() {
+            let _ = predecessor.await;
+        }
     }
 }
 
@@ -794,6 +873,10 @@ pub struct Port {
     /// that had not yet entered the output queue then completes as an error
     /// without enqueueing after the destructive close boundary.
     command_closed: Arc<AtomicBool>,
+
+    /// Admission order for selected OS commands and trace Port events.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_write_order: Arc<SelectedPortWriteOrder>,
 }
 
 impl Port {
@@ -1216,6 +1299,8 @@ impl Port {
                 busy,
                 busy_notify,
                 command_closed,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
             });
         }
 
@@ -1241,6 +1326,8 @@ impl Port {
             busy,
             busy_notify,
             command_closed,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
         })
     }
 
@@ -1413,6 +1500,8 @@ impl Port {
             busy: Arc::new(AtomicBool::new(false)),
             busy_notify: Arc::new(Notify::new()),
             command_closed: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
         }
     }
 
@@ -1625,13 +1714,15 @@ impl Port {
         let commit_out_queue_bytes = Arc::clone(&self.out_queue_bytes);
         let commit_busy = Arc::clone(&self.busy);
         let commit_io_accounting = Arc::clone(&self.io_accounting);
+        let order = Arc::clone(&self.selected_write_order);
+        let turn = PreparedSelectedPortWriteTurn::new();
         let busy_notify = Arc::clone(&self.busy_notify);
         let command_closed = Arc::clone(&self.command_closed);
-        let (start, ready) = oneshot::channel();
+        let (start, ready) = oneshot::channel::<SelectedPortWriteStart>();
         let future = async move {
-            if ready.await.is_err() {
+            let Ok(turn) = ready.await else {
                 return PortWriteCompletion::Error;
-            }
+            };
             if already_busy {
                 loop {
                     let notified = busy_notify.notified();
@@ -1654,6 +1745,8 @@ impl Port {
                 }
             }
 
+            let mut turn = turn.after_busy();
+            turn.wait().await;
             let mut guard = stdin.lock().await;
             let result = match guard.as_mut() {
                 None => PortWriteCompletion::Error,
@@ -1714,6 +1807,8 @@ impl Port {
             queued_len,
             payload_len,
             already_busy,
+            order,
+            turn,
         })
     }
 
@@ -1794,6 +1889,14 @@ impl Port {
     ) -> Result<PortWrite, PortWriteFailure> {
         let queued_len = framed.len() as u64;
 
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let order = Arc::clone(&self.selected_write_order);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut admitted_turn =
+            (!already_busy).then(|| PreparedSelectedPortWriteTurn::new().commit(&order));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let deferred_turn = already_busy.then(PreparedSelectedPortWriteTurn::new);
+
         let limits = self.busy_limits;
 
         // Chunk 1/2 -- port output-queue enqueue with busy-port back-pressure.
@@ -1860,6 +1963,14 @@ impl Port {
                 }
             }
 
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let mut turn = admitted_turn.take().unwrap_or_else(|| {
+                deferred_turn
+                    .expect("a busy selected command retains its turn")
+                    .commit(&order)
+            });
+            #[cfg(feature = "term-heap-kernel-migration")]
+            turn.wait().await;
             let mut guard = stdin_arc.lock().await;
             let result = match guard.as_mut() {
                 None => {
@@ -1916,6 +2027,8 @@ impl Port {
             {
                 busy_notify.notify_waiters();
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            drop(turn);
             result
         };
 
