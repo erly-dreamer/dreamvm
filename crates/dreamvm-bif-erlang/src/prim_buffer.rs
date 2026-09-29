@@ -26,7 +26,7 @@
 //! OTP's `wipe/1` is a BEAM function that calls `skip(Buf, size(Buf))`.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -146,6 +146,9 @@ fn exception_lock_order_violation() -> Exception {
 /// `true` = locked (OTP: `0` / `1`).
 struct PrimBufferResource {
     buf: Mutex<Vec<u8>>,
+    /// Advanced under `buf` for every selected byte mutation. A yielding
+    /// destructive read retries if another caller changes its source.
+    generation: AtomicU64,
     /// Advisory lock mirroring OTP's `external_lock` atomic.
     /// `false` = unlocked, `true` = locked.
     external_lock: AtomicBool,
@@ -155,6 +158,7 @@ impl PrimBufferResource {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             buf: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
             external_lock: AtomicBool::new(false),
         })
     }
@@ -373,6 +377,7 @@ pub fn bif_prim_buffer_size_selected<'call>(
 ///
 /// OTP source: `prim_buffer_nif.c` `copying_read_nif` --
 /// `copy_from_queue` then `enif_ioq_deq`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "copying_read", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_copying_read(buf: Term, size: Term) -> Result<Term, Exception> {
     let n = match size.view() {
@@ -386,6 +391,241 @@ pub fn bif_prim_buffer_copying_read(buf: Term, size: Term) -> Result<Term, Excep
         let bytes: Vec<u8> = v.drain(..n).collect();
         Ok(Term::binary(bytes))
     })
+}
+
+/// Copy a stable prefix in bounded slices, install its binary at the caller
+/// destination, then remove those exact bytes under the same resource lock.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "copying_read", arity = 2, cost = 1)]
+pub fn bif_prim_buffer_copying_read_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferReadSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferReadSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for PrimBufferReadSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match index {
+            0 | 1 => Some(YieldingRootSeed::Argument(index)),
+            _ => None,
+        }
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [buffer, count] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(PrimBufferReadContinuation {
+            buffer: *buffer,
+            count: *count,
+            resource: None,
+            size: None,
+            source_generation: None,
+            offset: 0,
+            output: Vec::new(),
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferReadContinuation {
+    buffer: YieldingRootId,
+    count: YieldingRootId,
+    resource: Option<ResourceRef>,
+    size: Option<usize>,
+    source_generation: Option<u64>,
+    offset: usize,
+    output: Vec<u8>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrimBufferReadContinuation {
+    fn reductions(work: usize) -> u32 {
+        u32::try_from(work.div_ceil(32)).expect("one buffer read slice has bounded work")
+    }
+
+    fn badarg(
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn system_limit(
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_system_limit()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn restart_copy(&mut self) {
+        self.source_generation = None;
+        self.offset = 0;
+        self.output.clear();
+    }
+
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0;
+        if self.resource.is_none() {
+            let Some(resource) = context.resource_ref(self.buffer)? else {
+                return Self::badarg(context, work);
+            };
+            if resource.type_name() != std::any::type_name::<PrimBufferResource>()
+                || resource
+                    .as_erased_any()
+                    .downcast_ref::<PrimBufferResource>()
+                    .is_none()
+            {
+                return Self::badarg(context, work);
+            }
+            self.resource = Some(resource);
+        }
+        if self.size.is_none() {
+            let size = match context.integer_sign_magnitude(self.count)? {
+                dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(size) => size,
+                _ => return Self::badarg(context, work),
+            };
+            let Ok(size) = usize::try_from(size) else {
+                return Self::badarg(context, work);
+            };
+            self.size = Some(size);
+        }
+        let size = self.size.expect("buffer read validated its count");
+        let resource_ref = self
+            .resource
+            .as_ref()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?
+            .clone();
+        let resource = resource_ref
+            .as_erased_any()
+            .downcast_ref::<PrimBufferResource>()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+
+        loop {
+            if work >= PRIM_BUFFER_WRITE_WORK_PER_SLICE {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: Self::reductions(work),
+                });
+            }
+            let mut bytes = resource
+                .buf
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let generation = resource.generation.load(Ordering::Relaxed);
+            if self.source_generation != Some(generation) {
+                self.restart_copy();
+                self.source_generation = Some(generation);
+                work += 4;
+            }
+            if work >= PRIM_BUFFER_WRITE_WORK_PER_SLICE {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: Self::reductions(work),
+                });
+            }
+            if size > bytes.len() {
+                drop(bytes);
+                return Self::badarg(context, work);
+            }
+            let Some(bits) = size
+                .checked_mul(8)
+                .and_then(|bits| u64::try_from(bits).ok())
+            else {
+                drop(bytes);
+                return Self::system_limit(context, work);
+            };
+            if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                drop(bytes);
+                return Self::system_limit(context, work);
+            }
+            if self.offset < size {
+                let take = (size - self.offset).min(PRIM_BUFFER_WRITE_WORK_PER_SLICE - work);
+                self.output
+                    .try_reserve(take)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                self.output
+                    .extend_from_slice(&bytes[self.offset..self.offset + take]);
+                self.offset += take;
+                work += take;
+                continue;
+            }
+
+            let next_generation = if size == 0 {
+                None
+            } else {
+                let Some(next) = generation.checked_add(1) else {
+                    drop(bytes);
+                    return Self::system_limit(context, work);
+                };
+                Some(next)
+            };
+            let output = std::mem::take(&mut self.output);
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(output))?;
+                builder.select_result(binary)
+            });
+            let plan = match plan {
+                Ok(plan) => plan,
+                Err(_) => {
+                    self.restart_copy();
+                    return Err(YieldingResumeFailure::Build);
+                }
+            };
+            if let Err(error) = context.return_prepared_term_plan(plan) {
+                self.restart_copy();
+                return Err(error);
+            }
+            drop(bytes.drain(..size));
+            if let Some(generation) = next_generation {
+                resource.generation.store(generation, Ordering::Relaxed);
+            }
+            return Ok(YieldingBifStep::Complete {
+                reductions: Self::reductions(work),
+            });
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for PrimBufferReadContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -524,6 +764,17 @@ impl PrimBufferWriteContinuation {
             drop(bytes);
             return Self::system_limit(context, work);
         }
+        let next_generation = if self.chunk.is_empty() {
+            None
+        } else {
+            match resource.generation.load(Ordering::Relaxed).checked_add(1) {
+                Some(generation) => Some(generation),
+                None => {
+                    drop(bytes);
+                    return Self::system_limit(context, work);
+                }
+            }
+        };
         bytes
             .try_reserve(self.chunk.len())
             .map_err(|_| YieldingResumeFailure::Allocation)?;
@@ -537,6 +788,9 @@ impl PrimBufferWriteContinuation {
             context.return_prepared_term_plan(plan)?;
         }
         bytes.extend_from_slice(&self.chunk);
+        if let Some(generation) = next_generation {
+            resource.generation.store(generation, Ordering::Relaxed);
+        }
         self.chunk.clear();
         self.elements = 0;
         Ok(if final_chunk {
@@ -713,10 +967,24 @@ pub fn bif_prim_buffer_skip_selected<'call>(
                 if size > bytes.len() {
                     return Err(ExceptionSpec::Badarg);
                 }
+                let next_generation = if size == 0 {
+                    None
+                } else {
+                    Some(
+                        resource
+                            .generation
+                            .load(Ordering::Relaxed)
+                            .checked_add(1)
+                            .ok_or(ExceptionSpec::SystemLimit)?,
+                    )
+                };
                 let outcome = call
                     .return_prepared_atom(args, erly_symbols::Atom::known("ok"))
                     .map_err(selected_install_error)?;
                 drop(bytes.drain(..size));
+                if let Some(generation) = next_generation {
+                    resource.generation.store(generation, Ordering::Relaxed);
+                }
                 Ok(outcome)
             })
         })

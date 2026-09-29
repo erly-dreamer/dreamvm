@@ -804,6 +804,11 @@ OTP's file layout exactly:
   Selected `skip/2` prepares its fixed `ok` result before removing bytes.
   Selected `write/2` consumes OTP's flat iovec chunks and retains partial
   writes when a later chunk has a bad element.
+  Selected `copying_read/2` copies a generation-stable prefix in bounded
+  slices, installs the binary result, then removes those bytes under the
+  buffer lock. OTP's exported `read/2` reaches this private NIF for small
+  reads. Its larger iovec path also needs selected `peek_head/1` before
+  the complete public read route is available.
   `io_format` converts DREAM terms through the generic erly formatter with an
   explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
   environments, and native-record fields do not consume native stack before

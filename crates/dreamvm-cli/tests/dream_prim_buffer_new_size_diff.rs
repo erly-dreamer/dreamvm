@@ -1,4 +1,4 @@
-//! Direct buffer creation, size, skip, and iovec write against pinned OTP.
+//! Direct buffer creation, size, skip, iovec write, and read against pinned OTP.
 
 mod support;
 
@@ -25,6 +25,12 @@ main(_) ->
     io:format("written_size|~p~n", [prim_buffer:size(Written)]),
     io:format("skip_written|~p~n", [guard(fun() -> prim_buffer:skip(Written, 2) end)]),
     io:format("remaining_size|~p~n", [prim_buffer:size(Written)]),
+    io:format("read_one|~p~n", [guard(fun() -> prim_buffer:read(Written, 1) end)]),
+    io:format("read_zero|~p~n", [guard(fun() -> prim_buffer:read(Written, 0) end)]),
+    io:format("read_excess|~p~n", [guard(fun() -> prim_buffer:read(Written, 2) end)]),
+    io:format("read_negative|~p~n", [guard(fun() -> prim_buffer:read(Written, -1) end)]),
+    io:format("read_wrong_ref|~p~n", [guard(fun() -> prim_buffer:read(make_ref(), 0) end)]),
+    io:format("after_read_size|~p~n", [prim_buffer:size(Written)]),
     io:format("write_bare_binary|~p~n", [guard(fun() -> prim_buffer:write(Written, <<"x">>) end)]),
     io:format("write_byte|~p~n", [guard(fun() -> prim_buffer:write(Written, [120]) end)]),
     io:format("write_nested|~p~n", [guard(fun() -> prim_buffer:write(Written, [[<<"x">>]]) end)]),
@@ -44,7 +50,7 @@ guard(Fun) ->
 "#;
 
 #[test]
-fn prim_buffer_new_size_skip_write_and_wrong_resource_match_otp() {
+fn prim_buffer_new_size_skip_write_read_and_wrong_resource_match_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -69,11 +75,17 @@ fn prim_buffer_new_size_skip_write_and_wrong_resource_match_otp() {
             "written_size|4",
             "skip_written|{return,ok}",
             "remaining_size|2",
+            "read_one|{return,<<\"c\">>}",
+            "read_zero|{return,<<>>}",
+            "read_excess|{exception,error,badarg}",
+            "read_negative|{exception,error,badarg}",
+            "read_wrong_ref|{exception,error,badarg}",
+            "after_read_size|1",
             "write_bare_binary|{exception,error,badarg}",
             "write_byte|{exception,error,badarg}",
             "write_nested|{exception,error,badarg}",
             "write_improper|{exception,error,badarg}",
-            "after_invalid_size|2",
+            "after_invalid_size|1",
             "write_late_badarg|{exception,error,badarg}",
             "partial_size|64",
         ],
@@ -84,6 +96,6 @@ fn prim_buffer_new_size_skip_write_and_wrong_resource_match_otp() {
         &actual,
         &expected,
         &dream,
-        "prim_buffer new/size/skip/write",
+        "prim_buffer new/size/skip/write/read",
     );
 }
