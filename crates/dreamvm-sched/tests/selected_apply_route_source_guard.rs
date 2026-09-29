@@ -83,8 +83,8 @@ fn selected_device_results_retain_exact_source_until_destination_publication() {
         .split_once("Terminalize one selected apply-result route")
         .expect("selected apply terminal must remain present")
         .1
-        .split_once("fn continue_fiber_after_resolver")
-        .expect("selected terminal must precede default resolver delivery")
+        .split_once("fn continue_selected_fiber_after_resolver")
+        .expect("selected terminal must precede resolver delivery")
         .0;
     for route in [
         "ApplyResultRoute::Native",

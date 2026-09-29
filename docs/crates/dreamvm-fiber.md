@@ -185,6 +185,11 @@ function settles the purpose-specific unroutable result without publishing a
 message. Exiting the fiber retires the route and resolver child together, so a
 late callback cannot replay the retained payload or resume the body.
 
+The nonselected `global` and `via` send/call branches now return explicit
+unroutable errors. Their old detached-term resolver owner was removed; the
+remaining nonselected fiber send/call surface awaits the coordinated feature
+tree deletion.
+
 `eval` runs the MFA in a transient BEAM process and parks the fiber until it
 returns, raises, or reaches its deadline. Raised exceptions retain their class,
 reason, and stacktrace. Timeout or fiber exit kills the runner, so abandoned

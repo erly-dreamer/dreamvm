@@ -60355,6 +60355,7 @@ impl ProcessKernel {
                                 })
                             }
                         }
+                        #[cfg(feature = "term-heap-kernel-migration")]
                         Desire::ResolveSend { .. } => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::EffectUnroutable;
@@ -60597,6 +60598,7 @@ impl ProcessKernel {
                             req,
                             deadline_ms,
                         } => self.start_fiber_gen_call(&pid, server, req, deadline_ms),
+                        #[cfg(feature = "term-heap-kernel-migration")]
                         Desire::ResolveGenCall { .. } => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::CallUnroutable;

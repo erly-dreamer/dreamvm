@@ -729,8 +729,8 @@ impl<'y> Fiber<'y> {
     /// `&mut Scheduler`, so the fiber currently parks one slot while it
     /// happens. Local and remote pids plus `{name, node}` use the scheduler's
     /// normal send routing; remote registered names become distribution
-    /// `REG_SEND` operations. `global` and `via` run their documented
-    /// `whereis_name/1` callback in BEAM before routing to the returned pid.
+    /// `REG_SEND` operations. In the nonselected composition, `global` and
+    /// `via` return an explicit unroutable error.
     ///
     /// # Errors
     ///
@@ -745,16 +745,9 @@ impl<'y> Fiber<'y> {
     ) -> Result<(), ProcessEffectError> {
         let msg = encode_owned_to_term(msg);
         let desire = match dest.into_dest() {
-            Dest::Global(name) => Desire::ResolveSend {
-                module: erly_symbols::Atom::known("global"),
-                name: name.into_off_heap(),
-                msg: OffHeapTerm::detach(&msg),
-            },
-            Dest::Via(module, name) => Desire::ResolveSend {
-                module,
-                name: name.into_off_heap(),
-                msg: OffHeapTerm::detach(&msg),
-            },
+            Dest::Global(_) | Dest::Via(..) => {
+                return Err(ProcessEffectError::UnroutableDestination);
+            }
             dest => Desire::Send {
                 dest: self.send_dest_to_term(dest)?,
                 msg,
@@ -1215,10 +1208,9 @@ impl<'y> Fiber<'y> {
     ///
     /// # Errors
     ///
-    /// Returns [`CallError::Unroutable`] if `dest` cannot be routed at all --
-    /// e.g. a `global`/`via`/registered-name destination on a native-only
-    /// runtime with no distribution driver. Returns
-    /// [`CallError::ServerDown`] if the server is dead or unmonitorable (via
+    /// Returns [`CallError::Unroutable`] if `dest` cannot be routed at all;
+    /// the nonselected `global` and `via` branches return that error directly.
+    /// Returns [`CallError::ServerDown`] if the server is dead or unmonitorable (via
     /// the monitor `DOWN`, not a hang); for a remote pid, `noconnection` and
     /// the remote exit reason are preserved in `ServerDown`.
     /// [`CallError::Timeout`] if `timeout` elapses with no reply and no
@@ -1241,14 +1233,8 @@ impl<'y> Fiber<'y> {
         let timeout = timeout.into();
         let req = encode_owned_to_term(req);
         let reply = match dest.into_dest() {
-            Dest::Global(name) => self.resolved_gen_call_raw(
-                erly_symbols::Atom::known("global"),
-                name.into_off_heap(),
-                req,
-                timeout,
-            )?,
-            Dest::Via(module, name) => {
-                self.resolved_gen_call_raw(module, name.into_off_heap(), req, timeout)?
+            Dest::Global(_) | Dest::Via(..) => {
+                return Err(CallError::Unroutable(UnroutableDest));
             }
             dest => {
                 let server = self
@@ -1285,24 +1271,6 @@ impl<'y> Fiber<'y> {
             server => self.gen_call_owned(server, req, timeout)?,
         };
         self.decode_owned::<R::Reply>(reply).map_err(|error| error)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn resolved_gen_call_raw(
-        &mut self,
-        module: erly_symbols::Atom,
-        name: OffHeapTerm,
-        req: Term,
-        timeout: Timeout,
-    ) -> Result<Term, CallError> {
-        channel::record_desire(Desire::ResolveGenCall {
-            module,
-            name,
-            req: OffHeapTerm::detach(&req),
-            deadline_ms: timeout.as_relative_ms(),
-        });
-        self.yielder.suspend(());
-        self.gen_call_resume()
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

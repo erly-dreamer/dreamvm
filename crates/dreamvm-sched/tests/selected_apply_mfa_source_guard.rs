@@ -195,7 +195,6 @@ fn selected_mfa_has_no_legacy_term_trampoline_precursor() {
         "fn spawn_apply_trampoline(",
         "fn spawn_apply_trampoline_ready(",
         "fn spawn_module_trace_enabled(",
-        "fn start_fiber_resolver(",
     ] {
         let position = drain
             .find(definition)
@@ -206,6 +205,7 @@ fn selected_mfa_has_no_legacy_term_trampoline_precursor() {
             "selected still compiles legacy raw helper {definition}"
         );
     }
+    assert!(!drain.contains("fn start_fiber_resolver("));
     assert!(drain.contains(
         "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if dreamvm_bif_erlang::trace::has_module_tracers()"
     ));

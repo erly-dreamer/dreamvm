@@ -291,20 +291,13 @@ pub enum Desire {
     /// returned pid. The scheduler parks the fiber until the callback runner
     /// exits and resumes it with [`Resume::EffectDone`] or
     /// [`Resume::EffectUnroutable`].
+    #[cfg(feature = "term-heap-kernel-migration")]
     ResolveSend {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
-        /// The owned name passed to `whereis_name/1`.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        name: OffHeapTerm,
-        /// Destination-owned resolver-name recipe.
-        #[cfg(feature = "term-heap-kernel-migration")]
+        /// Destination-owned name recipe passed to `whereis_name/1`.
         name: SelectedEncodeRecipe,
-        /// The already-encoded message retained while the callback runs.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        msg: OffHeapTerm,
-        /// Destination-owned message recipe.
-        #[cfg(feature = "term-heap-kernel-migration")]
+        /// Destination-owned message recipe retained while the callback runs.
         msg: SelectedEncodeRecipe,
     },
     /// Establish a bidirectional link to a pid.
@@ -401,20 +394,13 @@ pub enum Desire {
     },
     /// Resolve `module:whereis_name(name)` inside BEAM, then start the ordinary
     /// monitored gen_call against the returned pid.
+    #[cfg(feature = "term-heap-kernel-migration")]
     ResolveGenCall {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
-        /// The owned name passed to `whereis_name/1`.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        name: OffHeapTerm,
-        /// Destination-owned resolver-name recipe.
-        #[cfg(feature = "term-heap-kernel-migration")]
+        /// Destination-owned name recipe passed to `whereis_name/1`.
         name: SelectedEncodeRecipe,
-        /// The already-encoded request retained while the callback runs.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        req: OffHeapTerm,
         /// Destination-owned request recipe retained through resolution.
-        #[cfg(feature = "term-heap-kernel-migration")]
         req: SelectedEncodeRecipe,
         /// Relative reply timeout. It begins after destination resolution,
         /// matching the existing fiber call contract.
