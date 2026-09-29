@@ -167,6 +167,48 @@ const PROBE_BODY: &str = r#"
                  end, ProfileEvents)),
     erlang:system_profile(undefined, []),
 
+    %% An immediate ram_file_drv callback brackets the port with active and
+    %% inactive. `exclusive` brackets that callback with caller transitions.
+    RamProfilePort = erlang:open_port({spawn, "ram_file_drv"}, [binary]),
+    RamProfileParent = self(),
+    RamProfileCollector = spawn(fun() ->
+        Gather = fun G(Acc) ->
+            receive
+                {fetch, From} -> From ! {ram_profile_events, lists:reverse(Acc)};
+                {profile, Who, Activity, _Where, _Stamp}
+                  when Who =:= RamProfileParent; Who =:= RamProfilePort ->
+                    G([{Who, Activity} | Acc]);
+                _ -> G(Acc)
+            end
+        end,
+        Gather([])
+    end),
+    erlang:system_profile(RamProfileCollector,
+        [runnable_procs, runnable_ports, exclusive, monotonic_timestamp]),
+    erlang:port_command(RamProfilePort, <<1, 0, 0, 0, 3>>),
+    RamReply = receive
+        {RamProfilePort, {data, Bytes}} -> Bytes
+    after 1000 -> timeout
+    end,
+    timer:sleep(30),
+    RamProfileCollector ! {fetch, self()},
+    RamProfileEvents = receive
+        {ram_profile_events, Events} -> Events
+    after 1000 -> []
+    end,
+    RamExpected = [{RamProfileParent, inactive},
+                   {RamProfilePort, active},
+                   {RamProfilePort, inactive},
+                   {RamProfileParent, active}],
+    HasRamOrder = fun F([]) -> false;
+                      F([_ | Rest] = Events) ->
+                          lists:prefix(RamExpected, Events) orelse F(Rest)
+                  end,
+    Pr("sp_ram_reply", RamReply),
+    Pr("sp_ram_exclusive_order", HasRamOrder(RamProfileEvents)),
+    erlang:system_profile(undefined, []),
+    erlang:port_close(RamProfilePort),
+
     %% ===== seq_trace token round-trip =====
     %% A fresh process answers the DEFAULT prior (label 0 / flag false /
     %% serial {0,0}) before the materialised token, never []. Serial values are
@@ -289,6 +331,10 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_child_active=true\n"),
         "OTP sanity: child runnable event has monotonic timestamp; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_ram_exclusive_order=true\n"),
+        "OTP sanity: exclusive immediate RAM callback must bracket port activity; got:\n{otp}"
     );
     assert!(
         otp.contains("reset_trace_ret=true\n"),

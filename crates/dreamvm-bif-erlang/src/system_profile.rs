@@ -364,6 +364,26 @@ pub fn selected_runnable_process_event(
     })
 }
 
+/// Capture the caller transition around an immediate port driver callback.
+/// OTP emits this pair only when both `runnable_procs` and `exclusive` are set
+/// (`io.c::try_imm_drv_call` / `finalize_imm_drv_call`).
+#[cfg(feature = "term-heap-kernel-migration")]
+#[must_use]
+pub fn selected_exclusive_process_event(
+    vm: &VmRegistries,
+    pid: dreamvm_term::Pid,
+    active: bool,
+    mfa: Option<SelectedProfileMfa>,
+) -> Option<SelectedProfileEvent> {
+    let (sequence, timestamp) =
+        selected_timestamp_for(vm, |config| config.runnable_procs && config.exclusive)?;
+    Some(SelectedProfileEvent {
+        kind: SelectedProfileKind::RunnableProcess { pid, active, mfa },
+        sequence,
+        timestamp,
+    })
+}
+
 /// Capture one scheduler edge only when that OTP profile class is enabled.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[must_use]

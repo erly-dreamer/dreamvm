@@ -428,8 +428,8 @@ the first worker enters the port's output task set and `inactive` when the last
 worker finishes or is cancelled. A table-wide bounded FIFO retains each edge
 and its source timestamp until the scheduler commits delivery. The producer
 bound is 1024 pending or reserved edges; exhaustion refuses a new command
-before its worker or descriptor effect starts. Scheduler delivery and linked-in
-driver activity are separate joins in the system-profile cut.
+before its worker or descriptor effect starts. Scheduler delivery and other
+linked-in driver activity are separate joins in the system-profile cut.
 Selected trace Port commands share the same bounded activity reservation and
 per-port worker count. A mixed trace fanout records no runnable-port edge until
 its whole batch admits; the committed OS worker then records its queue edge
@@ -440,6 +440,12 @@ with the bytes still private until a scheduler consumes an older edge. The
 reader and command worker share one per-port active-task count, so overlapping
 work yields one active transition and one inactive transition at the actual
 empty/nonempty task boundaries.
+Selected `ram_file_drv` commands reserve both activity edges with their
+allocation-complete reply. Commit records `active` before the in-memory driver
+callback and `inactive` when that callback completes. An abandoned preparation
+records neither edge. The scheduler brackets this immediate callback with the
+caller's `inactive` and `active` edges when `exclusive` and `runnable_procs`
+are both enabled, then drains the VM-wide event order before more BEAM work.
 
 `ram_file.erl` emits a complete four-byte size word for every read command.
 Raw `port_command/2` callers can bypass that wrapper. DREAM checks read

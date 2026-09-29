@@ -7363,15 +7363,34 @@ impl Scheduler {
                         // entering that frame so no later fallible scheduler
                         // preparation follows trap publication.
                         slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
+                        let module = task
+                            .interp
+                            .current_dispatch_activated_module()
+                            .unwrap_or(task.module.as_ref());
+                        let profile_mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
                         match active_kernel.settle_running_direct_port_call(
                             task,
                             &mut heap_scope,
                             &mut slot.io.port_table,
                             &handle,
+                            &slot.env.vm_registries,
+                            &mut *slot.pending_profile_events,
+                            profile_mfa,
                             request,
                         ) {
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::Continue) => {
                                 continue;
+                            }
+                            Ok(crate::process_kernel::RunningSelectedPortSettlement::ProfiledContinue {
+                                resume_ip,
+                            }) => {
+                                break (
+                                    Err(InterpError::Yielded { resume_ip }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::PostpublicationIncident(
                                 containment,

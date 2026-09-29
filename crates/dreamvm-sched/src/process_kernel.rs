@@ -2165,6 +2165,9 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 pub(crate) enum RunningSelectedPortSettlement {
     /// The synchronous terminal is installed and execution may continue.
     Continue,
+    /// An immediate driver callback captured profile edges. End this BEAM
+    /// slot before another instruction so the VM-wide delivery gate drains.
+    ProfiledContinue { resume_ip: usize },
     /// A visible table effect committed, but retirement of its displaced
     /// source raised a contained host incident.
     PostpublicationIncident(PreparedRunningProcessBifContainment),
@@ -30062,6 +30065,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
         handle: &tokio::runtime::Handle,
+        vm: &dreamvm_bif_erlang::VmRegistries,
+        profile_events: &mut crate::beam::PendingSelectedSystemProfiles,
+        profile_mfa: Option<dreamvm_bif_erlang::system_profile::SelectedProfileMfa>,
         request: dreamvm_interp::ResidentPortSettlementRequest,
     ) -> Result<RunningSelectedPortSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_interp::{ResidentPortCallRecipe, ResidentStatelessBifFailure};
@@ -30313,6 +30319,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .prepare_direct_port_atom_return(heap_scope, &false_atom)?;
 
+                // The RAM driver rejects `force` before any callback seat is
+                // reserved. A full profile journal must not mask that badarg.
+                if policy.force
+                    && port_table
+                        .is_ram_file(&port)
+                        .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
                 if let Some(prepared) = port_table.prepare_ram_file_command(&port, &data).map_err(
                     |error| match error {
                         dreamvm_port::ResidentPortCommandError::Badarg
@@ -30338,8 +30353,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     };
                     task.interp.finish_direct_port_return_word(armed, true_word);
-                    prepared.commit();
-                    return Ok(RunningSelectedPortSettlement::Continue);
+                    let caller = self.process().pid.clone();
+                    let inactive =
+                        dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                            vm,
+                            caller.clone(),
+                            false,
+                            profile_mfa.clone(),
+                        );
+                    let mut process_profiled = inactive.is_some();
+                    if let Some(event) = inactive {
+                        profile_events.push(event);
+                    }
+                    let port_profiled = prepared.commit();
+                    let active =
+                        dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                            vm,
+                            caller,
+                            true,
+                            profile_mfa,
+                        );
+                    process_profiled |= active.is_some();
+                    if let Some(event) = active {
+                        profile_events.push(event);
+                    }
+                    return Ok(if port_profiled || process_profiled {
+                        RunningSelectedPortSettlement::ProfiledContinue {
+                            resume_ip: task.interp.ip,
+                        }
+                    } else {
+                        RunningSelectedPortSettlement::Continue
+                    });
                 }
 
                 match port_table
