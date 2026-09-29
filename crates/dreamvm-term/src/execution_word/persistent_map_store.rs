@@ -12549,6 +12549,26 @@ impl OwnedSemanticNestedStoreDiscovery {
         })
     }
 
+    /// Add one Store exposed by a cross-backing Fragment map. Its exact Arc
+    /// remains with the caller on allocation refusal, and a newly admitted
+    /// Store reopens the bounded census without replacing any prior index.
+    pub(super) fn register_opaque_store(
+        &mut self,
+        store: &Arc<PersistentMapStore>,
+    ) -> Result<bool, PersistentMapRejection> {
+        let identity = PersistentNestedStoreIdentity::from_store(store);
+        if self.indices.contains_key(&identity) {
+            return Ok(false);
+        }
+        let required = self.required_for_store()?;
+        self.reserve_capacity(required)?;
+        let index = self.stores.len();
+        self.stores.push(Arc::clone(store));
+        self.indices.insert(identity, index);
+        self.complete = false;
+        Ok(true)
+    }
+
     pub(super) fn resume(
         &mut self,
         discovery: &OwnedSemanticMapDiscovery,
@@ -12726,6 +12746,11 @@ pub(super) enum OwnedSemanticForeignFragmentProgress {
     },
 }
 
+pub(super) enum OwnedSemanticForeignOpaqueProgress {
+    Pending { work_charged: usize },
+    Ready { work_charged: usize },
+}
+
 /// Groups the Store census's retained Fragment roots by exact backing. One
 /// source discovery accepts every root in that backing and yields on each
 /// graph step; a later cross-backing coordinator will feed any opaque maps it
@@ -12733,8 +12758,10 @@ pub(super) enum OwnedSemanticForeignFragmentProgress {
 pub(super) struct OwnedSemanticForeignFragmentDiscovery {
     sources: Vec<OwnedSemanticMapDiscovery>,
     indices: SemanticTable<UniqueFragmentIdentity, usize>,
+    opaque_next: Vec<usize>,
     next_root: usize,
     next_source: usize,
+    next_opaque_source: usize,
 }
 
 impl OwnedSemanticForeignFragmentDiscovery {
@@ -12749,8 +12776,10 @@ impl OwnedSemanticForeignFragmentDiscovery {
         Ok(Self {
             sources: Vec::new(),
             indices: SemanticTable::default(),
+            opaque_next: Vec::new(),
             next_root: 0,
             next_source: 0,
+            next_opaque_source: 0,
         })
     }
 
@@ -12774,6 +12803,15 @@ impl OwnedSemanticForeignFragmentDiscovery {
                 &mut self.indices,
                 additional,
                 "owned semantic foreign Fragment indices",
+            )?;
+        }
+        if required_sources > self.opaque_next.len() {
+            let additional = required_sources - self.opaque_next.len();
+            reserve_semantic_vec(
+                &mut self.opaque_next,
+                additional,
+                false,
+                "owned semantic foreign opaque cursors",
             )?;
         }
         Ok(())
@@ -12817,6 +12855,7 @@ impl OwnedSemanticForeignFragmentDiscovery {
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
                         .register_same_backing_root(root)?;
                     self.next_source = self.next_source.min(source);
+                    self.next_opaque_source = self.next_opaque_source.min(source);
                 } else {
                     let required_sources = self
                         .sources
@@ -12830,6 +12869,7 @@ impl OwnedSemanticForeignFragmentDiscovery {
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
                     if self.sources.capacity() < required_sources
                         || self.indices.capacity() < required_indices
+                        || self.opaque_next.capacity() < required_sources
                     {
                         return Ok(OwnedSemanticForeignFragmentProgress::NeedCapacity {
                             work_charged: charged,
@@ -12847,6 +12887,7 @@ impl OwnedSemanticForeignFragmentDiscovery {
                         OwnedTerm::from_persistent_map_pair_fragment(fragment),
                     ));
                     self.indices.insert(identity, source);
+                    self.opaque_next.push(0);
                 }
                 self.next_root += 1;
                 charged += 1;
@@ -12878,6 +12919,48 @@ impl OwnedSemanticForeignFragmentDiscovery {
             }
         }
         Ok(OwnedSemanticForeignFragmentProgress::Pending {
+            work_charged: charged,
+        })
+    }
+
+    /// Feed completed Fragment discoveries back into the Store census one
+    /// opaque map per charge. The Store registration reserves before it
+    /// mutates, so a refusal preserves this exact opaque cursor for retry.
+    pub(super) fn feed_opaque_stores(
+        &mut self,
+        nested: &mut OwnedSemanticNestedStoreDiscovery,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticForeignOpaqueProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic foreign opaque feed needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            let Some(source) = self.sources.get(self.next_opaque_source) else {
+                return Ok(OwnedSemanticForeignOpaqueProgress::Ready {
+                    work_charged: charged,
+                });
+            };
+            if !source.complete {
+                return Err(PersistentMapRejection::SemanticContract {
+                    message: "owned semantic foreign Fragment discovery is incomplete",
+                });
+            }
+            let cursor = self
+                .opaque_next
+                .get_mut(self.next_opaque_source)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if let Some(opaque) = source.opaque_maps.get(*cursor) {
+                nested.register_opaque_store(&opaque.store)?;
+                *cursor += 1;
+            } else {
+                self.next_opaque_source += 1;
+            }
+            charged += 1;
+        }
+        Ok(OwnedSemanticForeignOpaqueProgress::Pending {
             work_charged: charged,
         })
     }
@@ -18261,6 +18344,31 @@ mod tests {
         }
         assert_eq!(foreign.sources.len(), 1);
         assert_eq!(foreign.sources[0].maps.len(), 1);
+        let exposed = Arc::new(PersistentMapStore::new_hamt_dynamic(domains.vm.clone()));
+        let exposed_locus = foreign.sources[0].maps[0];
+        foreign.sources[0].opaque_maps.push(OwnedSemanticOpaqueMap {
+            locus: exposed_locus,
+            store: exposed,
+        });
+        loop {
+            match foreign.feed_opaque_stores(&mut nested, 1).unwrap() {
+                OwnedSemanticForeignOpaqueProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticForeignOpaqueProgress::Ready { .. } => break,
+                _ => panic!("foreign opaque feed exceeded its one-step budget"),
+            }
+        }
+        assert!(!nested.complete);
+        loop {
+            match nested.resume(&source, 1).unwrap() {
+                OwnedSemanticNestedStoreProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticNestedStoreProgress::NeedCapacity { required, .. } => {
+                    nested.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticNestedStoreProgress::Ready { .. } => break,
+                _ => panic!("resumed Store census exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(nested.stores.len(), 3);
         drop(foreign);
         let mut builder = OwnedSemanticNestedStoreOrderBuilder::new(nested).unwrap();
         loop {
@@ -18273,7 +18381,7 @@ mod tests {
                 _ => panic!("nested Store order exceeded its one-step budget"),
             }
         }
-        assert_eq!(builder.orders.len(), 2);
+        assert_eq!(builder.orders.len(), 3);
         assert_eq!(builder.order_indices.len(), 3);
         assert_eq!(builder.order_indices[0..2], [0, 1]);
         assert_eq!(builder.order_indices[2], 0);
