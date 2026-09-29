@@ -270,6 +270,13 @@ visitor storage exhaustion, or atom-table admission failure raises
 `system_limit`. The provider interns only after validation completes and then
 immediately installs the canonical atom terminal. Its process-BIF row is the
 only selected provider for this MFA; it is absent from the stateless table.
+Selected `erlang:list_to_existing_atom/1` uses the same bounded lexical
+validation, then performs a read-only lookup through the process atom-table
+capability. OTP maps an overlong name to `badarg` on this existing-only path,
+while `list_to_atom/1` raises `system_limit`. An absent name also raises
+`badarg` without admitting an atom. The former raw misroute stub is removed.
+The existing real BEAM atom differential
+covers present, absent, and before/after admission cases.
 
 Selected `erlang:is_number/1` classifies one borrowed lexical term without
 copying its value. Integer and float classes return `true`; every other class

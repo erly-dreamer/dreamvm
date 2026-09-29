@@ -1689,9 +1689,11 @@ a raw heap, or owning off-heap storage. Its registered-name observation returns
 only an owned canonical PID or port identity, and its current-export
 observation returns one boolean without exposing the module owner, registry,
 or export table. Its atom-intern capability accepts only a validated name and
-returns canonical atom identity or a closed `system_limit` rejection. It
-exposes neither the VM atom table nor the shared immediate-atom registry and
-cannot return their packed indices. `ProcessBifIndex` identifies the
+returns canonical atom identity or a closed `system_limit` rejection. A
+separate read-only capability resolves an existing name without admission,
+returning absence for the BIF's `badarg` result. Neither capability exposes
+the VM atom table or the shared immediate-atom registry, and neither
+returns their packed indices. `ProcessBifIndex` identifies the
 validated table slot and is consumed to dispatch the body at the lexical
 invocation. `ResidentProcessBifCall` retains that index only as a scalar table
 coordinate for exact settlement and exception MFA metadata. The direct call

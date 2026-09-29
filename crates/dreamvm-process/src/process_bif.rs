@@ -619,6 +619,7 @@ trait SelectedProcessBifResidents {
         &self,
         name: &str,
     ) -> Result<erly_symbols::Atom, SelectedAtomInternRejection>;
+    fn existing_atom_name(&self, name: &str) -> Option<erly_symbols::Atom>;
     fn current_pid(&self) -> Option<&Pid>;
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
     fn timer_is_sibling_owned(&self, arming_home: usize) -> bool;
@@ -646,6 +647,12 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         name: &str,
     ) -> Result<erly_symbols::Atom, SelectedAtomInternRejection> {
         selected_intern_atom_name(ResidentOps::atom_table(self), name)
+    }
+
+    fn existing_atom_name(&self, name: &str) -> Option<erly_symbols::Atom> {
+        ResidentOps::atom_table(self)
+            .existing(name)
+            .map(|index| index.atom().clone())
     }
 
     fn current_pid(&self) -> Option<&Pid> {
@@ -836,6 +843,13 @@ impl<'resident> ProcessBifContext<'resident> {
         name: &str,
     ) -> Result<erly_symbols::Atom, SelectedAtomInternRejection> {
         self.residents.intern_atom_name(name)
+    }
+
+    /// Look up a validated name in this VM's canonical atom table without
+    /// admitting a new atom. An absent name is the caller's `badarg` case.
+    #[must_use]
+    pub fn existing_atom_name(&self, name: &str) -> Option<erly_symbols::Atom> {
+        self.residents.existing_atom_name(name)
     }
 
     /// Borrow the exact current process identity installed by the scheduler.
@@ -1366,6 +1380,10 @@ mod selected_atom_intern_tests {
             selected_intern_atom_name(&self.atoms, name)
         }
 
+        fn existing_atom_name(&self, name: &str) -> Option<erly_symbols::Atom> {
+            self.atoms.existing(name).map(|index| index.atom().clone())
+        }
+
         fn current_pid(&self) -> Option<&Pid> {
             None
         }
@@ -1422,9 +1440,13 @@ mod selected_atom_intern_tests {
             loader_file_source: None,
         };
 
+        assert!(process.existing_atom_name("selected_atom_name").is_none());
+
         let first = process
             .intern_atom_name("selected_atom_name")
             .expect("the first atom fits the VM table");
+        assert_eq!(process.existing_atom_name("selected_atom_name"), Some(first.clone()));
+        assert!(process.existing_atom_name("one_atom_too_many").is_none());
         let existing = process
             .intern_atom_name("selected_atom_name")
             .expect("an existing atom remains available at capacity");

@@ -5832,10 +5832,10 @@ fn selected_atom_conversion_exception<'call>(
 // ---------------------------------------------------------------------------
 //
 // These need the node-global atom table (DREAM's `erts_atom_table` analogue)
-// to intern into / read back. Selected `list_to_atom/1` uses the lexical
-// process table and its closed canonical-atom capability. Other atom
-// conversion rows still use the interpreter runtime-atom intercept; their
-// misroute stubs raise `error:dream_atom_misroute` if dispatch skips it.
+// to intern into / read back. Both selected list conversion rows use the
+// lexical process capability; existing-only lookup never inserts a name.
+// The remaining binary conversion stubs still use the inverse interpreter
+// runtime-atom intercept and fail closed if dispatch skips it.
 
 /// The typed error an atom-conversion BIF stub raises when a dispatch path
 /// misroutes the call into the BIF table instead of the interp intercept that
@@ -5846,9 +5846,8 @@ fn atom_misroute(mfa: &str) -> Exception {
     tracing::error!(
         mfa,
         "atom-conversion BIF body reached through the BIF table -- the \
-         dreamvm-interp `dispatch::runtime_atom` intercept serves every \
-         compiled-code call site (op_bif1/op_bif2, CallExt, call_fun, and the \
-         dynamic-apply sites), so a dispatch path skipped it; raising \
+         inverse dreamvm-interp `dispatch::runtime_atom` intercept serves \
+         compiled-code call sites, so a dispatch path skipped it; raising \
          error:dream_atom_misroute"
     );
     let a = MISROUTE
@@ -5937,6 +5936,16 @@ pub fn bif_list_to_atom_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_list_to_atom(call, args, process, false)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_list_to_atom<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    existing_only: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let mut name = SelectedAtomName::new();
     let mut stopped_by = None;
     let visit = args.with_term_ref(0, |list| {
@@ -5978,7 +5987,12 @@ pub fn bif_list_to_atom_selected<'call>(
             return selected_list_to_atom_exception(call, ExceptionSpec::Badarg);
         }
         TermRefListVisit::Limit { .. } => {
-            return selected_list_to_atom_exception(call, ExceptionSpec::SystemLimit);
+            let exception = if existing_only {
+                ExceptionSpec::Badarg
+            } else {
+                ExceptionSpec::SystemLimit
+            };
+            return selected_list_to_atom_exception(call, exception);
         }
         TermRefListVisit::Stopped { .. } | TermRefListVisit::Cycle { .. } => {
             return selected_list_to_atom_exception(call, ExceptionSpec::RustPanic);
@@ -5989,10 +6003,17 @@ pub fn bif_list_to_atom_selected<'call>(
         Ok(name) => name,
         Err(_) => return selected_list_to_atom_exception(call, ExceptionSpec::RustPanic),
     };
-    let atom = match process.intern_atom_name(name) {
-        Ok(atom) => atom,
-        Err(SelectedAtomInternRejection::SystemLimit) => {
-            return selected_list_to_atom_exception(call, ExceptionSpec::SystemLimit);
+    let atom = if existing_only {
+        match process.existing_atom_name(name) {
+            Some(atom) => atom,
+            None => return selected_list_to_atom_exception(call, ExceptionSpec::Badarg),
+        }
+    } else {
+        match process.intern_atom_name(name) {
+            Ok(atom) => atom,
+            Err(SelectedAtomInternRejection::SystemLimit) => {
+                return selected_list_to_atom_exception(call, ExceptionSpec::SystemLimit);
+            }
         }
     };
     match call.return_atom(args, atom) {
@@ -6029,15 +6050,26 @@ fn selected_list_to_atom_exception<'call>(
         .expect("a rejected list_to_atom terminal leaves the exception terminal available")
 }
 
-/// Misroute stub for `erlang:list_to_existing_atom/1`.
+/// Convert a resident character list to an atom already admitted by this VM.
 ///
-/// Default dispatch serves this BIF through
-/// `dreamvm-interp::dispatch::runtime_atom`. The selected compatibility route
-/// is not active yet and must not reach this body. See the section comment.
-// #[interp_override_ok]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_existing_atom", arity = 1, cost = 1)]
-pub fn bif_list_to_existing_atom(_list: Term) -> Result<Term, Exception> {
-    Err(atom_misroute("erlang:list_to_existing_atom/1"))
+/// Validation follows `list_to_atom/1`, but a missing canonical name raises
+/// `badarg` without inserting it. OTP source: `bif.c::list_to_existing_atom_1`
+/// and `utils.c::erts_unicode_list_to_buf`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "list_to_existing_atom",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_list_to_existing_atom_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_list_to_atom(call, args, process, true)
 }
 
 // ---------------------------------------------------------------------------
