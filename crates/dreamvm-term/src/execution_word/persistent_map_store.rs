@@ -6135,6 +6135,515 @@ where
     Ok((outcome, work))
 }
 
+#[derive(Clone, Copy)]
+enum OwnedSemanticValueLocus<Object> {
+    Root,
+    Child { object: Object, index: usize },
+}
+
+#[derive(Clone, Copy)]
+enum OwnedSemanticPairTask<Object> {
+    Values(OwnedSemanticValueLocus<Object>, OwnedSemanticValueLocus<Object>),
+    Binary {
+        left: OwnedSemanticValueLocus<Object>,
+        right: OwnedSemanticValueLocus<Object>,
+        start: u64,
+    },
+    BigInt {
+        left: OwnedSemanticValueLocus<Object>,
+        right: OwnedSemanticValueLocus<Object>,
+        remaining: usize,
+    },
+    NativeFieldNames {
+        left: Object,
+        right: Object,
+        next: usize,
+        count: usize,
+    },
+    Expand {
+        left: Object,
+        right: Object,
+        next: usize,
+        count: usize,
+    },
+    Finish(Object, Object),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwnedSemanticPairProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required_tasks: usize,
+        required_seen: usize,
+    },
+    Ready {
+        work_charged: usize,
+        ordering: Ordering,
+    },
+}
+
+/// A source-free comparator that retains only semantic object loci across
+/// reductions. Both exact sources are borrowed afresh on every continuation;
+/// no binary view, bigint limbs, or Fragment word survives a yield. This
+/// remains private until all source families can supply bounded scalar and
+/// nested Store schedules.
+pub(super) struct OwnedSemanticPairCursor<Object> {
+    tasks: Vec<OwnedSemanticPairTask<Object>>,
+    seen: SemanticTable<(Object, Object), EqualityVisit>,
+    started: bool,
+    outcome: Option<Ordering>,
+}
+
+impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
+    pub(super) fn new() -> Self {
+        Self {
+            tasks: Vec::new(),
+            seen: SemanticTable::default(),
+            started: false,
+            outcome: None,
+        }
+    }
+
+    pub(super) fn reserve_capacity(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        if required_tasks > self.tasks.len() {
+            let additional = required_tasks - self.tasks.len();
+            reserve_semantic_vec(
+                &mut self.tasks,
+                additional,
+                false,
+                "owned semantic pair tasks",
+            )?;
+        }
+        if required_seen > self.seen.len() {
+            let additional = required_seen - self.seen.len();
+            reserve_semantic_table(
+                &mut self.seen,
+                additional,
+                "owned semantic pair visits",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn capacity_for(
+        &self,
+        required_tasks: usize,
+        required_seen: usize,
+        charged: usize,
+    ) -> Option<OwnedSemanticPairProgress> {
+        if self.tasks.capacity() < required_tasks || self.seen.capacity() < required_seen {
+            Some(OwnedSemanticPairProgress::NeedCapacity {
+                work_charged: charged,
+                required_tasks,
+                required_seen,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn value_at<Source>(
+        source: &Source,
+        locus: OwnedSemanticValueLocus<Object>,
+    ) -> Result<SemanticValue<'_, Object>, PersistentMapRejection>
+    where
+        Source: ExactMapKeySemanticSource<Object = Object>,
+    {
+        match locus {
+            OwnedSemanticValueLocus::Root => source.root_value(),
+            OwnedSemanticValueLocus::Child { object, index } => {
+                source.object_field_value(object, index)
+            }
+        }
+    }
+
+    fn bigint_limb(
+        bigint: CanonicalBigInt<'_>,
+        index: usize,
+    ) -> Result<u64, PersistentMapRejection> {
+        match bigint {
+            CanonicalBigInt::Fragment { limbs, .. } => limbs
+                .get(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection),
+            CanonicalBigInt::Borrowed { limbs, .. } => limbs
+                .get(index)
+                .copied()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection),
+            CanonicalBigInt::NumBigInt(_) => Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic pair needs indexed NumBigInt limbs",
+            }),
+        }
+    }
+
+    pub(super) fn resume<Left, Right>(
+        &mut self,
+        left_source: &Left,
+        right_source: &Right,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticPairProgress, PersistentMapRejection>
+    where
+        Left: ExactMapKeySemanticSource<Object = Object>,
+        Right: ExactMapKeySemanticSource<Object = Object>,
+    {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic pair needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            if let Some(ordering) = self.outcome {
+                return Ok(OwnedSemanticPairProgress::Ready {
+                    work_charged: charged,
+                    ordering,
+                });
+            }
+            if !self.started {
+                if let Some(progress) = self.capacity_for(1, 0, charged) {
+                    return Ok(progress);
+                }
+                self.tasks.push(OwnedSemanticPairTask::Values(
+                    OwnedSemanticValueLocus::Root,
+                    OwnedSemanticValueLocus::Root,
+                ));
+                self.started = true;
+                charged += 1;
+                continue;
+            }
+            let Some(task) = self.tasks.last().copied() else {
+                self.outcome = Some(Ordering::Equal);
+                return Ok(OwnedSemanticPairProgress::Ready {
+                    work_charged: charged,
+                    ordering: Ordering::Equal,
+                });
+            };
+            match task {
+                OwnedSemanticPairTask::Values(left_locus, right_locus) => {
+                    let left = Self::value_at(left_source, left_locus)?;
+                    let right = Self::value_at(right_source, right_locus)?;
+                    let left_header = match &left {
+                        SemanticValue::Scalar(_) => None,
+                        SemanticValue::Object(object) => Some(left_source.object_header(*object)?),
+                    };
+                    let right_header = match &right {
+                        SemanticValue::Scalar(_) => None,
+                        SemanticValue::Object(object) => Some(right_source.object_header(*object)?),
+                    };
+                    let left_rank = match (&left, left_header) {
+                        (SemanticValue::Scalar(scalar), None) => scalar_rank(scalar),
+                        (SemanticValue::Object(_), Some(header)) => header.rank(),
+                        _ => unreachable!(),
+                    };
+                    let right_rank = match (&right, right_header) {
+                        (SemanticValue::Scalar(scalar), None) => scalar_rank(scalar),
+                        (SemanticValue::Object(_), Some(header)) => header.rank(),
+                        _ => unreachable!(),
+                    };
+                    let rank = left_rank.cmp(&right_rank);
+                    if rank != Ordering::Equal {
+                        self.outcome = Some(rank);
+                        charged += 1;
+                        continue;
+                    }
+                    match (left, right) {
+                        (
+                            SemanticValue::Scalar(SemanticScalar::Binary(_)),
+                            SemanticValue::Scalar(SemanticScalar::Binary(_)),
+                        ) => {
+                            *self.tasks.last_mut().expect("peeked task") =
+                                OwnedSemanticPairTask::Binary {
+                                    left: left_locus,
+                                    right: right_locus,
+                                    start: 0,
+                                };
+                        }
+                        (
+                            SemanticValue::Scalar(SemanticScalar::BigInt(left)),
+                            SemanticValue::Scalar(SemanticScalar::BigInt(right)),
+                        ) => {
+                            let ordering = left.negative().cmp(&right.negative()).reverse();
+                            let magnitude = left.limb_count().cmp(&right.limb_count());
+                            let ordering = if ordering == Ordering::Equal {
+                                if left.negative() {
+                                    magnitude.reverse()
+                                } else {
+                                    magnitude
+                                }
+                            } else {
+                                ordering
+                            };
+                            if ordering != Ordering::Equal {
+                                self.outcome = Some(ordering);
+                            } else {
+                                *self.tasks.last_mut().expect("peeked task") =
+                                    OwnedSemanticPairTask::BigInt {
+                                        left: left_locus,
+                                        right: right_locus,
+                                        remaining: left.limb_count(),
+                                    };
+                            }
+                        }
+                        (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
+                            let ordering = compare_scalars(&left, &right);
+                            if ordering != Ordering::Equal {
+                                self.outcome = Some(ordering);
+                            } else {
+                                self.tasks.pop();
+                            }
+                        }
+                        (SemanticValue::Object(left), SemanticValue::Object(right)) => {
+                            let left_header = left_header.expect("object header");
+                            let right_header = right_header.expect("object header");
+                            let ordering = match (left_header, right_header) {
+                                (
+                                    SemanticObjectHeader::NativeRecord {
+                                        module: left_module,
+                                        name: left_name,
+                                        is_exported: left_exported,
+                                        field_count: left_count,
+                                    },
+                                    SemanticObjectHeader::NativeRecord {
+                                        module: right_module,
+                                        name: right_name,
+                                        is_exported: right_exported,
+                                        field_count: right_count,
+                                    },
+                                ) => left_module
+                                    .cmp(right_module)
+                                    .then_with(|| left_name.cmp(right_name))
+                                    .then_with(|| left_exported.cmp(&right_exported))
+                                    .then_with(|| left_count.cmp(&right_count)),
+                                _ => compare_object_headers(
+                                    left_source,
+                                    left,
+                                    left_header,
+                                    right_source,
+                                    right,
+                                    right_header,
+                                )?,
+                            };
+                            if ordering != Ordering::Equal {
+                                self.outcome = Some(ordering);
+                                charged += 1;
+                                continue;
+                            }
+                            match self.seen.get(&(left, right)).copied() {
+                                Some(EqualityVisit::Visiting) => {
+                                    return Err(PersistentMapRejection::CyclicFragmentGraph);
+                                }
+                                Some(EqualityVisit::Done) => {
+                                    self.tasks.pop();
+                                }
+                                None => {
+                                    let required_seen = self
+                                        .seen
+                                        .len()
+                                        .checked_add(1)
+                                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                                    if let Some(progress) = self.capacity_for(
+                                        self.tasks.len(),
+                                        required_seen,
+                                        charged,
+                                    ) {
+                                        return Ok(progress);
+                                    }
+                                    self.seen.insert((left, right), EqualityVisit::Visiting);
+                                    *self.tasks.last_mut().expect("peeked task") =
+                                        if matches!(left_header, SemanticObjectHeader::NativeRecord { .. }) {
+                                            OwnedSemanticPairTask::NativeFieldNames {
+                                                left,
+                                                right,
+                                                next: 0,
+                                                count: left_header.value_count(),
+                                            }
+                                        } else {
+                                            OwnedSemanticPairTask::Expand {
+                                                left,
+                                                right,
+                                                next: 0,
+                                                count: left_header.value_count(),
+                                            }
+                                        };
+                                }
+                            }
+                        }
+                        _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+                    }
+                    charged += 1;
+                }
+                OwnedSemanticPairTask::Binary { left, right, start } => {
+                    let (
+                        SemanticValue::Scalar(SemanticScalar::Binary(left_binary)),
+                        SemanticValue::Scalar(SemanticScalar::Binary(right_binary)),
+                    ) = (
+                        Self::value_at(left_source, left)?,
+                        Self::value_at(right_source, right)?,
+                    ) else {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    };
+                    let shared = left_binary.bit_len().min(right_binary.bit_len());
+                    if start >= shared {
+                        let ordering = left_binary.bit_len().cmp(&right_binary.bit_len());
+                        if ordering == Ordering::Equal {
+                            self.tasks.pop();
+                        } else {
+                            self.outcome = Some(ordering);
+                        }
+                    } else {
+                        let (left_bits, left_width) = left_binary
+                            .chunk_bits(start)
+                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                        let (right_bits, right_width) = right_binary
+                            .chunk_bits(start)
+                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                        let width = left_width
+                            .min(right_width)
+                            .min(u8::try_from(shared - start).unwrap_or(64));
+                        let mask = u64::MAX << (64 - u32::from(width));
+                        let ordering = (left_bits & mask).cmp(&(right_bits & mask));
+                        if ordering != Ordering::Equal {
+                            self.outcome = Some(ordering);
+                        } else {
+                            *self.tasks.last_mut().expect("peeked task") =
+                                OwnedSemanticPairTask::Binary {
+                                    left,
+                                    right,
+                                    start: start + u64::from(width),
+                                };
+                        }
+                    }
+                    charged += 1;
+                }
+                OwnedSemanticPairTask::BigInt {
+                    left,
+                    right,
+                    remaining,
+                } => {
+                    if remaining == 0 {
+                        self.tasks.pop();
+                        charged += 1;
+                        continue;
+                    }
+                    let (
+                        SemanticValue::Scalar(SemanticScalar::BigInt(left_bigint)),
+                        SemanticValue::Scalar(SemanticScalar::BigInt(right_bigint)),
+                    ) = (
+                        Self::value_at(left_source, left)?,
+                        Self::value_at(right_source, right)?,
+                    ) else {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    };
+                    let index = remaining - 1;
+                    let magnitude = Self::bigint_limb(left_bigint, index)?
+                        .cmp(&Self::bigint_limb(right_bigint, index)?);
+                    if magnitude != Ordering::Equal {
+                        self.outcome = Some(if left_bigint.negative() {
+                            magnitude.reverse()
+                        } else {
+                            magnitude
+                        });
+                    } else {
+                        *self.tasks.last_mut().expect("peeked task") =
+                            OwnedSemanticPairTask::BigInt {
+                                left,
+                                right,
+                                remaining: index,
+                            };
+                    }
+                    charged += 1;
+                }
+                OwnedSemanticPairTask::NativeFieldNames {
+                    left,
+                    right,
+                    next,
+                    count,
+                } => {
+                    if next == count {
+                        *self.tasks.last_mut().expect("peeked task") =
+                            OwnedSemanticPairTask::Expand {
+                                left,
+                                right,
+                                next: 0,
+                                count,
+                            };
+                    } else {
+                        let ordering = left_source
+                            .native_record_field_name(left, next)?
+                            .cmp(right_source.native_record_field_name(right, next)?);
+                        if ordering != Ordering::Equal {
+                            self.outcome = Some(ordering);
+                        } else {
+                            *self.tasks.last_mut().expect("peeked task") =
+                                OwnedSemanticPairTask::NativeFieldNames {
+                                    left,
+                                    right,
+                                    next: next + 1,
+                                    count,
+                                };
+                        }
+                    }
+                    charged += 1;
+                }
+                OwnedSemanticPairTask::Expand {
+                    left,
+                    right,
+                    next,
+                    count,
+                } => {
+                    if next == count {
+                        *self.tasks.last_mut().expect("peeked task") =
+                            OwnedSemanticPairTask::Finish(left, right);
+                        charged += 1;
+                        continue;
+                    }
+                    let required_tasks = self
+                        .tasks
+                        .len()
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    if let Some(progress) =
+                        self.capacity_for(required_tasks, self.seen.len(), charged)
+                    {
+                        return Ok(progress);
+                    }
+                    *self.tasks.last_mut().expect("peeked task") = OwnedSemanticPairTask::Expand {
+                        left,
+                        right,
+                        next: next + 1,
+                        count,
+                    };
+                    self.tasks.push(OwnedSemanticPairTask::Values(
+                        OwnedSemanticValueLocus::Child {
+                            object: left,
+                            index: next,
+                        },
+                        OwnedSemanticValueLocus::Child {
+                            object: right,
+                            index: next,
+                        },
+                    ));
+                    charged += 1;
+                }
+                OwnedSemanticPairTask::Finish(left, right) => {
+                    self.seen.insert((left, right), EqualityVisit::Done);
+                    self.tasks.pop();
+                    charged += 1;
+                }
+            }
+        }
+        Ok(OwnedSemanticPairProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 #[cfg(test)]
 fn semantic_compare(
     left: &PersistentRoot,
