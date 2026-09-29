@@ -238,6 +238,9 @@ const VALUE_CASES: &[&str] = &[
     "float_to_list(1.5, [{decimals,2}]).",
     "integer_to_list(255, 16).",
     "list_to_integer(\"ff\", 16).",
+    "erts_internal:list_to_integer(\"42rest\", 10).",
+    "erts_internal:list_to_integer(\"123456789012345678901234567890\", 10).",
+    "erts_internal:list_to_integer(\"42\", 99).",
     // is_X guards as a value
     "[is_atom(a), is_list([]), is_tuple({}), is_map(#{}), is_binary(<<>>)].",
     "is_function(fun(X) -> X end, 1).",
