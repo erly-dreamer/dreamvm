@@ -736,6 +736,15 @@ fn owned_port_open_string_copy(value: &str) -> Result<String, ResidentPortCallEr
     Ok(copied)
 }
 
+fn owned_port_open_command_string(
+    value: &OwnedPortOpenValue,
+) -> Result<String, ResidentPortCallError> {
+    match value {
+        OwnedPortOpenValue::Atom(atom) => owned_port_open_string_copy(atom.as_str()),
+        _ => owned_port_open_string(value),
+    }
+}
+
 fn owned_port_open_list<'value>(
     value: &'value OwnedPortOpenValue,
 ) -> Result<Vec<&'value OwnedPortOpenValue>, ResidentPortCallError> {
@@ -862,6 +871,7 @@ pub fn decode_owned_port_open(
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum NameKind {
         Spawn,
+        SpawnDriver,
         SpawnExecutable,
         FileDescriptor,
     }
@@ -879,6 +889,7 @@ pub fn decode_owned_port_open(
     let mut write = false;
     let mut line_set = false;
     let mut packet_set = false;
+    let mut busy_limits_port_set = false;
     let mut saw_argv = false;
     let mut cd_value = None;
     for option in owned_port_open_list(&options)
@@ -937,6 +948,7 @@ pub fn decode_owned_port_open(
                             .map_err(|error| map_decode(error, ResidentPortOpenError::Badopt))?;
                     }
                     "busy_limits_port" => {
+                        busy_limits_port_set = true;
                         config.busy_limits_port = owned_port_open_busy_limits(&fields[1])
                             .map_err(|error| map_decode(error, ResidentPortOpenError::Badopt))?;
                     }
@@ -991,15 +1003,15 @@ pub fn decode_owned_port_open(
     };
     let (kind, command, input, output) = match name_fields.as_slice() {
         [OwnedPortOpenValue::Atom(tag), value]
-            if matches!(tag.as_str(), "spawn" | "spawn_executable") =>
+            if matches!(tag.as_str(), "spawn" | "spawn_driver" | "spawn_executable") =>
         {
             (
-                if tag.as_str() == "spawn" {
-                    NameKind::Spawn
-                } else {
-                    NameKind::SpawnExecutable
+                match tag.as_str() {
+                    "spawn" => NameKind::Spawn,
+                    "spawn_driver" => NameKind::SpawnDriver,
+                    _ => NameKind::SpawnExecutable,
                 },
-                owned_port_open_string(value)
+                owned_port_open_command_string(value)
                     .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?,
                 0,
                 0,
@@ -1023,6 +1035,17 @@ pub fn decode_owned_port_open(
             owned_port_open_string(cd)
                 .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?,
         );
+    }
+    if kind == NameKind::SpawnDriver {
+        // OTP searches its linked driver list and never falls back to a shell
+        // for this spelling. The selected port table currently owns this
+        // linked driver; other names are not OS commands.
+        if command == "ram_file_drv" && !config.exit_status && !busy_limits_port_set {
+            return Ok(ResidentPortOpen::RamFile {
+                binary_mode: config.binary_mode,
+            });
+        }
+        return Err(ResidentPortOpenError::Badarg);
     }
     match kind {
         NameKind::Spawn => {
@@ -1049,6 +1072,7 @@ pub fn decode_owned_port_open(
             config.program = owned_port_open_string_copy(&command)
                 .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
         }
+        NameKind::SpawnDriver => unreachable!("handled before process configuration"),
         NameKind::FileDescriptor => {
             config.name = owned_port_open_string_copy("fd")
                 .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
@@ -1072,12 +1096,16 @@ pub fn decode_owned_port_open(
         });
     }
     if kind == NameKind::Spawn && command == "ram_file_drv" {
+        if config.exit_status || busy_limits_port_set {
+            return Err(ResidentPortOpenError::Badarg);
+        }
         return Ok(ResidentPortOpen::RamFile {
             binary_mode: config.binary_mode,
         });
     }
     Ok(match kind {
         NameKind::Spawn | NameKind::SpawnExecutable => ResidentPortOpen::Spawn(config),
+        NameKind::SpawnDriver => unreachable!("handled before process configuration"),
         NameKind::FileDescriptor => ResidentPortOpen::FileDescriptor {
             input,
             output,
