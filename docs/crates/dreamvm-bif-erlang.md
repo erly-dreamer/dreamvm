@@ -313,12 +313,12 @@ of an owning-term compatibility conversion. The old `date/0`, `time/0`,
 `localtime/0`, and `universaltime/0` callbacks and their direct tests are
 retired; the real BEAM calendar differential checks local and UTC tuple
 shapes and field ranges.
-Selected `erlang:now/0` and `timestamp/0` use the same source-free microsecond
-clock and destination-owned triple. `now/0` shares the process-wide monotonic
-emission state with the inverse callback, while `timestamp/0` returns the
-unmodified wall-clock sample. The old `timestamp/0` owning-term callback and
-its direct tests are retired; the existing real BEAM calendar differential
-checks the selected timestamp triple and field ranges.
+Selected `erlang:now/0` and `timestamp/0` use a source-free microsecond clock
+and destination-owned triple. `now/0` uses the process-wide monotonic emission
+state; `timestamp/0` returns the unmodified wall-clock sample. Their old
+owning-term callbacks and direct tests are retired. The real BEAM calendar
+differential checks both triples and field ranges, plus strictly increasing
+successive `now/0` results.
 Selected `erlang:universaltime_to_posixtime/1` reads the nested calendar
 tuple through lexical child views, validates its fields, and installs only
 the resulting seconds in the destination region.

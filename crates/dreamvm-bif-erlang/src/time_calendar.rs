@@ -264,17 +264,6 @@ fn monotonic_now_us() -> i64 {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:5082` (NIF stub);
 /// real body in `erts/emulator/beam/bif.c` `now_0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "now", arity = 0, cost = 2)]
-pub fn bif_erlang_now_0() -> Result<Term, Exception> {
-    let (mega, secs, micros) = us_to_triple(monotonic_now_us());
-    Ok(Term::tuple(vec![
-        Term::int(mega),
-        Term::int(secs),
-        Term::int(micros),
-    ]))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "now", arity = 0, cost = 2)]
 pub fn bif_erlang_now_0_selected<'call>(
@@ -957,46 +946,6 @@ mod tests {
                 .intern(a.as_str())
                 .expect("intern"),
         )
-    }
-
-    // -- now/0 --
-
-    #[test]
-    fn now_returns_three_tuple() {
-        let t = bif_erlang_now_0_inner().expect("now ok");
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!("expected tuple")
-        };
-        assert_eq!(elems.len(), 3, "now/0 must return a 3-tuple");
-        for e in elems.iter() {
-            assert!(
-                matches!(e.view(), ReprView::Int(_)),
-                "each element must be Int"
-            );
-        }
-    }
-
-    #[test]
-    fn now_strictly_increasing() {
-        let t1 = bif_erlang_now_0_inner().expect("now ok");
-        let t2 = bif_erlang_now_0_inner().expect("now ok");
-        // Convert both to microseconds.
-        fn to_us(t: &Term) -> i64 {
-            let ReprView::Tuple(elems) = t.view() else {
-                panic!()
-            };
-            let ReprView::Int(mega) = elems[0].view() else {
-                panic!()
-            };
-            let ReprView::Int(secs) = elems[1].view() else {
-                panic!()
-            };
-            let ReprView::Int(us) = elems[2].view() else {
-                panic!()
-            };
-            mega * 1_000_000_000_000 + secs * 1_000_000 + us
-        }
-        assert!(to_us(&t2) > to_us(&t1), "now/0 must be strictly increasing");
     }
 
     // -- universaltime_to_posixtime/1 --

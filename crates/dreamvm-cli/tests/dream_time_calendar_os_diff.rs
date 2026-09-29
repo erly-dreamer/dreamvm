@@ -26,6 +26,7 @@
 //! - `universal_time_to_local_time/1`: shape check only.
 //!
 //! ### `erlang` time BIFs (shape + invariants for variable; exact for deterministic)
+//! - `erlang:now/0`: triple shape, field ranges, and strict increase.
 //! - `erlang:timestamp/0`: `{MegaSec, Sec, MicroSec}` shape, ranges.
 //! - `erlang:monotonic_time/{0,1}`: non-decreasing across calls.
 //! - `erlang:system_time/{0,1}`: plausible value range.
@@ -318,6 +319,16 @@ calendar_deterministic() ->
 %% 2. erlang time BIFs -- shape/invariant probes
 %% -------------------------------------------------------------------------
 erlang_time_shapes() ->
+    %% erlang:now/0 must advance strictly between successive calls.
+    {NM,NS,NU} = erlang:now(),
+    {NM2,NS2,NU2} = erlang:now(),
+    p("erl_now_shape",
+      {is_integer(NM), is_integer(NS), is_integer(NU)}),
+    p("erl_now_mega_ge1", norm_bool(NM >= 1)),
+    p("erl_now_sec_range", norm_bool((NS >= 0) andalso (NS < 1000000))),
+    p("erl_now_us_range", norm_bool((NU >= 0) andalso (NU < 1000000))),
+    p("erl_now_strict", norm_bool({NM2,NS2,NU2} > {NM,NS,NU})),
+
     %% erlang:timestamp/0
     {M,Sec,U} = erlang:timestamp(),
     p("erl_timestamp_shape",
