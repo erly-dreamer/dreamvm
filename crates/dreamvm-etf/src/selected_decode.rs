@@ -9,7 +9,6 @@ use dreamvm_term::{
 };
 use erly_etf::{Sign, Term};
 use erly_symbols::{Atom, ConstructionError, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
-use num_bigint::{BigInt, Sign as BigIntSign};
 
 use crate::{DecodeLimits, EtfError};
 
@@ -2038,19 +2037,28 @@ impl SelectedEtfTermBuildRecipe {
                 BuildOp::Nil => builder.nil()?,
                 BuildOp::Small(value) => builder.small(*value)?,
                 BuildOp::BigInt(sign, digits) => {
-                    let sign = match sign {
-                        Sign::Positive => BigIntSign::Plus,
-                        Sign::Negative => BigIntSign::Minus,
-                    };
-                    builder.bigint(BigInt::from_bytes_le(sign, digits))?
+                    let mut len = digits.len();
+                    while len != 0 && digits[len - 1] == 0 {
+                        len -= 1;
+                    }
+                    let mut limbs = Vec::new();
+                    limbs
+                        .try_reserve_exact(len.div_ceil(8))
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    for bytes in digits[..len].chunks(8) {
+                        let mut limb = [0_u8; 8];
+                        limb[..bytes.len()].copy_from_slice(bytes);
+                        limbs.push(u64::from_le_bytes(limb));
+                    }
+                    builder.integer_from_magnitude(*sign == Sign::Negative, &limbs)?
                 }
                 BuildOp::Float(value) => builder.float(*value)?,
                 BuildOp::Atom(atom) => builder.atom(atom.clone())?,
                 BuildOp::Binary(bytes) => {
-                    builder.binary(OwnedBinaryBytes::from_vec(bytes.to_vec()))?
+                    builder.binary(OwnedBinaryBytes::from_vec(clone_build_bytes(bytes)?))?
                 }
                 BuildOp::BitBinary(bytes, bit_len) => builder.bitstring(
-                    OwnedBitstringBytes::try_from_vec(bytes.to_vec(), *bit_len)
+                    OwnedBitstringBytes::try_from_vec(clone_build_bytes(bytes)?, *bit_len)
                         .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                 )?,
                 BuildOp::Pid(pid) => builder.pid(pid.clone())?,
@@ -2077,10 +2085,13 @@ impl SelectedEtfTermBuildRecipe {
                             .checked_mul(2)
                             .ok_or(RegionSetTermBuildRejection::Capacity)?,
                     )?;
-                    let pairs: Vec<_> = children
-                        .chunks_exact(2)
-                        .map(|pair| (pair[0], pair[1]))
-                        .collect();
+                    let mut pairs = Vec::new();
+                    pairs
+                        .try_reserve_exact(*count)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    for pair in children.chunks_exact(2) {
+                        pairs.push((pair[0], pair[1]));
+                    }
                     let comparisons = count
                         .checked_mul(usize::BITS as usize)
                         .and_then(|work| work.checked_add(*count))
@@ -2144,6 +2155,9 @@ impl SelectedEtfTermBuildRecipe {
                     &take_last(&mut values, *environment_count)?,
                 )?,
             };
+            values
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             values.push(value);
         }
         if values.len() != 1 {
@@ -2161,7 +2175,20 @@ fn take_last<'build>(
         .len()
         .checked_sub(count)
         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-    Ok(values.drain(start..).collect())
+    let mut taken = Vec::new();
+    taken
+        .try_reserve_exact(count)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    taken.extend(values.drain(start..));
+    Ok(taken)
+}
+
+fn clone_build_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
 }
 
 #[derive(Clone)]
@@ -2841,6 +2868,67 @@ mod tests {
             names,
             ["erlang", "length", "fixture", "nonode@nohost", "key"]
         );
+    }
+
+    #[test]
+    fn selected_bigint_plan_normalizes_sign_and_leading_zero_bytes() {
+        use dreamvm_term::{
+            RegionSetFragmentInstallVHeapBase, RegionSetIntegerSignMagnitude, RegionSetOwner,
+            TermBuildRootMap, atom_registry,
+        };
+
+        let domain = VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+        let (_domain_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        for (sign, digits, expected) in [
+            (
+                Sign::Negative,
+                vec![0; 8],
+                RegionSetIntegerSignMagnitude::Nonnegative(0),
+            ),
+            (
+                Sign::Positive,
+                vec![1, 0, 0, 0, 0, 0, 0, 0, 0],
+                RegionSetIntegerSignMagnitude::Nonnegative(1),
+            ),
+            (
+                Sign::Negative,
+                vec![0, 0, 0, 0, 0, 0, 0, 0, 1],
+                RegionSetIntegerSignMagnitude::NegativeOverflow,
+            ),
+        ] {
+            let recipe = SelectedEtfTermBuildRecipe {
+                ops: Box::new([BuildOp::BigInt(sign, digits.into_boxed_slice())]),
+                atoms: Box::new([]),
+                semantic_work: 1,
+                scalar_bytes: 0,
+            };
+            let plan = recipe
+                .prepare_plan()
+                .unwrap()
+                .prepare_same_vm_process_term_build(
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                )
+                .unwrap();
+            let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
+            let root = owner
+                .install_prepared_term_build(
+                    &lease,
+                    Box::new([]),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    plan,
+                )
+                .unwrap()
+                .exported_root;
+            assert_eq!(
+                owner
+                    .with_term_ref(&lease, root, |term| term.integer_sign_magnitude())
+                    .unwrap()
+                    .unwrap(),
+                expected,
+            );
+        }
     }
 
     #[test]
