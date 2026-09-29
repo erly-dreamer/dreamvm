@@ -2267,64 +2267,6 @@ fn bool_val(t: &Term) -> Result<bool, Exception> {
     }
 }
 
-/// Validate the structure of a `raise/3` stacktrace argument.
-///
-/// OTP's `raise_3` (`bif.c:1565-1614`) walks the stacktrace and rejects
-/// anything that is not a proper list of 2/3/4-tuples of the accepted shapes:
-///
-/// - `{Fun, Args}` -- element 1 must be a fun.
-/// - `{Fun, Args, Location}` -- element 1 a fun; `Location` a list or `[]`.
-/// - `{M, F, A}` -- elements 1 and 2 must be atoms.
-/// - `{M, F, A, Location}` -- elements 1 and 2 atoms; `Location` a list or `[]`.
-///
-/// The list must terminate in `[]` (proper list). Returns `false` on any
-/// violation, which the caller maps to `badarg`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn stacktrace_is_valid(stacktrace: &Term) -> bool {
-    fn is_location(t: &Term) -> bool {
-        matches!(t.view(), ReprView::Nil | ReprView::Cons(_, _))
-    }
-
-    let mut cur = stacktrace.clone();
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return true,
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                let ReprView::Tuple(elems) = head.view() else {
-                    return false;
-                };
-                let ok = match elems.len() {
-                    // {Fun, Args}
-                    2 => matches!(elems[0].view(), ReprView::Fun(_)),
-                    // {Fun, Args, Location} | {M, F, A}
-                    3 => {
-                        if matches!(elems[0].view(), ReprView::Fun(_)) {
-                            is_location(&elems[2])
-                        } else {
-                            matches!(elems[0].view(), ReprView::Atom(_))
-                                && matches!(elems[1].view(), ReprView::Atom(_))
-                        }
-                    }
-                    // {M, F, A, Location}
-                    4 => {
-                        matches!(elems[0].view(), ReprView::Atom(_))
-                            && matches!(elems[1].view(), ReprView::Atom(_))
-                            && is_location(&elems[3])
-                    }
-                    _ => false,
-                };
-                if !ok {
-                    return false;
-                }
-                cur = tail;
-            }
-            // Improper list tail -- not a valid stacktrace.
-            _ => return false,
-        }
-    }
-}
-
 /// `erlang:raise/3` -- re-raise an exception with an explicit stacktrace.
 ///
 /// Public API: `erlang:raise(Class, Reason, Stacktrace)`. Re-raises the
@@ -2346,25 +2288,6 @@ fn stacktrace_is_valid(stacktrace: &Term) -> bool {
 /// term and the depth cap is applied centrally.
 ///
 /// OTP source: `erts/emulator/beam/bif.c:1543-1614` (`raise_3`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "raise", arity = 3, cost = 1)]
-pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, Exception> {
-    let mut exc = match class.view() {
-        ReprView::Atom(idx) => match idx.atom().as_str() {
-            "error" => Exception::error(reason),
-            "exit" => Exception::exit(reason),
-            "throw" => Exception::throw(reason),
-            _ => return Err(Exception::badarg_no_interner()),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    if !stacktrace_is_valid(&stacktrace) {
-        return Err(Exception::badarg_no_interner());
-    }
-    exc.provided_stacktrace = Some(Box::new(stacktrace));
-    Err(exc)
-}
-
 /// Lexical decision for one selected `erlang:raise/3` call.
 ///
 /// OTP's C BIF returns the atom `badarg` for an invalid class or stacktrace;
