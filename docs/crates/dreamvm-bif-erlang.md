@@ -669,7 +669,7 @@ genuine BIF failure: OTP keeps `{erlang, nif_error, [OriginalArguments], Loc}`
 as the top frame and attaches `#{module => erl_erts_errors}` in its location.
 The selected scheduler builds that frame from the exact resident argument
 cohort; `/2` retains OTP's arglist flag without replacing the BIF frame's
-argument list. The old owning-term callbacks are inverse-only.
+argument list.
 
 ## Surface organization
 

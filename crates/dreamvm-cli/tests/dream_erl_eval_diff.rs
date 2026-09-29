@@ -397,10 +397,12 @@ fn dream_erl_eval_error_3_stacktrace_matches_otp() {
     let cases = [
         "erlang:error(e,[a,b],[{error_info,#{note=>first}},{error_info,#{note=>last}}]).",
         "erlang:error(e,[a,b],[{error_info,#{note=>first}},bad]).",
+        "erlang:error(e,[a,b],[{error_info,#{note=>first}}|bad]).",
         "erlang:error(e,none,[{error_info,#{note=>last}}]).",
     ];
     let expected = [
         "{error,e,erl_eval,do_apply,[a,b],{error_info,#{note => last}}}",
+        "{error,e,erl_eval,do_apply,[a,b],false}",
         "{error,e,erl_eval,do_apply,[a,b],false}",
         "{error,e,erl_eval,do_apply,7,{error_info,#{note => last}}}",
     ];
