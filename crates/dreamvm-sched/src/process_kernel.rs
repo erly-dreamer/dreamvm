@@ -33586,6 +33586,16 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_number(self.heap_scope, root)
     }
 
+    fn integer_sign_magnitude(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_term::RegionSetIntegerSignMagnitude, dreamvm_error::YieldingResumeFailure>
+    {
+        self.task
+            .interp
+            .resident_yielding_integer_sign_magnitude(self.heap_scope, root)
+    }
+
     fn atom_identity(
         &mut self,
         root: dreamvm_error::YieldingRootId,

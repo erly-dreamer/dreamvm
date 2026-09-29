@@ -2557,6 +2557,16 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Classify one retained integer by sign and machine-word magnitude
+    /// without allocating or copying an arbitrary-precision value.
+    fn integer_sign_magnitude(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<dreamvm_term::RegionSetIntegerSignMagnitude, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Project one retained root as a canonical atom identity.
     fn atom_identity(
         &mut self,
@@ -3188,6 +3198,21 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<Option<dreamvm_term::RegionSetNumber>, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.number(root)
+    }
+
+    /// Classify one retained integer without allocating an owned bignum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root projection. A rejection leaves the root
+    /// and context unchanged.
+    pub fn integer_sign_magnitude(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<dreamvm_term::RegionSetIntegerSignMagnitude, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.integer_sign_magnitude(root)
     }
 
     /// Project one retained root as a canonical atom identity.
