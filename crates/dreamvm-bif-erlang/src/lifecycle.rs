@@ -2306,6 +2306,7 @@ pub fn bif_get_cookie_0_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/1` ->
 /// `lib/kernel/src/auth.erl` `get_cookie/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "get_cookie", arity = 1, cost = 1)]
 pub fn bif_get_cookie_1(node: Term) -> Result<Term, Exception> {
     let node_str = match node.view() {
@@ -2337,6 +2338,73 @@ pub fn bif_get_cookie_1(node: Term) -> Result<Term, Exception> {
     let a = erly_symbols::Atom::from_utf8(cookie.as_bytes())
         .map_err(|_| Exception::badarg_no_interner())?;
     Ok(Term::atom(a))
+}
+
+/// Read one node's cookie through the selected destination owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "get_cookie", arity = 1, cost = 1)]
+pub fn bif_get_cookie_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    // The erlang.erl atom guard precedes auth's distribution-state check.
+    let node = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(node))) => node,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a non-atom node leaves the exception terminal available");
+        }
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected node projection leaves the exception terminal available");
+        }
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("an invalid node projection leaves the exception terminal available");
+        }
+    };
+    let cookie = if is_alive_override() {
+        let local = is_local_node(node.as_str());
+        current_or_fallback()
+            .cookies
+            .read()
+            .map(|store| {
+                if local {
+                    store.default_cookie.clone()
+                } else {
+                    store
+                        .per_node
+                        .get(node.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| store.default_cookie.clone())
+                }
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let atom = if cookie.is_empty() {
+        erly_symbols::Atom::known("nocookie")
+    } else {
+        match erly_symbols::Atom::from_utf8(cookie.as_bytes()) {
+            Ok(atom) => atom,
+            Err(_) => {
+                return call
+                    .raise(ExceptionSpec::Badarg)
+                    .expect("an invalid cookie leaves the exception terminal available");
+            }
+        }
+    };
+    call.return_atom(args, atom).unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected cookie result leaves the exception terminal available")
+    })
 }
 
 // ---------------------------------------------------------------------------

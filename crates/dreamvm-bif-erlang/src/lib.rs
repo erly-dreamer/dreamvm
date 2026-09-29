@@ -270,6 +270,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_port_call_selected_shim as *const (),
         lifecycle::bif_is_alive_selected_shim as *const (),
         lifecycle::bif_get_cookie_0_selected_shim as *const (),
+        lifecycle::bif_get_cookie_1_selected_shim as *const (),
         erts_internal::bif_erts_internal_atomics_new_selected_shim as *const (),
         erts_internal::bif_atomics_get_selected_shim as *const (),
         erts_internal::bif_atomics_put_selected_shim as *const (),
