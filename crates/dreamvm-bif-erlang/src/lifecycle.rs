@@ -86,7 +86,7 @@
 //! The flag changes are queued (via the same pattern as `disconnect_node/1`)
 //! for the daemon's event loop to process.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use dreamvm_bif_macro::bif;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -94,7 +94,7 @@ use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagn
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_error::Exception;
 pub use dreamvm_resources::net_ticktime::{
     NetTicktimeReply, NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState,
 };
@@ -446,27 +446,6 @@ pub fn drain_node_flag_changes_on(
     } else {
         Vec::new()
     }
-}
-
-// ---------------------------------------------------------------------------
-// Atom helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom_true() -> Term {
-    static TRUE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let a = TRUE
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("true is valid atom"))
-        .clone();
-    Term::atom(a)
-}
-
-#[inline]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom(s: &'static [u8]) -> Term {
-    // Caller is responsible for passing a valid atom byte string.
-    Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom is valid"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,52 +1570,6 @@ impl ResumeRecipe for NetTicktimeResumeRecipe {
 ///
 /// stability: internal -- VM plumbing behind the `net_kernel:connect_node/1`
 /// surrogate, not an author-facing verb. Call `net_kernel:connect_node/1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "dreamvm_internal",
-    name = "connect_node",
-    arity = 1,
-    cost = 2
-)]
-pub fn bif_dreamvm_internal_connect_node(node: Term) -> Result<NativeOutcome, Exception> {
-    let ReprView::Atom(a) = node.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let node_name = a.atom().as_str().to_owned();
-
-    // connect_node(node()) -> true (OTP self-connect is a no-op success).
-    if node_name == local_node_name_str() {
-        return Ok(NativeOutcome::Return(atom_true()));
-    }
-
-    // Not distributed: nothing to dial. Resolve false (the surrogate maps a
-    // non-`true` reply to `net_kernel:connect_node`'s `ignored`).
-    let Some(rx) = request_connect_node(&node_name) else {
-        return Ok(NativeOutcome::Return(atom(b"false")));
-    };
-
-    // Trap until the daemon serve loop drives the dial and answers the
-    // one-shot.
-    let fut: std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-    > = Box::pin(async move {
-        // Preserve normal wake behavior while exempting this manually
-        // polled VM trap from Tokio's cooperative task budget.
-        let connected = tokio::task::unconstrained(rx).await.unwrap_or(false);
-        Ok(connect_node_term(connected))
-    });
-    Ok(NativeOutcome::Trap(fut))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn connect_node_term(connected: bool) -> Term {
-    if connected {
-        atom_true()
-    } else {
-        atom(b"false")
-    }
-}
-
 /// Queue a selected connection request after trap admission and retain its
 /// boolean answer until the caller's result can be published.
 #[cfg(feature = "term-heap-kernel-migration")]
