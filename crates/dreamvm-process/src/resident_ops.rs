@@ -40,8 +40,6 @@ use dreamvm_term::{
     SchedulerTermLease,
 };
 
-#[cfg(feature = "term-heap-kernel-migration")]
-use crate::name_registry::{SelectedNameRegistryOperation, SelectedNameRegistryRejection};
 use crate::ProcessHeapObservation;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::inbox::{
@@ -51,6 +49,8 @@ use crate::inbox::{
     ResidentSeqTraceMetadata, ResidentSignalPublicationPreparationError,
     ResidentSignalPublicationRecipe, ResidentStagedMessage, ResidentStagedSeqTrace,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::name_registry::SelectedNameRegistryRejection;
 use crate::{
     AliasMonitorMode, DistMonitorTarget, DistSpawnCleanupState, DistSpawnReplyState,
     GcInfoSnapshot, IntrospectReplyCell, IoReplyCell, MonitorNodesOpts, MonitorRef, NameRegError,
@@ -228,12 +228,6 @@ declare_resident_semantic_callbacks! {
         fn with_term_domain_lease(
             visit: &mut dyn for<'lease> FnMut(&'lease SchedulerTermLease)
         ) -> ();
-        #[cfg(feature = "term-heap-kernel-migration")]
-        fn selected_name_registry(
-            operation: SelectedNameRegistryOperation,
-            port_alive: &dyn Fn(&DreamPort) -> Option<bool>,
-            terminal: &mut dyn FnMut(Result<RegName, SelectedNameRegistryRejection>) -> bool
-        ) -> bool;
         fn register_name(name: AtomIndex, pid: Pid) -> Result<(), NameRegError>;
         fn set_process_fullsweep_after(pid: &Pid, value: u32) -> Option<u32>;
         fn set_process_min_bin_vheap_size(pid: &Pid, value: usize, vm_floor: usize) -> Option<usize>;
@@ -905,37 +899,6 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn has_pending_trap_candidates(&self) -> bool {
         ProcessTable::has_pending_trap_candidates(self)
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_name_registry(
-        &mut self,
-        operation: SelectedNameRegistryOperation,
-        port_alive: &dyn Fn(&DreamPort) -> Option<bool>,
-        terminal: &mut dyn FnMut(Result<RegName, SelectedNameRegistryRejection>) -> bool,
-    ) -> bool {
-        let registry = self.name_registry_handle();
-        let mut registry = registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match operation {
-            SelectedNameRegistryOperation::Register { name, target } => {
-                let alive = match &target {
-                    RegName::Pid(pid) => self.is_alive_observed(pid),
-                    RegName::Port(port) => match port_alive(port) {
-                        Some(alive) => alive,
-                        None => {
-                            terminal(Err(SelectedNameRegistryRejection::PortAuthorityUnavailable));
-                            return false;
-                        }
-                    },
-                };
-                registry.selected_register(name, target, alive, terminal)
-            }
-            SelectedNameRegistryOperation::Unregister { name } => {
-                registry.selected_unregister(&name, terminal)
-            }
-        }
     }
 
     fn register_name(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
@@ -6112,6 +6075,16 @@ impl<'a> ResidentOps<'a> {
         self.current.as_ref().map(CurrentResident::pid)
     }
 
+    /// Read static classification only from the currently borrowed resident.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn current_system_process(&self) -> Option<bool> {
+        let pid = self.current_pid()?;
+        self.read_process(pid, |process| {
+            process.map(|process| process.flags.system_process)
+        })
+    }
+
     /// Reserve one exact current-process mailbox publication and mint its
     /// inert destination slots under the already-bound heap controller.
     ///
@@ -6469,19 +6442,6 @@ impl<'a> ResidentOps<'a> {
         &self,
     ) -> Result<Vec<erly_symbols::Atom>, SelectedNameRegistryRejection> {
         self.backend.selected_registered_atoms()
-    }
-
-    /// Prepare one native terminal while the registry retains its write lock.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn selected_name_registry(
-        &mut self,
-        operation: SelectedNameRegistryOperation,
-        port_alive: &dyn Fn(&DreamPort) -> Option<bool>,
-        terminal: &mut dyn FnMut(Result<RegName, SelectedNameRegistryRejection>) -> bool,
-    ) -> bool {
-        self.backend
-            .selected_name_registry(operation, port_alive, terminal)
     }
 
     /// Register a process name.
@@ -7932,14 +7892,6 @@ impl<'a> ResidentOps<'a> {
             };
             process.flags.system_process = true;
             true
-        })
-    }
-
-    /// Whether a resident is classified as a system process.
-    #[must_use]
-    pub fn is_system_process(&self, pid: &Pid) -> bool {
-        self.read_process(pid, |process| {
-            process.is_some_and(|process| process.flags.system_process)
         })
     }
 

@@ -3633,7 +3633,27 @@ impl PreparedResidentDeliveryRoute {
         reply: PreparedResidentSignalDelivery,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
         let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-            crate::Signal::IsProcessAlive { reply },
+            crate::Signal::ProcessBooleanQuery {
+                query: crate::signal_queue::ProcessBooleanQuery::Alive,
+                reply,
+            },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind a scalar owner query to its stable ordered reply route.
+    #[doc(hidden)]
+    pub fn prepare_process_boolean_query(
+        self,
+        query: crate::ProcessBooleanQuery,
+        reply: PreparedResidentSignalDelivery,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::ProcessBooleanQuery { query, reply },
         )
         .map_err(|_| ())?;
         Ok(PreparedResidentSignalDelivery {

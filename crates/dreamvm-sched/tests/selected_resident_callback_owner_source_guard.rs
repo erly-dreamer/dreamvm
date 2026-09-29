@@ -147,7 +147,7 @@ fn restored_introspection_and_liveness_publish_through_owner_scope() {
     }
 
     let drain = rust_item(kernel, "fn drain_native_process_signals_with_service(");
-    let liveness = &drain[position(drain, "Signal::IsProcessAlive")..];
+    let liveness = &drain[position(drain, "Signal::ProcessBooleanQuery")..];
     let alive = position(liveness, "reply.mark_process_liveness_alive()");
     let owner = position(liveness, ".with_resident_owner(|owner|");
     let publish = position(

@@ -2022,6 +2022,23 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
     Dropped,
 }
 
+/// The canonical name mutation has committed. Its exact trace sequence must
+/// settle before the retained caller return advances the BEAM continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentNameRegistry {
+    pub(crate) call: dreamvm_interp::ResidentProcessBifCall,
+    pub(crate) result: dreamvm_term::AtomIndex,
+    pub(crate) events: Vec<Option<PendingResidentNameRegistryTrace>>,
+    pub(crate) next: usize,
+    pub(crate) port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentNameRegistryTrace {
+    Process(dreamvm_process::PreparedResidentSignalDelivery),
+    Port(PendingSelectedPortTrace),
+}
+
 /// One same-IP selected call trace with an optional bounded IP port encoder.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PendingResidentCallTrace {

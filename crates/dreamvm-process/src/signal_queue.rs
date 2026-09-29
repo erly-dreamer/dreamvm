@@ -24,6 +24,16 @@ use crate::inbox::{ResidentInboxMsgToken, ResidentSeqTraceToken};
 
 use crate::signals::ExitReason;
 
+/// Scalar observation served only by the target resident owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ProcessBooleanQuery {
+    /// Whether the target survived every older signal.
+    Alive,
+    /// Whether the live target has the immutable system-process classification.
+    SystemProcess,
+}
+
 /// Opaque resident slot retained by one accepted process signal.
 ///
 /// The word has no public projection or constructor. The future destination
@@ -395,7 +405,9 @@ pub enum Signal {
     /// target survived the prefix observed by the caller. The request retains
     /// its prebuilt caller route and defaults to `false` until the target marks
     /// it alive immediately before stable reply publication.
-    IsProcessAlive {
+    ProcessBooleanQuery {
+        /// Owner-side scalar observation selected by the producer.
+        query: ProcessBooleanQuery,
         /// Allocation-complete stable reply retained until target service.
         reply: crate::PreparedResidentSignalDelivery,
     },
@@ -600,7 +612,7 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            Self::IsProcessAlive { reply } => {
+            Self::ProcessBooleanQuery { reply, query: _ } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
             Self::ProcessLivenessReply { fence } => {
@@ -689,7 +701,7 @@ impl Signal {
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
-            | Self::IsProcessAlive { .. }
+            | Self::ProcessBooleanQuery { .. }
             | Self::ProcessLivenessReply { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
@@ -752,7 +764,7 @@ impl Signal {
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
-            | Self::IsProcessAlive { .. }
+            | Self::ProcessBooleanQuery { .. }
             | Self::ProcessLivenessReply { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }

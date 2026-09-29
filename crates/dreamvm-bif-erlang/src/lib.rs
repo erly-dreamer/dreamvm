@@ -309,6 +309,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_integer_to_binary_1_selected_shim as *const (),
         stdlib::bif_integer_to_binary_2_selected_shim as *const (),
         stdlib::bif_split_binary_2_selected_shim as *const (),
+        process::bif_erts_internal_is_system_process_selected_shim as *const (),
         process::bif_ref_to_list_selected_shim as *const (),
         process::bif_pid_to_list_selected_shim as *const (),
         process::bif_port_to_list_selected_shim as *const (),

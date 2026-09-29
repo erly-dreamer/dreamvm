@@ -1485,15 +1485,19 @@ impl ResidentSendTraceRecipe {
                     let node = builder.atom(node)?;
                     Some(builder.tuple(&[name, node])?)
                 }
-                (_, None) => Some(builder.existing(
-                    roots
-                        .get(1)
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?),
+                (_, None) => Some(
+                    builder.existing(
+                        roots
+                            .get(1)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?,
+                ),
             };
             let event = match timestamp {
                 TraceTimestampSnapshot::None => match target {
-                    Some(target) => builder.tuple(&[trace, tracee, operation_atom, message, target])?,
+                    Some(target) => {
+                        builder.tuple(&[trace, tracee, operation_atom, message, target])?
+                    }
                     None => builder.tuple(&[trace, tracee, operation_atom, message])?,
                 },
                 TraceTimestampSnapshot::Now {
@@ -1506,15 +1510,33 @@ impl ResidentSendTraceRecipe {
                     let microseconds = builder.signed_integer(microseconds)?;
                     let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
                     match target {
-                        Some(target) => builder.tuple(&[trace, tracee, operation_atom, message, target, timestamp])?,
-                        None => builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?,
+                        Some(target) => builder.tuple(&[
+                            trace,
+                            tracee,
+                            operation_atom,
+                            message,
+                            target,
+                            timestamp,
+                        ])?,
+                        None => {
+                            builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?
+                        }
                     }
                 }
                 TraceTimestampSnapshot::Monotonic(time) => {
                     let timestamp = builder.signed_integer(time)?;
                     match target {
-                        Some(target) => builder.tuple(&[trace, tracee, operation_atom, message, target, timestamp])?,
-                        None => builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?,
+                        Some(target) => builder.tuple(&[
+                            trace,
+                            tracee,
+                            operation_atom,
+                            message,
+                            target,
+                            timestamp,
+                        ])?,
+                        None => {
+                            builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?
+                        }
                     }
                 }
                 TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
@@ -1522,8 +1544,17 @@ impl ResidentSendTraceRecipe {
                     let unique = builder.signed_integer(unique)?;
                     let timestamp = builder.tuple(&[time, unique])?;
                     match target {
-                        Some(target) => builder.tuple(&[trace, tracee, operation_atom, message, target, timestamp])?,
-                        None => builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?,
+                        Some(target) => builder.tuple(&[
+                            trace,
+                            tracee,
+                            operation_atom,
+                            message,
+                            target,
+                            timestamp,
+                        ])?,
+                        None => {
+                            builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?
+                        }
                     }
                 }
             };
@@ -6756,7 +6787,7 @@ impl StagedEntry {
             StagedEntry::Signal(signal)
                 if matches!(
                     &signal.0,
-                    StagedSignalKind::IsProcessAlive { .. }
+                    StagedSignalKind::ProcessBooleanQuery { .. }
                         | StagedSignalKind::InternalSystemTask { .. }
                 )
         ) {
@@ -6766,7 +6797,7 @@ impl StagedEntry {
             unreachable!("liveness retirement preclassified one signal entry")
         };
         let reply = match signal.0 {
-            StagedSignalKind::IsProcessAlive { reply }
+            StagedSignalKind::ProcessBooleanQuery { reply, .. }
             | StagedSignalKind::InternalSystemTask { reply, .. } => reply,
             _ => unreachable!("boolean request retirement preclassified its exact variant"),
         };
@@ -6910,7 +6941,8 @@ enum StagedSignalKind {
     #[cfg(feature = "term-heap-kernel-migration")]
     Resident(ResidentSignalPublicationRecipe),
     #[cfg(feature = "term-heap-kernel-migration")]
-    IsProcessAlive {
+    ProcessBooleanQuery {
+        query: crate::signal_queue::ProcessBooleanQuery,
         reply: crate::PreparedResidentSignalDelivery,
     },
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -6972,7 +7004,7 @@ impl StagedSignalKind {
                 let _: &ResidentSignalPublicationRecipe = recipe;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::IsProcessAlive { reply } => {
+            Self::ProcessBooleanQuery { reply, query: _ } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -7042,8 +7074,8 @@ impl StagedSignal {
     pub fn into_resident_signal(self) -> ResidentStagedSignal {
         match self.0 {
             StagedSignalKind::Resident(recipe) => ResidentStagedSignal::Recipe(recipe),
-            StagedSignalKind::IsProcessAlive { reply } => {
-                ResidentStagedSignal::Identity(Signal::IsProcessAlive { reply })
+            StagedSignalKind::ProcessBooleanQuery { query, reply } => {
+                ResidentStagedSignal::Identity(Signal::ProcessBooleanQuery { query, reply })
             }
             StagedSignalKind::ProcessLivenessReply { fence } => {
                 ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { fence })
@@ -7121,7 +7153,9 @@ impl StagedSignal {
             Signal::SetGroupLeader { new_leader } => {
                 StagedSignalKind::SetGroupLeader { new_leader }
             }
-            Signal::IsProcessAlive { reply } => StagedSignalKind::IsProcessAlive { reply },
+            Signal::ProcessBooleanQuery { query, reply } => {
+                StagedSignalKind::ProcessBooleanQuery { query, reply }
+            }
             Signal::ProcessLivenessReply { fence } => {
                 StagedSignalKind::ProcessLivenessReply { fence }
             }
@@ -11216,7 +11250,7 @@ impl Inbox {
                 matches!(
                     signal,
                     Signal::SystemTask { .. }
-                        | Signal::IsProcessAlive { .. }
+                        | Signal::ProcessBooleanQuery { .. }
                         | Signal::InternalSystemTask { .. }
                 )
             })
@@ -11225,7 +11259,7 @@ impl Inbox {
         order.try_reserve_exact(count)?;
         order.extend(self.signal_iter().filter_map(|signal| match signal {
             Signal::SystemTask { .. } => Some(SelectedQueuedExitReplyOrder::SystemTask),
-            Signal::IsProcessAlive { .. } | Signal::InternalSystemTask { .. } => {
+            Signal::ProcessBooleanQuery { .. } | Signal::InternalSystemTask { .. } => {
                 Some(SelectedQueuedExitReplyOrder::ProcessLiveness)
             }
             _ => None,
@@ -11240,7 +11274,7 @@ impl Inbox {
             .filter(|signal| {
                 matches!(
                     signal,
-                    Signal::IsProcessAlive { .. } | Signal::InternalSystemTask { .. }
+                    Signal::ProcessBooleanQuery { .. } | Signal::InternalSystemTask { .. }
                 )
             })
             .count()
@@ -11362,7 +11396,7 @@ impl Inbox {
                 InboxEntry::Signal(signal)
                     if matches!(
                         &**signal,
-                        Signal::IsProcessAlive { .. } | Signal::InternalSystemTask { .. }
+                        Signal::ProcessBooleanQuery { .. } | Signal::InternalSystemTask { .. }
                     )
             );
             if !is_request {
@@ -11375,9 +11409,8 @@ impl Inbox {
                 unreachable!("liveness preflight selected one signal")
             };
             let reply = match *signal {
-                Signal::IsProcessAlive { reply } | Signal::InternalSystemTask { reply, .. } => {
-                    reply
-                }
+                Signal::ProcessBooleanQuery { reply, .. }
+                | Signal::InternalSystemTask { reply, .. } => reply,
                 _ => unreachable!("boolean request preflight selected its exact request"),
             };
             replies.push(reply);
@@ -12896,7 +12929,7 @@ impl Inbox {
     pub fn has_pending_process_liveness_barrier(&self) -> bool {
         self.signal_count != 0
             && self.signal_iter().any(|signal| {
-                matches!(signal, Signal::IsProcessAlive { .. })
+                matches!(signal, Signal::ProcessBooleanQuery { .. })
                     || matches!(signal, Signal::ProcessLivenessReply { .. })
             })
     }

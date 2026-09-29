@@ -271,13 +271,13 @@ pub use process::PreparedPortMonitorOrigin;
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
     FiberPark, GcInfoSnapshot, GcRequest, MonitorNodesOpts, NodeTypeOpt, OutgoingMonitorTarget,
-    PendingIntrospect, PendingPurgeCompletion, PendingPurgePurpose,
-    PendingPurgeScan, PendingSystemCodeCheck, PendingSystemGc, PortMonitorOut, Process,
-    ProcessFlags, ProcessPriority, ProcessStatus, PurgeReturnShape, ResidentMessageAdmission,
-    SpawnDefaults, SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
-    clear_scheduler_bindings, record_scheduler_binding, scheduler_bind_type_atom_name,
-    scheduler_bind_type_is_set, scheduler_bindings, set_scheduler_bind_type, set_time_warp_mode,
-    set_trace_control_word, time_warp_mode_atom_name, trace_control_word,
+    PendingIntrospect, PendingPurgeCompletion, PendingPurgePurpose, PendingPurgeScan,
+    PendingSystemCodeCheck, PendingSystemGc, PortMonitorOut, Process, ProcessFlags,
+    ProcessPriority, ProcessStatus, PurgeReturnShape, ResidentMessageAdmission, SpawnDefaults,
+    SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture, clear_scheduler_bindings,
+    record_scheduler_binding, scheduler_bind_type_atom_name, scheduler_bind_type_is_set,
+    scheduler_bindings, set_scheduler_bind_type, set_time_warp_mode, set_trace_control_word,
+    time_warp_mode_atom_name, trace_control_word,
 };
 
 #[doc(hidden)]
@@ -451,3 +451,6 @@ pub use table::{
     commit_prepared_selected_owner_exit_lifecycle, commit_selected_owner_exit,
     contain_prepared_selected_owner_exit, prepare_selected_owner_exit,
 };
+
+#[doc(hidden)]
+pub use signal_queue::ProcessBooleanQuery;

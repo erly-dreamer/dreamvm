@@ -7191,6 +7191,7 @@ impl Scheduler {
                             task,
                             &mut heap_scope,
                             &slot.env.bifs.process_bif_table,
+                            &mut slot.io.port_table,
                             call,
                             invocation,
                             effect,

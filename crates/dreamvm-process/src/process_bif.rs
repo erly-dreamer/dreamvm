@@ -340,6 +340,8 @@ pub enum SelectedProcessBifEffect {
     /// Apply one fully validated current-process flag transition after its
     /// exact prior-value terminal has committed.
     ProcessFlag(SelectedProcessFlag),
+    /// Adjudicate a canonical registration before the caller continues.
+    NameRegistry(crate::name_registry::SelectedNameRegistryOperation),
     /// Start one VM-wide selected call/send trace delivery barrier after the
     /// fresh reference has become visible to the caller.
     TraceDelivered(SelectedTraceDeliveredRequest),
@@ -383,6 +385,8 @@ pub enum SelectedProcessBifEffect {
     },
     /// Queue one ordered liveness request or deliver its immediate false reply.
     ProcessLiveness {
+        /// Scalar observation selected by the lexical producer.
+        query: crate::ProcessBooleanQuery,
         /// Local process whose signal queue orders the observation.
         target: Pid,
         /// Current process that receives the rootless reply signal.
@@ -635,6 +639,7 @@ trait SelectedProcessBifResidents {
     fn existing_atom_name(&self, name: &str) -> Option<erly_symbols::Atom>;
     fn text_channel_atom(&self, channel: u32) -> Option<erly_symbols::Atom>;
     fn current_pid(&self) -> Option<&Pid>;
+    fn current_system_process(&self) -> Option<bool>;
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
     fn timer_is_sibling_owned(&self, arming_home: usize) -> bool;
     fn mint_ref(&self) -> dreamvm_term::Ref;
@@ -642,20 +647,15 @@ trait SelectedProcessBifResidents {
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
     fn group_leader(&self, pid: &Pid) -> Option<Pid>;
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName>;
-    fn selected_name_registry(
-        &mut self,
-        operation: crate::name_registry::SelectedNameRegistryOperation,
-        port_alive: &dyn Fn(&dreamvm_term::Port) -> Option<bool>,
-        terminal: &mut dyn FnMut(
-            Result<crate::RegName, crate::name_registry::SelectedNameRegistryRejection>,
-        ) -> bool,
-    ) -> bool;
     fn selected_registered_atoms(
         &self,
     ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection>;
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool;
-    fn abandon_dist_spawn_request(&mut self, requester: &Pid, reference: &dreamvm_term::Ref)
-        -> bool;
+    fn abandon_dist_spawn_request(
+        &mut self,
+        requester: &Pid,
+        reference: &dreamvm_term::Ref,
+    ) -> bool;
     fn current_module_exports(
         &self,
         module: &erly_symbols::Atom,
@@ -691,6 +691,10 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         ResidentOps::current_pid(self)
     }
 
+    fn current_system_process(&self) -> Option<bool> {
+        ResidentOps::current_system_process(self)
+    }
+
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
         ResidentOps::identity_domain(self)
     }
@@ -719,17 +723,6 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         ResidentOps::whereis_name(self, &dreamvm_term::AtomIndex::pack(name.clone(), 0, 0))
     }
 
-    fn selected_name_registry(
-        &mut self,
-        operation: crate::name_registry::SelectedNameRegistryOperation,
-        port_alive: &dyn Fn(&dreamvm_term::Port) -> Option<bool>,
-        terminal: &mut dyn FnMut(
-            Result<crate::RegName, crate::name_registry::SelectedNameRegistryRejection>,
-        ) -> bool,
-    ) -> bool {
-        ResidentOps::selected_name_registry(self, operation, port_alive, terminal)
-    }
-
     fn selected_registered_atoms(
         &self,
     ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection> {
@@ -747,10 +740,14 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         requester: &Pid,
         reference: &dreamvm_term::Ref,
     ) -> bool {
-        if reference.local_parts(ResidentOps::identity_domain(self)).is_none() {
+        if reference
+            .local_parts(ResidentOps::identity_domain(self))
+            .is_none()
+        {
             return false;
         }
-        let Some(reply_state) = ResidentOps::take_dist_spawn_reply_state(self, requester, reference)
+        let Some(reply_state) =
+            ResidentOps::take_dist_spawn_reply_state(self, requester, reference)
         else {
             return false;
         };
@@ -859,7 +856,6 @@ pub struct ProcessBifContext<'resident> {
     local_fun_name_lookup: Option<
         &'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>,
     >,
-    port_liveness: Option<&'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>>,
     coverage_module_loaded: Option<&'resident dyn Fn(&erly_symbols::Atom) -> Option<bool>>,
     text_ref_scheduler_count: Option<u16>,
     effect: Option<SelectedProcessBifEffect>,
@@ -895,7 +891,6 @@ impl<'resident> ProcessBifContext<'resident> {
         Self {
             residents,
             local_fun_name_lookup: None,
-            port_liveness: None,
             coverage_module_loaded: None,
             text_ref_scheduler_count: None,
             effect: None,
@@ -918,17 +913,6 @@ impl<'resident> ProcessBifContext<'resident> {
         self.loader_file_source.take()
     }
 
-    /// Bind the exact VM's sole port table liveness observation.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_port_liveness(
-        mut self,
-        observe: &'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>,
-    ) -> Self {
-        self.port_liveness = Some(observe);
-        self
-    }
-
     /// Bind a call-scoped coverage query to the current code registry.
     #[doc(hidden)]
     #[must_use]
@@ -949,23 +933,6 @@ impl<'resident> ProcessBifContext<'resident> {
     pub fn coverage_module_loaded(&self, module: &erly_symbols::Atom) -> Option<bool> {
         self.coverage_module_loaded
             .and_then(|observe| observe(module))
-    }
-
-    /// Prepare one terminal under the sole name registry write lock.
-    #[doc(hidden)]
-    pub fn selected_name_registry(
-        &mut self,
-        operation: crate::name_registry::SelectedNameRegistryOperation,
-        terminal: &mut dyn FnMut(
-            Result<crate::RegName, crate::name_registry::SelectedNameRegistryRejection>,
-        ) -> bool,
-    ) -> bool {
-        let unavailable = |_: &dreamvm_term::Port| None;
-        self.residents.selected_name_registry(
-            operation,
-            self.port_liveness.unwrap_or(&unavailable),
-            terminal,
-        )
     }
 
     /// Snapshot canonical atoms for the selected `registered/0` list builder.
@@ -1067,7 +1034,9 @@ impl<'resident> ProcessBifContext<'resident> {
     #[must_use]
     pub fn with_local_fun_name_lookup(
         mut self,
-        lookup: &'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>,
+        lookup: &'resident dyn Fn(
+            &dreamvm_term::RegionSetFunMetadata,
+        ) -> Option<erly_symbols::Atom>,
     ) -> Self {
         self.local_fun_name_lookup = Some(lookup);
         self
@@ -1081,7 +1050,8 @@ impl<'resident> ProcessBifContext<'resident> {
         &self,
         metadata: &dreamvm_term::RegionSetFunMetadata,
     ) -> Option<erly_symbols::Atom> {
-        self.local_fun_name_lookup.and_then(|lookup| lookup(metadata))
+        self.local_fun_name_lookup
+            .and_then(|lookup| lookup(metadata))
     }
 
     /// Canonical local init identity reported by OTP's fun metadata BIF.
@@ -1130,6 +1100,7 @@ impl<'resident> ProcessBifContext<'resident> {
         }
         let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
         self.effect = Some(SelectedProcessBifEffect::ProcessLiveness {
+            query: crate::ProcessBooleanQuery::Alive,
             target: target.clone(),
             requester,
             ack,
@@ -1144,7 +1115,40 @@ impl<'resident> ProcessBifContext<'resident> {
     #[must_use]
     pub fn abandon_dist_spawn_request(&mut self, reference: &dreamvm_term::Ref) -> Option<bool> {
         let requester = self.residents.current_pid()?.clone();
-        Some(self.residents.abandon_dist_spawn_request(&requester, reference))
+        Some(
+            self.residents
+                .abandon_dist_spawn_request(&requester, reference),
+        )
+    }
+
+    /// Read static classification from the exact currently borrowed resident.
+    #[doc(hidden)]
+    pub fn current_system_process(&self) -> Option<bool> {
+        self.residents.current_system_process()
+    }
+
+    /// Stage a scalar query served by the target's sole owner after older signals.
+    #[doc(hidden)]
+    pub fn select_system_process_query(
+        &mut self,
+        target: Pid,
+    ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
+        let requester = self.residents.current_pid().cloned().ok_or(())?;
+        if self.effect.is_some()
+            || target
+                .local_parts(self.residents.identity_domain())
+                .is_none()
+        {
+            return Err(());
+        }
+        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        self.effect = Some(SelectedProcessBifEffect::ProcessLiveness {
+            query: crate::ProcessBooleanQuery::SystemProcess,
+            target,
+            requester,
+            ack,
+        });
+        Ok(wait)
     }
 
     /// Stage one ordered selected process-introspection request.
@@ -1536,6 +1540,19 @@ impl<'resident> ProcessBifContext<'resident> {
         })
     }
 
+    /// Stage a rootless registered-name transaction for the running scheduler.
+    #[doc(hidden)]
+    pub fn select_name_registry(
+        &mut self,
+        operation: crate::name_registry::SelectedNameRegistryOperation,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::NameRegistry(operation));
+        Ok(())
+    }
+
     /// Take the sole effect after the selected terminal passed validation.
     #[doc(hidden)]
     pub fn take_effect(&mut self) -> Option<SelectedProcessBifEffect> {
@@ -1553,6 +1570,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
+                    | SelectedProcessBifEffect::NameRegistry(_)
                     | SelectedProcessBifEffect::Monitor { .. }
                     | SelectedProcessBifEffect::Demonitor { .. }
                     | SelectedProcessBifEffect::SystemTask { .. }
@@ -1619,7 +1637,8 @@ mod selected_spawn_abandon_tests {
 
     #[test]
     fn sent_link_request_moves_from_reply_owner_to_late_cleanup() {
-        let mut table = crate::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let mut table =
+            crate::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
         let reserved = table
             .reserve_direct_process(crate::SpawnOpts::default())
             .expect("requester reserves a resident seat");
@@ -1714,6 +1733,10 @@ mod selected_atom_intern_tests {
             None
         }
 
+        fn current_system_process(&self) -> Option<bool> {
+            None
+        }
+
         fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
             &self.domain
         }
@@ -1740,17 +1763,6 @@ mod selected_atom_intern_tests {
 
         fn whereis_name(&self, _name: &erly_symbols::Atom) -> Option<crate::RegName> {
             None
-        }
-
-        fn selected_name_registry(
-            &mut self,
-            _operation: crate::name_registry::SelectedNameRegistryOperation,
-            _port_alive: &dyn Fn(&dreamvm_term::Port) -> Option<bool>,
-            _terminal: &mut dyn FnMut(
-                Result<crate::RegName, crate::name_registry::SelectedNameRegistryRejection>,
-            ) -> bool,
-        ) -> bool {
-            panic!("atom-intern tests do not mutate registrations")
         }
 
         fn selected_registered_atoms(
@@ -1788,7 +1800,6 @@ mod selected_atom_intern_tests {
         let mut process = ProcessBifContext {
             residents: &mut residents,
             local_fun_name_lookup: None,
-            port_liveness: None,
             coverage_module_loaded: None,
             text_ref_scheduler_count: None,
             effect: None,
@@ -1801,7 +1812,10 @@ mod selected_atom_intern_tests {
         let first = process
             .intern_atom_name("selected_atom_name")
             .expect("the first atom fits the VM table");
-        assert_eq!(process.existing_atom_name("selected_atom_name"), Some(first.clone()));
+        assert_eq!(
+            process.existing_atom_name("selected_atom_name"),
+            Some(first.clone())
+        );
         assert!(process.existing_atom_name("one_atom_too_many").is_none());
         let existing = process
             .intern_atom_name("selected_atom_name")

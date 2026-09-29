@@ -8,7 +8,7 @@ use support::{
     assert_result_lines_match, otp_root, result_lines, run_dream_escript, run_otp_escript,
 };
 
-const PROBE: &str = r#"#!/usr/bin/env escript
+const PROBE: &str = r##"#!/usr/bin/env escript
 %%! -noshell
 
 has_monitor_message(Ref, [{_, R, _, _, _} | _]) when R =:= Ref -> true;
@@ -166,12 +166,74 @@ main(_) ->
               [{node(Stale) =:= node(), Alive(Stale),
                 node(Remote) =/= node(), Alive(Remote)}]),
 
+    IdentityBadarg = fun(Function, Text) ->
+        try apply(erlang, Function, [Text]) of _ -> unexpected_success
+        catch error:badarg -> badarg end
+    end,
+    RemotePort = binary_to_term(<<131, 89, 119, (byte_size(RemoteNode)):8,
+                                  RemoteNode/binary, 17:64, Creation:32>>),
+    RemoteRef = binary_to_term(<<131, 90, 3:16, 119, (byte_size(RemoteNode)):8,
+                                 RemoteNode/binary, Creation:32, 1:32, 0:32, 3:32>>),
+    io:format("identity_text_boundaries|~0p~n", [{
+        pid_to_list(list_to_pid("<18446744073709551616.18446744073709551616.0>")),
+        port_to_list(list_to_port("#Port<4294967296.18446744073709551616>")),
+        ref_to_list(list_to_ref("#Ref<0.18446744073709551616.0.1>")),
+        list_to_pid("<0.17.0>" ++ [0,255]) =:= list_to_pid("<0.17.0>"),
+        list_to_port("#Port<0.17>" ++ [0,255]) =:= list_to_port("#Port<0.17>"),
+        list_to_ref("#Ref<0.3.0.1>" ++ [0,255]) =:= list_to_ref("#Ref<0.3.0.1>"),
+        IdentityBadarg(list_to_pid, pid_to_list(Remote)),
+        IdentityBadarg(list_to_port, port_to_list(RemotePort)),
+        IdentityBadarg(list_to_ref, ref_to_list(RemoteRef))}]),
+
+    SystemQuery = fun(Pid) ->
+        try erts_internal:is_system_process(Pid) of Value -> Value
+        catch error:badarg -> badarg end
+    end,
+    SystemParent = self(),
+    SystemPid = erts_internal:spawn_system_process(erlang, apply,
+        [fun() ->
+            SystemParent ! {system_ready, self(), erts_internal:is_system_process(self())},
+            receive after infinity -> ok end
+         end, []]),
+    SystemSelf = receive {system_ready, SystemPid, Value} -> Value
+                 after 2000 -> timeout end,
+    SystemLive = SystemQuery(SystemPid),
+    OrdinarySystem = spawn(fun() -> receive stop_system_probe -> ok end end),
+    OrdinaryQuery = SystemQuery(OrdinarySystem),
+    OrdinarySystemMonitor = monitor(process, OrdinarySystem),
+    OrdinarySystem ! stop_system_probe,
+    receive {'DOWN', OrdinarySystemMonitor, process, OrdinarySystem, _} -> ok
+    after 2000 -> timeout end,
+    io:format("system_process_query|~p~n", [{SystemSelf, SystemLive,
+        OrdinaryQuery, SystemQuery(OrdinarySystem), SystemQuery(Stale),
+        SystemQuery(Remote), SystemQuery(not_a_pid)}]),
+
     Abandon = fun(Request) ->
         try spawn_request_abandon(Request)
         catch error:badarg -> badarg end
     end,
     io:format("spawn_request_abandon_unknown|~p~n",
               [{Abandon(make_ref()), Abandon(not_a_reference)}]),
+
+    NameOwner = spawn(fun() -> receive stop_name_owner -> ok end end),
+    1 = erlang:trace(NameOwner, true, [procs, {tracer, self()}]),
+    true = register(edge_registered_owner, NameOwner),
+    RegisterTrace = receive
+        {trace, NameOwner, register, edge_registered_owner} -> register
+    after 2000 -> timeout
+    end,
+    OccupiedCause = element(2, timer_error(register, [edge_registered_owner, self()])),
+    NamedCause = element(2, timer_error(register, [edge_other_name, NameOwner])),
+    true = unregister(edge_registered_owner),
+    UnregisterTrace = receive
+        {trace, NameOwner, unregister, edge_registered_owner} -> unregister
+    after 2000 -> timeout
+    end,
+    io:format("name_registry_transactions|~0p~n",
+              [{whereis(edge_registered_owner), OccupiedCause, NamedCause,
+                RegisterTrace, UnregisterTrace}]),
+    1 = erlang:trace(NameOwner, false, [procs]),
+    NameOwner ! stop_name_owner,
 
     DefaultInfo = process_info(self()),
     DefaultKeys = [Key || {Key, _} <- DefaultInfo],
@@ -445,7 +507,7 @@ main(_) ->
               [{erlang:bump_reductions(0), erlang:bump_reductions(2001),
                 BadBump(-1), BadBump(1 bsl 80)}]),
     halt(0).
-"#;
+"##;
 
 #[test]
 fn process_edge_semantics_match_otp() {
@@ -468,7 +530,10 @@ fn process_edge_semantics_match_otp() {
             "demonitor_continuations_options|{flushed,flushed,badarg,true,false}",
             "register_observed_dead|badarg",
             "pid_locality|{true,false,true,badarg}",
+            "identity_text_boundaries|{\"<0.0.0>\",\"#Port<0.0>\",\"#Ref<0.0.0.1>\",true,true,true,badarg,badarg,badarg}",
+            "system_process_query|{true,true,false,false,false,badarg,badarg}",
             "spawn_request_abandon_unknown|{false,badarg}",
+            "name_registry_transactions|{undefined,none,registered_name,register,unregister}",
             "registered_names_snapshot|{true,false}",
             "process_info_default|{[current_function,initial_call,status,\
 message_queue_len,links,dictionary,trap_exit,error_handler,priority,\

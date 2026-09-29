@@ -407,24 +407,24 @@ fn selected_process_liveness_uses_transferable_arrival_replies() {
         .find("prepare_process_liveness_reply(ack)")
         .expect("the caller reply prepares");
     let request_at = prepare
-        .find("prepare_process_liveness_request(reply)")
+        .find("prepare_process_boolean_query(query, reply)")
         .expect("the target request prepares");
     assert!(reply_at < request_at);
     let taskless = declaration_body(&kernel, "fn drain_native_process_signals_with_service(");
-    assert!(taskless.contains("Signal::IsProcessAlive { mut reply }"));
+    assert!(taskless.contains("Signal::ProcessBooleanQuery { query, mut reply }"));
     assert!(taskless.contains("reply.mark_process_liveness_alive()"));
     assert!(taskless.contains("Signal::ProcessLivenessReply { fence }"));
     assert!(taskless.contains("fence.complete()"));
     assert!(taskless.contains("publish_pending_trap(pid)"));
-    assert!(!taskless.contains("Signal::IsProcessAlive { ack }"));
+    assert!(!taskless.contains("Signal::ProcessBooleanQuery { ack }"));
 
     let interp = source("crates/dreamvm-interp/src/lib.rs");
     let drain = declaration_body(&interp, "fn drain_signals_inner(");
-    assert!(drain.contains("publish_process_liveness_reply(reply, true)"));
+    assert!(drain.contains("publish_process_liveness_reply(reply, value)"));
     assert!(drain.contains("Signal::ProcessLivenessReply { fence }"));
     assert!(drain.contains("fence.complete()"));
     assert!(drain.contains("publish_pending_trap(caller_erl_pid)"));
-    assert!(!drain.contains("Signal::IsProcessAlive { ack }"));
+    assert!(!drain.contains("Signal::ProcessBooleanQuery { ack }"));
 
     let table = source("crates/dreamvm-process/src/table.rs");
     let lifecycle = declaration_body(

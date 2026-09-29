@@ -148,6 +148,8 @@ use dreamvm_node_substrate::{
     ProcessEffectAck, SelectedHostSendSource, SelectedNativeExitSource,
     SelectedNativeTimerDestination,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::DirectoryGeneration;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::MsgToken;
 #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -171,11 +173,8 @@ use dreamvm_process::{
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
     DistSendTarget, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelMonitor,
-    ResidentOwnedSendPayload,
-    SelectedMonitoredChannelAliasAdmissionFailure,
+    ResidentOwnedSendPayload, SelectedMonitoredChannelAliasAdmissionFailure,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_process::DirectoryGeneration;
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MonitorRef, NameRegError, PendingWorkDefaultsStore,
     PendingWorkLimits, PreparedReceiveTrace, ProcessLimit, ProcessServices, ProcessState,
@@ -299,9 +298,7 @@ struct PendingSelectedOffVmSend {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PendingSelectedHostPublicationPurpose {
     #[cfg(feature = "beam")]
-    Send {
-        dest: SendDest,
-    },
+    Send { dest: SendDest },
     #[cfg(not(feature = "beam"))]
     NativeSend {
         generation: Option<DirectoryGeneration>,
@@ -3360,7 +3357,6 @@ impl ResidentCallbackContext<'_, '_> {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 route_or_deliver_introspect_reply: Self::route_or_deliver_introspect_reply,
                 #[cfg(feature = "term-heap-kernel-migration")]
-                selected_name_registry: Self::selected_name_registry,
                 register_name: Self::register_name,
                 set_process_fullsweep_after: Self::set_process_fullsweep_after,
                 set_process_min_bin_vheap_size: Self::set_process_min_bin_vheap_size,
@@ -4534,46 +4530,6 @@ impl ResidentCallbackContext<'_, '_> {
         };
         if !self.route_cross_sched(signal) {
             reply.deliver(result);
-        }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_name_registry(
-        &mut self,
-        operation: dreamvm_process::name_registry::SelectedNameRegistryOperation,
-        port_alive: &dyn Fn(&dreamvm_term::Port) -> Option<bool>,
-        terminal: &mut dyn FnMut(
-            Result<
-                dreamvm_process::RegName,
-                dreamvm_process::name_registry::SelectedNameRegistryRejection,
-            >,
-        ) -> bool,
-    ) -> bool {
-        use dreamvm_process::RegName;
-        use dreamvm_process::name_registry::{
-            SelectedNameRegistryOperation, SelectedNameRegistryRejection,
-        };
-        let registry = self.state.name_registry_handle();
-        let mut registry = registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match operation {
-            SelectedNameRegistryOperation::Register { name, target } => {
-                let alive = match &target {
-                    RegName::Pid(pid) => self.is_alive_observed(pid),
-                    RegName::Port(port) => match port_alive(port) {
-                        Some(alive) => alive,
-                        None => {
-                            terminal(Err(SelectedNameRegistryRejection::PortAuthorityUnavailable));
-                            return false;
-                        }
-                    },
-                };
-                registry.selected_register(name, target, alive, terminal)
-            }
-            SelectedNameRegistryOperation::Unregister { name } => {
-                registry.selected_unregister(&name, terminal)
-            }
         }
     }
 
@@ -7599,10 +7555,13 @@ impl ActiveSelectedExitReason {
 fn snapshot_selected_exit_trace(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     process: &dreamvm_process::Process,
-) -> Result<(
-    Vec<dreamvm_process::SelectedExitTraceRequest>,
-    Option<crate::host_attachment::HostPanic>,
-), ()> {
+) -> Result<
+    (
+        Vec<dreamvm_process::SelectedExitTraceRequest>,
+        Option<crate::host_attachment::HostPanic>,
+    ),
+    (),
+> {
     let effective_flags = process.flags.effective_trace_flags();
     if effective_flags & dreamvm_trace::flags::TRACE_PROCS == 0 {
         return Ok((Vec::new(), None));
@@ -7625,15 +7584,18 @@ fn snapshot_selected_exit_trace(
     }
     let mut incident = None;
     for route in routes {
-        let timestamp = dreamvm_trace::message::snapshot_timestamp(
-            dreamvm_trace::flags::ts_type(route.flags),
-        );
+        let timestamp =
+            dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(route.flags));
         match route.destination {
             dreamvm_trace::registry::SelectedTraceDestination::Process(tracer) => {
-                requests.push(dreamvm_process::SelectedExitTraceRequest::new(tracer, timestamp));
+                requests.push(dreamvm_process::SelectedExitTraceRequest::new(
+                    tracer, timestamp,
+                ));
             }
             dreamvm_trace::registry::SelectedTraceDestination::Port(port) => {
-                requests.push(dreamvm_process::SelectedExitTraceRequest::port(port, timestamp));
+                requests.push(dreamvm_process::SelectedExitTraceRequest::port(
+                    port, timestamp,
+                ));
             }
             dreamvm_trace::registry::SelectedTraceDestination::Module { module, state } => {
                 if module.as_str() != "erl_tracer" {
@@ -8101,7 +8063,9 @@ fn prepare_selected_receive_trace_routes(
             dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
         )
         .map_err(|_| ())?,
-        None if process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_RECEIVE != 0 => {
+        None if process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_RECEIVE
+            != 0 =>
+        {
             return Err(());
         }
         None => Vec::new(),
@@ -12120,9 +12084,7 @@ enum NativeFiberPark {
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
     RelationshipAck {
         effect: NativeFiberRelationshipEffect,
-        receiver: tokio::sync::oneshot::Receiver<
-            Result<ProcessEffectOutcome, ProcessEffectError>,
-        >,
+        receiver: tokio::sync::oneshot::Receiver<Result<ProcessEffectOutcome, ProcessEffectError>>,
     },
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
     TimerArm(crate::selected_timer_arm::PendingResidentFiberTimerArm),
@@ -12191,7 +12153,9 @@ impl SelectedNativeMatchedMessage {
     }
 
     fn into_inner(mut self) -> OwnedTerm {
-        self.0.take().expect("one parked native match retains its message")
+        self.0
+            .take()
+            .expect("one parked native match retains its message")
     }
 }
 
@@ -12207,7 +12171,10 @@ impl Drop for SelectedNativeMatchedMessage {
 #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
 enum SelectedNativeMultiCallRequest {
     Recipe(dreamvm_nif::SelectedEncodeRecipe),
-    Build { owned: Vec<OwnedTerm>, plan: PreparedTermBuildPlan },
+    Build {
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    },
     Owned(OwnedTerm),
 }
 
@@ -12272,9 +12239,7 @@ enum NativeCallCleanupContinuation {
 /// retries. Fiber cancellation and fatal route publication retire it in a
 /// contained terminal, including resource-bearing reply values.
 #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
-struct SelectedNativeMultiCallCompletion(
-    Option<dreamvm_fiber::channel::MultiCallCompletion>,
-);
+struct SelectedNativeMultiCallCompletion(Option<dreamvm_fiber::channel::MultiCallCompletion>);
 
 #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
 impl SelectedNativeMultiCallCompletion {
@@ -12283,7 +12248,9 @@ impl SelectedNativeMultiCallCompletion {
     }
 
     fn into_inner(mut self) -> dreamvm_fiber::channel::MultiCallCompletion {
-        self.0.take().expect("one multi-call cleanup retains its completion")
+        self.0
+            .take()
+            .expect("one multi-call cleanup retains its completion")
     }
 }
 
@@ -12561,7 +12528,11 @@ impl NativeFiberPark {
                 let _: &DreamPid = server;
             }
             #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
-            Self::GenCall { reply_ref, server, deadline } => {
+            Self::GenCall {
+                reply_ref,
+                server,
+                deadline,
+            } => {
                 let _: &DreamRef = reply_ref;
                 let _: &DreamPid = server;
                 let _: &Option<u64> = deadline;
@@ -12600,7 +12571,11 @@ impl NativeFiberPark {
                 let _: &dreamvm_process::ResidentFiberReceiveMatchKind = kind;
             }
             #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
-            Self::MultiCallStart { servers, request, deadline } => {
+            Self::MultiCallStart {
+                servers,
+                request,
+                deadline,
+            } => {
                 let _: &Vec<dreamvm_messaging::Dest> = servers;
                 let _: &dreamvm_nif::SelectedEncodeRecipe = request;
                 let _: &Option<u64> = deadline;
@@ -12610,7 +12585,12 @@ impl NativeFiberPark {
                 let _: &SelectedNativeMultiCall = scatter;
             }
             #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
-            Self::MultiCallMatched { scatter, watched_index, message, kind } => {
+            Self::MultiCallMatched {
+                scatter,
+                watched_index,
+                message,
+                kind,
+            } => {
                 let _: &SelectedNativeMultiCall = scatter;
                 let _: &usize = watched_index;
                 let _: &SelectedNativeMatchedMessage = message;
@@ -12949,12 +12929,19 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_>
         &mut self,
         data: &[u8],
         safe: bool,
-    ) -> Option<(std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
+    ) -> Option<(
+        std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+        usize,
+    )> {
         dreamvm_bif_erlang::decode_nif_external_term_selected(
             data,
             safe,
             self.resident.context.state.atom_table(),
-            self.resident.context.state.export_lookup().map(std::sync::Arc::as_ref),
+            self.resident
+                .context
+                .state
+                .export_lookup()
+                .map(std::sync::Arc::as_ref),
             self.resident.context.state.identity_domain(),
         )
     }
@@ -13887,7 +13874,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .take_selected_receive_trace_holder()
                 .expect("one observed receive trace remains installed");
             holder.message_source = Some(source);
-            resident.process_mut().restore_selected_receive_trace_holder(holder);
+            resident
+                .process_mut()
+                .restore_selected_receive_trace_holder(holder);
         }
         let mut holder = resident
             .process_mut()
@@ -13896,7 +13885,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let tracee = resident.process().pid.clone();
         let mut deliveries = Vec::new();
         if deliveries.try_reserve_exact(holder.routes.len()).is_err() {
-            resident.process_mut().restore_selected_receive_trace_holder(holder);
+            resident
+                .process_mut()
+                .restore_selected_receive_trace_holder(holder);
             return Ok(false);
         }
         for index in 0..holder.routes.len() {
@@ -13910,13 +13901,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(Some(delivery_route)) => delivery_route,
                 Ok(None) => continue,
                 Err(()) => {
-                    resident.process_mut().restore_selected_receive_trace_holder(holder);
+                    resident
+                        .process_mut()
+                        .restore_selected_receive_trace_holder(holder);
                     return Ok(false);
                 }
             };
-            let timestamp = dreamvm_trace::message::snapshot_timestamp(
-                dreamvm_trace::flags::ts_type(flags),
-            );
+            let timestamp =
+                dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(flags));
             let message = holder
                 .message_source
                 .as_ref()
@@ -13926,7 +13918,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(delivery) => deliveries.push(delivery),
                 Err(failure) => {
                     drop(failure.into_recipe());
-                    resident.process_mut().restore_selected_receive_trace_holder(holder);
+                    resident
+                        .process_mut()
+                        .restore_selected_receive_trace_holder(holder);
                     return Ok(false);
                 }
             }
@@ -13953,9 +13947,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Err(incident) => {
                 crate::host_attachment::retire_panic_contained(incident);
-                return ActiveSelectedStagingDrain::Fatal(
-                    contain_failed_resident_staged_front(Vec::new(), None),
-                );
+                return ActiveSelectedStagingDrain::Fatal(contain_failed_resident_staged_front(
+                    Vec::new(),
+                    None,
+                ));
             }
         }
         let Self {
@@ -20316,7 +20311,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 }
             };
-            if let Err(incident) = self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace) {
+            if let Err(incident) =
+                self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+            {
                 crate::host_attachment::retire_panic_contained(incident);
                 drop((command_data, return_message));
                 let failure = task
@@ -20391,7 +20388,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 }
             };
-            if let Err(incident) = self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace) {
+            if let Err(incident) =
+                self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+            {
                 crate::host_attachment::retire_panic_contained(incident);
                 drop((delivery, badsig, command_data, return_message));
                 let failure = task
@@ -20485,8 +20484,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     };
                 match port_table.prepare_ram_file_command(&port, &data) {
                     Ok(Some(prepared)) => {
-                        if let Err(incident) =
-                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                        if let Err(incident) = self
+                            .commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             drop((prepared, return_message));
@@ -20548,8 +20547,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return RunningResidentSendSettlement::Fatal(failure);
                             }
                         };
-                        if let Err(incident) =
-                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                        if let Err(incident) = self
+                            .commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             drop(return_message);
@@ -20570,8 +20569,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )
                     }
                     Ok(dreamvm_port::SelectedPortCommandPreparation::IpTracer(prepared)) => {
-                        if let Err(incident) =
-                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                        if let Err(incident) = self
+                            .commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             drop((prepared, return_message));
@@ -20626,8 +20625,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return RunningResidentSendSettlement::Fatal(failure);
                         }
                         task.interp.complete_selected_send_trap(request);
-                        if let Err(incident) =
-                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                        if let Err(incident) = self
+                            .commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                         {
                             retain_first_panic(
                                 Err(incident),
@@ -20692,8 +20691,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return RunningResidentSendSettlement::Fatal(Failure::Publication);
                             }
                         };
-                        if let Err(incident) =
-                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+                        if let Err(incident) = self
+                            .commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             let failure = task
@@ -21030,17 +21029,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
 
-        if let Err(incident) = self.commit_prepared_selected_send_traces(
-            port_table,
-            ordinary,
-            seq_trace,
-        ) {
+        if let Err(incident) =
+            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
+        {
             crate::host_attachment::retire_panic_contained(incident);
-            let failure = self.abort_selected_send_completion(
-                task,
-                &mut completion,
-                Failure::Publication,
-            );
+            let failure =
+                self.abort_selected_send_completion(task, &mut completion, Failure::Publication);
             return RunningResidentSendSettlement::Fatal(failure);
         }
         match payload {
@@ -26446,7 +26440,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return abort(task, request, Failure::HeapInstall);
                     }
                 };
-                match task.interp.install_ets_match_pattern_source(&request, owned) {
+                match task
+                    .interp
+                    .install_ets_match_pattern_source(&request, owned)
+                {
                     Ok(()) => RunningResidentMaterialization::Installed,
                     Err((failure, owned)) => {
                         drop(owned);
@@ -27403,7 +27400,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port: dreamvm_term::Port,
         operation: u32,
         data_argument: usize,
-    ) -> Result<RunningSelectedPortControlBuild<'table>, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedPortControlBuild<'table>, dreamvm_interp::ResidentStatelessBifFailure>
+    {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
         use dreamvm_port::{ResidentPortCallError, ResidentPortControlError};
@@ -27472,7 +27470,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .try_reserve_exact(control.reply_bytes().len())
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                     reply.extend_from_slice(control.reply_bytes());
-                    (reply, RunningSelectedPortControlEffect::Inet(control), false)
+                    (
+                        reply,
+                        RunningSelectedPortControlEffect::Inet(control),
+                        false,
+                    )
                 };
                 // inet_drv leaves PORT_CONTROL_FLAG_BINARY clear, so its
                 // private `prim_inet:ctl_cmd/3` protocol consumes a byte list.
@@ -27974,7 +27976,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .vm_registries
                     .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                 let mut retirement_incident_report = false;
-                let settled = vm.system_flags
+                let settled = vm
+                    .system_flags
                     .commit_system_logger_after(next, |previous| {
                         let previous = previous.clone();
                         let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
@@ -28535,8 +28538,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             (entry.module, entry.function, entry.arity);
                         let error_info_module = dreamvm_interp::bif_format_module(entry_module)
                             .unwrap_or("erl_erts_errors");
-                        let is_exit =
-                            matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
+                        let is_exit = matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
                         let is_nif_error =
                             matches!(spec, dreamvm_bif_traits::ExceptionSpec::NifError);
                         let is_cookie_distribution_error = matches!(
@@ -29254,7 +29256,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
         if cancel {
             let cancelled = self.context.state.timers_mut().cancel(&reference, now);
-            assert_eq!(cancelled, remaining, "one scheduler owns a local timer through its BIF return build");
+            assert_eq!(
+                cancelled, remaining,
+                "one scheduler owns a local timer through its BIF return build"
+            );
         }
         task.interp
             .finish_direct_process_bif_return_build(call, built)
@@ -29353,26 +29358,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .map_err(|_| Failure::TerminalInstall)?;
             let mut pins = Vec::new();
             if pins.try_reserve_exact(1).is_err() {
-                let _ = self.process_mut().inbox.cancel_message_insertion(reservation);
+                let _ = self
+                    .process_mut()
+                    .inbox
+                    .cancel_message_insertion(reservation);
                 return Err(Failure::TerminalInstall);
             }
             pins.push(original);
-            let built = match self.build_running_resident_stateless_term(
-                task,
-                heap_scope,
-                plan,
-                pins,
-            ) {
-                Ok(built) => built,
-                Err(failure) => {
-                    let _ = self.process_mut().inbox.cancel_message_insertion(reservation);
-                    return Err(failure);
-                }
-            };
+            let built =
+                match self.build_running_resident_stateless_term(task, heap_scope, plan, pins) {
+                    Ok(built) => built,
+                    Err(failure) => {
+                        let _ = self
+                            .process_mut()
+                            .inbox
+                            .cancel_message_insertion(reservation);
+                        return Err(failure);
+                    }
+                };
             if cancel {
                 if let Some(reference) = reference.as_ref() {
                     let cancelled = self.context.state.timers_mut().cancel(reference, now);
-                    assert_eq!(cancelled, remaining, "one scheduler owns a local async timer access");
+                    assert_eq!(
+                        cancelled, remaining,
+                        "one scheduler owns a local async timer access"
+                    );
                 }
             }
             built.built.publish_into(&mut output[0]);
@@ -29391,7 +29401,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if cancel {
             if let Some(reference) = reference.as_ref() {
                 let cancelled = self.context.state.timers_mut().cancel(reference, now);
-                assert_eq!(cancelled, remaining, "one scheduler owns a local async timer access");
+                assert_eq!(
+                    cancelled, remaining,
+                    "one scheduler owns a local async timer access"
+                );
             }
         }
         task.interp
@@ -29652,12 +29665,283 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
+    /// Adjudicate once under the sole registry lock. All process routes and
+    /// rootless port holders exist before the canonical mutation commits.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_name_registry(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        operation: dreamvm_process::name_registry::SelectedNameRegistryOperation,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_bif_traits::ExceptionSpec;
+        use dreamvm_interp::{ResidentStatelessBifInvocation, ResidentStatelessBifStagedTerminal};
+        use dreamvm_process::name_registry::{
+            SelectedNameRegistryOperation as Operation, SelectedNameRegistryRejection as Rejection,
+        };
+        let result = self
+            .context
+            .state
+            .atom_table()
+            .intern("true")
+            .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
+        task.interp
+            .prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
+        let (name, registered) = match &operation {
+            Operation::Register { name, .. } => (name.atom().clone(), true),
+            Operation::Unregister { name } => (name.atom().clone(), false),
+        };
+        let registry = self.context.state.name_registry_handle();
+        let mut registry = registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let alive = match &operation {
+            Operation::Register {
+                target: RegName::Pid(pid),
+                ..
+            } => self.context.is_alive_observed(pid),
+            Operation::Register {
+                target: RegName::Port(port),
+                ..
+            } => port_table.is_port_open(port).unwrap_or(false),
+            Operation::Unregister { .. } => false,
+        };
+        let containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let mut events = None;
+        let mut rejection = None;
+        let mut terminal = |adjudication| {
+            let target = match adjudication {
+                Ok(target) => target,
+                Err(error) => {
+                    rejection = Some(error);
+                    return false;
+                }
+            };
+            match self
+                .prepare_running_selected_name_registry_trace(port_table, target, &name, registered)
+            {
+                Ok(prepared) => {
+                    events = Some(prepared);
+                    true
+                }
+                Err(_) => {
+                    rejection = Some(Rejection::Resource);
+                    false
+                }
+            }
+        };
+        let committed = match operation {
+            Operation::Register { name, target } => {
+                registry.selected_register(name, target, alive, &mut terminal)
+            }
+            Operation::Unregister { name } => registry.selected_unregister(&name, &mut terminal),
+        };
+        drop(terminal);
+        drop(registry);
+        if !committed {
+            let spec = match rejection {
+                Some(Rejection::Cause(cause)) => ExceptionSpec::RegisterCause(cause),
+                Some(Rejection::MissingName) => ExceptionSpec::Badarg,
+                Some(Rejection::Resource) => ExceptionSpec::SystemLimit,
+                Some(Rejection::PortAuthorityUnavailable) | None => ExceptionSpec::RustPanic,
+            };
+            return self.settle_running_direct_process_bif(
+                task,
+                heap_scope,
+                process_table,
+                port_table,
+                call,
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::Exception { spec, value: None },
+                    retained_pins: Vec::new(),
+                },
+                None,
+            );
+        }
+        let (events, port_batch, work_charged) =
+            events.expect("an accepted registration retains its complete trace sequence");
+        task.interp
+            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+        let pending = crate::task::PendingResidentNameRegistry {
+            call,
+            result,
+            events,
+            next: 0,
+            port_batch,
+        };
+        match self.publish_running_selected_name_registry(task, heap_scope, port_table, pending) {
+            RunningResidentMaterialization::Installed => {
+                Ok(RunningSelectedProcessBifSettlement::Continue)
+            }
+            RunningResidentMaterialization::Fatal(_) => {
+                Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
+            }
+            RunningResidentMaterialization::Retry(_) => {
+                unreachable!("registration publication retains only prevalidated receipts")
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_running_selected_name_registry_trace(
+        &mut self,
+        port_table: &mut dreamvm_port::PortTable,
+        target: RegName,
+        name: &erly_symbols::Atom,
+        registered: bool,
+    ) -> Result<
+        (
+            Vec<Option<crate::task::PendingResidentNameRegistryTrace>>,
+            Option<dreamvm_port::PreparedSelectedTracePortBatch>,
+            usize,
+        ),
+        (),
+    > {
+        use crate::task::PendingResidentNameRegistryTrace as Event;
+        use dreamvm_trace::registry::SelectedTraceDestination;
+        let RegName::Pid(tracee) = target else {
+            return Ok((Vec::new(), None, 0));
+        };
+        let Some(vm) = self.vm_registries.as_deref() else {
+            return Ok((Vec::new(), None, 0));
+        };
+        let routes = dreamvm_bif_erlang::trace::snapshot_selected_proc_routes(vm, &tracee)
+            .map_err(|_| ())?;
+        let mut events = Vec::new();
+        events.try_reserve_exact(routes.len()).map_err(|_| ())?;
+        let mut payloads = Vec::new();
+        payloads.try_reserve_exact(routes.len()).map_err(|_| ())?;
+        let mut work_charged = 0usize;
+        for route in routes {
+            let destination =
+                selected_builtin_tracer_destination(&route.destination, &tracee, Some(port_table))?;
+            let Some(destination) = destination else {
+                continue;
+            };
+            let timestamp = dreamvm_trace::message::snapshot_timestamp(
+                dreamvm_trace::flags::ts_type(route.flags),
+            );
+            let recipe = dreamvm_process::ResidentCallTraceRecipe::name_event(
+                tracee.clone(),
+                name.clone(),
+                registered,
+                timestamp,
+            );
+            match destination {
+                SelectedTraceDestination::Process(tracer) => {
+                    let Some(route) = self
+                        .context
+                        .state
+                        .prepare_resident_delivery_route(&tracer)?
+                    else {
+                        continue;
+                    };
+                    let delivery = route.prepare_call_trace(recipe).map_err(|_| ())?;
+                    events.push(Some(Event::Process(delivery)));
+                }
+                SelectedTraceDestination::Port(port) => {
+                    let mut event = crate::task::PendingSelectedPortTrace::new(
+                        port,
+                        recipe.into_selected_port_parts(),
+                    );
+                    // Both variable atoms obey erly-symbols' 255-codepoint cap,
+                    // so their UTF-8 payloads total at most 2040 bytes. PID,
+                    // tuple, timestamp, and tag framing fit in the remainder.
+                    match event.advance(4_096) {
+                        crate::task::SelectedPortTraceAdvance::Ready {
+                            work_charged: charged,
+                        } => work_charged = work_charged.saturating_add(charged),
+                        crate::task::SelectedPortTraceAdvance::Pending { .. }
+                        | crate::task::SelectedPortTraceAdvance::Fatal { .. } => return Err(()),
+                    }
+                    let bytes = event
+                        .ready
+                        .take()
+                        .expect("a scalar registration event fits one bounded frame");
+                    payloads.push((event.port.clone(), bytes));
+                    events.push(Some(Event::Port(event)));
+                }
+                SelectedTraceDestination::Module { .. } => unreachable!("built-in tracer resolved"),
+            }
+        }
+        let port_batch = if payloads.is_empty() {
+            None
+        } else {
+            Some(
+                port_table
+                    .prepare_selected_trace_port_batch(payloads)
+                    .map_err(|_| ())?,
+            )
+        };
+        Ok((events, port_batch, work_charged))
+    }
+
+    /// Resume only frozen registration traces. The name operation never
+    /// repeats, and a durable event advances before any retirement incident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn publish_running_selected_name_registry(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        mut pending: crate::task::PendingResidentNameRegistry,
+    ) -> RunningResidentMaterialization<
+        crate::task::PendingResidentNameRegistry,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use crate::task::PendingResidentNameRegistryTrace as Event;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        while pending.next < pending.events.len() {
+            let event = pending.events[pending.next]
+                .take()
+                .expect("one registration event remains frozen");
+            match event {
+                Event::Process(delivery) => {
+                    pending.next += 1;
+                    if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                        &mut self.context,
+                        delivery,
+                    ) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
+                    }
+                }
+                Event::Port(event) => {
+                    let delivered = pending
+                        .port_batch
+                        .as_mut()
+                        .expect("all registration frames retain one prevalidated port batch")
+                        .commit_next(port_table)
+                        .expect("one registration route owns one admitted frame");
+                    pending.next += 1;
+                    if delivered && let Err(incident) = event.finish_after_port_commit() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
+                    }
+                }
+            }
+        }
+        match task.interp.finish_direct_process_bif_return_atom(
+            heap_scope,
+            pending.call,
+            &pending.result,
+        ) {
+            Ok(()) => RunningResidentMaterialization::Installed,
+            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+        }
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn settle_running_direct_process_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
         invocation: dreamvm_interp::ResidentStatelessBifInvocation,
         effect: Option<dreamvm_process::SelectedProcessBifEffect>,
@@ -29670,6 +29954,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::NameRegistry(operation)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_name_registry(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    operation,
+                );
+            }
+
             (
                 ResidentStatelessBifInvocation::Synchronous {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
@@ -29698,7 +29999,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
                 return self.settle_running_selected_async_timer_access(
-                    task, heap_scope, call, reference, arming_home, cancel, info,
+                    task,
+                    heap_scope,
+                    call,
+                    reference,
+                    arming_home,
+                    cancel,
+                    info,
                 );
             }
             (
@@ -29794,7 +30101,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let demonitor_flush = match effect.as_ref() {
             Some(dreamvm_process::SelectedProcessBifEffect::Demonitor { flush: true, .. }) => {
-                let multi = self.context.state.arc_atom_table().intern("false")
+                let multi = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern("false")
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 Some(task.interp.prepare_direct_demonitor_flush(&call, multi)?)
             }
@@ -30071,9 +30382,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow => {
                                     ("invalid", 0, false)
                                 }
-                                dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => {
-                                    (kind, 0, false)
-                                }
+                                dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
+                                    kind, ..
+                                } => (kind, 0, false),
                                 dreamvm_bif_traits::ExceptionSpec::ExitBadarg => {
                                     ("badarg", 0, false)
                                 }
@@ -30410,18 +30721,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         |term_lease, inventory| {
                             let options = options.detach(heap_scope, term_lease)?;
                             let name = name.detach(heap_scope, term_lease)?;
-                            let target = match std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| {
+                            let target =
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     dreamvm_port::decode_owned_port_open(name, options)
-                                }),
-                            ) {
-                                Ok(Ok(target)) => target,
-                                Ok(Err(error)) => return Ok(Err(error)),
-                                Err(payload) => {
-                                    crate::host_attachment::retire_panic_contained(payload);
-                                    return Err(ResidentStatelessBifFailure::TerminalInstall);
-                                }
-                            };
+                                })) {
+                                    Ok(Ok(target)) => target,
+                                    Ok(Err(error)) => return Ok(Err(error)),
+                                    Err(payload) => {
+                                        crate::host_attachment::retire_panic_contained(payload);
+                                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                                    }
+                                };
                             let prepared_open =
                                 match port_table.prepare_selected_port_open(target, owner) {
                                     Ok(prepared) => prepared,
@@ -30534,7 +30844,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .intern(reason.as_str())
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
                             .and_then(|atom| {
-                                task.interp.prepare_direct_port_atom_return(heap_scope, &atom)
+                                task.interp
+                                    .prepare_direct_port_atom_return(heap_scope, &atom)
                             });
                         let word = match word {
                             Ok(word) => word,
@@ -32870,6 +33181,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::ProcessLiveness {
+                query,
                 target,
                 requester,
                 ack,
@@ -32897,7 +33209,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Some(route) => Ok(PreparedSelectedProcessBifEffect {
                         request: Some(
                             route
-                                .prepare_process_liveness_request(reply)
+                                .prepare_process_boolean_query(query, reply)
                                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
                         ),
                         failure_reply: None,
@@ -33082,6 +33394,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // preparation. A mismatched pair fails closed without reviving
                 // the retired direct-delivery path.
                 drop(ticket);
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
+            dreamvm_process::SelectedProcessBifEffect::NameRegistry(_) => {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
             dreamvm_process::SelectedProcessBifEffect::LocalSpawn(_) => {
@@ -35162,9 +35477,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
         Ok(true)
     }
 
-    fn install_trace_session_badarg(
-        &mut self,
-    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+    fn install_trace_session_badarg(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         if self.task.interp.publish_resident_yielding_guard_failure()? {
             return Ok(());
         }
@@ -35239,7 +35552,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         let proposed = if request.enable {
             Some(match &request.destination {
                 Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
-                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(pid.clone()))
+                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(
+                        pid.clone(),
+                    ))
                 }
                 Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
                     SelectedTraceeAssociation::Direct(SelectedTraceDestination::Port(port.clone()))
@@ -35257,9 +35572,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         self.install_trace_session_badarg()?;
                         return Ok(YieldingTrace4Settlement::Raised);
                     };
-                    let association = SelectedTraceeAssociation::Session(std::sync::Arc::downgrade(
-                        &handle,
-                    ));
+                    let association =
+                        SelectedTraceeAssociation::Session(std::sync::Arc::downgrade(&handle));
                     session_tracer_pin = Some(handle);
                     association
                 }
@@ -35278,9 +35592,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 selected_trace4_associations_match,
                 |old, _tracee| match old.destination() {
                     None => Ok(false),
-                    Some(SelectedTraceDestination::Process(pid)) => {
-                        Ok(ops.is_alive_observed(&pid))
-                    }
+                    Some(SelectedTraceDestination::Process(pid)) => Ok(ops.is_alive_observed(&pid)),
                     Some(SelectedTraceDestination::Port(port)) => {
                         Ok(port_table.is_port_open(&port).unwrap_or(false))
                     }
@@ -35336,11 +35648,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         };
         let publication_target = request.target.clone();
         let aggregate_flags = prepared.aggregate_process_flags;
-        let (resident, task, heap_scope) = (
-            &mut self.resident,
-            &mut self.task,
-            &mut self.heap_scope,
-        );
+        let (resident, task, heap_scope) =
+            (&mut self.resident, &mut self.task, &mut self.heap_scope);
         let applied = resident.with_resident_ops(heap_scope, |ops| {
             ops.with_selected_tracee_aggregate(&request.target, aggregate_flags, || {
                 task.interp
@@ -35929,7 +36238,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             subject,
             byte_start,
             byte_len,
-        )? else {
+        )?
+        else {
             return Err(dreamvm_error::YieldingResumeFailure::Projection);
         };
         let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
@@ -36105,10 +36415,13 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .interp
             .prepare_resident_yielding_map_snapshot_batch(snapshot, accumulator, limit)?
         {
-            let local = self.task.interp.resident_yielding_root_category_ordinals(&[
-                prepared.map_root(),
-                prepared.accumulator_root(),
-            ])?;
+            let local = self
+                .task
+                .interp
+                .resident_yielding_root_category_ordinals(&[
+                    prepared.map_root(),
+                    prepared.accumulator_root(),
+                ])?;
             let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
             let root_plan = RootCountPlan::running(
                 self.resident.process(),
@@ -36148,9 +36461,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                                     let (roots, zero_roots, refresh) =
                                         inventory.into_process_region_collection_parts();
                                     retained_zero_roots = Some(zero_roots);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
-                                        (roots, refresh),
-                                    )
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                        roots, refresh,
+                                    ))
                                 },
                             );
                             drop(retained_zero_roots);
@@ -36176,20 +36489,22 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 });
             }
         }
-        Ok(match self.install_map_snapshot_step(snapshot, accumulator)? {
-            dreamvm_error::YieldingMapSnapshotStep::Pending { reductions } => {
-                dreamvm_error::YieldingMapSnapshotBatchStep::Pending { reductions }
-            }
-            dreamvm_error::YieldingMapSnapshotStep::End => {
-                dreamvm_error::YieldingMapSnapshotBatchStep::End
-            }
-            dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more } => {
-                dreamvm_error::YieldingMapSnapshotBatchStep::Advanced {
-                    associations: 1,
-                    has_more,
+        Ok(
+            match self.install_map_snapshot_step(snapshot, accumulator)? {
+                dreamvm_error::YieldingMapSnapshotStep::Pending { reductions } => {
+                    dreamvm_error::YieldingMapSnapshotBatchStep::Pending { reductions }
                 }
-            }
-        })
+                dreamvm_error::YieldingMapSnapshotStep::End => {
+                    dreamvm_error::YieldingMapSnapshotBatchStep::End
+                }
+                dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more } => {
+                    dreamvm_error::YieldingMapSnapshotBatchStep::Advanced {
+                        associations: 1,
+                        has_more,
+                    }
+                }
+            },
+        )
     }
 
     fn install_map_snapshot_step(
@@ -37220,7 +37535,9 @@ enum SelectedNativeHostLinkOutcome {
 #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
 impl PendingSelectedHostRelationship {
     fn take(mut self) -> HostOp {
-        self.0.take().expect("one retained host relationship is consumed once")
+        self.0
+            .take()
+            .expect("one retained host relationship is consumed once")
     }
 }
 
@@ -39274,7 +39591,10 @@ impl ProcessKernel {
     ) -> SelectedReceiveTraceService {
         if !self.pending_selected_receive_traces.contains_key(target) {
             if !self
-                .with_resident(target, dreamvm_process::Process::has_selected_receive_trace_holder)
+                .with_resident(
+                    target,
+                    dreamvm_process::Process::has_selected_receive_trace_holder,
+                )
                 .unwrap_or(false)
             {
                 return SelectedReceiveTraceService::None;
@@ -39284,7 +39604,8 @@ impl ProcessKernel {
             }
             let prepared = match self.resident_execution_kind(target) {
                 Some(kind @ (ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless)) => {
-                    let Ok((state, residents, _absence)) = self.split_resident_gc_owner(target) else {
+                    let Ok((state, residents, _absence)) = self.split_resident_gc_owner(target)
+                    else {
                         return SelectedReceiveTraceService::Pending;
                     };
                     let Some(mut lease) = residents.lease_pid(target).ok().flatten() else {
@@ -39293,7 +39614,8 @@ impl ProcessKernel {
                     let term_lease = state.term_domain_lease();
                     let prepared = match kind {
                         ResidentExecutionKind::Beam => lease.with_active_beam(|scope| {
-                            let (_task, mut heap_scope, _store_roots, mut resident) = scope.into_parts();
+                            let (_task, mut heap_scope, _store_roots, mut resident) =
+                                scope.into_parts();
                             prepare_selected_receive_trace_batch(
                                 state,
                                 resident.process_mut(),
@@ -39302,8 +39624,8 @@ impl ProcessKernel {
                                 port_table.as_deref(),
                             )
                         }),
-                        ResidentExecutionKind::Taskless => lease.with_taskless_gc_scope(
-                            |process, mut heap_scope, _store_roots| {
+                        ResidentExecutionKind::Taskless => {
+                            lease.with_taskless_gc_scope(|process, mut heap_scope, _store_roots| {
                                 prepare_selected_receive_trace_batch(
                                     state,
                                     process,
@@ -39311,15 +39633,18 @@ impl ProcessKernel {
                                     term_lease,
                                     port_table.as_deref(),
                                 )
-                            },
-                        ),
+                            })
+                        }
                         _ => unreachable!("the selected rooted receive kind was classified"),
                     };
-                    lease.restore_origin().expect("one receive service restores its exact resident origin");
+                    lease
+                        .restore_origin()
+                        .expect("one receive service restores its exact resident origin");
                     prepared
                 }
                 Some(ResidentExecutionKind::RustHost) => {
-                    let Some((directory, key)) = self.host_attachments.active_identity(target) else {
+                    let Some((directory, key)) = self.host_attachments.active_identity(target)
+                    else {
                         return SelectedReceiveTraceService::Pending;
                     };
                     let Ok((state, residents, _native_owner)) =
@@ -39343,19 +39668,29 @@ impl ProcessKernel {
                             )
                         },
                     );
-                    lease.restore_origin().expect("one receive service restores its exact resident origin");
+                    lease
+                        .restore_origin()
+                        .expect("one receive service restores its exact resident origin");
                     prepared
                 }
                 _ => return SelectedReceiveTraceService::Pending,
             };
             let batch = match prepared {
                 Ok(SelectedReceiveTracePreparation::Ready(batch)) => batch,
-                Ok(SelectedReceiveTracePreparation::Pending) | Err(_) => return SelectedReceiveTraceService::Pending,
-                Ok(SelectedReceiveTracePreparation::Fatal) => return SelectedReceiveTraceService::Fatal(
-                    contain_failed_resident_staged_front(Vec::new(), None),
-                ),
+                Ok(SelectedReceiveTracePreparation::Pending) | Err(_) => {
+                    return SelectedReceiveTraceService::Pending;
+                }
+                Ok(SelectedReceiveTracePreparation::Fatal) => {
+                    return SelectedReceiveTraceService::Fatal(
+                        contain_failed_resident_staged_front(Vec::new(), None),
+                    );
+                }
             };
-            assert!(self.pending_selected_receive_traces.insert(target.clone(), batch).is_none());
+            assert!(
+                self.pending_selected_receive_traces
+                    .insert(target.clone(), batch)
+                    .is_none()
+            );
         }
 
         self.advance_selected_receive_trace_batch(target, port_table)
@@ -39371,26 +39706,41 @@ impl ProcessKernel {
     ) -> SelectedReceiveTraceService {
         use crate::task::SelectedPortTraceAdvance;
 
-        let Some(bookmark) = self.pending_selected_receive_traces.get(target).map(|batch| batch.bookmark) else {
+        let Some(bookmark) = self
+            .pending_selected_receive_traces
+            .get(target)
+            .map(|batch| batch.bookmark)
+        else {
             return SelectedReceiveTraceService::None;
         };
-        let still_owned = self.with_resident(target, |process| {
-            process.selected_receive_trace_holder().is_some_and(|holder| holder.bookmark == bookmark)
-        }).unwrap_or(false);
+        let still_owned = self
+            .with_resident(target, |process| {
+                process
+                    .selected_receive_trace_holder()
+                    .is_some_and(|holder| holder.bookmark == bookmark)
+            })
+            .unwrap_or(false);
         if !still_owned {
             self.pending_selected_receive_traces.remove(target);
             return SelectedReceiveTraceService::Completed;
         }
 
-        let batch = self.pending_selected_receive_traces.get_mut(target)
+        let batch = self
+            .pending_selected_receive_traces
+            .get_mut(target)
             .expect("one observed receive batch remains indexed");
         if batch.port_batch.is_none() {
             let mut encode_failure = None;
             for route in &mut batch.routes {
-                let PendingSelectedReceiveTraceRoute::Port(event) = route else { continue };
-                if event.ready.is_some() { continue; }
+                let PendingSelectedReceiveTraceRoute::Port(event) = route else {
+                    continue;
+                };
+                if event.ready.is_some() {
+                    continue;
+                }
                 match event.advance(4_096) {
-                    SelectedPortTraceAdvance::Pending { .. } | SelectedPortTraceAdvance::Ready { .. } => {
+                    SelectedPortTraceAdvance::Pending { .. }
+                    | SelectedPortTraceAdvance::Ready { .. } => {
                         return SelectedReceiveTraceService::Pending;
                     }
                     SelectedPortTraceAdvance::Fatal { error, .. } => {
@@ -39402,13 +39752,18 @@ impl ProcessKernel {
             if let Some(error) = encode_failure {
                 tracing::error!(?error, "selected receive IP trace encoding rejected");
                 self.pending_selected_receive_traces.remove(target);
-                return SelectedReceiveTraceService::Fatal(
-                    contain_failed_resident_staged_front(Vec::new(), None),
-                );
+                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
+                    Vec::new(),
+                    None,
+                ));
             }
         }
 
-        let port_count = batch.routes.iter().filter(|route| matches!(route, PendingSelectedReceiveTraceRoute::Port(_))).count();
+        let port_count = batch
+            .routes
+            .iter()
+            .filter(|route| matches!(route, PendingSelectedReceiveTraceRoute::Port(_)))
+            .count();
         if port_count != 0 && batch.port_batch.is_none() {
             let Some(table) = port_table.as_deref_mut() else {
                 return SelectedReceiveTraceService::Pending;
@@ -49308,9 +49663,8 @@ impl ProcessKernel {
         }
         let dest = match dest {
             SendDest::LocalName(name) => {
-                let Some(RegName::Pid(target)) = self
-                    .state()
-                    .whereis_name(&AtomIndex::pack(name, 0, 0))
+                let Some(RegName::Pid(target)) =
+                    self.state().whereis_name(&AtomIndex::pack(name, 0, 0))
                 else {
                     if let Some(incident) = source.retire_with_incident() {
                         crate::host_attachment::retire_panic_contained(incident);
@@ -49611,9 +49965,8 @@ impl ProcessKernel {
                         self.settle_selected_off_vm_send(pending.from, dest, message)
                     }
                     #[cfg(not(feature = "beam"))]
-                    PendingSelectedHostPublicationPurpose::NativeSend { generation, dest } => {
-                        self.settle_selected_native_host_send(pending.from, generation, dest, message)
-                    }
+                    PendingSelectedHostPublicationPurpose::NativeSend { generation, dest } => self
+                        .settle_selected_native_host_send(pending.from, generation, dest, message),
                     #[cfg(feature = "beam")]
                     PendingSelectedHostPublicationPurpose::Exit {
                         to,
@@ -50098,12 +50451,15 @@ impl ProcessKernel {
         let target = match dest.clone() {
             SendDest::LocalPid(target) => Some((target, None)),
             SendDest::LocalAliasRef { alias_ref } | SendDest::AliasRef { alias_ref }
-                if alias_ref.local_parts(self.state().identity_domain()).is_some() =>
+                if alias_ref
+                    .local_parts(self.state().identity_domain())
+                    .is_some() =>
             {
                 if let Some(target) = self.state().resolve_alias(&alias_ref) {
                     Some((target, Some(alias_ref)))
                 } else {
-                    let reservation = match self.state().reserve_selected_channel_alias(&alias_ref) {
+                    let reservation = match self.state().reserve_selected_channel_alias(&alias_ref)
+                    {
                         Ok(Some(reservation)) => reservation,
                         Ok(None) => {
                             if let Some(incident) = retire_selected_send_values(message) {
@@ -50118,9 +50474,11 @@ impl ProcessKernel {
                     };
                     match reservation.commit() {
                         Some(sender) => {
-                            if let Err(incident) = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| sender.send_owned(message)),
-                            ) {
+                            if let Err(incident) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    sender.send_owned(message)
+                                }))
+                            {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
                         }
@@ -50166,7 +50524,8 @@ impl ProcessKernel {
             self.retry_selected_native_host_send(from, generation, dest, message);
             return true;
         }
-        let payload = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
+        let payload =
+            dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
         let delivery = if let Some(alias) = alias {
             let recipe = payload.into_alias_signal_with_storage(alias, false, roles);
             match route.prepare_signal_recipe_recover(recipe) {
@@ -50740,7 +51099,9 @@ impl ProcessKernel {
             }
         };
         match target {
-            Some(target) => self.settle_selected_native_off_vm_local_call(alias, from, target, message),
+            Some(target) => {
+                self.settle_selected_native_off_vm_local_call(alias, from, target, message)
+            }
             None => {
                 self.fail_selected_off_vm_call(&alias, "noproc");
                 drop(message);
@@ -50793,7 +51154,8 @@ impl ProcessKernel {
             self.retry_selected_native_off_vm_local_call(alias, from, target, message);
             return true;
         }
-        let payload = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
+        let payload =
+            dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
         let staged = payload.into_local_message_with_storage(
             false,
             dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
@@ -50815,7 +51177,11 @@ impl ProcessKernel {
             }
             return true;
         };
-        match self.state_mut().try_insert_monitored_channel_alias(alias.clone(), target.clone(), sender) {
+        match self.state_mut().try_insert_monitored_channel_alias(
+            alias.clone(),
+            target.clone(),
+            sender,
+        ) {
             Ok(()) => {}
             Err(dreamvm_process::SelectedMonitoredChannelAliasAdmissionFailure::Retry(sender)) => {
                 self.restore_pending_eval(alias.clone(), sender);
@@ -50826,7 +51192,9 @@ impl ProcessKernel {
                 return true;
             }
             Err(dreamvm_process::SelectedMonitoredChannelAliasAdmissionFailure::NoProc(sender)) => {
-                sender.server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")));
+                sender.server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                    "noproc",
+                )));
                 if let Some(incident) = retire_selected_send_values((delivery, message)) {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
@@ -52791,40 +53159,42 @@ impl ProcessKernel {
                 {
                     assert!(self.pending_selected_host_relationship.is_none());
                     self.pending_selected_host_relationship =
-                        Some(PendingSelectedHostRelationship(Some(HostOp::CommitMonitor {
-                            from,
-                            target,
-                            ref_,
-                        })));
+                        Some(PendingSelectedHostRelationship(Some(
+                            HostOp::CommitMonitor { from, target, ref_ },
+                        )));
                 }
                 None
             }
             HostOp::Demonitor { from, ref_, ack } => {
-                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
-                    || !self.resident_is_alive(&from)
-                {
-                    Err(ProcessEffectError::ProcessGone)
-                } else {
-                    match self.commit_selected_native_host_demonitor(&from, &ref_) {
-                        Ok(active) => Ok(ProcessEffectOutcome::Demonitored(active)),
-                        Err(()) => {
-                            assert!(self.pending_selected_host_relationship.is_none());
-                            self.pending_selected_host_relationship =
-                                Some(PendingSelectedHostRelationship(Some(HostOp::Demonitor {
-                                    from,
-                                    ref_,
-                                    ack,
-                                })));
-                            return None;
+                let outcome =
+                    if from.local_parts(self.state.identity_domain()).is_none()
+                        || !self.resident_is_alive(&from)
+                    {
+                        Err(ProcessEffectError::ProcessGone)
+                    } else {
+                        match self.commit_selected_native_host_demonitor(&from, &ref_) {
+                            Ok(active) => Ok(ProcessEffectOutcome::Demonitored(active)),
+                            Err(()) => {
+                                assert!(self.pending_selected_host_relationship.is_none());
+                                self.pending_selected_host_relationship =
+                                    Some(PendingSelectedHostRelationship(Some(
+                                        HostOp::Demonitor { from, ref_, ack },
+                                    )));
+                                return None;
+                            }
                         }
-                    }
-                };
+                    };
                 if let Some(ack) = ack {
                     ack.complete(outcome);
                 }
                 None
             }
-            HostOp::Link { from, to, deferred, ack } => {
+            HostOp::Link {
+                from,
+                to,
+                deferred,
+                ack,
+            } => {
                 let outcome = if from.local_parts(self.state.identity_domain()).is_none()
                     || !self.resident_is_alive(&from)
                 {
@@ -52845,17 +53215,21 @@ impl ProcessKernel {
                     }
                 } else {
                     match self.commit_selected_native_host_link(&from, &to) {
-                        Ok(SelectedNativeHostLinkOutcome::Linked) =>
-                            Ok(ProcessEffectOutcome::Done),
-                        Ok(SelectedNativeHostLinkOutcome::Missing) =>
-                            Err(ProcessEffectError::NoProcess),
-                        Ok(SelectedNativeHostLinkOutcome::Contained) =>
-                            Err(ProcessEffectError::ProcessGone),
+                        Ok(SelectedNativeHostLinkOutcome::Linked) => Ok(ProcessEffectOutcome::Done),
+                        Ok(SelectedNativeHostLinkOutcome::Missing) => {
+                            Err(ProcessEffectError::NoProcess)
+                        }
+                        Ok(SelectedNativeHostLinkOutcome::Contained) => {
+                            Err(ProcessEffectError::ProcessGone)
+                        }
                         Err(()) => {
                             assert!(self.pending_selected_host_relationship.is_none());
                             self.pending_selected_host_relationship =
                                 Some(PendingSelectedHostRelationship(Some(HostOp::Link {
-                                    from, to, deferred, ack,
+                                    from,
+                                    to,
+                                    deferred,
+                                    ack,
                                 })));
                             return None;
                         }
@@ -52883,7 +53257,8 @@ impl ProcessKernel {
                     assert!(self.pending_selected_host_relationship.is_none());
                     self.pending_selected_host_relationship =
                         Some(PendingSelectedHostRelationship(Some(HostOp::CommitLink {
-                            from, to,
+                            from,
+                            to,
                         })));
                 }
                 None
@@ -52897,14 +53272,17 @@ impl ProcessKernel {
                     Err(ProcessEffectError::RemoteUnsupported)
                 } else {
                     match self.commit_selected_native_host_unlink(&from, &to) {
-                        Ok(SelectedNativeHostLinkOutcome::Contained) =>
-                            Err(ProcessEffectError::ProcessGone),
+                        Ok(SelectedNativeHostLinkOutcome::Contained) => {
+                            Err(ProcessEffectError::ProcessGone)
+                        }
                         Ok(_) => Ok(ProcessEffectOutcome::Done),
                         Err(()) => {
                             assert!(self.pending_selected_host_relationship.is_none());
                             self.pending_selected_host_relationship =
                                 Some(PendingSelectedHostRelationship(Some(HostOp::Unlink {
-                                    from, to, ack,
+                                    from,
+                                    to,
+                                    ack,
                                 })));
                             return None;
                         }
@@ -53929,7 +54307,10 @@ impl ProcessKernel {
         let reason = match reason {
             crate::spawn_child::ChildCloseReason::Source(source) => {
                 self.accept_selected_native_exit_source(
-                    pid.clone(), generation, source, Some((None, ticket)),
+                    pid.clone(),
+                    generation,
+                    source,
+                    Some((None, ticket)),
                 );
                 return;
             }
@@ -53939,7 +54320,9 @@ impl ProcessKernel {
             .select_claimed_startup_close_request(pid, generation, reason, &ticket)
             .expect("an exact claimed child close retains terminal authority");
         match terminal {
-            ResidentTerminalStart::Ready(selected) => self.finish_selected_resident_terminal(selected),
+            ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_resident_terminal(selected)
+            }
             ResidentTerminalStart::Prepared(prepared) => {
                 self.finish_prepared_selected_resident_terminal(prepared)
             }
@@ -53960,23 +54343,32 @@ impl ProcessKernel {
     ) {
         let terminal = match reason {
             crate::spawn_child::ChildCloseReason::Kill => self.select_owned_startup_close_request(
-                &pid, generation, kind,
-                dreamvm_process::SelectedStartupCloseReason::from_owned(
-                    OwnedTerm::portable_atom(erly_symbols::Atom::known("killed"))),
+                &pid,
+                generation,
+                kind,
+                dreamvm_process::SelectedStartupCloseReason::from_owned(OwnedTerm::portable_atom(
+                    erly_symbols::Atom::known("killed"),
+                )),
                 &ticket,
             ),
-            crate::spawn_child::ChildCloseReason::Owned(reason) =>
-                self.select_owned_startup_close_request(&pid, generation, kind, reason, &ticket),
+            crate::spawn_child::ChildCloseReason::Owned(reason) => {
+                self.select_owned_startup_close_request(&pid, generation, kind, reason, &ticket)
+            }
             crate::spawn_child::ChildCloseReason::Source(source) => {
                 self.accept_selected_native_exit_source(
-                    pid, generation, source, Some((Some(kind), ticket)),
+                    pid,
+                    generation,
+                    source,
+                    Some((Some(kind), ticket)),
                 );
                 return;
             }
         }
         .expect("an exact child close retains terminal authority");
         match terminal {
-            ResidentTerminalStart::Ready(selected) => self.finish_selected_resident_terminal(selected),
+            ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_resident_terminal(selected)
+            }
             ResidentTerminalStart::Prepared(prepared) => {
                 self.finish_prepared_selected_resident_terminal(prepared)
             }
@@ -54108,15 +54500,15 @@ impl ProcessKernel {
                         self.finish_native_selected_owner_child_close(&pid, generation, close);
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
                         {
-                        if self
-                            .state()
-                            .pid_directory_handle()
-                            .directory_generation(&pid)
-                            == Some(generation)
-                        {
-                            self.terminate_process(&pid, close.reason().into_exit_reason());
-                        }
-                        close.complete();
+                            if self
+                                .state()
+                                .pid_directory_handle()
+                                .directory_generation(&pid)
+                                == Some(generation)
+                            {
+                                self.terminate_process(&pid, close.reason().into_exit_reason());
+                            }
+                            close.complete();
                         }
                     }
                 }
@@ -54207,7 +54599,7 @@ impl ProcessKernel {
                                 .directory_generation(&pid)
                                 == Some(generation)
                             {
-                            self.terminate_process(&pid, close.reason().into_exit_reason());
+                                self.terminate_process(&pid, close.reason().into_exit_reason());
                             }
                             close.complete();
                         }
@@ -54268,10 +54660,10 @@ impl ProcessKernel {
                             self.finish_native_selected_owner_child_close(&pid, generation, close);
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             {
-                            if current {
-                                self.terminate_process(&pid, close.reason().into_exit_reason());
-                            }
-                            close.complete();
+                                if current {
+                                    self.terminate_process(&pid, close.reason().into_exit_reason());
+                                }
+                                close.complete();
                             }
                         }
                         continue;
@@ -54288,15 +54680,15 @@ impl ProcessKernel {
                         self.finish_native_selected_owner_child_close(&pid, generation, close);
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
                         {
-                        if self
-                            .state()
-                            .pid_directory_handle()
-                            .directory_generation(&pid)
-                            == Some(generation)
-                        {
-                            self.terminate_process(&pid, close.reason().into_exit_reason());
-                        }
-                        close.complete();
+                            if self
+                                .state()
+                                .pid_directory_handle()
+                                .directory_generation(&pid)
+                                == Some(generation)
+                            {
+                                self.terminate_process(&pid, close.reason().into_exit_reason());
+                            }
+                            close.complete();
                         }
                     }
                     if let Some(close) = terminal.acknowledge(reply) {
@@ -54304,15 +54696,15 @@ impl ProcessKernel {
                         self.finish_native_selected_owner_child_close(&pid, generation, close);
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
                         {
-                        if self
-                            .state()
-                            .pid_directory_handle()
-                            .directory_generation(&pid)
-                            == Some(generation)
-                        {
-                            self.terminate_process(&pid, close.reason().into_exit_reason());
-                        }
-                        close.complete();
+                            if self
+                                .state()
+                                .pid_directory_handle()
+                                .directory_generation(&pid)
+                                == Some(generation)
+                            {
+                                self.terminate_process(&pid, close.reason().into_exit_reason());
+                            }
+                            close.complete();
                         }
                     }
                 }
@@ -54718,7 +55110,9 @@ impl ProcessKernel {
         monitor_ref: Option<DreamRef>,
     ) -> ResidentSignalFoldSliceOutcome {
         let Some(message_plan) = self
-            .with_resident(pid, |process| process.prepare_resident_signal_fold_message(request))
+            .with_resident(pid, |process| {
+                process.prepare_resident_signal_fold_message(request)
+            })
             .and_then(Result::ok)
         else {
             return ResidentSignalFoldSliceOutcome::Retry;
@@ -54772,14 +55166,18 @@ impl ProcessKernel {
                     != root_count
                 {
                     let _ = process.cancel_resident_signal_fold_publication(
-                        publication.take().expect("one fold retains its reservation"),
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
                     );
                     return ResidentSignalFoldSliceOutcome::Retry;
                 }
                 let mut ordinals = Vec::new();
                 if ordinals.try_reserve_exact(root_count).is_err() {
                     let _ = process.cancel_resident_signal_fold_publication(
-                        publication.take().expect("one fold retains its reservation"),
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
                     );
                     return ResidentSignalFoldSliceOutcome::Retry;
                 }
@@ -54793,7 +55191,9 @@ impl ProcessKernel {
                 census.retain_selected();
                 if ordinal != counts.total() || ordinals.len() != root_count {
                     let _ = process.cancel_resident_signal_fold_publication(
-                        publication.take().expect("one fold retains its reservation"),
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
                     );
                     return ResidentSignalFoldSliceOutcome::Retry;
                 }
@@ -54802,7 +55202,9 @@ impl ProcessKernel {
                     ordinals.into_boxed_slice(),
                 ) else {
                     let _ = process.cancel_resident_signal_fold_publication(
-                        publication.take().expect("one fold retains its reservation"),
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
                     );
                     return ResidentSignalFoldSliceOutcome::Retry;
                 };
@@ -54826,7 +55228,9 @@ impl ProcessKernel {
                 );
                 let Ok(prepared) = prepared else {
                     let _ = process.cancel_resident_signal_fold_publication(
-                        publication.take().expect("one fold retains its reservation"),
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
                     );
                     return ResidentSignalFoldSliceOutcome::Retry;
                 };
@@ -54837,7 +55241,9 @@ impl ProcessKernel {
                 let Ok(commit) = commit else {
                     drop(retained_zero_roots);
                     let _ = process.cancel_resident_signal_fold_publication(
-                        publication.take().expect("one fold retains its reservation"),
+                        publication
+                            .take()
+                            .expect("one fold retains its reservation"),
                     );
                     return ResidentSignalFoldSliceOutcome::Retry;
                 };
@@ -54853,10 +55259,14 @@ impl ProcessKernel {
                 drop(retained_zero_roots);
                 process.publish_resident_signal_fold(
                     request,
-                    publication.take().expect("one committed fold retains its reservation"),
+                    publication
+                        .take()
+                        .expect("one committed fold retains its reservation"),
                     output[0],
                 );
-                ResidentSignalFoldSliceOutcome::Installed { retirement_incident }
+                ResidentSignalFoldSliceOutcome::Installed {
+                    retirement_incident,
+                }
             },
         );
         lease.finish_parked();
@@ -56098,8 +56508,16 @@ impl ProcessKernel {
                     "selected native drains preclassify internal tasks under Service authority"
                 ),
                 #[cfg(feature = "term-heap-kernel-migration")]
-                Signal::IsProcessAlive { mut reply } => {
-                    reply.mark_process_liveness_alive();
+                Signal::ProcessBooleanQuery { query, mut reply } => {
+                    let value = match query {
+                        dreamvm_process::ProcessBooleanQuery::Alive => true,
+                        dreamvm_process::ProcessBooleanQuery::SystemProcess => {
+                            self.process().flags.system_process
+                        }
+                    };
+                    if value {
+                        reply.mark_process_liveness_alive();
+                    }
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
                     }) {
@@ -58328,11 +58746,9 @@ impl ProcessKernel {
         use dreamvm_process::signal_queue::MonitorObject;
 
         let (resolved, registered_name, object) = match target {
-            HostMonitorTarget::Pid(pid) => (
-                Some(pid.clone()),
-                None,
-                MonitorObject::Pid(pid.clone()),
-            ),
+            HostMonitorTarget::Pid(pid) => {
+                (Some(pid.clone()), None, MonitorObject::Pid(pid.clone()))
+            }
             HostMonitorTarget::Name(name) => {
                 let name = AtomIndex::pack(name.clone(), 0, 0);
                 let node = AtomIndex::pack(self.state.local_node(), 0, 0);
@@ -58359,7 +58775,9 @@ impl ProcessKernel {
                 if self.resident_is_alive_observed(&pid) {
                     let origin_ready = self
                         .with_resident_mut(observer, |process| {
-                            process.try_reserve_selected_process_monitor_origin().is_ok()
+                            process
+                                .try_reserve_selected_process_monitor_origin()
+                                .is_ok()
                         })
                         .unwrap_or(false);
                     if !origin_ready {
@@ -58401,7 +58819,9 @@ impl ProcessKernel {
                     )?;
                     let origin_ready = self
                         .with_resident_mut(observer, |process| {
-                            process.try_reserve_selected_process_monitor_origin().is_ok()
+                            process
+                                .try_reserve_selected_process_monitor_origin()
+                                .is_ok()
                         })
                         .unwrap_or(false);
                     if !origin_ready {
@@ -58511,12 +58931,10 @@ impl ProcessKernel {
                         residents: ResidentAccess::Unleased(&mut self.residents),
                         current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                     };
-                    if let Err(incident) =
-                        dreamvm_process::commit_prepared_resident_signal_delivery(
-                            &mut context,
-                            delivery,
-                        )
-                    {
+                    if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                        &mut context,
+                        delivery,
+                    ) {
                         self.exit_process_with_contained_incident(
                             observer,
                             ExitReason::SystemLimit,
@@ -58556,7 +58974,9 @@ impl ProcessKernel {
             return Ok(SelectedNativeHostLinkOutcome::Missing);
         }
         if self
-            .with_resident(observer, |process| process.selected_process_link_state(target).0)
+            .with_resident(observer, |process| {
+                process.selected_process_link_state(target).0
+            })
             .unwrap_or(false)
         {
             return Ok(SelectedNativeHostLinkOutcome::Linked);
@@ -58578,13 +58998,15 @@ impl ProcessKernel {
             if !target_ready {
                 return Err(());
             }
-            return Ok(if self.with_resident_owner(|owner| {
-                ResidentCallbackContext::link(owner, observer, target)
-            }) {
-                SelectedNativeHostLinkOutcome::Linked
-            } else {
-                SelectedNativeHostLinkOutcome::Missing
-            });
+            return Ok(
+                if self.with_resident_owner(|owner| {
+                    ResidentCallbackContext::link(owner, observer, target)
+                }) {
+                    SelectedNativeHostLinkOutcome::Linked
+                } else {
+                    SelectedNativeHostLinkOutcome::Missing
+                },
+            );
         }
         let Some(route) = self.state.prepare_resident_delivery_route(target)? else {
             return Ok(SelectedNativeHostLinkOutcome::Missing);
@@ -58643,7 +59065,9 @@ impl ProcessKernel {
         };
         let mut roots = Vec::new();
         roots.try_reserve_exact(1).map_err(|_| ())?;
-        roots.push(OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")));
+        roots.push(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+            "noproc",
+        )));
         let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
             target.clone(),
             dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
@@ -58725,7 +59149,9 @@ impl ProcessKernel {
             return Ok(SelectedNativeHostLinkOutcome::Linked);
         }
         let (linked, unlinking) = self
-            .with_resident(observer, |process| process.selected_process_link_state(target))
+            .with_resident(observer, |process| {
+                process.selected_process_link_state(target)
+            })
             .unwrap_or((false, false));
         if !linked || unlinking {
             return Ok(SelectedNativeHostLinkOutcome::Linked);
@@ -58751,7 +59177,8 @@ impl ProcessKernel {
             drop(route);
             return Err(());
         }
-        let Some(id) = self.with_resident(observer, dreamvm_process::Process::next_unlink_id) else {
+        let Some(id) = self.with_resident(observer, dreamvm_process::Process::next_unlink_id)
+        else {
             return Ok(SelectedNativeHostLinkOutcome::Missing);
         };
         let delivery = route
@@ -60829,8 +61256,10 @@ impl ProcessKernel {
                         }
                         #[cfg(feature = "term-heap-kernel-migration")]
                         Desire::DecodeYield => {
-                            self.fibers.get_mut(&pid).expect("pending fiber exists").resume =
-                                Resume::EffectDone;
+                            self.fibers
+                                .get_mut(&pid)
+                                .expect("pending fiber exists")
+                                .resume = Resume::EffectDone;
                             NativeFiberPark::Ready
                         }
                         Desire::MailboxAny { deadline_ms } => {
@@ -60839,8 +61268,8 @@ impl ProcessKernel {
                         Desire::MailboxRefs { refs, deadline_ms } => {
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             {
-                            self.install_fiber_ref_await(&pid, refs, deadline_ms);
-                            NativeFiberPark::RecvRefs
+                                self.install_fiber_ref_await(&pid, refs, deadline_ms);
+                                NativeFiberPark::RecvRefs
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
@@ -60887,12 +61316,13 @@ impl ProcessKernel {
                         Desire::Send { dest, msg } => {
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             {
-                            let _ = self.with_resident_ops(|residents| {
-                                residents.deliver_send(&pid_key, &dest, &msg, true)
-                            });
-                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
-                            fiber.resume = Resume::EffectDone;
-                            NativeFiberPark::Ready
+                                let _ = self.with_resident_ops(|residents| {
+                                    residents.deliver_send(&pid_key, &dest, &msg, true)
+                                });
+                                let fiber =
+                                    self.fibers.get_mut(&pid).expect("pending fiber exists");
+                                fiber.resume = Resume::EffectDone;
+                                NativeFiberPark::Ready
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
@@ -60911,99 +61341,109 @@ impl ProcessKernel {
                         Desire::Link { target } => {
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             {
-                            let resume = if let Some(target) = self.local_pid_key(&target) {
-                                if self.with_resident_ops(|residents| {
-                                    residents.link(&pid_key, &target)
-                                }) {
-                                    Resume::EffectDone
+                                let resume = if let Some(target) = self.local_pid_key(&target) {
+                                    if self.with_resident_ops(|residents| {
+                                        residents.link(&pid_key, &target)
+                                    }) {
+                                        Resume::EffectDone
+                                    } else {
+                                        Resume::EffectNoProcess
+                                    }
                                 } else {
-                                    Resume::EffectNoProcess
-                                }
-                            } else {
-                                Resume::EffectRemoteUnsupported
-                            };
-                            self.fibers
-                                .get_mut(&pid)
-                                .expect("pending fiber exists")
-                                .resume = resume;
-                            NativeFiberPark::Ready
+                                    Resume::EffectRemoteUnsupported
+                                };
+                                self.fibers
+                                    .get_mut(&pid)
+                                    .expect("pending fiber exists")
+                                    .resume = resume;
+                                NativeFiberPark::Ready
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
                                 let (ack, receiver) = ProcessEffectAck::channel();
                                 self.apply_host_op(HostOp::Link {
-                                    from: pid.clone(), to: target, deferred: false, ack: Some(ack),
+                                    from: pid.clone(),
+                                    to: target,
+                                    deferred: false,
+                                    ack: Some(ack),
                                 });
                                 NativeFiberPark::RelationshipAck {
-                                    effect: NativeFiberRelationshipEffect::Link, receiver,
+                                    effect: NativeFiberRelationshipEffect::Link,
+                                    receiver,
                                 }
                             }
                         }
                         Desire::Unlink { target } => {
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             {
-                            let resume =
-                                if target.local_parts(self.state().identity_domain()).is_some() {
-                                    let _ = self.with_resident_ops(|residents| {
-                                        residents.unlink(&pid, &target)
-                                    });
-                                    Resume::EffectDone
-                                } else {
-                                    Resume::EffectRemoteUnsupported
-                                };
-                            self.fibers
-                                .get_mut(&pid)
-                                .expect("pending fiber exists")
-                                .resume = resume;
-                            NativeFiberPark::Ready
+                                let resume =
+                                    if target.local_parts(self.state().identity_domain()).is_some()
+                                    {
+                                        let _ = self.with_resident_ops(|residents| {
+                                            residents.unlink(&pid, &target)
+                                        });
+                                        Resume::EffectDone
+                                    } else {
+                                        Resume::EffectRemoteUnsupported
+                                    };
+                                self.fibers
+                                    .get_mut(&pid)
+                                    .expect("pending fiber exists")
+                                    .resume = resume;
+                                NativeFiberPark::Ready
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
                                 let (ack, receiver) = ProcessEffectAck::channel();
                                 self.apply_host_op(HostOp::Unlink {
-                                    from: pid.clone(), to: target, ack: Some(ack),
+                                    from: pid.clone(),
+                                    to: target,
+                                    ack: Some(ack),
                                 });
                                 NativeFiberPark::RelationshipAck {
-                                    effect: NativeFiberRelationshipEffect::Unlink, receiver,
+                                    effect: NativeFiberRelationshipEffect::Unlink,
+                                    receiver,
                                 }
                             }
                         }
                         Desire::Exit { target, reason } => {
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             {
-                            let resume = if let Some(target_key) = self.local_pid_key(&target) {
-                                let normal_kills = pid == target;
-                                if self.resident_is_alive(&target)
-                                    && self
-                                        .with_resident_mut(&target_key, |process| {
-                                            process.push_signal(Signal::Exit {
-                                                from: pid.clone(),
-                                                reason: ExitReason::from_exit_term(reason),
-                                                link_exit: false,
-                                                normal_kills,
-                                                trace_token: None,
-                                                priority: false,
-                                            });
-                                        })
-                                        .is_some()
-                                {
-                                    self.queue_wakeup(target.clone());
-                                }
-                                Resume::EffectDone
-                            } else {
-                                Resume::EffectRemoteUnsupported
-                            };
-                            self.fibers
-                                .get_mut(&pid)
-                                .expect("pending fiber exists")
-                                .resume = resume;
-                            NativeFiberPark::Ready
+                                let resume = if let Some(target_key) = self.local_pid_key(&target) {
+                                    let normal_kills = pid == target;
+                                    if self.resident_is_alive(&target)
+                                        && self
+                                            .with_resident_mut(&target_key, |process| {
+                                                process.push_signal(Signal::Exit {
+                                                    from: pid.clone(),
+                                                    reason: ExitReason::from_exit_term(reason),
+                                                    link_exit: false,
+                                                    normal_kills,
+                                                    trace_token: None,
+                                                    priority: false,
+                                                });
+                                            })
+                                            .is_some()
+                                    {
+                                        self.queue_wakeup(target.clone());
+                                    }
+                                    Resume::EffectDone
+                                } else {
+                                    Resume::EffectRemoteUnsupported
+                                };
+                                self.fibers
+                                    .get_mut(&pid)
+                                    .expect("pending fiber exists")
+                                    .resume = resume;
+                                NativeFiberPark::Ready
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
                                 if target.local_parts(self.state.identity_domain()).is_none() {
-                                    self.fibers.get_mut(&pid).expect("pending fiber exists").resume =
-                                        Resume::EffectRemoteUnsupported;
+                                    self.fibers
+                                        .get_mut(&pid)
+                                        .expect("pending fiber exists")
+                                        .resume = Resume::EffectRemoteUnsupported;
                                     NativeFiberPark::Ready
                                 } else {
                                     NativeFiberPark::Exit(PendingNativeFiberExit {
@@ -61016,28 +61456,31 @@ impl ProcessKernel {
                         Desire::Monitor { target, ref_ } => {
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             {
-                            let resume = if target
-                                .local_parts(self.state().identity_domain())
-                                .is_some()
-                            {
-                                if self
-                                    .with_resident_ops(|residents| {
-                                        residents.monitor(&pid, &target, ref_.clone())
-                                    })
-                                    .is_none()
-                                {
-                                    let target_key = target.clone();
-                                    self.deliver_immediate_pid_down(&pid_key, &ref_, &target_key);
-                                }
-                                Resume::EffectDone
-                            } else {
-                                Resume::EffectRemoteUnsupported
-                            };
-                            self.fibers
-                                .get_mut(&pid)
-                                .expect("pending fiber exists")
-                                .resume = resume;
-                            NativeFiberPark::Ready
+                                let resume =
+                                    if target.local_parts(self.state().identity_domain()).is_some()
+                                    {
+                                        if self
+                                            .with_resident_ops(|residents| {
+                                                residents.monitor(&pid, &target, ref_.clone())
+                                            })
+                                            .is_none()
+                                        {
+                                            let target_key = target.clone();
+                                            self.deliver_immediate_pid_down(
+                                                &pid_key,
+                                                &ref_,
+                                                &target_key,
+                                            );
+                                        }
+                                        Resume::EffectDone
+                                    } else {
+                                        Resume::EffectRemoteUnsupported
+                                    };
+                                self.fibers
+                                    .get_mut(&pid)
+                                    .expect("pending fiber exists")
+                                    .resume = resume;
+                                NativeFiberPark::Ready
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
@@ -61045,48 +61488,54 @@ impl ProcessKernel {
                                 self.apply_host_op(HostOp::Monitor {
                                     from: pid.clone(),
                                     target: HostMonitorTarget::Pid(target),
-                                    ref_, deferred: false, ack: Some(ack),
+                                    ref_,
+                                    deferred: false,
+                                    ack: Some(ack),
                                 });
                                 NativeFiberPark::RelationshipAck {
-                                    effect: NativeFiberRelationshipEffect::Monitor, receiver,
+                                    effect: NativeFiberRelationshipEffect::Monitor,
+                                    receiver,
                                 }
                             }
                         }
                         Desire::Demonitor { ref_ } => {
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             {
-                            let target = self
-                                .with_resident(&pid_key, |process| {
-                                    process
-                                        .rare_opt()
-                                        .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
-                                })
-                                .flatten();
-                            let active = target.is_some();
-                            if let Some(target) = target {
-                                self.with_resident_ops(|residents| {
-                                    residents.demonitor_target(
-                                        &pid_key,
-                                        &target,
-                                        &MonitorRef(ref_),
-                                        false,
-                                    )
-                                });
-                            }
-                            self.fibers
-                                .get_mut(&pid)
-                                .expect("pending fiber exists")
-                                .resume = Resume::Demonitored(active);
-                            NativeFiberPark::Ready
+                                let target = self
+                                    .with_resident(&pid_key, |process| {
+                                        process
+                                            .rare_opt()
+                                            .and_then(|rare| rare.monitors_out.get(&ref_).cloned())
+                                    })
+                                    .flatten();
+                                let active = target.is_some();
+                                if let Some(target) = target {
+                                    self.with_resident_ops(|residents| {
+                                        residents.demonitor_target(
+                                            &pid_key,
+                                            &target,
+                                            &MonitorRef(ref_),
+                                            false,
+                                        )
+                                    });
+                                }
+                                self.fibers
+                                    .get_mut(&pid)
+                                    .expect("pending fiber exists")
+                                    .resume = Resume::Demonitored(active);
+                                NativeFiberPark::Ready
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
                                 let (ack, receiver) = ProcessEffectAck::channel();
                                 self.apply_host_op(HostOp::Demonitor {
-                                    from: pid.clone(), ref_, ack: Some(ack),
+                                    from: pid.clone(),
+                                    ref_,
+                                    ack: Some(ack),
                                 });
                                 NativeFiberPark::RelationshipAck {
-                                    effect: NativeFiberRelationshipEffect::Demonitor, receiver,
+                                    effect: NativeFiberRelationshipEffect::Demonitor,
+                                    receiver,
                                 }
                             }
                         }
@@ -61098,28 +61547,33 @@ impl ProcessKernel {
                         } => {
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             {
-                            let outcome = match self.state().normalize_fiber_timer_dest(&dest) {
-                                Ok(dest) => {
-                                    // The wheel mints the ref so it carries this
-                                    // scheduler's arming-home stamp.
-                                    let timer_ref = match when {
-                                        TimerDeadline::After(delay_ms) => self
-                                            .state_mut()
-                                            .arm_native_timer(&dest, delay_ms, msg, wrapped),
-                                        TimerDeadline::At(deadline_ms) => self
-                                            .state_mut()
-                                            .arm_native_timer_abs(&dest, deadline_ms, msg, wrapped),
+                                let outcome = match self.state().normalize_fiber_timer_dest(&dest) {
+                                    Ok(dest) => {
+                                        // The wheel mints the ref so it carries this
+                                        // scheduler's arming-home stamp.
+                                        let timer_ref = match when {
+                                            TimerDeadline::After(delay_ms) => self
+                                                .state_mut()
+                                                .arm_native_timer(&dest, delay_ms, msg, wrapped),
+                                            TimerDeadline::At(deadline_ms) => {
+                                                self.state_mut().arm_native_timer_abs(
+                                                    &dest,
+                                                    deadline_ms,
+                                                    msg,
+                                                    wrapped,
+                                                )
+                                            }
+                                        }
+                                        .expect("normalized fiber timer destination is local");
+                                        Resume::TimerArmed(timer_ref)
                                     }
-                                    .expect("normalized fiber timer destination is local");
-                                    Resume::TimerArmed(timer_ref)
-                                }
-                                Err(_) => Resume::EffectRemoteUnsupported,
-                            };
-                            self.fibers
-                                .get_mut(&pid)
-                                .expect("pending fiber exists")
-                                .resume = outcome;
-                            NativeFiberPark::Ready
+                                    Err(_) => Resume::EffectRemoteUnsupported,
+                                };
+                                self.fibers
+                                    .get_mut(&pid)
+                                    .expect("pending fiber exists")
+                                    .resume = outcome;
+                                NativeFiberPark::Ready
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
@@ -61455,7 +61909,11 @@ impl ProcessKernel {
         refs: &[DreamRef],
         strict_gen_call: bool,
     ) -> Result<
-        Option<(OwnedTerm, usize, dreamvm_process::ResidentFiberReceiveMatchKind)>,
+        Option<(
+            OwnedTerm,
+            usize,
+            dreamvm_process::ResidentFiberReceiveMatchKind,
+        )>,
         dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
         self.residents
@@ -61474,11 +61932,15 @@ impl ProcessKernel {
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
             if strict_gen_call {
                 terms.take_native_gen_call_matching_owned_with_kind(
-                    resident.process_mut(), term_lease, refs,
+                    resident.process_mut(),
+                    term_lease,
+                    refs,
                 )
             } else {
                 terms.take_native_mailbox_matching_owned_with_kind(
-                    resident.process_mut(), term_lease, refs,
+                    resident.process_mut(),
+                    term_lease,
+                    refs,
                 )
             }
         });
@@ -61497,7 +61959,10 @@ impl ProcessKernel {
 
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
     fn clear_selected_native_fiber_ref_scan(&mut self, pid: &DreamPid) {
-        let _ = self.with_resident_mut(pid, dreamvm_process::Process::clear_selected_native_ref_scan);
+        let _ = self.with_resident_mut(
+            pid,
+            dreamvm_process::Process::clear_selected_native_ref_scan,
+        );
     }
 
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
@@ -61513,18 +61978,25 @@ impl ProcessKernel {
     ) -> Option<Option<Resume>> {
         let retry = |this: &mut Self, continuation, progressed: &mut bool| {
             *progressed = true;
-            this.restore_fiber_park(observer, NativeFiberPark::GenCallCleanup {
-                server: server.clone(),
-                reply_ref: reply_ref.clone(),
-                continuation,
-                flush,
-                delivery: None,
-            });
+            this.restore_fiber_park(
+                observer,
+                NativeFiberPark::GenCallCleanup {
+                    server: server.clone(),
+                    reply_ref: reply_ref.clone(),
+                    continuation,
+                    flush,
+                    delivery: None,
+                },
+            );
             None
         };
-        let active = self.with_resident_mut(observer, |process| {
-            process.rare_opt().is_some_and(|rare| rare.monitors_out.contains_key(&reply_ref))
-        }).unwrap_or(false);
+        let active = self
+            .with_resident_mut(observer, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.monitors_out.contains_key(&reply_ref))
+            })
+            .unwrap_or(false);
         let co_resident = self.with_resident_mut(&server, |_| ()).is_some();
         if active && !co_resident && delivery.is_none() {
             let route = match self.state.prepare_resident_delivery_route(&server) {
@@ -61545,9 +62017,8 @@ impl ProcessKernel {
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
         };
         if let Some(delivery) = delivery
-            && let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
-                &mut context, delivery,
-            )
+            && let Err(incident) =
+                dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
         {
             crate::host_attachment::retire_panic_contained(incident);
             drop(context);
@@ -61567,7 +62038,11 @@ impl ProcessKernel {
                 let _ = self.with_resident_mut(observer, |process| process.take_fiber_wake_timer());
                 Some(Some(resume))
             }
-            NativeCallCleanupContinuation::Multi { mut scatter, outcome_index, completion } => {
+            NativeCallCleanupContinuation::Multi {
+                mut scatter,
+                outcome_index,
+                completion,
+            } => {
                 scatter.outcomes[outcome_index].1 = completion.into_inner();
                 *progressed = true;
                 self.restore_fiber_park(observer, NativeFiberPark::MultiCallGather(scatter));
@@ -61587,13 +62062,15 @@ impl ProcessKernel {
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
         match selected_native_gen_call_outcome(message, kind) {
-            Ok(resume) => {
-                self.finish_selected_native_gen_call_cleanup(
-                    pid, server, reply_ref, NativeCallCleanupContinuation::Single(resume),
-                    kind != dreamvm_process::ResidentFiberReceiveMatchKind::Down,
-                    None, progressed,
-                )
-            }
+            Ok(resume) => self.finish_selected_native_gen_call_cleanup(
+                pid,
+                server,
+                reply_ref,
+                NativeCallCleanupContinuation::Single(resume),
+                kind != dreamvm_process::ResidentFiberReceiveMatchKind::Down,
+                None,
+                progressed,
+            ),
             Err(message) => {
                 *progressed = true;
                 self.restore_fiber_park(
@@ -61619,7 +62096,10 @@ impl ProcessKernel {
         assert!(scatter.pending.is_empty() && scatter.refs.is_empty());
         assert_eq!(scatter.next_index, scatter.outcomes.len());
         assert!(scatter.outcomes.iter().all(|(_, outcome)| {
-            !matches!(outcome, dreamvm_fiber::channel::MultiCallCompletion::Pending)
+            !matches!(
+                outcome,
+                dreamvm_fiber::channel::MultiCallCompletion::Pending
+            )
         }));
         if let Some(request) = scatter.request.take() {
             if retire_selected_native_multi_call_request(request) {
@@ -61651,24 +62131,32 @@ impl ProcessKernel {
             Ok(_) => unreachable!("a matched native ref has a reply or DOWN outcome"),
             Err(message) => {
                 *progressed = true;
-                self.restore_fiber_park(caller, NativeFiberPark::MultiCallMatched {
-                    scatter, watched_index,
-                    message: SelectedNativeMatchedMessage::new(message), kind,
-                });
+                self.restore_fiber_park(
+                    caller,
+                    NativeFiberPark::MultiCallMatched {
+                        scatter,
+                        watched_index,
+                        message: SelectedNativeMatchedMessage::new(message),
+                        kind,
+                    },
+                );
                 return None;
             }
         };
         let (outcome_index, reply_ref, server) = scatter.pending.remove(watched_index);
         assert_eq!(scatter.refs.remove(watched_index), reply_ref);
         self.finish_selected_native_gen_call_cleanup(
-            caller, server, reply_ref,
+            caller,
+            server,
+            reply_ref,
             NativeCallCleanupContinuation::Multi {
                 scatter,
                 outcome_index,
                 completion: SelectedNativeMultiCallCompletion::new(completion),
             },
             kind != dreamvm_process::ResidentFiberReceiveMatchKind::Down,
-            None, progressed,
+            None,
+            progressed,
         )
     }
 
@@ -61684,24 +62172,37 @@ impl ProcessKernel {
         }
         let taken = self.take_selected_native_fiber_ref_message(caller, &scatter.refs, true);
         match taken {
-            Ok(Some((message, watched_index, kind))) => {
-                self.finish_selected_native_multi_call_match(
-                    caller, scatter, watched_index, message, kind, progressed,
-                )
-            }
-            Ok(None) if scatter.deadline.is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline) => {
+            Ok(Some((message, watched_index, kind))) => self
+                .finish_selected_native_multi_call_match(
+                    caller,
+                    scatter,
+                    watched_index,
+                    message,
+                    kind,
+                    progressed,
+                ),
+            Ok(None)
+                if scatter
+                    .deadline
+                    .is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline) =>
+            {
                 let (outcome_index, reply_ref, server) = scatter.pending.remove(0);
                 assert_eq!(scatter.refs.remove(0), reply_ref);
                 self.clear_selected_native_fiber_ref_scan(caller);
                 self.finish_selected_native_gen_call_cleanup(
-                    caller, server, reply_ref,
+                    caller,
+                    server,
+                    reply_ref,
                     NativeCallCleanupContinuation::Multi {
                         scatter,
                         outcome_index,
                         completion: SelectedNativeMultiCallCompletion::new(
-                            dreamvm_fiber::channel::MultiCallCompletion::Timeout),
+                            dreamvm_fiber::channel::MultiCallCompletion::Timeout,
+                        ),
                     },
-                    true, None, progressed,
+                    true,
+                    None,
+                    progressed,
                 )
             }
             Ok(None) => {
@@ -61782,14 +62283,21 @@ impl ProcessKernel {
             }
             PendingNativeFiberSendSource::Owned(reason) => reason,
         };
-        if self.with_resident_mut(pid, |process| process.has_selected_seq_trace_token()) != Some(false) {
+        if self.with_resident_mut(pid, |process| process.has_selected_seq_trace_token())
+            != Some(false)
+        {
             if let Some(incident) = retire_selected_send_values(reason) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
             self.terminate_process(pid, ExitReason::SystemLimit);
             return None;
         }
-        match self.publish_selected_host_exit(&pending.target, pid, reason.clone(), pending.target == *pid) {
+        match self.publish_selected_host_exit(
+            &pending.target,
+            pid,
+            reason.clone(),
+            pending.target == *pid,
+        ) {
             SelectedInboundExitPublication::Retry => {
                 pending.source = Some(PendingNativeFiberSendSource::Owned(reason));
                 *progressed = true;
@@ -61879,7 +62387,10 @@ impl ProcessKernel {
             }
             PendingNativeFiberSendSource::Owned(message) => message,
         };
-        let retry = |this: &mut Self, mut pending: PendingNativeFiberSend, message, progressed: &mut bool| {
+        let retry = |this: &mut Self,
+                     mut pending: PendingNativeFiberSend,
+                     message,
+                     progressed: &mut bool| {
             pending.source = Some(PendingNativeFiberSendSource::Owned(message));
             *progressed = true;
             this.restore_fiber_park(pid, NativeFiberPark::Send(pending));
@@ -61911,14 +62422,16 @@ impl ProcessKernel {
                         Ok(reservation) => reservation,
                         Err(()) => return retry(self, pending, message, progressed),
                     };
-                    let callback_incident =
-                        if let Some(sender) = reservation.and_then(|reservation| reservation.commit()) {
-                            std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| sender.send_owned(message.clone())),
-                            ).err()
-                        } else {
-                            None
-                        };
+                    let callback_incident = if let Some(sender) =
+                        reservation.and_then(|reservation| reservation.commit())
+                    {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            sender.send_owned(message.clone())
+                        }))
+                        .err()
+                    } else {
+                        None
+                    };
                     let retirement_incident = retire_selected_send_values(message);
                     let failed = callback_incident.is_some() || retirement_incident.is_some();
                     if let Some(incident) = callback_incident {
@@ -61934,8 +62447,11 @@ impl ProcessKernel {
                     return Some(Some(Resume::EffectDone));
                 }
             }
-            Dest::Pid(_) | Dest::NameOnNode(_, _) | Dest::Alias(_)
-            | Dest::Global(_) | Dest::Via(_, _) => None,
+            Dest::Pid(_)
+            | Dest::NameOnNode(_, _)
+            | Dest::Alias(_)
+            | Dest::Global(_)
+            | Dest::Via(_, _) => None,
         };
         let Some((target, alias)) = target else {
             if let Some(incident) = retire_selected_send_values(message) {
@@ -61945,7 +62461,9 @@ impl ProcessKernel {
             }
             return Some(Some(Resume::EffectDone));
         };
-        if self.with_resident_mut(pid, |process| process.has_selected_seq_trace_token()) != Some(false) {
+        if self.with_resident_mut(pid, |process| process.has_selected_seq_trace_token())
+            != Some(false)
+        {
             if let Some(incident) = retire_selected_send_values(message) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
@@ -61968,7 +62486,8 @@ impl ProcessKernel {
         if roles.try_reserve_exact(1).is_err() {
             return retry(self, pending, message, progressed);
         }
-        let payload = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
+        let payload =
+            dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
         let delivery = if let Some(alias) = alias {
             match route.prepare_signal_recipe_recover(
                 payload.into_alias_signal_with_storage(alias, false, roles),
@@ -61984,13 +62503,11 @@ impl ProcessKernel {
                 }
             }
         } else {
-            match route.prepare_user_message_recover(
-                payload.into_local_message_with_storage(
-                    false,
-                    dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
-                    roles,
-                ),
-            ) {
+            match route.prepare_user_message_recover(payload.into_local_message_with_storage(
+                false,
+                dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+                roles,
+            )) {
                 Ok(delivery) => delivery,
                 Err((route, staged)) => {
                     if let Some(incident) = retire_selected_send_values((route, staged)) {
@@ -62098,7 +62615,9 @@ impl ProcessKernel {
             NativeFiberPark::RecvRefs { refs, deadline } => {
                 let taken = self.take_selected_native_fiber_ref_message(pid, &refs, false);
                 match taken {
-                    Ok(Some((message, _watched_index, _kind))) => Some(Some(Resume::Message(message))),
+                    Ok(Some((message, _watched_index, _kind))) => {
+                        Some(Some(Resume::Message(message)))
+                    }
                     Ok(None) if deadline.is_some_and(|deadline| now >= deadline) => {
                         self.clear_selected_native_fiber_ref_scan(pid);
                         Some(Some(Resume::TimedOut))
@@ -62149,34 +62668,32 @@ impl ProcessKernel {
                 }
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            NativeFiberPark::RelationshipAck { effect, mut receiver } => {
-                match receiver.try_recv() {
-                    Ok(Ok(ProcessEffectOutcome::Demonitored(active)))
-                        if matches!(effect, NativeFiberRelationshipEffect::Demonitor) =>
-                    {
-                        Some(Some(Resume::Demonitored(active)))
-                    }
-                    Ok(Ok(ProcessEffectOutcome::Done)) => Some(Some(Resume::EffectDone)),
-                    Ok(Err(ProcessEffectError::NoProcess)) => {
-                        Some(Some(Resume::EffectNoProcess))
-                    }
-                    Ok(Err(ProcessEffectError::RemoteUnsupported)) => {
-                        Some(Some(Resume::EffectRemoteUnsupported))
-                    }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                        self.restore_fiber_park(
-                            pid,
-                            NativeFiberPark::RelationshipAck { effect, receiver },
-                        );
-                        None
-                    }
-                    Ok(Ok(_)) | Ok(Err(_))
-                    | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                        self.terminate_process(pid, ExitReason::SystemLimit);
-                        None
-                    }
+            NativeFiberPark::RelationshipAck {
+                effect,
+                mut receiver,
+            } => match receiver.try_recv() {
+                Ok(Ok(ProcessEffectOutcome::Demonitored(active)))
+                    if matches!(effect, NativeFiberRelationshipEffect::Demonitor) =>
+                {
+                    Some(Some(Resume::Demonitored(active)))
                 }
-            }
+                Ok(Ok(ProcessEffectOutcome::Done)) => Some(Some(Resume::EffectDone)),
+                Ok(Err(ProcessEffectError::NoProcess)) => Some(Some(Resume::EffectNoProcess)),
+                Ok(Err(ProcessEffectError::RemoteUnsupported)) => {
+                    Some(Some(Resume::EffectRemoteUnsupported))
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    self.restore_fiber_park(
+                        pid,
+                        NativeFiberPark::RelationshipAck { effect, receiver },
+                    );
+                    None
+                }
+                Ok(Ok(_)) | Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.terminate_process(pid, ExitReason::SystemLimit);
+                    None
+                }
+            },
             #[cfg(feature = "term-heap-kernel-migration")]
             NativeFiberPark::TimerArm(pending) => {
                 self.advance_selected_native_fiber_timer_arm(pid, pending, progressed)
@@ -62226,7 +62743,13 @@ impl ProcessKernel {
                 flush,
                 delivery,
             } => self.finish_selected_native_gen_call_cleanup(
-                pid, server, reply_ref, continuation, flush, delivery, progressed,
+                pid,
+                server,
+                reply_ref,
+                continuation,
+                flush,
+                delivery,
+                progressed,
             ),
             #[cfg(feature = "term-heap-kernel-migration")]
             NativeFiberPark::GenCall {
@@ -62240,21 +62763,30 @@ impl ProcessKernel {
                     true,
                 );
                 match taken {
-                    Ok(Some((message, _watched_index, kind))) => self.finish_selected_native_gen_call_reply(
-                        pid, reply_ref, server, message, kind, progressed,
-                    ),
+                    Ok(Some((message, _watched_index, kind))) => self
+                        .finish_selected_native_gen_call_reply(
+                            pid, reply_ref, server, message, kind, progressed,
+                        ),
                     Ok(None) if deadline.is_some_and(|deadline| now >= deadline) => {
                         self.clear_selected_native_fiber_ref_scan(pid);
                         self.finish_selected_native_gen_call_cleanup(
-                            pid, server, reply_ref,
+                            pid,
+                            server,
+                            reply_ref,
                             NativeCallCleanupContinuation::Single(Resume::TimedOut),
-                            true, None, progressed,
+                            true,
+                            None,
+                            progressed,
                         )
                     }
                     Ok(None) => {
                         self.restore_fiber_park(
                             pid,
-                            NativeFiberPark::GenCall { reply_ref, server, deadline },
+                            NativeFiberPark::GenCall {
+                                reply_ref,
+                                server,
+                                deadline,
+                            },
                         );
                         None
                     }
@@ -62262,7 +62794,11 @@ impl ProcessKernel {
                         *progressed = true;
                         self.restore_fiber_park(
                             pid,
-                            NativeFiberPark::GenCall { reply_ref, server, deadline },
+                            NativeFiberPark::GenCall {
+                                reply_ref,
+                                server,
+                                deadline,
+                            },
                         );
                         None
                     }
@@ -62274,7 +62810,11 @@ impl ProcessKernel {
                     ) => {
                         self.restore_fiber_park(
                             pid,
-                            NativeFiberPark::GenCall { reply_ref, server, deadline },
+                            NativeFiberPark::GenCall {
+                                reply_ref,
+                                server,
+                                deadline,
+                            },
                         );
                         None
                     }
@@ -62282,7 +62822,9 @@ impl ProcessKernel {
                         dreamvm_process::ResidentNativeMailboxTakeFailure::Term(_)
                         | dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(_),
                     ) => {
-                        panic!("a selected native gen-call candidate retains a valid resident term");
+                        panic!(
+                            "a selected native gen-call candidate retains a valid resident term"
+                        );
                     }
                 }
             }
@@ -62293,24 +62835,43 @@ impl ProcessKernel {
                 message,
                 kind,
             } => self.finish_selected_native_gen_call_reply(
-                pid, reply_ref, server, message.into_inner(), kind, progressed,
+                pid,
+                reply_ref,
+                server,
+                message.into_inner(),
+                kind,
+                progressed,
             ),
             #[cfg(feature = "term-heap-kernel-migration")]
-            NativeFiberPark::MultiCallStart { servers, request, deadline } =>
-                self.start_selected_native_multi_call_scatter(
-                    pid, servers, request, deadline, progressed,
-                ),
+            NativeFiberPark::MultiCallStart {
+                servers,
+                request,
+                deadline,
+            } => self.start_selected_native_multi_call_scatter(
+                pid, servers, request, deadline, progressed,
+            ),
             #[cfg(feature = "term-heap-kernel-migration")]
-            NativeFiberPark::MultiCallPrepare(scatter) =>
-                self.advance_selected_native_multi_call_scatter(pid, scatter, progressed),
+            NativeFiberPark::MultiCallPrepare(scatter) => {
+                self.advance_selected_native_multi_call_scatter(pid, scatter, progressed)
+            }
             #[cfg(feature = "term-heap-kernel-migration")]
-            NativeFiberPark::MultiCallGather(scatter) =>
-                self.advance_selected_native_multi_call_gather(pid, scatter, progressed),
+            NativeFiberPark::MultiCallGather(scatter) => {
+                self.advance_selected_native_multi_call_gather(pid, scatter, progressed)
+            }
             #[cfg(feature = "term-heap-kernel-migration")]
-            NativeFiberPark::MultiCallMatched { scatter, watched_index, message, kind } =>
-                self.finish_selected_native_multi_call_match(
-                    pid, scatter, watched_index, message.into_inner(), kind, progressed,
-                ),
+            NativeFiberPark::MultiCallMatched {
+                scatter,
+                watched_index,
+                message,
+                kind,
+            } => self.finish_selected_native_multi_call_match(
+                pid,
+                scatter,
+                watched_index,
+                message.into_inner(),
+                kind,
+                progressed,
+            ),
         }
     }
 
@@ -62364,13 +62925,15 @@ impl ProcessKernel {
         } else {
             dreamvm_timer::DeliveryKind::Bare
         };
-        NativeFiberPark::TimerArm(crate::selected_timer_arm::PendingResidentFiberTimerArm::new(
-            destination,
-            deadline,
-            timer_ref,
-            kind,
-            message,
-        ))
+        NativeFiberPark::TimerArm(
+            crate::selected_timer_arm::PendingResidentFiberTimerArm::new(
+                destination,
+                deadline,
+                timer_ref,
+                kind,
+                message,
+            ),
+        )
     }
 
     /// Build one timer payload under the exact native resident and its full
@@ -62778,8 +63341,9 @@ impl ProcessKernel {
             }
         };
         let Some(server) = server else {
-            self.fibers.get_mut(caller).expect("fiber exists").resume =
-                Resume::CallFailed(OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")));
+            self.fibers.get_mut(caller).expect("fiber exists").resume = Resume::CallFailed(
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")),
+            );
             return NativeFiberPark::Ready;
         };
         NativeFiberPark::GenCallAdmission(PendingNativeGenCallAdmission {
@@ -62843,7 +63407,10 @@ impl ProcessKernel {
         use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
         use dreamvm_nif::SelectedEncodeRejection;
 
-        if pending.deadline.is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline) {
+        if pending
+            .deadline
+            .is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline)
+        {
             let continuation = std::mem::replace(
                 &mut pending.continuation,
                 NativeCallAdmissionContinuation::Single,
@@ -62854,7 +63421,9 @@ impl ProcessKernel {
                 return None;
             }
             return self.finish_selected_native_call_admission_timeout(
-                caller, continuation, progressed,
+                caller,
+                continuation,
+                progressed,
             );
         }
         loop {
@@ -62883,9 +63452,13 @@ impl ProcessKernel {
                             return None;
                         }
                         Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                            pending.source = PendingNativeGenCallSource::RequestBuild { owned, plan };
+                            pending.source =
+                                PendingNativeGenCallSource::RequestBuild { owned, plan };
                             *progressed = true;
-                            self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            self.restore_fiber_park(
+                                caller,
+                                NativeFiberPark::GenCallAdmission(pending),
+                            );
                             return None;
                         }
                         Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
@@ -62928,7 +63501,10 @@ impl ProcessKernel {
                             if retry {
                                 pending.source = PendingNativeGenCallSource::RequestOwned(request);
                                 *progressed = true;
-                                self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                                self.restore_fiber_park(
+                                    caller,
+                                    NativeFiberPark::GenCallAdmission(pending),
+                                );
                             } else {
                                 if let Some(incident) = retire_selected_send_values(request) {
                                     crate::host_attachment::retire_panic_contained(incident);
@@ -62955,9 +63531,13 @@ impl ProcessKernel {
                             return None;
                         }
                         Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                            pending.source = PendingNativeGenCallSource::EnvelopeBuild { owned, plan };
+                            pending.source =
+                                PendingNativeGenCallSource::EnvelopeBuild { owned, plan };
                             *progressed = true;
-                            self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            self.restore_fiber_park(
+                                caller,
+                                NativeFiberPark::GenCallAdmission(pending),
+                            );
                             return None;
                         }
                         Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
@@ -62974,20 +63554,26 @@ impl ProcessKernel {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
                             return self.finish_selected_native_call_no_process(
-                                caller, pending.continuation, progressed,
+                                caller,
+                                pending.continuation,
+                                progressed,
                             );
                         }
                         Err(()) => {
                             pending.source = PendingNativeGenCallSource::EnvelopeOwned(message);
                             *progressed = true;
-                            self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            self.restore_fiber_park(
+                                caller,
+                                NativeFiberPark::GenCallAdmission(pending),
+                            );
                             return None;
                         }
                     };
                     // Native-only does not assemble BEAM trace providers. Keep
                     // that exceptional graph explicit before advancing a
                     // sender sequence clock or exposing a monitor.
-                    if self.with_resident_mut(caller, |process| process.has_selected_seq_trace_token())
+                    if self
+                        .with_resident_mut(caller, |process| process.has_selected_seq_trace_token())
                         != Some(false)
                     {
                         if let Some(incident) = retire_selected_send_values(message) {
@@ -63003,9 +63589,14 @@ impl ProcessKernel {
                         self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
                         return None;
                     }
-                    self.residents.claim_current_thread().expect("native call sender is on its Store home");
-                    let Some(mut lease) = self.residents.lease_pid(caller)
-                        .expect("an installed native caller retains Store identity") else {
+                    self.residents
+                        .claim_current_thread()
+                        .expect("native call sender is on its Store home");
+                    let Some(mut lease) = self
+                        .residents
+                        .lease_pid(caller)
+                        .expect("an installed native caller retains Store identity")
+                    else {
                         if let Some(incident) = retire_selected_send_values(message) {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
@@ -63015,7 +63606,10 @@ impl ProcessKernel {
                     let source = lease.with_exact_resident(|mut resident, mut heap_scope| {
                         let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
                         terms.prepare_owned_resident_send_sources(
-                            resident.process_mut(), self.state.term_domain_lease(), message, 0,
+                            resident.process_mut(),
+                            self.state.term_domain_lease(),
+                            message,
+                            0,
                         )
                     });
                     lease.finish_parked();
@@ -63026,7 +63620,10 @@ impl ProcessKernel {
                             if reason.is_allocation_retry() {
                                 pending.source = PendingNativeGenCallSource::EnvelopeOwned(message);
                                 *progressed = true;
-                                self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                                self.restore_fiber_park(
+                                    caller,
+                                    NativeFiberPark::GenCallAdmission(pending),
+                                );
                             } else {
                                 if let Some(incident) = retire_selected_send_values(message) {
                                     crate::host_attachment::retire_panic_contained(incident);
@@ -63037,8 +63634,10 @@ impl ProcessKernel {
                         }
                     };
                     let (payload, ordinary, sequential, authored) = source.into_parts();
-                    assert!(ordinary.is_empty() && sequential.is_none() && authored.is_empty(),
-                        "native-only GenCall has no BEAM trace provider");
+                    assert!(
+                        ordinary.is_empty() && sequential.is_none() && authored.is_empty(),
+                        "native-only GenCall has no BEAM trace provider"
+                    );
                     PendingNativeGenCallSource::Staged {
                         route,
                         message: payload.into_local_message_with_storage(
@@ -63054,15 +63653,24 @@ impl ProcessKernel {
                         Err((route, message)) => {
                             pending.source = PendingNativeGenCallSource::Staged { route, message };
                             *progressed = true;
-                            self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            self.restore_fiber_park(
+                                caller,
+                                NativeFiberPark::GenCallAdmission(pending),
+                            );
                             return None;
                         }
                     }
                 }
                 PendingNativeGenCallSource::Prepared(delivery) => {
-                    return self.commit_selected_native_gen_call_admission(caller, pending.server,
-                        pending.reply_ref, pending.deadline, delivery,
-                        pending.continuation, progressed);
+                    return self.commit_selected_native_gen_call_admission(
+                        caller,
+                        pending.server,
+                        pending.reply_ref,
+                        pending.deadline,
+                        delivery,
+                        pending.continuation,
+                        progressed,
+                    );
                 }
             };
             pending.source = next;
@@ -63120,7 +63728,9 @@ impl ProcessKernel {
                             return None;
                         }
                         return self.finish_selected_native_call_no_process(
-                            caller, continuation, progressed,
+                            caller,
+                            continuation,
+                            progressed,
                         );
                     }
                     Err(()) => return retry(self, delivery, continuation, progressed),
@@ -63165,9 +63775,8 @@ impl ProcessKernel {
                 }
             }
         } else {
-            ResidentCallbackContext::monitor(
-                &mut context, caller, &server, reply_ref.clone(), None,
-            ).is_some()
+            ResidentCallbackContext::monitor(&mut context, caller, &server, reply_ref.clone(), None)
+                .is_some()
         };
         if !established {
             drop(context);
@@ -63182,23 +63791,24 @@ impl ProcessKernel {
                 self.terminate_process(caller, ExitReason::SystemLimit);
                 return None;
             }
-            return self.finish_selected_native_call_no_process(
-                caller, continuation, progressed,
-            );
+            return self.finish_selected_native_call_no_process(caller, continuation, progressed);
         }
-        let publication = dreamvm_process::commit_prepared_resident_signal_delivery(
-            &mut context, delivery,
-        );
+        let publication =
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery);
         drop(context);
         match publication {
             Ok(true) => {}
             Ok(false) => {
                 return self.finish_selected_native_gen_call_cleanup(
-                    caller, server, reply_ref,
+                    caller,
+                    server,
+                    reply_ref,
                     match continuation {
-                        NativeCallAdmissionContinuation::Single =>
+                        NativeCallAdmissionContinuation::Single => {
                             NativeCallCleanupContinuation::Single(Resume::CallFailed(
-                                OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")))),
+                                OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")),
+                            ))
+                        }
                         NativeCallAdmissionContinuation::Multi(scatter) => {
                             let outcome_index = scatter.next_index;
                             NativeCallCleanupContinuation::Multi {
@@ -63206,11 +63816,17 @@ impl ProcessKernel {
                                 outcome_index,
                                 completion: SelectedNativeMultiCallCompletion::new(
                                     dreamvm_fiber::channel::MultiCallCompletion::ServerDown(
-                                        OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")))),
+                                        OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                                            "noproc",
+                                        )),
+                                    ),
+                                ),
                             }
                         }
                     },
-                    true, None, progressed,
+                    true,
+                    None,
+                    progressed,
                 );
             }
             Err(incident) => {
@@ -63222,13 +63838,19 @@ impl ProcessKernel {
         match continuation {
             NativeCallAdmissionContinuation::Single => self.restore_fiber_park(
                 caller,
-                NativeFiberPark::GenCall { reply_ref, server, deadline },
+                NativeFiberPark::GenCall {
+                    reply_ref,
+                    server,
+                    deadline,
+                },
             ),
             NativeCallAdmissionContinuation::Multi(mut scatter) => {
                 assert!(scatter.pending.len() < scatter.pending.capacity());
                 assert!(scatter.refs.len() < scatter.refs.capacity());
                 scatter.refs.push(reply_ref.clone());
-                scatter.pending.push((scatter.next_index, reply_ref, server));
+                scatter
+                    .pending
+                    .push((scatter.next_index, reply_ref, server));
                 scatter.next_index += 1;
                 *progressed = true;
                 self.restore_fiber_park(caller, NativeFiberPark::MultiCallPrepare(scatter));
@@ -63268,7 +63890,9 @@ impl ProcessKernel {
         let mut refs = Vec::new();
         let len = servers.len();
         if len == 0 {
-            if retire_selected_native_multi_call_request(SelectedNativeMultiCallRequest::Recipe(request)) {
+            if retire_selected_native_multi_call_request(SelectedNativeMultiCallRequest::Recipe(
+                request,
+            )) {
                 self.terminate_process(caller, ExitReason::SystemLimit);
                 return None;
             }
@@ -63279,9 +63903,14 @@ impl ProcessKernel {
             || refs.try_reserve_exact(len).is_err()
         {
             *progressed = true;
-            self.restore_fiber_park(caller, NativeFiberPark::MultiCallStart {
-                servers, request, deadline,
-            });
+            self.restore_fiber_park(
+                caller,
+                NativeFiberPark::MultiCallStart {
+                    servers,
+                    request,
+                    deadline,
+                },
+            );
             return None;
         }
         for server in servers {
@@ -63302,14 +63931,17 @@ impl ProcessKernel {
             return None;
         }
         *progressed = true;
-        self.restore_fiber_park(caller, NativeFiberPark::MultiCallPrepare(SelectedNativeMultiCall {
-            outcomes,
-            pending,
-            refs,
-            next_index: 0,
-            deadline,
-            request: Some(SelectedNativeMultiCallRequest::Recipe(request)),
-        }));
+        self.restore_fiber_park(
+            caller,
+            NativeFiberPark::MultiCallPrepare(SelectedNativeMultiCall {
+                outcomes,
+                pending,
+                refs,
+                next_index: 0,
+                deadline,
+                request: Some(SelectedNativeMultiCallRequest::Recipe(request)),
+            }),
+        );
         None
     }
 
@@ -63323,7 +63955,10 @@ impl ProcessKernel {
         use dreamvm_fiber::channel::MultiCallCompletion;
         use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
 
-        if scatter.deadline.is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline) {
+        if scatter
+            .deadline
+            .is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline)
+        {
             for (_, outcome) in &mut scatter.outcomes[scatter.next_index..] {
                 *outcome = MultiCallCompletion::Timeout;
             }
@@ -63333,7 +63968,9 @@ impl ProcessKernel {
             return None;
         }
         loop {
-            let source = scatter.request.take()
+            let source = scatter
+                .request
+                .take()
                 .expect("a selected multi-call retains one shared request");
             let next = match source {
                 SelectedNativeMultiCallRequest::Recipe(recipe) => {
@@ -63342,7 +63979,9 @@ impl ProcessKernel {
                 }
                 SelectedNativeMultiCallRequest::Build { owned, plan } => {
                     match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-                        self.state.term_domain_lease(), owned, plan,
+                        self.state.term_domain_lease(),
+                        owned,
+                        plan,
                         |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
                     ) {
                         Ok((request, false)) => SelectedNativeMultiCallRequest::Owned(request),
@@ -63354,9 +63993,13 @@ impl ProcessKernel {
                             return None;
                         }
                         Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                            scatter.request = Some(SelectedNativeMultiCallRequest::Build { owned, plan });
+                            scatter.request =
+                                Some(SelectedNativeMultiCallRequest::Build { owned, plan });
                             *progressed = true;
-                            self.restore_fiber_park(caller, NativeFiberPark::MultiCallPrepare(scatter));
+                            self.restore_fiber_park(
+                                caller,
+                                NativeFiberPark::MultiCallPrepare(scatter),
+                            );
                             return None;
                         }
                         Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
@@ -63385,15 +64028,16 @@ impl ProcessKernel {
                     scatter.request = Some(SelectedNativeMultiCallRequest::Owned(request));
                     *progressed = true;
                     let reply_ref = self.state.mint_ref();
-                    self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(
-                        PendingNativeGenCallAdmission {
+                    self.restore_fiber_park(
+                        caller,
+                        NativeFiberPark::GenCallAdmission(PendingNativeGenCallAdmission {
                             server: target,
                             reply_ref,
                             deadline: scatter.deadline,
                             source: PendingNativeGenCallSource::RequestOwned(copied_request),
                             continuation: NativeCallAdmissionContinuation::Multi(scatter),
-                        },
-                    ));
+                        }),
+                    );
                     return None;
                 }
             };
@@ -63490,8 +64134,7 @@ fn selected_native_gen_call_outcome(
     let selected = match message.select_same_backing_roles(paths.into_boxed_slice()) {
         Ok(selected) => selected,
         Err(failure)
-            if failure.rejection
-                == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+            if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
         {
             return Err(failure.source);
         }
@@ -63912,7 +64555,7 @@ mod tests {
     fn selected_native_receive_trace_settles_before_next_arrival() {
         use dreamvm_trace::flags::TRACE_RECEIVE;
         use dreamvm_trace::registry::{
-            SelectedTraceDestination, SelectedTraceeAssociation, SESSION_DEFAULT,
+            SESSION_DEFAULT, SelectedTraceDestination, SelectedTraceeAssociation,
         };
 
         let mut kernel = claimed_kernel();
@@ -63975,7 +64618,9 @@ mod tests {
                     dreamvm_process::InboxMessageTokenPurpose::Preserve,
                     false,
                     true,
-                    Some(dreamvm_resources::SelectedMessageFrom::Process(tracer.clone())),
+                    Some(dreamvm_resources::SelectedMessageFrom::Process(
+                        tracer.clone(),
+                    )),
                 )
                 .expect("native destination publishes the source message")
                 .expect("native destination remains live");
@@ -63985,7 +64630,8 @@ mod tests {
                 "a receive event starts after its source is visible"
             );
             assert_eq!(
-                kernel.with_resident(target, |process| process.has_selected_receive_trace_holder()),
+                kernel.with_resident(target, |process| process
+                    .has_selected_receive_trace_holder()),
                 Some(true),
             );
             assert!(matches!(
@@ -63993,7 +64639,8 @@ mod tests {
                 SelectedReceiveTraceService::Completed
             ));
             assert_eq!(
-                kernel.with_resident(target, |process| process.has_selected_receive_trace_holder()),
+                kernel.with_resident(target, |process| process
+                    .has_selected_receive_trace_holder()),
                 Some(false),
             );
         }

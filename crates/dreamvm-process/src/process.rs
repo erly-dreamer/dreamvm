@@ -9676,10 +9676,7 @@ mod migration_tests {
         let mut roles = Vec::new();
         let authority = process.visit_execution_roots_mut(|kind, _slot| roles.push(kind));
         authority.retain_selected();
-        assert_eq!(
-            roles,
-            vec![ProcessExecutionRootKind::IoOption]
-        );
+        assert_eq!(roles, vec![ProcessExecutionRootKind::IoOption]);
     }
 
     #[test]

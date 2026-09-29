@@ -22,12 +22,10 @@
 //! string would be meaningless. Worse, OTP itself raises `badarg` for
 //! `list_to_pid("<1.2.3>")` when no dist entry exists at channel 1
 //! (`bif.c` `list_to_pid_1` -> `erts_channel_no_to_dist_entry` returns NULL),
-//! so a self-contained `.beam` cannot construct or parse a remote-channel
-//! term without a live peer. The remote dense-index discipline is proven by
-//! the process-BIF unit tests in `dreamvm-bif-erlang/src/process.rs`. Those
-//! tests cover forward formatting and prove that inverse parsing rejects an
-//! interned-but-disconnected node while retaining a live peer's exact
-//! handshake creation.
+//! so a self-contained `.beam` cannot parse a remote-channel identity without
+//! a live peer. The process edge differential additionally exercises selected
+//! formatting of remote identities and rejects their disconnected channels,
+//! plus wrapping numeric fields and NUL-terminated bounded byte lists.
 //!
 //! This oracle locks in the LOCAL contract (channel == 0) plus the
 //! `list_to_X(X_to_list(T)) == T` round-trip, both of which are fully

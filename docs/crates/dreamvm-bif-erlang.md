@@ -261,6 +261,20 @@ delegates to this row with `[monitor]`; it has no separate native callback.
 Its `spawn_opt/2` and `spawn_monitor/1` bodies also delegate through
 `erlang:apply/2`, keeping closure invocation and badarity in the child.
 
+Selected `erlang:register/2` and `unregister/1` retain canonical name and
+target identities in a rootless scheduler effect. The sole registry write
+lock adjudicates the operation and keeps its maps unchanged until the caller
+atom terminal, ordered process-event deliveries, complete scalar port frames,
+cumulative port queue admission, and owner containment are prevalidated.
+The commit tail changes the canonical maps once, publishes the frozen trace
+sequence, and advances the caller. Name events use the retained call-trace
+carrier with no source roots; its destination builds the name atom directly.
+Repeated port sessions share one admitted fanout batch, and the existing
+built-in tracer endpoint policy remains unchanged. Allocation refusal selects
+`system_limit` without a registry mutation or visible trace prefix. The inverse
+raw callbacks and their direct owning-term tests are deleted. OTP authority is
+`erts/emulator/beam/register.c::{erts_register_name,erts_unregister_name}`.
+
 Selected `erlang:registered/0` snapshots canonical atoms from the sole
 name registry and builds the proper list in the caller's destination heap.
 The inverse raw callback and its owning-term list builder are deleted.
@@ -850,6 +864,12 @@ OTP's file layout exactly:
   references follow OTP's exact three-or-five shape, 18-bit first-word limit,
   fixed ordinary-scheduler bound, and pid-before-magic precedence. Missing
   magic payloads become ordinary references without retaining an allocation.
+  `erts_internal:is_system_process/1` reads its own immutable classification
+  through the exact current-resident capability. Other local targets use the
+  same scalar reply fence and ordered target-owner signal route as liveness,
+  with a closed system-classification query purpose. Exit retirement preserves
+  the prebuilt false reply. Stale local PIDs return false; foreign PIDs and
+  non-PIDs raise `badarg`, matching OTP's internal query.
   The selected interpreter owns `erlang:send/2,3`, callable `erlang:'!'/2`,
   and the send opcode through the same rooted send transaction. Callable bang
   shares the two-argument send continuation. OTP `bif.c::ebif_bang_2`

@@ -242,11 +242,11 @@ pub mod code_service_observation;
 pub mod cpu_topology;
 mod dispatch;
 mod dispatch_trace;
-#[cfg(feature = "term-heap-kernel-migration")]
-mod selected_receive_trace_match;
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub mod map_update_observation;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_receive_trace_match;
 
 /// Cache host facts needed by `erlang:system_info/1` before BEAM work starts.
 #[doc(hidden)]
@@ -7455,8 +7455,9 @@ impl TermScopeBackend for DirectProcessBifTermBackend<'_, '_> {
         let mut measured = None;
         self.context
             .with_term_ref(word, &mut |value| {
-                measured =
-                    Some(value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT));
+                measured = Some(
+                    value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT),
+                );
             })
             .map_err(BifArgAccessRejection::Resident)?;
         measured
@@ -21739,24 +21740,26 @@ fn decode_selected_trace_pattern_subject(
         {
             return Err(());
         }
-        Ok(SelectedTracePatternSubject::Call(SelectedTracePatternCallSubject {
-            key: dreamvm_trace::registry::MfaKey {
-                module: if module_wild {
-                    "$all$".to_string()
-                } else {
-                    module.as_str().to_string()
+        Ok(SelectedTracePatternSubject::Call(
+            SelectedTracePatternCallSubject {
+                key: dreamvm_trace::registry::MfaKey {
+                    module: if module_wild {
+                        "$all$".to_string()
+                    } else {
+                        module.as_str().to_string()
+                    },
+                    function: if function_wild {
+                        "$all$".to_string()
+                    } else {
+                        function.as_str().to_string()
+                    },
+                    arity: arity.unwrap_or(u32::MAX),
                 },
-                function: if function_wild {
-                    "$all$".to_string()
-                } else {
-                    function.as_str().to_string()
-                },
-                arity: arity.unwrap_or(u32::MAX),
+                module: (!module_wild).then_some(module),
+                function: (!function_wild).then_some(function),
+                arity,
             },
-            module: (!module_wild).then_some(module),
-            function: (!function_wild).then_some(function),
-            arity,
-        }))
+        ))
     })
 }
 
@@ -38141,11 +38144,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .expect("a one-source trace-pattern cohort retains its source");
         assert!(sources.next().is_none());
         let target = holder.plan.subject.target();
-        holder.state =
-            SelectedTracePatternCompileState::Compiling(SelectedTraceMatchCompileWorkspace::new(
-                source,
-                target,
-            ));
+        holder.state = SelectedTracePatternCompileState::Compiling(
+            SelectedTraceMatchCompileWorkspace::new(source, target),
+        );
         Ok(())
     }
 
@@ -38529,9 +38530,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self.validate_selected_send_request(request)?;
         match holder.site {
             SelectedSendSite::Opcode => Ok(("send", 2)),
-            SelectedSendSite::External { function, arity, .. } if matches!(arity, 2 | 3) => {
-                Ok((function, usize::from(arity)))
-            }
+            SelectedSendSite::External {
+                function, arity, ..
+            } if matches!(arity, 2 | 3) => Ok((function, usize::from(arity))),
             _ => Err(SelectedSendFailure::StaleRequest),
         }
     }
@@ -39591,8 +39592,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .unwrap_or(0)
                     .min(i32::MAX as u32) as i32;
                 let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
-                let dispatch = table
-                    .dispatch_selected(call.bif, caller, &mut native_call, args, process);
+                let dispatch =
+                    table.dispatch_selected(call.bif, caller, &mut native_call, args, process);
                 let extra = native_call.take_extra_reductions();
                 let scaled_extra = extra
                     .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
@@ -40203,7 +40204,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .try_reserve(1)
                 .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
         }
-        Ok(PreparedResidentDemonitorFlush { owner, entry_ip, multi })
+        Ok(PreparedResidentDemonitorFlush {
+            owner,
+            entry_ip,
+            multi,
+        })
     }
 
     /// Enter OTP's zero-time receive with the original reference still rooted.
@@ -40428,6 +40433,53 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         self.advance_direct_process_bif_call(&call)?;
         Ok(())
+    }
+
+    /// Validate a rootless atom terminal before an irreversible process effect.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_direct_process_bif_return_atom(
+        &self,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        call: &ResidentProcessBifCall,
+        atom: &dreamvm_term::AtomIndex,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(call)?;
+        scope
+            .atom(atom)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        match call.prepared_destination {
+            ResidentOperandDestination::X { required_len, .. }
+                if self.x_regs.capacity() < required_len =>
+            {
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+            ResidentOperandDestination::Y { physical_index }
+                if physical_index >= self.y_stack.len() =>
+            {
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+            _ => {}
+        }
+        match call.site {
+            ResidentStatelessBifSite::CallExt
+            | ResidentStatelessBifSite::Bif
+            | ResidentStatelessBifSite::GcBif
+                if call.tail || call.continuation_ip.is_none() =>
+            {
+                Err(ResidentStatelessBifFailure::StaleRequest)
+            }
+            ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::NifStartBifIntercept
+                if !call.tail
+                    || call.continuation_ip.is_some()
+                    || self.direct_tail_return_pending
+                    || self.direct_tail_return_after_yielding =>
+            {
+                Err(ResidentStatelessBifFailure::StaleRequest)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Publish one owner-local canonical atom without opening a root inventory.
@@ -45826,7 +45878,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for root in roots {
             let word = slab.word(*root)?;
             let pin = scope
-                .with_term_ref(word, |value| dreamvm_gc::ProcessTermScope::pin_term_ref(&value))
+                .with_term_ref(word, |value| {
+                    dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+                })
                 .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
                 .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?;
             pins.push(pin);
@@ -65270,13 +65324,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 None
             };
-            let subject = match decode_selected_trace_pattern_subject(
-                terms,
-                self.process.x_regs[offset],
-            ) {
-                Ok(subject) => subject,
-                Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
-            };
+            let subject =
+                match decode_selected_trace_pattern_subject(terms, self.process.x_regs[offset]) {
+                    Ok(subject) => subject,
+                    Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
+                };
             let local = if arity == 2 {
                 false
             } else {
@@ -65457,15 +65509,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        if self.process.selected_trace_pattern_compile.as_ref().and_then(|holder| {
-            match (&holder.plan.subject, &holder.state) {
+        if self
+            .process
+            .selected_trace_pattern_compile
+            .as_ref()
+            .and_then(|holder| match (&holder.plan.subject, &holder.state) {
                 (
                     SelectedTracePatternSubject::Call(_),
                     SelectedTracePatternCompileState::Ready(program),
                 ) => Some(program.supports_rootless_call_v1()),
                 _ => None,
-            }
-        }) == Some(false)
+            })
+            == Some(false)
         {
             self.process.selected_trace_pattern_compile = None;
             return Err(self.selected_trace_pattern_badarg(module, arity));
@@ -65914,7 +65969,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         request_ref
     }
-
 
     /// Decode a selected port-targeted `send/2,3` without allocating under the
     /// resident term lender. The message and options remain lexical argument
@@ -72291,9 +72345,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 .extend(ctx.resident_ops.take_pending_wakeups());
                             self.advance_after_intercept(is_tail)
                         }
-                        NativeOutcome::Trap(future) => {
-                            self.bif_trap_step(future, is_tail)
-                        }
+                        NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
                         NativeOutcome::Yielding(continuation) => {
                             self.bif_yielding_step(continuation, is_tail)
                         }
@@ -72613,22 +72665,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             let coverage_module_loaded = |module: &erly_symbols::Atom| {
                 code_server.and_then(|server| {
-                    server.lock().ok().map(|server| server.is_curr_loaded(module))
+                    server
+                        .lock()
+                        .ok()
+                        .map(|server| server.is_curr_loaded(module))
                 })
             };
             let vm_registries = ctx.vm_registries;
             let text_ref_scheduler_count = vm_registries.and_then(|vm| {
-                u16::try_from(vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed)).ok()
+                u16::try_from(
+                    vm.total_schedulers
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .ok()
             });
-            let port_liveness = |port: &dreamvm_term::Port| {
-                vm_registries.and_then(|vm| vm.system_profile_port_is_alive(port))
-            };
             let mut process =
                 dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops)
                     .with_local_fun_name_lookup(&local_fun_name_lookup)
                     .with_coverage_module_loaded(&coverage_module_loaded)
-                    .with_text_ref_scheduler_count(text_ref_scheduler_count)
-                    .with_port_liveness(&port_liveness);
+                    .with_text_ref_scheduler_count(text_ref_scheduler_count);
             if let Some(source) = loader_file_source {
                 process = process.with_loader_file_source(source);
             }
@@ -83921,8 +83976,17 @@ fn drain_signals_inner(
                 DrainOutcome::Discard
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            Signal::IsProcessAlive { reply } => {
-                if let Err(incident) = ctx.resident_ops.publish_process_liveness_reply(reply, true)
+            Signal::ProcessBooleanQuery { query, reply } => {
+                let value = match query {
+                    dreamvm_process::ProcessBooleanQuery::Alive => true,
+                    dreamvm_process::ProcessBooleanQuery::SystemProcess => ctx
+                        .resident_ops
+                        .current_system_process()
+                        .expect("the running receipt has its exact current resident"),
+                };
+                if let Err(incident) = ctx
+                    .resident_ops
+                    .publish_process_liveness_reply(reply, value)
                 {
                     std::panic::resume_unwind(incident);
                 }

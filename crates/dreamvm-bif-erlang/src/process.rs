@@ -1006,20 +1006,11 @@ fn maybe_emit_proc_event(
 // erts_internal:is_system_process/1
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:is_system_process(Pid) -> boolean()`.
+/// Query the target owner's immutable system-process classification.
 ///
-/// Returns `true` if `Pid` names a live local process that was spawned as a
-/// system process (i.e. `flags.system_process == true`). Returns `false` for
-/// dead or unknown pids, external pids, and ordinary processes.
-///
-/// Moved from the stateless BIF table in `erts_internal.rs` (where it always
-/// returned `false`) to the process-aware table here so it can read the real
-/// `ProcessFlags::system_process` flag.
-///
-/// OTP source:
-/// - `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
-///   Reads `rp->static_flags & ERTS_STC_FLG_SYSTEM_PROC`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// Dead and stale local PIDs return false. Foreign PIDs and non-PIDs raise
+/// badarg, matching OTP `erl_bif_info.c::erts_internal_is_system_process_1`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erts_internal",
     name = "is_system_process",
@@ -1027,34 +1018,44 @@ fn maybe_emit_proc_event(
     cost = 1,
     wants_process = true
 )]
-fn bif_erts_internal_is_system_process(
-    _caller: &Pid,
-    pid_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Only local pids can be system processes in DREAM.
-    let erl_pid = match pid_term.view() {
-        ReprView::Pid(p) => match local_pid_key(p, table) {
-            Ok(pid) => pid,
-            Err(_) => return Ok(cached_atom!("false")),
-        },
-        // External pid: OTP returns false for external pids whose dist entry
-        // matches `erts_this_dist_entry`; for foreign nodes it raises badarg.
-        // DREAM has no dist entry concept here -- just return false for all
-        // non-local pids (they cannot be local system processes).
-        _ => {
-            return Ok(Term::atom(
-                erly_symbols::Atom::from_utf8(b"false").expect("static atom"),
-            ));
-        }
+fn bif_erts_internal_is_system_process_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let target = match args.with_term_ref(0, |value| value.with_pid(Clone::clone)) {
+        Ok(Ok(Some(pid))) => pid,
+        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
-
-    let is_sys = table.is_system_process(&erl_pid);
-
-    let atom_bytes: &[u8] = if is_sys { b"true" } else { b"false" };
-    Ok(Term::atom(
-        erly_symbols::Atom::from_utf8(atom_bytes).expect("static atom"),
-    ))
+    if !process.is_local_pid(&target) {
+        if !process.is_local_node(&target.node_atom()) {
+            return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+        }
+        return call
+            .return_atom(args, Atom::known("false"))
+            .unwrap_or_else(|error| selected_process_observation_install_failure(call, error));
+    }
+    if &target == caller {
+        let Some(value) = process.current_system_process() else {
+            return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+        };
+        return call
+            .return_atom(args, Atom::known(if value { "true" } else { "false" }))
+            .unwrap_or_else(|error| selected_process_observation_install_failure(call, error));
+    }
+    let wait = match process.select_system_process_query(target) {
+        Ok(wait) => wait,
+        Err(()) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+        let value = wait.await;
+        dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
+            let value = builder.atom(Atom::known(if value { "true" } else { "false" }))?;
+            builder.select_result(value)
+        }))
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,7 +1369,7 @@ fn bif_spawn_3_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_spawn_mfa(caller, call, args, process, None, false)
+    selected_spawn_mfa(caller, call, args, process, None, false, false)
 }
 
 /// Create a local child through the rooted spawn transaction.
@@ -1430,7 +1431,7 @@ fn bif_spawn_opt_4_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_spawn_mfa(caller, call, args, process, Some(3), false)
+    selected_spawn_mfa(caller, call, args, process, Some(3), false, false)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3296,7 +3297,10 @@ fn selected_demonitor_reference(
     process: &ProcessBifContext<'_>,
 ) -> Result<Option<Ref>, ExceptionSpec> {
     args.with_term_ref(0, |value| {
-        match value.class().map_err(crate::arith::selected_projection_exception)? {
+        match value
+            .class()
+            .map_err(crate::arith::selected_projection_exception)?
+        {
             LexicalTermClass::Reference => {
                 let reference = value
                     .with_ordinary_ref(Clone::clone)
@@ -3342,7 +3346,8 @@ fn selected_demonitor_options(args: BifArgs<'_>) -> Result<(bool, bool), Excepti
                         true
                     }
                     Err(rejection) => {
-                        projection_failure = Some(crate::arith::selected_projection_exception(rejection));
+                        projection_failure =
+                            Some(crate::arith::selected_projection_exception(rejection));
                         false
                     }
                     _ => {
@@ -3511,13 +3516,13 @@ fn selected_monitor_node<'call>(
             return selected_process_observation_raise(
                 call,
                 crate::arith::selected_projection_exception(error),
-            )
+            );
         }
         Err(error) => {
             return selected_process_observation_raise(
                 call,
                 crate::arith::selected_access_exception(error),
-            )
+            );
         }
     };
     // OTP validates options and Node, then distribution liveness, then Bool.
@@ -3532,13 +3537,13 @@ fn selected_monitor_node<'call>(
             return selected_process_observation_raise(
                 call,
                 crate::arith::selected_projection_exception(error),
-            )
+            );
         }
         Err(error) => {
             return selected_process_observation_raise(
                 call,
                 crate::arith::selected_access_exception(error),
-            )
+            );
         }
     };
     if node == process.local_node() {
@@ -3560,7 +3565,7 @@ fn selected_monitor_node<'call>(
             {
                 Ok(admission) => connect = Some(admission),
                 Err(_) => {
-                    return selected_process_observation_raise(call, ExceptionSpec::SystemLimit)
+                    return selected_process_observation_raise(call, ExceptionSpec::SystemLimit);
                 }
             }
         } else {
@@ -4600,7 +4605,10 @@ fn selected_timer_access_async<'call>(
     }) {
         reference = None;
     }
-    let arming_home = match reference.as_ref().map(|reference| process.timer_access_route(reference)) {
+    let arming_home = match reference
+        .as_ref()
+        .map(|reference| process.timer_access_route(reference))
+    {
         None | Some(dreamvm_process::process_bif::SelectedTimerAccessRoute::NoTimer) => {
             reference = None;
             None
@@ -4725,7 +4733,8 @@ fn selected_timer_access_2<'call>(
     cancel: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     // OTP parses all options before it validates the reference argument.
-    let options = match args.with_term_ref(1, |value| selected_timer_access_options(value, cancel)) {
+    let options = match args.with_term_ref(1, |value| selected_timer_access_options(value, cancel))
+    {
         Ok(Ok(options)) => options,
         Ok(Err(SelectedSpawnParseFailure::Badarg)) => {
             return selected_process_observation_raise(call, ExceptionSpec::Badarg);
@@ -4746,7 +4755,13 @@ fn selected_timer_access_2<'call>(
 
 /// Selected OTP `cancel_timer/2` options and info-message contract.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[bif(module = "erlang", name = "cancel_timer", arity = 2, cost = 1, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "cancel_timer",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
 fn bif_cancel_timer_2_selected<'call>(
     caller: &Pid,
     call: &mut NativeCall<'call>,
@@ -4758,7 +4773,13 @@ fn bif_cancel_timer_2_selected<'call>(
 
 /// Selected OTP `read_timer/2`; `{info, Bool}` is invalid here.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[bif(module = "erlang", name = "read_timer", arity = 2, cost = 1, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "read_timer",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
 fn bif_read_timer_2_selected<'call>(
     caller: &Pid,
     call: &mut NativeCall<'call>,
@@ -5104,26 +5125,11 @@ pub const WHEREIS_COST: u32 = 1;
 /// Reduction cost for `erlang:registered/0`.
 pub const REGISTERED_COST: u32 = 2;
 
-/// `erlang:register/2` -- register a local name for a process or port.
+/// Register a local process or port through the canonical name transaction.
 ///
-/// Arguments: `Name` (atom), `PidOrPort`.
-/// Returns `true` on success.
-///
-/// Raises `error:badarg` if:
-/// - `Name` is not an atom.
-/// - `Name` is the atom `undefined`.
-/// - `Name` is already registered.
-/// - `PidOrPort` is neither a (live, local) pid nor a port.
-/// - The pid/port identified by `PidOrPort` already has a registered name.
-///
-/// OTP source: `erts/emulator/beam/bif.c::register_2` -- calls
-/// `erts_register_name`; raises `BADARG | EXF_HAS_EXT_INFO` on failure.
-/// `erts/emulator/beam/register.c::erts_register_name` -- validates
-/// `is_not_atom(name) || name == am_undefined`, accepts an internal pid OR
-/// an internal port (`is_not_internal_pid(id) && is_not_internal_port(id)`
-/// rejects everything else), and checks `proc->common.u.alive.reg` /
-/// `r.pt->common.u.alive.reg` for the already-named guard.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// OTP `register.c::erts_register_name` owns the validation causes and emits
+/// the process event on the process gaining its name.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "register",
@@ -5131,101 +5137,62 @@ pub const REGISTERED_COST: u32 = 2;
     cost = 1,
     wants_process = true
 )]
-fn bif_register(
+fn bif_register_selected<'call>(
     _caller: &Pid,
-    name: Term,
-    pid_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Name must be an atom.
-    let name_idx = match name.view() {
-        ReprView::Atom(a) => a.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_process::name_registry::SelectedNameRegistryOperation;
+    let name = match selected_process_observation_atom(args, 0) {
+        Ok(name) if name.as_str() != "undefined" => name,
+        Ok(_) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_process_observation_raise(call, exception),
     };
-    // Name must not be the atom `undefined`.
-    // OTP register.c::erts_register_name: `name == am_undefined` -> return 0.
-    if is_atom_named(&name, "undefined") {
-        return Err(Exception::badarg_no_interner());
-    }
-    // OTP `register.c::erts_register_name` accepts an internal pid OR an
-    // internal port (`is_not_internal_pid(id) && is_not_internal_port(id)`
-    // rejects anything else).
-    // Capture the registered pid (if a pid, not a port) so a successful
-    // registration can emit the `register` procs event on it.
-    let registered_pid = match pid_term.view() {
-        ReprView::Pid(p) => {
-            local_pid_key(p, table)?;
-            Some(p.clone())
-        }
-        _ => None,
-    };
-    let result = match pid_term.view() {
-        ReprView::Pid(p) => table.register_name(name_idx.clone(), p.clone()),
-        ReprView::Port(p) => table.register_port(name_idx, p.clone()),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    match result {
-        Ok(()) => {
-            // OTP: `trace_proc(proc, ..., am_register, name)` fires on the
-            // newly-named process (`register.c:238`), Data = the name atom.
-            if let Some(pid) = registered_pid {
-                maybe_emit_proc_event(table, &pid, "register", name);
+    let target = args.with_term_ref(1, |value| {
+        if let Some(pid) = value
+            .with_pid(Clone::clone)
+            .map_err(|_| ExceptionSpec::RustPanic)?
+        {
+            if pid.local_parts(process.text_identity_domain()).is_none() {
+                return Err(ExceptionSpec::Badarg);
             }
-            Ok(cached_atom!("true"))
+            return Ok(RegName::Pid(pid));
         }
-        // OTP `erts_register_name` (`register.c:175-219`) records a distinct
-        // `cause` in `c_p->fvalue`, which `register_2` (`bif.c:2300`) packages
-        // into the EEP-54 `error_info` map alongside `module => erl_erts_errors`.
-        // A `try register(...) catch error:badarg:St` observes the cause in the
-        // top stack frame; `erl_erts_errors:format_error/2` reads it to print a
-        // precise message. The reason atom stays `badarg`; only the error_info
-        // map's `cause` key differs:
-        //   - name already taken         -> cause => none   (`fvalue = am_none`)
-        //   - pid/port already has a name -> cause => registered_name
-        //   - process not alive          -> cause => notalive
-        Err(NameRegError::NameAlreadyRegistered) => Err(register_badarg_with_cause("none")),
-        Err(NameRegError::PidAlreadyNamed) => Err(register_badarg_with_cause("registered_name")),
-        Err(NameRegError::ProcessNotAlive) => Err(register_badarg_with_cause("notalive")),
+        let port = value
+            .as_port()
+            .map_err(|_| ExceptionSpec::RustPanic)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        if port.local_parts(process.text_identity_domain()).is_none() {
+            return Err(ExceptionSpec::Badarg);
+        }
+        Ok(RegName::Port(port))
+    });
+    let target = match target {
+        Ok(Ok(target)) => target,
+        Ok(Err(exception)) => return selected_process_observation_raise(call, exception),
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    if process
+        .select_name_registry(SelectedNameRegistryOperation::Register {
+            name: AtomIndex::pack(name, 0, 0),
+            target,
+        })
+        .is_err()
+    {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_process_observation_install_failure(call, failure),
     }
 }
 
-/// Build a `badarg` exception carrying the EEP-54 `error_info` map OTP's
-/// `register_2` attaches: `#{module => erl_erts_errors, cause => <Cause>}`.
+/// Remove exactly the canonical owner observed by the name transaction.
 ///
-/// The reason term is still the bare atom `badarg` (so `try/catch` and
-/// `catch` see the same value OTP raises); the `cause` lives only in the top
-/// stack frame's `error_info`. `inject_erlang_bif_fault` reuses this map
-/// verbatim (it stamps the `{erlang, register, [Name, Id]}` MFA frame but
-/// leaves a pre-set `top_frame_error_info` untouched).
-///
-/// OTP source: `register.c:183,213,217,227` (the `fvalue` causes) +
-/// `bif.c:2300` `register_2` (`BADARG | EXF_HAS_EXT_INFO`).
-fn register_badarg_with_cause(cause: &str) -> Exception {
-    let error_info = Term::map_from_pairs(vec![
-        (cached_atom!("module"), cached_atom!("erl_erts_errors")),
-        (
-            cached_atom!("cause"),
-            Term::atom(erly_symbols::Atom::from_utf8(cause.as_bytes()).expect("valid cause atom")),
-        ),
-    ]);
-    Exception::badarg_no_interner().with_top_frame_error_info(error_info)
-}
-
-// ---------------------------------------------------------------------------
-// erlang:unregister/1
-// ---------------------------------------------------------------------------
-
-/// `erlang:unregister/1` -- remove the registration for `Name`.
-///
-/// Returns `true`. Raises `error:badarg` if:
-/// - `Name` is not an atom.
-/// - `Name` is not currently registered.
-///
-/// OTP source: `erts/emulator/beam/bif.c::unregister_1` -- `is_not_atom`
-/// check then `erts_unregister_name`; if the function returns 0 (not
-/// registered), raises `BADARG`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// OTP `register.c::erts_unregister_name` emits the process event on the
+/// process losing its name. A missing registration raises `badarg`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "unregister",
@@ -5233,31 +5200,28 @@ fn register_badarg_with_cause(cause: &str) -> Exception {
     cost = 1,
     wants_process = true
 )]
-fn bif_unregister_name(
+fn bif_unregister_selected<'call>(
     _caller: &Pid,
-    name: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let name_idx = match name.view() {
-        ReprView::Atom(a) => a.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_process::name_registry::SelectedNameRegistryOperation;
+    let name = match selected_process_observation_atom(args, 0) {
+        Ok(name) => name,
+        Err(exception) => return selected_process_observation_raise(call, exception),
     };
-    // Resolve the registered pid BEFORE removal so a successful unregister can
-    // emit the `unregister` procs event on it (OTP `register.c:518`:
-    // `trace_proc(rp->p, ..., am_unregister, name)` on the process losing its
-    // name). Ports do not carry process trace flags, so only pids matter here.
-    let unregistered_pid = match table.whereis_name(&name_idx) {
-        Some(RegName::Pid(p)) => Some(p),
-        _ => None,
-    };
-    if table.unregister_name(&name_idx) {
-        if let Some(pid) = unregistered_pid {
-            maybe_emit_proc_event(table, &pid, "unregister", name);
-        }
-        Ok(cached_atom!("true"))
-    } else {
-        // Name was not registered: OTP raises badarg.
-        Err(Exception::badarg_no_interner())
+    if process
+        .select_name_registry(SelectedNameRegistryOperation::Unregister {
+            name: AtomIndex::pack(name, 0, 0),
+        })
+        .is_err()
+    {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_process_observation_install_failure(call, failure),
     }
 }
 
@@ -5318,7 +5282,8 @@ fn bif_whereis_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/register.c::registered_0` -- walks
 /// the `process_reg` hash table and collects all atom names.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// Return the canonical registered names in the caller's destination heap.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "registered",
@@ -12339,375 +12304,6 @@ mod tests {
     // erlang:registered/0  (B.4)
     // -----------------------------------------------------------------------
 
-    /// Register a live process, then observe the shared name registry.
-    #[test]
-    fn register_whereis_roundtrip() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term::pid(target_erl.clone());
-        let name_idx = at.intern("my_server").unwrap();
-        let name = Term::atom_indexed(name_idx.clone());
-
-        // register/2 returns true.
-        let reg_result = bif_register_inner(
-            &caller,
-            name.clone(),
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            is_atom_named(&reg_result, "true"),
-            "register/2 must return true"
-        );
-
-        // The selected whereis/1 row reads this same registry.
-        assert!(
-            matches!(pt.whereis_name(&name_idx), Some(RegName::Pid(p)) if p == target_erl),
-            "registered pid must be visible in the name registry"
-        );
-    }
-
-    /// register/2 accepts a PORT (OTP register.c::erts_register_name) and
-    /// whereis/1 returns it. Ports were previously rejected as `badarg`.
-    #[test]
-    fn register_whereis_port_roundtrip() {
-        use erly_symbols::Port as ErlPort;
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let node = "nonode@nohost".parse::<Atom>().unwrap();
-        let erl_port = ErlPort::new(node, 42, 0);
-        let port_term = Term::port(internal_port(erl_port.clone()));
-        let name_idx = at.intern("my_port").unwrap();
-        let name = Term::atom_indexed(name_idx.clone());
-
-        // register/2 with a port returns true.
-        let reg_result = bif_register_inner(
-            &caller,
-            name.clone(),
-            port_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            is_atom_named(&reg_result, "true"),
-            "register/2 must accept a port and return true"
-        );
-
-        // The selected whereis/1 row reads this same registry.
-        assert!(
-            matches!(pt.whereis_name(&name_idx), Some(RegName::Port(p)) if p.to_erly() == erl_port),
-            "registered port must be visible in the name registry"
-        );
-    }
-
-    /// Unregister, then whereis returns undefined.
-    #[test]
-    fn unregister_then_whereis_returns_undefined() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term::pid(target_erl.clone());
-        let name_atom = at.intern("my_server").unwrap();
-        let name = Term::atom_indexed(name_atom.clone());
-
-        bif_register_inner(
-            &caller,
-            name.clone(),
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let unreg = bif_unregister_name_inner(
-            &caller,
-            name.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            is_atom_named(&unreg, "true"),
-            "unregister/1 must return true"
-        );
-
-        assert!(
-            pt.whereis_name(&name_atom).is_none(),
-            "name must be absent after unregister"
-        );
-    }
-
-    /// Registering the same name twice raises badarg.
-    #[test]
-    fn register_duplicate_name_raises_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let p1_erl = pt.spawn(SpawnOpts::default());
-        let p2_erl = pt.spawn(SpawnOpts::default());
-        let name = Term::atom_indexed(at.intern("foo").unwrap());
-
-        bif_register_inner(
-            &caller,
-            name.clone(),
-            Term::pid(p1_erl.clone()),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let err = bif_register_inner(
-            &caller,
-            name,
-            Term::pid(p2_erl),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "double-register must raise badarg"
-        );
-        assert!(
-            is_atom_named(&err.value, "badarg"),
-            "reason term must stay the bare atom `badarg`"
-        );
-        // OTP attaches `cause => none` for a name that is already taken
-        // (`register.c:183` `fvalue = am_none`).
-        assert_error_info_cause(&err, "none");
-    }
-
-    /// Assert the `cause` atom in an exception's top-frame `error_info` map.
-    /// Used to verify OTP's EEP-54 `register/2` cause field.
-    fn assert_error_info_cause(exc: &Exception, expected: &str) {
-        let map = exc
-            .top_frame_error_info
-            .as_ref()
-            .expect("exception must carry a top-frame error_info map");
-        let ReprView::Map(sm) = map.view() else {
-            panic!("error_info must be a map");
-        };
-        let cause = sm
-            .as_slice()
-            .iter()
-            .find(|(k, _)| is_atom_named(k, "cause"))
-            .map(|(_, v)| v.clone())
-            .expect("error_info map must carry a `cause` key");
-        assert!(
-            is_atom_named(&cause, expected),
-            "expected cause => {expected}, got {cause:?}"
-        );
-    }
-
-    /// A pid that already has a name cannot be registered again.
-    #[test]
-    fn register_pid_already_named_raises_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = || Term::pid(target_erl.clone());
-        let name1 = Term::atom_indexed(at.intern("name_one").unwrap());
-        let name2 = Term::atom_indexed(at.intern("name_two").unwrap());
-
-        bif_register_inner(
-            &caller,
-            name1,
-            target_term(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let err = bif_register_inner(
-            &caller,
-            name2,
-            target_term(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "registering an already-named pid must raise badarg"
-        );
-        // OTP `register.c:217,227` sets `fvalue = am_registered_name`.
-        assert_error_info_cause(&err, "registered_name");
-    }
-
-    /// Registering a dead pid carries `cause => notalive`.
-    ///
-    /// OTP `register.c:213`: `c_p->fvalue = am_notalive` when `erts_pid2proc`
-    /// finds no live process for the id.
-    #[test]
-    fn register_dead_pid_carries_notalive_cause() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        // A synthetic pid that was never spawned is not in the table, so
-        // `register_name` returns `ProcessNotAlive` -- the same observable
-        // state as a reaped process.
-        let dead_erl = {
-            let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-            erly_symbols::Pid::new(node, 9999, 9999, 0)
-        };
-        let name = Term::atom_indexed(at.intern("ghost").unwrap());
-
-        let err = bif_register_inner(
-            &caller,
-            name,
-            Term::pid(internal_pid(dead_erl)),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "registering a dead pid must raise badarg"
-        );
-        assert_error_info_cause(&err, "notalive");
-    }
-
-    #[test]
-    fn register_exiting_pid_carries_notalive_cause() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let target = pt.spawn(SpawnOpts::default());
-        pt.get_mut(&target)
-            .unwrap()
-            .transition_to_exiting(dreamvm_process::ExitStatusReason { is_normal: true });
-        let name = Term::atom_indexed(at.intern("exiting_target").unwrap());
-
-        let err = bif_register_inner(
-            &caller,
-            name,
-            Term::pid(target),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect_err("an exiting target is not registerable");
-        assert_error_info_cause(&err, "notalive");
-    }
-
-    /// Registering the atom `undefined` is rejected.
-    ///
-    /// OTP register.c::erts_register_name: `name == am_undefined -> return 0`.
-    #[test]
-    fn register_undefined_atom_raises_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term::pid(target_erl);
-        let undef = Term::atom_indexed(at.intern("undefined").unwrap());
-
-        let err = bif_register_inner(
-            &caller,
-            undef,
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "register of atom `undefined` must raise badarg"
-        );
-    }
-
-    /// Registering a non-atom name raises badarg.
-    #[test]
-    fn register_non_atom_name_raises_badarg() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term::pid(target_erl);
-
-        let err = bif_register_inner(
-            &caller,
-            Term::from(42i64),
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    /// Registering a non-pid raises badarg.
-    #[test]
-    fn register_non_pid_raises_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let name = Term::atom_indexed(at.intern("foo").unwrap());
-
-        let err = bif_register_inner(
-            &caller,
-            name,
-            Term::from(42i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    /// Register a dead pid (not in the table) raises badarg.
-    ///
-    /// OTP register.c::erts_register_name: `c_p->fvalue = am_notalive` when
-    /// the target pid is not found.
-    #[test]
-    fn register_dead_pid_raises_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let dead_term = Term::pid(make_pid());
-        let name = Term::atom_indexed(at.intern("ghost").unwrap());
-
-        let err = bif_register_inner(
-            &caller,
-            name,
-            dead_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "registering a dead pid must raise badarg"
-        );
-    }
-
-    /// unregister of an unregistered name raises badarg.
-    ///
-    /// OTP bif.c::unregister_1: `res == 0 -> BIF_ERROR(BADARG)`.
-    #[test]
-    fn unregister_unknown_name_raises_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let name = Term::atom_indexed(at.intern("nobody").unwrap());
-
-        let err = bif_unregister_name_inner(
-            &caller,
-            name,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "unregister of unknown name must raise badarg"
-        );
-    }
-
-    /// unregister of a non-atom raises badarg.
-    #[test]
-    fn unregister_non_atom_raises_badarg() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let err = bif_unregister_name_inner(
-            &caller,
-            Term::from(99i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
     /// processes/0 returns a list containing every alive pid.
     #[test]
     fn processes_0_lists_alive_pids() {
@@ -12744,99 +12340,8 @@ mod tests {
         assert!(pids.iter().any(|p| p == &inner_p2));
     }
 
-    /// A registered name is freed when its process exits.
-    ///
-    /// OTP: `erl_process.c::erts_continue_exit_process` calls
-    /// `unregister_process` which clears `proc->common.u.alive.reg`.
-    #[test]
-    fn name_freed_on_process_exit() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term::pid(target_erl.clone());
-        let name_idx = at.intern("dying_server").unwrap();
-        let name = Term::atom_indexed(name_idx.clone());
-
-        bif_register_inner(
-            &caller,
-            name.clone(),
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        // Verify the selected whereis/1 row can observe this registry entry.
-        assert!(
-            matches!(pt.whereis_name(&name_idx), Some(RegName::Pid(_))),
-            "name must be visible before process exits"
-        );
-
-        // Exit the registered process.
-        use dreamvm_process::ExitReason;
-        pt.exit_process(&target_erl, ExitReason::Normal);
-
-        // After exit, the selected whereis/1 row sees no registry entry.
-        assert!(
-            pt.whereis_name(&name_idx).is_none(),
-            "name must be absent after the registered process exits"
-        );
-    }
-
-    /// OTP invariant: after `erlang:register/2` returns `true`, the name is
-    /// immediately visible in the shared registry used by `erlang:whereis/1`.
-    ///
-    /// OTP source: `erts/emulator/beam/register.c::erts_register_name` acquires
-    /// `reg_safe_write_lock` (the `regtab_rwmtx` write lock), performs
-    /// `hash_put(&process_reg, ...)`, then calls `reg_write_unlock()` before
-    /// returning. The write is committed under the lock before the BIF
-    /// returns. Any subsequent `erts_whereis_name_to_id` acquires the read
-    /// lock and observes the committed entry.
-    ///
-    /// DREAM equivalent: `bif_register_inner` -> `ProcessTable::register_name`
-    /// -> `register_id` -> `name_to_id.insert(...)` is fully synchronous.
-    /// The name is visible to the next registry read without an intervening
-    /// tick or drain.
-    ///
-    /// Regression guard: if someone changes `bif_register` to use a deferred
-    /// or batched write (e.g. a pending-write buffer drained at slot
-    /// boundaries), this registry read would miss the name and the test would
-    /// fail before the change reached the scheduler.
-    ///
-    /// This test is the unit-level companion to the Phoenix.Tracker.Shard
-    /// noproc race investigation.
-    /// The investigation confirmed that DREAM's `bif_register` IS synchronous;
-    /// this test encodes that invariant as a durable executable oracle.
-    #[test]
-    fn register_write_immediately_visible_in_shared_registry() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let registrar_erl = pt.spawn(SpawnOpts::default());
-        let name_idx = at.intern("shard_server").unwrap();
-        let name = Term::atom_indexed(name_idx.clone());
-        let registrar_pid = registrar_erl.clone();
-        let target_term = Term::pid(registrar_erl.clone());
-
-        // The registrar process calls erlang:register/2.
-        let reg_result = bif_register_inner(
-            &registrar_pid,
-            name.clone(),
-            target_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("register/2 must succeed for a live pid with an unused name");
-        assert!(
-            is_atom_named(&reg_result, "true"),
-            "register/2 must return true (OTP bif.c::register_2)"
-        );
-
-        assert!(
-            matches!(pt.whereis_name(&name_idx), Some(RegName::Pid(pid)) if pid == registrar_erl),
-            "registered pid must be visible immediately after register/2 returns"
-        );
-    }
-
-    // B.4 registry BIFs registered in PROCESS_BIF_REGISTRY.
+    // Registered-name providers use only the selected process inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn process_bif_table_lookup_finds_registry_bifs() {
         let t = ProcessBifTable::new();
@@ -13301,8 +12806,6 @@ mod tests {
             "unalias/1 with non-Ref must raise error:badarg"
         );
     }
-
-
 
     #[test]
     fn parse_monitor_opts_accepts_alias_demonitor_gen_call_shape() {
@@ -13843,34 +13346,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // erts_internal:spawn_system_process/3  +  erts_internal:is_system_process/1
     // -----------------------------------------------------------------------
-
-    /// `is_system_process/1` returns `false` for a dead (unknown) Pid.
-    #[test]
-    fn is_system_process_returns_false_for_dead_pid() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl;
-
-        let unknown_pid = Term::pid(internal_pid(erly_symbols::Pid::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            9999,
-            0,
-            0,
-        )));
-
-        let is_sys = bif_erts_internal_is_system_process_inner(
-            &caller,
-            unknown_pid,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(
-            is_sys,
-            Term::atom(erly_symbols::Atom::from_utf8(b"false").unwrap()),
-            "is_system_process must return false for a dead/unknown pid"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // erlang:link/2  (OTP 28+ options form)
@@ -14819,6 +14294,4 @@ mod tests {
             "newer frame must precede older:\n{dump}"
         );
     }
-
-
 }

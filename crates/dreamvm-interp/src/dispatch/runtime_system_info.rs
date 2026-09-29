@@ -1850,10 +1850,12 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // OTP reads the configured node-table deletion delay, in seconds, or
         // infinity. This is the same VM domain that owns retained identities.
-        "delayed_node_table_gc" => Some(match ctx.services.identity_domain().node_table_gc_delay() {
-            Some(seconds) => Term::from(i64::from(seconds)),
-            None => atom("infinity"),
-        }),
+        "delayed_node_table_gc" => {
+            Some(match ctx.services.identity_domain().node_table_gc_delay() {
+                Some(seconds) => Term::from(i64::from(seconds)),
+                None => atom("infinity"),
+            })
+        }
 
         // `halt_flush_timeout` -- the timeout (in ms) the emulator waits for
         // async output to flush during `erlang:halt/1,2` with `flush`, or the
@@ -2211,7 +2213,9 @@ mod tests {
             Some(Term::from(60_i64))
         );
         for seconds in [0, 100_000_000] {
-            ctx.services.identity_domain().set_node_table_gc_delay(Some(seconds));
+            ctx.services
+                .identity_domain()
+                .set_node_table_gc_delay(Some(seconds));
             assert_eq!(
                 super::system_info_value("delayed_node_table_gc", &ctx),
                 Some(Term::from(i64::from(seconds)))
