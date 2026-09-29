@@ -1922,6 +1922,11 @@ Selected `erlang:float_to_binary/{1,2}` and `float_to_list/{1,2}` read lexical
 floats, parse proper option lists, and build OTP binary or charlist results in
 the destination. Their raw owning-Term callbacks are deleted.
 
+Selected `erlang:bitstring_to_list/1` reads a retained source through a
+bounded partial-list continuation, including the final sub-byte tail. Its raw
+owning-Term callback is deleted. `list_to_bitstring/1` still needs a selected
+bit-granular iolist builder before its raw callback can be removed.
+
 Selected `erts_internal:term_type/1` classifies the caller's lexical term
 without copying its graph. It returns the pinned OTP type atoms for scalar,
 list, tuple, function, and flat versus large map inputs. The current selected

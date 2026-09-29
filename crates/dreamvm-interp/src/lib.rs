@@ -44012,7 +44012,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
-    /// Copy one left-aligned bounded bit chunk into a host scalar.
+    /// Copy one bounded bit chunk from the visible bitstring window. Match
+    /// contexts can begin after the backing source's first bit, so the caller's
+    /// offset is relative to the current cursor.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn resident_yielding_etf_bitstring_chunk(
@@ -44035,7 +44037,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let Some(mut source) = term.prepare_binary_match_source()? else {
                         return Ok(None);
                     };
-                    if !source.set_bit_position(bit_offset) {
+                    let Some(position) = source.bit_position().checked_add(bit_offset) else {
+                        return Ok(None);
+                    };
+                    if !source.set_bit_position(position) {
                         return Ok(None);
                     }
                     let Some(dreamvm_term::PreparedResidentBinaryMatchValue::Integer(value)) =

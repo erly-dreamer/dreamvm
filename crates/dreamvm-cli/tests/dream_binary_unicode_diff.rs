@@ -18,6 +18,8 @@
 //!   `{insert_replaced,[Pos]}`, `{scope,_}`, multi-pattern, fun replacement.
 //! - `part/2,3`: positive len, negative len (counts backwards), badarg.
 //! - `bin_to_list/1,2,3`: full, with `{Pos,Len}`, 3-arg, negative Len, badarg.
+//! - `erlang:bitstring_to_list/1`: partial tail, unaligned view, badarg, and
+//!   a list longer than one yielding slice.
 //! - `copy/1,2`.
 //! - `encode_unsigned/1,2`, `decode_unsigned/1,2` (big + little endian, zero,
 //!   large bignum).
@@ -250,6 +252,18 @@ main(_) ->
     <<_:1, Unaligned:24/bitstring, _:7>> = <<1:1, "abc", 0:7>>,
     Pr("b2l3_unaligned", erlang:binary_to_list(Unaligned, 2, 3)),
     Pr("b2l3_empty_badarg", Bg(fun() -> erlang:binary_to_list(<<>>, 1, 1) end)),
+
+    %% --- erlang:bitstring_to_list/1 ---
+    Pr("bits_to_list_empty", erlang:bitstring_to_list(<<>>)),
+    Pr("bits_to_list_tail", erlang:bitstring_to_list(<<1, 2, 3:4>>)),
+    Pr("bits_to_list_straddle", erlang:bitstring_to_list(<<5:3, 200, 3:2>>)),
+    <<_:1, UnalignedBits:20/bitstring, _:3>> = <<1:1, 1, 2, 3:4, 0:3>>,
+    Pr("bits_to_list_unaligned", erlang:bitstring_to_list(UnalignedBits)),
+    Pr("bits_to_list_badarg", Bg(fun() -> erlang:bitstring_to_list([1]) end)),
+    LongBits = <<(binary:copy(<<"x">>, 5000))/binary, 5:3>>,
+    LongBitsList = erlang:bitstring_to_list(LongBits),
+    Pr("bits_to_list_multi_slice",
+       {length(LongBitsList), hd(LongBitsList), lists:last(LongBitsList)}),
 
     %% --- binary:copy/{1,2} ---
     Pr("copy1",   binary:copy(<<"abc">>)),

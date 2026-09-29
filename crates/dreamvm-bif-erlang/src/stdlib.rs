@@ -7927,35 +7927,186 @@ pub fn bif_list_to_bitstring(list: Term) -> Result<Term, Exception> {
 /// 29.0.5: `bitstring_to_list(<<1,2,3:4>>)` -> `[1,2,<<3:4>>]`;
 /// `bitstring_to_list(<<5:4>>)` -> `[<<5:4>>]`;
 /// `bitstring_to_list(<<0:9>>)` -> `[0,<<0:1>>]`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "bitstring_to_list", arity = 1, cost = 1)]
-pub fn bif_bitstring_to_list(bitstring: Term) -> Result<Term, Exception> {
-    match bitstring.view() {
-        ReprView::Binary(bytes) => {
-            let mut acc = Term::nil();
-            for &b in bytes.iter().rev() {
-                acc = Term::cons(Term::int(b as i64), acc);
-            }
-            Ok(acc)
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "bitstring_to_list",
+    arity = 1,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_bitstring_to_list_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(BitstringToListSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BitstringToListSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for BitstringToListSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Nil]
+            .get(index)
+            .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [source, acc] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
         }
-        ReprView::BitBinary(bb) => {
-            let (canon, tail_bits) = bb.to_canonical_bytes();
-            // The final canonical byte holds the `tail_bits` sub-byte tail; the
-            // bytes before it are the whole-byte integer prefix.
-            let full_len = canon.len() - 1;
-            // Build the trailing sub-bitstring element: the high `tail_bits` of
-            // the last canonical byte, packed at offset 0.
-            let tail_term = Term::bitstring(
-                std::sync::Arc::from(vec![canon[full_len]]),
-                0,
-                tail_bits as u64,
-            );
-            let mut acc = Term::cons(tail_term, Term::nil());
-            for &b in canon[..full_len].iter().rev() {
-                acc = Term::cons(Term::int(b as i64), acc);
+        Ok(Box::new(BitstringToListContinuation {
+            source: *source,
+            acc: *acc,
+            bit_len: None,
+            remaining_bytes: 0,
+            tail_installed: false,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const BITSTRING_TO_LIST_BYTES_PER_SLICE: usize = 4096;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BitstringToListContinuation {
+    source: YieldingRootId,
+    acc: YieldingRootId,
+    bit_len: Option<u64>,
+    remaining_bytes: u64,
+    tail_installed: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl BitstringToListContinuation {
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let bit_len = match self.bit_len {
+            Some(bit_len) => bit_len,
+            None => {
+                let Some(bit_len) = context.etf_bitstring_len(self.source)? else {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 0 });
+                };
+                self.bit_len = Some(bit_len);
+                self.remaining_bytes = bit_len / 8;
+                bit_len
             }
-            Ok(acc)
+        };
+
+        // OTP builds the final sub-byte element before walking whole bytes
+        // backward. The retained accumulator changes only after a complete
+        // tail install; a refusal retries the same exact source range.
+        let tail_bits = (bit_len % 8) as u8;
+        if !self.tail_installed {
+            if tail_bits != 0 {
+                let Some(tail) = context.etf_bitstring_chunk(
+                    self.source,
+                    self.remaining_bytes
+                        .checked_mul(8)
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?,
+                    tail_bits,
+                )?
+                else {
+                    return Err(YieldingResumeFailure::Projection);
+                };
+                let tail = u8::try_from(tail)
+                    .map_err(|_| YieldingResumeFailure::BackendInvariant)?
+                    << (8 - tail_bits);
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(1)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                bytes.push(tail);
+                let payload =
+                    dreamvm_term::OwnedBitstringBytes::try_from_vec(bytes, u64::from(tail_bits))
+                        .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+                context.replace_root(self.acc, &[], move |builder, _| {
+                    let tail = builder.bitstring(payload)?;
+                    let nil = builder.nil()?;
+                    let list = builder.cons(tail, nil)?;
+                    builder.select_result(list)
+                })?;
+            }
+            self.tail_installed = true;
         }
-        _ => Err(Exception::badarg_no_interner()),
+
+        if self.remaining_bytes == 0 {
+            context.return_root(self.acc)?;
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        }
+        let take = usize::try_from(
+            self.remaining_bytes
+                .min(BITSTRING_TO_LIST_BYTES_PER_SLICE as u64),
+        )
+        .expect("one bitstring-to-list slice is bounded");
+        let start = self.remaining_bytes - take as u64;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(take)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        for index in 0..take {
+            let bit_offset = (start + index as u64)
+                .checked_mul(8)
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let Some(byte) = context.etf_bitstring_chunk(self.source, bit_offset, 8)? else {
+                return Err(YieldingResumeFailure::Projection);
+            };
+            bytes.push(u8::try_from(byte).map_err(|_| YieldingResumeFailure::BackendInvariant)?);
+        }
+        let acc = self.acc;
+        context.replace_root(acc, &[acc], move |builder, roots| {
+            let retained = roots
+                .get(0)
+                .expect("the accumulator root is declared to replace_root");
+            let mut list = builder.existing(retained)?;
+            for byte in bytes.into_iter().rev() {
+                let value = builder.small(i64::from(byte))?;
+                list = builder.cons(value, list)?;
+            }
+            builder.select_result(list)
+        })?;
+        self.remaining_bytes = start;
+
+        let reductions = BinaryToListContinuation::reductions_for(take);
+        if start == 0 {
+            context.return_root(self.acc)?;
+            Ok(YieldingBifStep::Complete { reductions })
+        } else {
+            Ok(YieldingBifStep::Yielded { reductions })
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for BitstringToListContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
     }
 }
 

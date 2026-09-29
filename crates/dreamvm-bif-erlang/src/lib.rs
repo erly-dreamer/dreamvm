@@ -244,6 +244,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         binary_mod::bif_binary_at_2_selected_shim as *const (),
         binary_mod::bif_binary_referenced_byte_size_1_selected_shim as *const (),
         stdlib::bif_binary_to_list_selected_shim as *const (),
+        stdlib::bif_bitstring_to_list_selected_shim as *const (),
         stdlib::bif_binary_to_float_1_selected_shim as *const (),
         stdlib::bif_list_to_float_1_selected_shim as *const (),
         stdlib::bif_float_to_binary_1_selected_shim as *const (),
