@@ -1660,6 +1660,7 @@ pub fn bif_erts_internal_trace_session_create(
 /// already been destroyed. Malformed handles raise `badarg`.
 ///
 /// OTP source: `kernel/src/trace.erl:1452` -> `erts_internal:trace_session_destroy(S)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "trace_session_destroy",

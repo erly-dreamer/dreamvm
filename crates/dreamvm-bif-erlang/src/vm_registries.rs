@@ -874,6 +874,18 @@ pub struct VmRegistries {
 pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 impl VmRegistries {
+    /// Whether a tracer identity is an internal process of this VM.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn accepts_selected_trace_pid(&self, pid: &dreamvm_term::Pid) -> bool {
+        pid.local_parts(&self.identity_domain).is_some()
+    }
+
+    /// Whether a tracer identity is an internal port of this VM.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn accepts_selected_trace_port(&self, port: &dreamvm_term::Port) -> bool {
+        port.local_parts(&self.identity_domain).is_some()
+    }
+
     /// Reserve the finalizer's queue cell before a session handle is built.
     /// This reserve includes every other live handle whose last drop may race
     /// this admission, so the finalizer itself never allocates.
@@ -914,6 +926,17 @@ impl VmRegistries {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending
             .pop()
+    }
+
+    /// Whether a later bounded scheduler pass still owes finalizer cleanup.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn has_pending_selected_trace_session_retirement(&self) -> bool {
+        !self
+            .selected_trace_session_retirements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .is_empty()
     }
 
     /// Wake each scheduler sibling after a final-handle callback enqueues

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermRef};
 use dreamvm_bif_traits::{
     TraceMatchSpecTarget, TraceMatchSpecValidationError, TraceMatchSpecValidator,
 };
@@ -38,6 +38,8 @@ use dreamvm_process::{
     ResidentExceptionFromTraceRecipe, ResidentSendTraceOperation, ResidentSendTraceRecipe,
     ResidentSendTraceTarget, SelectedTraceDeliveredTarget,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::MagicPayload;
 use dreamvm_term::{ErasedResource, OffHeapTerm, Pid as DreamPid, ReprView, ResourceRef, Term};
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
@@ -49,7 +51,8 @@ use dreamvm_trace::registry::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_trace::registry::{
     SelectedCallTraceRoute, SelectedMessageTraceClass, SelectedMessageTraceRoute,
-    SelectedTraceMatchProgramRef,
+    SelectedSessionTracer, SelectedTraceMatchProgramRef, SelectedTraceSessionHandle,
+    SelectedTraceSessionIdentity,
 };
 use erly_symbols::Atom;
 
@@ -58,6 +61,7 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 
 /// Allocate the next trace session ID (>= 1; 0 is `SESSION_DEFAULT`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn next_session_id() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     COUNTER.fetch_add(1, Ordering::Relaxed)
@@ -197,6 +201,7 @@ pub fn session_pattern_count_delta(delta: i64) {
 ///
 /// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
 /// holder of the write lock panicked while holding it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn trace_session_allocate(tracer: Option<DreamPid>, name: Option<String>) -> Term {
     let id = next_session_id();
     // Pre-insert an empty registry so the session is visible immediately,
@@ -254,6 +259,7 @@ pub fn trace_session_allocate(tracer: Option<DreamPid>, name: Option<String>) ->
 /// strong handle for an already-destroyed session returns `false`.
 ///
 /// Called by `erts_internal:trace_session_destroy/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn trace_session_destroy(session_term: &Term) -> Result<bool, Exception> {
     let id = session_id_from_term(session_term).ok_or_else(Exception::badarg_no_interner)?;
     let vm = trace_vm();
@@ -305,9 +311,21 @@ pub(crate) fn trace_session_destroy(session_term: &Term) -> Result<bool, Excepti
 #[cfg(feature = "term-heap-kernel-migration")]
 pub fn retire_selected_trace_session_on(vm: &crate::vm_registries::VmRegistries, id: u64) -> bool {
     let mut sessions = vm.trace.write().unwrap();
-    let Some(registry) = sessions.destroy(id) else {
+    let Some(registry) = retire_selected_trace_session_locked(vm, &mut sessions, id) else {
         return false;
     };
+    drop(sessions);
+    drop(registry);
+    true
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_trace_session_locked(
+    vm: &crate::vm_registries::VmRegistries,
+    sessions: &mut SessionMap,
+    id: u64,
+) -> Option<TraceRegistry> {
+    let registry = sessions.destroy(id)?;
     if registry
         .patterns
         .values()
@@ -331,9 +349,7 @@ pub fn retire_selected_trace_session_on(vm: &crate::vm_registries::VmRegistries,
         }),
         Ordering::Relaxed,
     );
-    drop(sessions);
-    drop(registry);
-    true
+    Some(registry)
 }
 
 /// Drain final-handle cleanup after leaving any term destructor or trace lock.
@@ -363,6 +379,403 @@ fn decrement_session_counter(counter: &AtomicU64) {
     let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_sub(1))
     });
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+enum SelectedSessionArgument {
+    Strong { id: u64, name: Atom, weak_id: u64 },
+    Weak { name: Atom, weak_id: u64 },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_session_weak_parts(
+    term: TermRef<'_>,
+) -> Result<Option<(Atom, u64)>, dreamvm_term::RegionSetTermProjectionRejection> {
+    if term.tuple_arity()? != Some(2) {
+        return Ok(None);
+    }
+    let name = match term.with_tuple_element(0, |child| child.as_atom())? {
+        Some(Ok(Some(name))) => name,
+        Some(Err(error)) => return Err(error),
+        _ => return Ok(None),
+    };
+    let weak_id = match term.with_tuple_element(1, |child| child.as_small())? {
+        Some(Some(value)) if value >= 0 => value as u64,
+        _ => return Ok(None),
+    };
+    Ok(Some((name, weak_id)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_session_argument(
+    term: TermRef<'_>,
+) -> Result<Option<SelectedSessionArgument>, dreamvm_term::RegionSetTermProjectionRejection> {
+    if term.tuple_arity()? != Some(2) {
+        return Ok(None);
+    }
+    let weak = match term.with_tuple_element(1, selected_session_weak_parts)? {
+        Some(Ok(Some(weak))) => weak,
+        Some(Err(error)) => return Err(error),
+        _ => {
+            return Ok(selected_session_weak_parts(term)?
+                .map(|(name, weak_id)| SelectedSessionArgument::Weak { name, weak_id }));
+        }
+    };
+    let strong = match term.with_tuple_element(0, |first| {
+        first.with_magic_ref(|magic| {
+            magic.with_downcast::<SelectedTraceSessionHandle, _>(|handle| {
+                (magic.identity_matches(handle.reference_identity())
+                    && handle.identity().name() == &weak.0
+                    && handle.identity().weak_id() == weak.1)
+                    .then_some(handle.identity().id())
+            })
+        })
+    })? {
+        Some(Ok(Some(Some(Some(id))))) => Some(id),
+        Some(Err(error)) => return Err(error),
+        _ => None,
+    };
+    Ok(strong.map(|id| SelectedSessionArgument::Strong {
+        id,
+        name: weak.0,
+        weak_id: weak.1,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTraceSessionTracerSeed {
+    Undefined,
+    Pid(DreamPid),
+    Port(dreamvm_term::Port),
+    Module(Atom),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTraceSessionCreateSeed {
+    vm: Arc<crate::vm_registries::VmRegistries>,
+    identity: SelectedTraceSessionIdentity,
+    reference: dreamvm_term::Ref,
+    name: String,
+    tracer: SelectedTraceSessionTracerSeed,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedTraceSessionCreateSeed {
+    fn root_seed_count(&self) -> usize {
+        usize::from(matches!(
+            &self.tracer,
+            SelectedTraceSessionTracerSeed::Module(_)
+        ))
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0 && matches!(&self.tracer, SelectedTraceSessionTracerSeed::Module(_)))
+            .then_some(YieldingRootSeed::Argument(1))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !map_snapshots.is_empty() || roots.len() != self.root_seed_count() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let (tracer, tracer_root, module) = match self.tracer {
+            SelectedTraceSessionTracerSeed::Undefined => {
+                (Some(SelectedSessionTracer::Undefined), None, None)
+            }
+            SelectedTraceSessionTracerSeed::Pid(pid) => {
+                (Some(SelectedSessionTracer::Pid(pid)), None, None)
+            }
+            SelectedTraceSessionTracerSeed::Port(port) => {
+                (Some(SelectedSessionTracer::Port(port)), None, None)
+            }
+            SelectedTraceSessionTracerSeed::Module(module) => (None, Some(roots[0]), Some(module)),
+        };
+        Ok(Box::new(SelectedTraceSessionCreate {
+            vm: self.vm,
+            identity: self.identity,
+            reference: self.reference,
+            name: Some(self.name),
+            tracer,
+            tracer_root,
+            state_root: None,
+            module,
+            handle: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTraceSessionCreate {
+    vm: Arc<crate::vm_registries::VmRegistries>,
+    identity: SelectedTraceSessionIdentity,
+    reference: dreamvm_term::Ref,
+    name: Option<String>,
+    tracer: Option<SelectedSessionTracer>,
+    tracer_root: Option<YieldingRootId>,
+    state_root: Option<YieldingRootId>,
+    module: Option<Atom>,
+    handle: Option<Arc<SelectedTraceSessionHandle>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedTraceSessionCreate {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if let Some(tracer_root) = self.tracer_root {
+            if self.state_root.is_none() {
+                match context.retain_tuple_element(tracer_root, 1) {
+                    Ok(root) => self.state_root = Some(root),
+                    Err(YieldingResumeFailure::Allocation) => {
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let state_root = self.state_root.ok_or(YieldingResumeFailure::InvalidRoot)?;
+            let mut state = match context.take_owned_roots(&[state_root]) {
+                Ok(state) => state,
+                Err(
+                    YieldingResumeFailure::Allocation
+                    | YieldingResumeFailure::Build
+                    | YieldingResumeFailure::RootInventory,
+                ) => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                Err(error) => return Err(error),
+            };
+            self.state_root = None;
+            context.release_root(tracer_root)?;
+            self.tracer_root = None;
+            let state = state.pop().ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let module = self
+                .module
+                .take()
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            self.tracer = Some(SelectedSessionTracer::Module { module, state });
+        }
+        if self.handle.is_none() {
+            let reservation = match self.vm.reserve_selected_trace_session_retirement() {
+                Ok(reservation) => reservation,
+                Err(()) => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            };
+            let tracer = self
+                .tracer
+                .take()
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            self.handle = Some(SelectedTraceSessionHandle::new(
+                self.identity.clone(),
+                self.reference.clone(),
+                tracer,
+                move |id| reservation.enqueue(id),
+            ));
+        }
+        let handle = self
+            .handle
+            .as_ref()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let mut sessions = self
+            .vm
+            .trace
+            .write()
+            .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+        if sessions.0.try_reserve(1).is_err() {
+            return Ok(YieldingBifStep::Yielded { reductions: 1 });
+        }
+        let reference = self.reference.clone();
+        let name = self.identity.name().clone();
+        let weak_id =
+            i64::try_from(self.identity.weak_id()).map_err(|_| YieldingResumeFailure::Build)?;
+        let payload = MagicPayload::new(Arc::clone(handle));
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let strong = builder.magic_reference(reference, payload)?;
+            let name = builder.atom(name)?;
+            let weak_id = builder.small(weak_id)?;
+            let weak = builder.tuple(&[name, weak_id])?;
+            let result = builder.tuple(&[strong, weak])?;
+            builder.select_result(result)
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                return Ok(YieldingBifStep::Yielded { reductions: 1 });
+            }
+            Err(_) => return Err(YieldingResumeFailure::Build),
+        };
+        match context.return_prepared_term_plan(plan) {
+            Ok(()) => {}
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            Err(error) => return Err(error),
+        }
+        let mut registry = TraceRegistry::default();
+        registry.name = self.name.take();
+        registry.selected_session_handle = Some(Arc::downgrade(handle));
+        if let SelectedSessionTracer::Pid(pid) = handle.tracer() {
+            registry.session_tracer = Some(pid.clone());
+        }
+        sessions.0.insert(self.identity.id(), registry);
+        handle.arm_after_publish();
+        drop(sessions);
+        self.handle.take();
+        Ok(YieldingBifStep::Complete { reductions: 1 })
+    }
+}
+
+/// Selected strong trace-session producer. The custom session is invisible
+/// until the destination owns its OTP-shaped magic-reference return.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace_session_create",
+    arity = 3,
+    cost = 1
+)]
+pub fn bif_erts_internal_trace_session_create_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let name = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(name))) => name,
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    let opts_nil = match args.with_term_ref(2, |value| value.class()) {
+        Ok(Ok(class)) => class == dreamvm_term::LexicalTermClass::Nil,
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    if !opts_nil {
+        return selected_monitor_raise(call, ExceptionSpec::Badarg);
+    }
+    let vm = trace_vm();
+    let tracer = match args.with_term_ref(1, |value| {
+        if let Some(atom) = value.as_atom()? {
+            return Ok(
+                (atom.as_str() == "undefined").then_some(SelectedTraceSessionTracerSeed::Undefined)
+            );
+        }
+        if let Some(pid) = value.with_pid(Clone::clone)? {
+            return Ok(Some(SelectedTraceSessionTracerSeed::Pid(pid)));
+        }
+        if let Some(port) = value.as_port()? {
+            return Ok(Some(SelectedTraceSessionTracerSeed::Port(port)));
+        }
+        if value.tuple_arity()? == Some(2) {
+            let module = match value.with_tuple_element(0, |child| child.as_atom())? {
+                Some(Ok(module)) => module,
+                Some(Err(error)) => return Err(error),
+                None => None,
+            };
+            return Ok(module.map(SelectedTraceSessionTracerSeed::Module));
+        }
+        Ok(None)
+    }) {
+        Ok(Ok(Some(tracer))) => tracer,
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    let internal = match &tracer {
+        SelectedTraceSessionTracerSeed::Undefined => true,
+        SelectedTraceSessionTracerSeed::Pid(pid) => vm.accepts_selected_trace_pid(pid),
+        SelectedTraceSessionTracerSeed::Port(port) => vm.accepts_selected_trace_port(port),
+        // The built-in erl_tracer NIF is always registered by OTP. Other
+        // modules require a selected tracer-NIF registration lookup.
+        SelectedTraceSessionTracerSeed::Module(module) => module.as_str() == "erl_tracer",
+    };
+    if !internal {
+        return selected_monitor_raise(call, ExceptionSpec::Badarg);
+    }
+    let identity = match SelectedTraceSessionIdentity::mint(name) {
+        Ok(identity) => identity,
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::SystemLimit),
+    };
+    let mut name = String::new();
+    if name
+        .try_reserve_exact(identity.name().as_str().len())
+        .is_err()
+    {
+        return selected_monitor_raise(call, ExceptionSpec::SystemLimit);
+    }
+    name.push_str(identity.name().as_str());
+    let reference = vm.mint_magic_ref();
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedTraceSessionCreateSeed {
+        vm,
+        identity,
+        reference,
+        name,
+        tracer,
+    }))
+}
+
+/// Selected explicit destroy. The accepted boolean is installed before the
+/// registry entry and its derived event hints are retired.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace_session_destroy",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let argument = match args.with_term_ref(0, selected_session_argument) {
+        Ok(Ok(Some(argument))) => argument,
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    let vm = trace_vm();
+    let mut sessions = vm.trace.write().unwrap();
+    let id = match argument {
+        SelectedSessionArgument::Strong { id, name, weak_id } => {
+            if let Some(handle) = sessions.selected_session_handle(id)
+                && (handle.identity().name() != &name || handle.identity().weak_id() != weak_id)
+            {
+                drop(sessions);
+                return selected_monitor_raise(call, ExceptionSpec::Badarg);
+            }
+            id
+        }
+        SelectedSessionArgument::Weak { name, weak_id } => {
+            let Some(id) = sessions.selected_weak_session_id(&name, weak_id) else {
+                drop(sessions);
+                return selected_monitor_raise(call, ExceptionSpec::Badarg);
+            };
+            id
+        }
+    };
+    let active = sessions.selected_session_handle(id).is_some();
+    let outcome = match call.return_bool(args, active) {
+        Ok(outcome) => outcome,
+        Err(dreamvm_bif_traits::NativeCallInstallRejection::Allocation) => {
+            drop(sessions);
+            return selected_monitor_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => {
+            drop(sessions);
+            return selected_monitor_raise(call, ExceptionSpec::RustPanic);
+        }
+    };
+    let removed = if active {
+        retire_selected_trace_session_locked(&vm, &mut sessions, id)
+    } else {
+        None
+    };
+    drop(sessions);
+    drop(removed);
+    outcome
 }
 
 /// Extract the session ID from an Erlang session handle term.
