@@ -4136,6 +4136,17 @@ impl Scheduler {
             #[cfg(feature = "term-heap-kernel-migration")]
             self.io.begin_trace_delivered_ingress_pass();
 
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if dreamvm_bif_erlang::trace::drain_selected_trace_session_retirements_on(
+                &self.env.vm_registries,
+                64,
+            ) == 64
+            {
+                // A full batch may leave queued finalizers. Keep the idle
+                // driver armed for another scheduler entry.
+                self.io.socket_delivery_notify.notify_one();
+            }
+
             // `port` monitor DOWNs queued by a port that died with its exiting
             // owner. Those are queued by the exit branches at the very END of a
             // slot, after the epilogue flush below has already run and typically
@@ -7765,10 +7776,50 @@ impl Scheduler {
                 // Check long_schedule threshold.
                 // Uses sub-ms precision: `slot_elapsed` is a `Duration`; threshold
                 // is stored in ms. OTP fires when `diff > threshold`; with
-                // threshold=0 this means any slot that takes > 0ns fires.
+                // zero means the selected option is disabled.
+                #[cfg(feature = "term-heap-kernel-migration")]
+                match dreamvm_bif_erlang::trace::system_monitor_sessions_on(
+                    &slot.env.vm_registries,
+                ) {
+                    Ok(sessions) => {
+                        for (_, snap) in sessions {
+                            let Some(mon_pid) = snap.pid else {
+                                continue;
+                            };
+                            if snap.long_schedule_ms == 0
+                                || slot_elapsed
+                                    <= std::time::Duration::from_millis(snap.long_schedule_ms)
+                            {
+                                continue;
+                            }
+                            mon_pid
+                                .local_parts(active_kernel.identity_domain())
+                                .expect("system monitor target must belong to this VM");
+                            let event = SelectedSystemMonitorEvent::LongSchedule {
+                                process: erl_pid.clone(),
+                                elapsed_ms: slot_elapsed.as_millis() as u64,
+                                in_mfa: post_long_schedule_mfa
+                                    .as_ref()
+                                    .expect("an armed long-schedule hook retains its MFA snapshot")
+                                    .clone(),
+                            };
+                            let _ = queue_selected_system_monitor_event(
+                                &selected_system_monitor_sender,
+                                &mon_pid,
+                                event,
+                            );
+                        }
+                    }
+                    Err(_) => tracing::error!(
+                        target: "dreamvm_sched::system_monitor",
+                        "system-monitor long-schedule session snapshot capacity refused"
+                    ),
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
                     &slot.env.vm_registries,
                 );
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 if let Some(mon_pid) = snap.pid.as_ref() {
                     let threshold = std::time::Duration::from_millis(snap.long_schedule_ms);
                     if snap.long_schedule_ms == 0 && !slot_elapsed.is_zero()
@@ -7804,21 +7855,6 @@ impl Scheduler {
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
                         active_kernel
                             .with_resident_ops(|residents| residents.send(&mon_pid_clone, msg));
-                        #[cfg(feature = "term-heap-kernel-migration")]
-                        {
-                            let event = SelectedSystemMonitorEvent::LongSchedule {
-                                process: erl_pid.clone(),
-                                elapsed_ms,
-                                in_mfa: post_long_schedule_mfa
-                                    .take()
-                                    .expect("an armed long-schedule hook retains its MFA snapshot"),
-                            };
-                            let _ = queue_selected_system_monitor_event(
-                                &selected_system_monitor_sender,
-                                &mon_pid_clone,
-                                event,
-                            );
-                        }
                         // Wake the monitor process if it was parked on receive.
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
                         if active_kernel
@@ -9223,6 +9259,56 @@ impl Scheduler {
                 if gc_did_run
                     && dreamvm_bif_erlang::trace::system_monitor_gc_on(&slot.env.vm_registries)
                 {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    match dreamvm_bif_erlang::trace::system_monitor_sessions_on(
+                        &slot.env.vm_registries,
+                    ) {
+                        Ok(sessions) => {
+                            for (_, snap) in sessions {
+                                let Some(mon_pid) = snap.pid else {
+                                    continue;
+                                };
+                                mon_pid
+                                    .local_parts(active_kernel.identity_domain())
+                                    .expect("system monitor target must belong to this VM");
+                                if snap.large_heap > 0
+                                    && gc_heap_young.saturating_add(gc_heap_old) >= snap.large_heap
+                                {
+                                    let event = SelectedSystemMonitorEvent::LargeHeap {
+                                        process: erl_pid.clone(),
+                                        young_words: gc_heap_young,
+                                        old_words: gc_heap_old,
+                                    };
+                                    let _ = queue_selected_system_monitor_event(
+                                        &selected_system_monitor_sender,
+                                        &mon_pid,
+                                        event,
+                                    );
+                                }
+                                if snap.long_gc_ms > 0
+                                    && gc_elapsed
+                                        > std::time::Duration::from_millis(snap.long_gc_ms)
+                                {
+                                    let event = SelectedSystemMonitorEvent::LongGc {
+                                        process: erl_pid.clone(),
+                                        young_words: gc_heap_young,
+                                        old_words: gc_heap_old,
+                                        elapsed_ms: gc_elapsed.as_millis() as u64,
+                                    };
+                                    let _ = queue_selected_system_monitor_event(
+                                        &selected_system_monitor_sender,
+                                        &mon_pid,
+                                        event,
+                                    );
+                                }
+                            }
+                        }
+                        Err(_) => tracing::error!(
+                            target: "dreamvm_sched::system_monitor",
+                            "system-monitor GC session snapshot capacity refused"
+                        ),
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
                         &slot.env.vm_registries,
                     );
@@ -9231,45 +9317,12 @@ impl Scheduler {
                     // whether each individual message fires.  A threshold of 0
                     // means "fire on any measurable event", so we always call in
                     // and let the inner checks decide.
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     if let Some(ref mon_pid) = snap.pid {
                         let mon_pid_clone = mon_pid.clone();
                         mon_pid_clone
                             .local_parts(active_kernel.identity_domain())
                             .expect("system monitor target must belong to this VM");
-                        #[cfg(feature = "term-heap-kernel-migration")]
-                        {
-                            if snap.large_heap > 0
-                                && gc_heap_young.saturating_add(gc_heap_old) >= snap.large_heap
-                            {
-                                let event = SelectedSystemMonitorEvent::LargeHeap {
-                                    process: erl_pid.clone(),
-                                    young_words: gc_heap_young,
-                                    old_words: gc_heap_old,
-                                };
-                                let _ = queue_selected_system_monitor_event(
-                                    &selected_system_monitor_sender,
-                                    &mon_pid_clone,
-                                    event,
-                                );
-                            }
-                            let long_gc_fires = snap.long_gc_ms == 0 && !gc_elapsed.is_zero()
-                                || snap.long_gc_ms > 0
-                                    && gc_elapsed
-                                        > std::time::Duration::from_millis(snap.long_gc_ms);
-                            if long_gc_fires {
-                                let event = SelectedSystemMonitorEvent::LongGc {
-                                    process: erl_pid.clone(),
-                                    young_words: gc_heap_young,
-                                    old_words: gc_heap_old,
-                                    elapsed_ms: gc_elapsed.as_millis() as u64,
-                                };
-                                let _ = queue_selected_system_monitor_event(
-                                    &selected_system_monitor_sender,
-                                    &mon_pid_clone,
-                                    event,
-                                );
-                            }
-                        }
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
                         active_kernel.with_resident_ops(|residents| {
                             emit_gc_monitor_messages(

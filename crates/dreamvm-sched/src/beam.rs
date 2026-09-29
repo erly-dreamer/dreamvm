@@ -2007,6 +2007,8 @@ impl Scheduler {
             _identity_runtime_owner: identity_runtime_owner,
         };
         sched.register_socket_delivery_waker();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        sched.register_selected_trace_session_retirement_waker();
         sched.install_native_entry_catalog();
         sched.install_initial_support_modules(support_modules);
         // Install the synthetic fiber module now that the atom table and module
@@ -2198,6 +2200,8 @@ impl Scheduler {
         };
         sched.env.retain_scheduler_owner();
         sched.register_socket_delivery_waker();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        sched.register_selected_trace_session_retirement_waker();
         sched
     }
 
@@ -4905,6 +4909,18 @@ impl Scheduler {
         self.env
             .socket_delivery_registry
             .register_waker(Arc::new(move || notify.notify_one()));
+    }
+
+    /// Wake this scheduler when a final session handle queues retirement.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn register_selected_trace_session_retirement_waker(&self) {
+        let notify = Arc::clone(&self.io.socket_delivery_notify);
+        self.env
+            .vm_registries
+            .register_selected_trace_session_retirement_waker(Arc::new(move || {
+                notify.notify_one();
+            }))
+            .expect("scheduler construction reserves its trace retirement waker");
     }
 
     /// Clone the trusted native-host effect sender.

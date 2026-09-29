@@ -374,6 +374,7 @@ pub(super) fn build_long_schedule_msg(
 
 /// Canonical function identity retained by one selected long-schedule event.
 #[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
 pub(super) struct SelectedSystemMonitorMfa {
     module: erly_symbols::Atom,
     function: erly_symbols::Atom,
