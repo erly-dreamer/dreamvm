@@ -4665,6 +4665,30 @@ pub fn system_monitor_msgq_edges_on(vm: &crate::vm_registries::VmRegistries) -> 
         .any(|session| session.system_monitor.long_msgq_on > 0)
 }
 
+/// Retire an exiting process as a monitor receiver in every trace session.
+/// OTP clears only the receiver, leaving the configured limits and each
+/// session's message-queue edge state in place.
+pub fn retire_system_monitor_receiver_on(
+    vm: &crate::vm_registries::VmRegistries,
+    exiting: &DreamPid,
+) {
+    let mut sessions = vm.trace.write().unwrap();
+    let mut changed = false;
+    for session in sessions.0.values_mut() {
+        if session.system_monitor.pid.as_ref() == Some(exiting) {
+            session.system_monitor.pid = None;
+            changed = true;
+        }
+    }
+    if changed {
+        let feature_mask = sessions.0.values().fold(0, |mask, session| {
+            mask | system_monitor_snapshot_mask(&session.system_monitor)
+        });
+        vm.system_monitor_features
+            .store(feature_mask, Ordering::Relaxed);
+    }
+}
+
 /// Read and parse the active system monitor settings into a typed snapshot.
 ///
 /// Called from `dreamvm-sched` at GC trigger time and after each dispatch

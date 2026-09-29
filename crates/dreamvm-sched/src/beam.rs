@@ -1903,9 +1903,16 @@ impl Scheduler {
         let live_set = kernel.state().live_set_handle();
         live_set.register_close_observer({
             let sockets = Arc::downgrade(&env.prim_socket_registry);
+            let vm_registries = Arc::downgrade(&env.vm_registries);
             Arc::new(move |pid| {
                 if let Some(sockets) = sockets.upgrade() {
                     sockets.close_owned_by(pid);
+                }
+                if let Some(vm_registries) = vm_registries.upgrade() {
+                    dreamvm_bif_erlang::trace::retire_system_monitor_receiver_on(
+                        &vm_registries,
+                        pid,
+                    );
                 }
             })
         });
