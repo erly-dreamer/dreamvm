@@ -278,11 +278,17 @@ pub trait ResidentOwner {
         let inserted = self
             .with_resident_mut(sender, |process| {
                 let inserted = process.rare_mut().dist_busy_ports.insert(dist_port.clone());
+                let retained_fiber = process.status == ProcessStatus::TrapWaiting
+                    && process.flags.is_fiber
+                    && process.pending_trap.is_some();
                 if inserted
-                    && matches!(
-                        process.status,
-                        ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Running
-                    )
+                    && (retained_fiber
+                        || matches!(
+                            process.status,
+                            ProcessStatus::Created
+                                | ProcessStatus::Runnable
+                                | ProcessStatus::Running
+                        ))
                 {
                     process.status = ProcessStatus::Suspended;
                 }
@@ -368,6 +374,27 @@ pub trait ResidentOwner {
             },
         };
         self.commit_postlease_reconcile(prepared);
+        let resume_fiber = self
+            .with_resident_mut(sender, |process| {
+                if process.status != ProcessStatus::Runnable
+                    || process.has_suspend_hold()
+                    || !process.flags.is_fiber
+                    || process.pending_trap.is_none()
+                {
+                    return false;
+                }
+                // The body future resumes the fiber; its synthetic bytecode
+                // tail remains parked while that exact continuation is live.
+                process.status = ProcessStatus::TrapWaiting;
+                true
+            })
+            .unwrap_or(false);
+        if resume_fiber {
+            assert!(
+                self.publish_pending_trap(sender),
+                "a resumed fiber retains its prepared trap notification"
+            );
+        }
         Ok(())
     }
 

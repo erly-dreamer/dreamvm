@@ -14477,6 +14477,23 @@ impl Scheduler {
         if self
             .kernel
             .with_resident(pid, |process| {
+                process.pending_trap.is_some() && process.has_suspend_hold()
+            })
+            .unwrap_or(false)
+        {
+            // The ready effect and body future stay untouched while the peer
+            // is busy. Retain this notification so removing the final hold
+            // cannot leave the send acknowledgement without a later poll.
+            assert!(
+                self.kernel.publish_pending_trap(pid),
+                "a held fiber retains its prepared trap notification"
+            );
+            return;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self
+            .kernel
+            .with_resident(pid, |process| {
                 matches!(
                     process.fiber_park(),
                     Some(

@@ -2586,6 +2586,13 @@ therefore leaves the original event at the FIFO head without replaying an
 earlier resume. An explicit process suspend or another busy port continues to
 hold the sender after the drained port is removed.
 
+A retained fiber trap is not polled while any suspension hold remains. The
+body future, ready effect acknowledgement, and pending notification remain
+available until the final hold is removed. Busy-port resume restores that
+continuation to `TrapWaiting`, so the next poll advances the body once through
+its existing acknowledgement rather than scheduling its synthetic bytecode
+tail.
+
 Inbound pid and registered-name monitors share that one-front transaction.
 The scheduler reserves the exact `noproc` outcome before preparing the target's
 monitor signal. Name routing performs one authoritative lookup, then retains an

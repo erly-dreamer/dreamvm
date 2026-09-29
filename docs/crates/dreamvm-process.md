@@ -136,6 +136,13 @@ In every case the reason is the same, that the sender's hold set, the retained
 timer ref and the child's relationships are resident state written through a
 visit while the index, the wheel and the option defaults are not.
 
+Busy-port suspension also parks a fiber with a retained ready trap. Its body
+future and effect acknowledgement stay resident while the process is
+`Suspended`. Removing the final suspension hold restores `TrapWaiting` and
+publishes the same pending continuation; it does not run the fiber's synthetic
+bytecode tail. Another busy port or an explicit suspension continues to hold
+that continuation.
+
 The facade binds two ways, and the difference is not stylistic. A boundary
 consumer takes it for the duration of one scoped call, which is exactly right
 when nothing outlives the operation. A scheduler slice cannot: the interpreter's

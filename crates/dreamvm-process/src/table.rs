@@ -15481,6 +15481,11 @@ mod selected_tests {
     #[test]
     fn selected_busy_dist_suspend_holds_a_ready_fiber_trap() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let (controls, _control_rx) =
+            dreamvm_resources::cross_sched::Channel::<CrossSchedSignal>::new();
+        table.install_cross_sched_outbox(0, vec![controls], Box::new(|_| 0));
+        let directory = table.pid_directory_handle().enable_inbox_routes();
+        table.install_inbox_directory(directory);
         let sender = {
             let reserved = table
                 .reserve_direct_process(SpawnOpts::default())
@@ -15531,8 +15536,56 @@ mod selected_tests {
         );
         assert_eq!(
             table.pids_with_pending_traps(),
-            vec![sender],
+            vec![sender.clone()],
             "the busy hold must preserve the retained trap notification"
+        );
+
+        let second_port = table
+            .identity_domain()
+            .mint_port(78)
+            .expect("another busy distribution port is local");
+        crate::ResidentOwner::settle_selected_dist_port_suspend(&mut table, &sender, &second_port)
+            .expect("the sender retains another independent busy-port hold");
+        crate::ResidentOwner::settle_selected_dist_port_resume_sender(&mut table, &sender, &port)
+            .expect("the first port releases its exact hold");
+        let process = table.get(&sender).expect("the sender remains resident");
+        assert!(process.has_suspend_hold());
+        assert_eq!(process.status, ProcessStatus::Suspended);
+
+        crate::ResidentOwner::settle_selected_dist_port_resume_sender(
+            &mut table,
+            &sender,
+            &second_port,
+        )
+        .expect("the final port releases its exact hold");
+        let process = table
+            .get(&sender)
+            .expect("the resumed sender remains resident");
+        assert!(!process.has_suspend_hold());
+        assert_eq!(
+            process.status,
+            ProcessStatus::TrapWaiting,
+            "the retained fiber resumes through its trap, never the synthetic bytecode tail"
+        );
+        assert!(process.pending_trap.is_some());
+        assert!(matches!(
+            process.fiber_park(),
+            Some(crate::FiberPark::Deliver(crate::FiberDeliver::EffectDone))
+        ));
+        assert_eq!(
+            table.pids_with_pending_traps(),
+            vec![sender.clone()],
+            "the final release republishes the exact retained continuation once"
+        );
+        crate::ResidentOwner::settle_selected_dist_port_resume_sender(
+            &mut table,
+            &sender,
+            &second_port,
+        )
+        .expect("an already-consumed resume is harmless");
+        assert!(
+            table.pids_with_pending_traps().is_empty(),
+            "a duplicate release must not republish the ready acknowledgement"
         );
     }
 
