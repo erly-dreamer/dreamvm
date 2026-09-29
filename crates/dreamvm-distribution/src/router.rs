@@ -25,6 +25,8 @@ use dreamvm_resources::{
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
 use erly_erldist::{AltactTarget, SpawnOptList, SpawnOption, SpawnResult};
+#[cfg(test)]
+use erly_erldist::SpawnReplyFlags;
 use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 
