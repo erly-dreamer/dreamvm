@@ -1233,6 +1233,9 @@ resource creation and reads the complete options map in bounded slices. It
 applies the pinned raw-mode mask or restores that original mode on a blocking
 worker, then retries only destination installation of the saved reply. A
 nonterminal raw init returns `{error,enotsup}`; a cooked init succeeds. The
+selected `setlocale/1` refreshes libc LC_CTYPE on a worker and returns OTP's
+`primitive` sentinel. The width and printability NIFs serialize their libc
+reads with that refresh, so a later locale change cannot race them.
 `tty_select`/read/write host actions remain separate terminal boundaries.
 Selected `prim_tty:sizeof_wchar/0` installs the host C `wchar_t` width as a
 scalar.

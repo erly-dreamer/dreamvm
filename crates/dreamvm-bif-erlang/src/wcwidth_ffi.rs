@@ -19,15 +19,18 @@
 //! "POSIX" locale glibc returns -1 (not printable) for essentially every
 //! non-ASCII codepoint. OTP's `setlocale_nif` calls `setlocale(LC_CTYPE, "")`
 //! at `prim_tty:init/1` to activate the host's environment locale before any
-//! `wcwidth` call. DREAM mirrors that: [`wcwidth`] runs a one-time
-//! `setlocale(LC_CTYPE, "")` guarded by a `Once` before the first lookup, so the
-//! BIF observes the same locale, and therefore the same widths, that the host's
-//! C BEAM does. On a host whose env points at an ungenerated UTF-8 locale,
+//! `wcwidth` call. DREAM initializes the locale before a width lookup and
+//! refreshes it on each selected `prim_tty:setlocale/1`, as OTP does. One
+//! mutex serializes locale changes with width and printability reads. On a
+//! host whose env points at an ungenerated UTF-8 locale,
 //! `setlocale("")` falls back to "C"; both DREAM and C BEAM then return
 //! not_printable for non-ASCII, so they still agree byte for byte.
 #![allow(unsafe_code)]
 
-use std::sync::Once;
+use std::sync::{Mutex, Once};
+
+static LOCALE_GATE: Mutex<()> = Mutex::new(());
+static INITIAL_LOCALE: Once = Once::new();
 
 // The `libc` crate exposes `setlocale` / `nl_langinfo` but deliberately omits
 // `wcwidth(3)`, so declare the one prototype we need. `c_int`-returning,
@@ -42,16 +45,15 @@ unsafe extern "C" {
 
 const _: [(); 4] = [(); std::mem::size_of::<libc::wchar_t>()];
 
-/// Run `setlocale(LC_CTYPE, "")` exactly once, mirroring OTP's `setlocale_nif`.
+/// Initialize LC_CTYPE before a width or printability lookup.
 ///
-/// glibc `setlocale` mutates process-global locale state; calling it once
-/// behind a `Once`, before any `wcwidth`, keeps it free of concurrent writes
-/// (the only invariant POSIX requires for thread-safety). OTP performs the same
-/// single early `setlocale(LC_CTYPE, "")` from a NIF while the VM is already
-/// multi-threaded, so DREAM takes no risk OTP does not.
+/// The explicit selected setlocale NIF calls [`refresh_locale`] at each boot
+/// or reinit. This first-use path also covers direct width NIF calls.
 fn ensure_locale() {
-    static LOCALE: Once = Once::new();
-    LOCALE.call_once(|| {
+    INITIAL_LOCALE.call_once(|| {
+        let _guard = LOCALE_GATE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: `c""` is a 'static NUL-terminated empty string; `setlocale`
         // copies what it needs and returns a pointer we ignore. `LC_CTYPE` is a
         // valid category. No aliasing, no ownership transfer.
@@ -59,6 +61,19 @@ fn ensure_locale() {
             libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         }
     });
+}
+
+/// Re-read the environment's LC_CTYPE as pinned `setlocale_nif` does.
+pub fn refresh_locale() {
+    ensure_locale();
+    let _guard = LOCALE_GATE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    // SAFETY: the category and empty environment selection are valid, and
+    // the locale gate excludes this crate's concurrent libc width readers.
+    unsafe {
+        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+    }
 }
 
 /// Host libc `wcwidth(cp)` after the OTP-mirroring locale setup.
@@ -70,6 +85,9 @@ fn ensure_locale() {
 /// and out-of-range values cleanly return -1 the same way C BEAM does.
 pub fn wcwidth(cp: i32) -> i32 {
     ensure_locale();
+    let _guard = LOCALE_GATE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     // SAFETY: `wcwidth` is a pure table lookup over the active locale; it reads
     // no memory through `cp` (the arg is passed by value). `wchar_t` is `i32` on
     // the Unix targets DREAM builds for, so the cast is value-preserving.
@@ -82,6 +100,9 @@ pub fn wcwidth(cp: i32) -> i32 {
 /// this C function after dividing its byte length by `sizeof(wchar_t)`.
 pub fn wcswidth(chars: &[i32]) -> i32 {
     ensure_locale();
+    let _guard = LOCALE_GATE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     // SAFETY: on DREAM's Unix targets `libc::wchar_t` is the asserted 32-bit
     // signed integer. The slice pointer and length remain valid for the call;
     // libc reads but does not retain the characters.
@@ -95,6 +116,9 @@ pub fn wcswidth(chars: &[i32]) -> i32 {
 /// for high bytes while retaining the active locale's classification table.
 pub fn isprint_byte(value: i32) -> bool {
     ensure_locale();
+    let _guard = LOCALE_GATE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     // SAFETY: libc `isprint` accepts EOF or a value representable as an
     // unsigned char. This cast produces the latter for every input.
     unsafe { libc::isprint(i32::from(value as u8)) != 0 }
@@ -110,9 +134,11 @@ pub fn isprint_byte(value: i32) -> bool {
 #[cfg(test)]
 pub fn locale_is_utf8() -> bool {
     ensure_locale();
+    let _guard = LOCALE_GATE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     // SAFETY: `nl_langinfo(CODESET)` returns a pointer to a static, NUL-
-    // terminated, locale-owned string valid until the next locale change (none
-    // happens here). We only read it.
+    // terminated, locale-owned string valid while the gate prevents a change.
     let codeset = unsafe { libc::nl_langinfo(libc::CODESET) };
     if codeset.is_null() {
         return false;

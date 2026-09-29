@@ -100,8 +100,8 @@ use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
-    YieldingListCell, YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
     YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed,
 };
@@ -739,8 +739,10 @@ impl TtyInitContinuation {
         context: &mut YieldingResumeContext<'_>,
         reductions: u32,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        context.raise_badarg()?;
-        Ok(YieldingBifStep::Complete { reductions })
+        match context.raise_badarg() {
+            Ok(()) => Ok(YieldingBifStep::Complete { reductions }),
+            Err(error) => Self::retry(error, reductions),
+        }
     }
 }
 
@@ -797,7 +799,11 @@ impl YieldingBifContinuation for TtyInitContinuation {
             let head = self
                 .pending_head
                 .ok_or(YieldingResumeFailure::BackendInvariant)?;
-            if context.tuple_arity(head)? != Some(2) {
+            let arity = match context.tuple_arity(head) {
+                Ok(arity) => arity,
+                Err(error) => return Self::retry(error, work),
+            };
+            if arity != Some(2) {
                 return Err(YieldingResumeFailure::BackendInvariant);
             }
             let key = match context.retain_tuple_element(head, 0) {
@@ -1249,21 +1255,50 @@ pub fn bif_prim_tty_tty_encoding_selected<'call>(
 // setlocale/1
 // ---------------------------------------------------------------------------
 
-/// `prim_tty:setlocale(TTY) -> boolean() | primitive`.
+/// Refresh libc LC_CTYPE and return the pinned primitive-check sentinel.
 ///
-/// OTP source: `prim_tty_nif.c::setlocale_nif`. The C NIF calls
-/// `setlocale(LC_CTYPE, "")` and checks whether the result contains
-/// "UTF-8" / "utf8". DREAM cannot safely call libc `setlocale` (it
-/// mutates global state and is not thread-safe under our scheduler),
-/// so we read the env vars directly -- matching the Erlang fallback
-/// path in `prim_tty.erl::init/1` (`UnicodeSupported -> primitive`
-/// branch).
+/// `prim_tty_nif.c` defines `PRIMITIVE_UTF8_CHECK`, so its Unix NIF calls
+/// `setlocale(LC_CTYPE, "")` and returns `primitive` without inspecting the
+/// argument. OTP's BEAM body then checks LC_ALL/LC_CTYPE/LANG itself.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "setlocale", arity = 1, cost = 1)]
-pub fn bif_prim_tty_setlocale(_tty: Term) -> Result<Term, Exception> {
-    // Returning the atom `primitive` tells the Erlang caller to fall
-    // through to its own LC_ALL/LC_CTYPE/LANG inspection. This is the
-    // safe option: DREAM never claims utf8 support unilaterally.
-    Ok(cached_atom!(PRIMITIVE, b"primitive"))
+pub fn bif_prim_tty_setlocale_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::TrapFuture(Box::pin(async move {
+        let completed = tokio::task::spawn_blocking(crate::wcwidth_ffi::refresh_locale)
+            .await
+            .is_ok();
+        dreamvm_error::TrapCompletion::Resume(Box::new(TtySetLocaleResumeRecipe { completed }))
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtySetLocaleResumeRecipe {
+    completed: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for TtySetLocaleResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        if self.completed {
+            context.return_term_or_retry(self, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let primitive = builder.atom(erly_symbols::Atom::known("primitive"))?;
+                builder.select_result(primitive)
+            })
+        } else {
+            context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                builder.select_result(reason)
+            })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2357,18 +2392,6 @@ mod tests {
         } else {
             assert_not_printable(&r, "wcswidth(\"Hi中\") under C locale");
         }
-    }
-
-    #[test]
-    fn setlocale_returns_primitive() {
-        let tty =
-            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
-                .clone();
-        let r = bif_prim_tty_setlocale_inner(tty).expect("BIF return");
-        let ReprView::Atom(a) = r.view() else {
-            panic!()
-        };
-        assert_eq!(a.atom().as_str(), "primitive");
     }
 
     /// End-to-end test for the Phase 2 helper functions against a
