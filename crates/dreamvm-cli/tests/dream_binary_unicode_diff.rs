@@ -376,6 +376,12 @@ main(_) ->
     Pr("ctb2_utf8",    unicode:characters_to_binary(<<"hello">>, utf8)),
     Pr("ctb2_latin1",  unicode:characters_to_binary(<<192, 193>>, latin1)),
     Pr("ctb2_unicode", unicode:characters_to_binary([16#263A], utf8)),   %% U+263A
+    Pr("ctb2_bad_encoding_frame",
+       (try unicode:characters_to_binary(<<"a">>, bogus)
+        catch error:badarg:Stack1 -> hd(Stack1) end)),
+    Pr("ctl2_bad_encoding_frame",
+       (try unicode:characters_to_list(<<"a">>, bogus)
+        catch error:badarg:Stack2 -> hd(Stack2) end)),
     %% The NIF returns a valid input binary itself, including a singleton
     %% binary list's head. These assert its retained backing, not just bytes.
     Source = binary:part(binary:copy(<<$A>>, 100), 10, 70),

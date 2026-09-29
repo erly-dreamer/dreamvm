@@ -52334,9 +52334,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// `unicode:characters_to_binary/2` / `characters_to_list/2` with a UTF-16 /
-    /// UTF-32 encoding: redirect the call to the pure-Erlang
-    /// `unicode:characters_to_binary_int/2` / `characters_to_list_int/2`.
+    /// `unicode:characters_to_binary/2` / `characters_to_list/2` with any
+    /// encoding other than `latin1`, `unicode`, or `utf8`: redirect to the
+    /// pure-Erlang `unicode:characters_to_binary_int/2` /
+    /// `characters_to_list_int/2`.
     ///
     /// This is the DREAM analogue of the C BIF's `BIF_TRAP2`
     /// (`erl_unicode.c:953,1142`): `unicode_characters_to_binary_2` /
@@ -52368,19 +52369,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             _ => return None,
         };
         #[cfg(feature = "term-heap-kernel-migration")]
-        let supported_encoding = self
+        let needs_trap = self
             .proc_ctx
             .as_ref()
             .and_then(|ctx| ctx.term_context)
             .is_some_and(|terms| {
                 with_selected_resident_term(terms, self.process.x_regs[1], |encoding| {
-                    Self::selected_is_utf16_or_utf32_encoding(&encoding)
+                    Ok(!(encoding.atom_name_is("latin1").map_err(|_| ())?
+                        || encoding.atom_name_is("unicode").map_err(|_| ())?
+                        || encoding.atom_name_is("utf8").map_err(|_| ())?))
                 })
                 .unwrap_or(false)
             });
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let supported_encoding = Self::is_utf16_or_utf32_encoding(&self.process.x_regs[1]);
-        if !supported_encoding {
+        let needs_trap = Self::is_utf16_or_utf32_encoding(&self.process.x_regs[1]);
+        if !needs_trap {
             return None;
         }
         // Build the `unicode:<int_func>/2` target. The module atom is reused from
