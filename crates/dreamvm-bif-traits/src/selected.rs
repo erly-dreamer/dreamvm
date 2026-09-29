@@ -1219,6 +1219,9 @@ pub enum ExceptionSpec {
     Badarg,
     /// `badarg` with the `counters:new/2` bad-option error-info cause.
     BadOption,
+    /// `badarg` with the trace-session error-info cause from OTP's
+    /// `erts_internal:trace/4` session validation.
+    Session,
     /// `badarith` with the current call arguments.
     Badarith,
     /// Function-clause failure with the current call arguments.

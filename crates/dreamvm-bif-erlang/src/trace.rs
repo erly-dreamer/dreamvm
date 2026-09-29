@@ -31,10 +31,13 @@ use dreamvm_error::Exception;
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+    YieldingTrace4Request, YieldingTrace4Settlement, YieldingTraceDestination,
 };
 use dreamvm_process::GcInfoSnapshot;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::PreparedNifSend;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::ProcessBifContext;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
     ResidentExceptionFromTraceRecipe, ResidentSendTraceOperation, ResidentSendTraceRecipe,
@@ -2329,6 +2332,510 @@ pub fn bif_erts_internal_trace_3(
         SESSION_DEFAULT,
     )?;
     Ok(Term::int(count as i64))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTrace4RootItem {
+    Flag(u32),
+    CpuTimestamp,
+    Tracer(dreamvm_trace::registry::SelectedTraceDestination),
+    Module(Atom),
+    BadOption,
+}
+
+/// Lend one tuple child from the canonical yielding root slab and release its
+/// temporary slot on every result, including a rejected projection.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn with_selected_trace4_tuple_child<R>(
+    context: &mut dreamvm_error::YieldingResumeContext<'_>,
+    tuple: dreamvm_error::YieldingRootId,
+    index: usize,
+    use_child: impl FnOnce(
+        &mut dreamvm_error::YieldingResumeContext<'_>,
+        dreamvm_error::YieldingRootId,
+    ) -> Result<R, dreamvm_error::YieldingResumeFailure>,
+) -> Result<R, dreamvm_error::YieldingResumeFailure> {
+    let child = context.retain_tuple_element(tuple, index)?;
+    let result = use_child(context, child);
+    context.release_root(child)?;
+    result
+}
+
+/// Classify one rooted item using OTP's `erts_trace_flags` tuple forms. One
+/// call touches only a fixed number of roots, so the list holder can yield
+/// between elements and keep a module State root until detached ownership is
+/// ready.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn classify_selected_trace4_root_item(
+    context: &mut dreamvm_error::YieldingResumeContext<'_>,
+    head: dreamvm_error::YieldingRootId,
+    session_has_tracer: bool,
+) -> Result<SelectedTrace4RootItem, dreamvm_error::YieldingResumeFailure> {
+    if let Some(atom) = context.atom_identity(head)? {
+        return Ok(if atom.as_str() == "cpu_timestamp" {
+            SelectedTrace4RootItem::CpuTimestamp
+        } else {
+            dreamvm_trace::flags::flag_from_atom(atom.as_str()).map_or(
+                SelectedTrace4RootItem::BadOption,
+                SelectedTrace4RootItem::Flag,
+            )
+        });
+    }
+    if session_has_tracer {
+        return Ok(SelectedTrace4RootItem::BadOption);
+    }
+    let Some(arity) = context.tuple_arity(head)? else {
+        return Ok(SelectedTrace4RootItem::BadOption);
+    };
+    if !matches!(arity, 2 | 3)
+        || !with_selected_trace4_tuple_child(context, head, 0, |context, tag| {
+            Ok(context
+                .atom_identity(tag)?
+                .is_some_and(|atom| atom.as_str() == "tracer"))
+        })?
+    {
+        return Ok(SelectedTrace4RootItem::BadOption);
+    }
+    if arity == 3 {
+        return Ok(with_selected_trace4_tuple_child(
+            context,
+            head,
+            1,
+            |context, module| {
+                Ok(context.atom_identity(module)?.map_or(
+                    SelectedTrace4RootItem::BadOption,
+                    SelectedTrace4RootItem::Module,
+                ))
+            },
+        )?);
+    }
+    with_selected_trace4_tuple_child(context, head, 1, |context, target| {
+        Ok(match context.etf_identity(target)? {
+            Some(dreamvm_error::YieldingEtfIdentity::Pid(pid)) => SelectedTrace4RootItem::Tracer(
+                dreamvm_trace::registry::SelectedTraceDestination::Process(pid),
+            ),
+            Some(dreamvm_error::YieldingEtfIdentity::Port(port)) => SelectedTrace4RootItem::Tracer(
+                dreamvm_trace::registry::SelectedTraceDestination::Port(port),
+            ),
+            _ => SelectedTrace4RootItem::BadOption,
+        })
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTrace4ParsedFlags {
+    flags: u32,
+    cpu_timestamp: bool,
+    explicit_tracer: Option<dreamvm_trace::registry::SelectedTraceDestination>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTrace4ParseStep {
+    Pending { elements: u32 },
+    BadOption,
+    Ready(SelectedTrace4ParsedFlags),
+}
+
+/// Same-IP process-owned parser for the private trace/4 flag list. The list
+/// cursor and any unfinished module State stay in yielding root slots across
+/// GC and scheduler slices. Only canonical identity and detached `OwnedTerm`
+/// state can leave this holder after a complete proper list is observed.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTrace4FlagParser {
+    list_root: dreamvm_error::YieldingRootId,
+    pending_head: Option<dreamvm_error::YieldingRootId>,
+    pending_module_state: Option<(Atom, dreamvm_error::YieldingRootId)>,
+    session_has_tracer: bool,
+    flags: u32,
+    cpu_timestamp: bool,
+    explicit_tracer: Option<dreamvm_trace::registry::SelectedTraceDestination>,
+    terminal: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTrace4FlagParser {
+    fn new(list_root: dreamvm_error::YieldingRootId, session_has_tracer: bool) -> Self {
+        Self {
+            list_root,
+            pending_head: None,
+            pending_module_state: None,
+            session_has_tracer,
+            flags: 0,
+            cpu_timestamp: false,
+            explicit_tracer: None,
+            terminal: false,
+        }
+    }
+
+    fn retryable(error: dreamvm_error::YieldingResumeFailure) -> bool {
+        matches!(
+            error,
+            dreamvm_error::YieldingResumeFailure::Allocation
+                | dreamvm_error::YieldingResumeFailure::Build
+                | dreamvm_error::YieldingResumeFailure::RootInventory
+        )
+    }
+
+    fn advance(
+        &mut self,
+        context: &mut dreamvm_error::YieldingResumeContext<'_>,
+        work_budget: u32,
+    ) -> Result<SelectedTrace4ParseStep, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::{YieldingListCell, YieldingResumeFailure};
+        if self.terminal {
+            return Err(YieldingResumeFailure::AlreadyTerminal);
+        }
+        let mut elements = 0_u32;
+        let work_budget = work_budget.clamp(1, 64);
+        while elements < work_budget {
+            if let Some((module, state_root)) = self.pending_module_state.as_ref() {
+                let mut detached = match context.take_owned_roots(&[*state_root]) {
+                    Ok(detached) => detached,
+                    Err(error) if Self::retryable(error) => {
+                        return Ok(SelectedTrace4ParseStep::Pending { elements });
+                    }
+                    Err(error) => return Err(error),
+                };
+                let state = detached
+                    .pop()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                let destination = dreamvm_trace::registry::SelectedTraceDestination::Module {
+                    module: module.clone(),
+                    state,
+                };
+                self.pending_module_state = None;
+                self.explicit_tracer = Some(destination);
+                let head = self
+                    .pending_head
+                    .take()
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?;
+                context.release_root(head)?;
+                elements += 1;
+                continue;
+            }
+            if self.pending_head.is_none() {
+                match context.pop_list_root(self.list_root) {
+                    Ok(YieldingListCell::Cons { head }) => self.pending_head = Some(head),
+                    Ok(YieldingListCell::Nil) => {
+                        context.release_root(self.list_root)?;
+                        self.terminal = true;
+                        return Ok(SelectedTrace4ParseStep::Ready(SelectedTrace4ParsedFlags {
+                            flags: self.flags,
+                            cpu_timestamp: self.cpu_timestamp,
+                            explicit_tracer: self.explicit_tracer.take(),
+                        }));
+                    }
+                    Ok(YieldingListCell::Improper) => {
+                        self.terminal = true;
+                        return Ok(SelectedTrace4ParseStep::BadOption);
+                    }
+                    Err(error) if Self::retryable(error) => {
+                        return Ok(SelectedTrace4ParseStep::Pending { elements });
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let head = self
+                .pending_head
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            let item =
+                match classify_selected_trace4_root_item(context, head, self.session_has_tracer) {
+                    Ok(item) => item,
+                    Err(error) if Self::retryable(error) => {
+                        return Ok(SelectedTrace4ParseStep::Pending { elements });
+                    }
+                    Err(error) => return Err(error),
+                };
+            match item {
+                SelectedTrace4RootItem::Flag(flag) => self.flags |= flag,
+                SelectedTrace4RootItem::CpuTimestamp => self.cpu_timestamp = true,
+                SelectedTrace4RootItem::Tracer(destination) => {
+                    self.explicit_tracer = Some(destination);
+                }
+                SelectedTrace4RootItem::Module(module) => {
+                    // The selected tracer callback authority currently has
+                    // only OTP's built-in erl_tracer NIF. An unregistered
+                    // module is rejected by `erts_term_to_tracer`, before
+                    // How and target validation.
+                    if module.as_str() != "erl_tracer" {
+                        self.terminal = true;
+                        return Ok(SelectedTrace4ParseStep::BadOption);
+                    }
+                    match context.retain_tuple_element(head, 2) {
+                        Ok(state_root) => self.pending_module_state = Some((module, state_root)),
+                        Err(error) if Self::retryable(error) => {
+                            return Ok(SelectedTrace4ParseStep::Pending { elements });
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    continue;
+                }
+                SelectedTrace4RootItem::BadOption => {
+                    self.terminal = true;
+                    return Ok(SelectedTrace4ParseStep::BadOption);
+                }
+            }
+            context.release_root(head)?;
+            self.pending_head = None;
+            elements += 1;
+        }
+        Ok(SelectedTrace4ParseStep::Pending { elements })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTrace4Seed {
+    handle: Arc<SelectedTraceSessionHandle>,
+    caller: DreamPid,
+    target: Option<DreamPid>,
+    enable: Option<bool>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedTrace4Seed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(3))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [flags_root] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let session_has_tracer = !matches!(self.handle.tracer(), SelectedSessionTracer::Undefined);
+        Ok(Box::new(SelectedTrace4Continuation {
+            handle: self.handle,
+            caller: self.caller,
+            target: self.target,
+            enable: self.enable,
+            parser: Some(SelectedTrace4FlagParser::new(
+                *flags_root,
+                session_has_tracer,
+            )),
+            request: None,
+            error: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedTrace4Error {
+    Badarg,
+    Badopt,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTrace4Continuation {
+    /// Pins the exact magic-reference owner through every yielding slice and
+    /// publication retry, including a final-handle drop by another process.
+    handle: Arc<SelectedTraceSessionHandle>,
+    caller: DreamPid,
+    target: Option<DreamPid>,
+    enable: Option<bool>,
+    parser: Option<SelectedTrace4FlagParser>,
+    request: Option<YieldingTrace4Request>,
+    error: Option<SelectedTrace4Error>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedTrace4Continuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut reductions = 0_u32;
+        if let Some(error) = self.error {
+            return selected_trace4_raise(context, error, 1);
+        }
+        if let Some(parser) = self.parser.as_mut() {
+            match parser.advance(context, 64)? {
+                SelectedTrace4ParseStep::Pending { elements } => {
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: elements.max(1),
+                    });
+                }
+                SelectedTrace4ParseStep::BadOption => {
+                    self.parser = None;
+                    self.error = Some(SelectedTrace4Error::Badopt);
+                    return selected_trace4_raise(context, SelectedTrace4Error::Badopt, 1);
+                }
+                SelectedTrace4ParseStep::Ready(parsed) => {
+                    reductions = 1;
+                    self.parser = None;
+                    let Some(enable) = self.enable else {
+                        self.error = Some(SelectedTrace4Error::Badarg);
+                        return selected_trace4_raise(
+                            context,
+                            SelectedTrace4Error::Badarg,
+                            reductions,
+                        );
+                    };
+                    let Some(target) = self.target.clone() else {
+                        self.error = Some(SelectedTrace4Error::Badarg);
+                        return selected_trace4_raise(
+                            context,
+                            SelectedTrace4Error::Badarg,
+                            reductions,
+                        );
+                    };
+                    // `cpu_timestamp` is legal only for VM-wide `all`, never
+                    // for one exact process (`erl_bif_trace.c::trace`).
+                    if parsed.cpu_timestamp {
+                        self.error = Some(SelectedTrace4Error::Badarg);
+                        return selected_trace4_raise(
+                            context,
+                            SelectedTrace4Error::Badarg,
+                            reductions,
+                        );
+                    }
+                    let destination = if enable {
+                        match parsed.explicit_tracer {
+                            Some(SelectedTraceDestination::Process(pid)) => {
+                                Some(YieldingTraceDestination::Process(pid))
+                            }
+                            Some(SelectedTraceDestination::Port(port)) => {
+                                Some(YieldingTraceDestination::Port(port))
+                            }
+                            Some(SelectedTraceDestination::Module { module, state }) => {
+                                Some(YieldingTraceDestination::Module { module, state })
+                            }
+                            None if matches!(
+                                self.handle.tracer(),
+                                SelectedSessionTracer::Undefined
+                            ) =>
+                            {
+                                Some(YieldingTraceDestination::Process(self.caller.clone()))
+                            }
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    self.request = Some(YieldingTrace4Request {
+                        session_id: self.handle.identity().id(),
+                        target,
+                        enable,
+                        flags: parsed.flags,
+                        destination,
+                    });
+                }
+            }
+        }
+        let request = self
+            .request
+            .as_ref()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        // The retained session handle pins the exact magic owner. The
+        // scheduler checks its live registry row under the trace write guard
+        // immediately before installing the result and publishing membership.
+        match context.settle_trace4(request) {
+            Ok(YieldingTrace4Settlement::Returned | YieldingTrace4Settlement::Raised) => {
+                Ok(YieldingBifStep::Complete {
+                    reductions: reductions.max(1),
+                })
+            }
+            Err(error) if SelectedTrace4FlagParser::retryable(error) => {
+                Ok(YieldingBifStep::Yielded {
+                    reductions: reductions.max(1),
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace4_raise(
+    context: &mut YieldingResumeContext<'_>,
+    error: SelectedTrace4Error,
+    reductions: u32,
+) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    let result = match error {
+        SelectedTrace4Error::Badarg => context.raise_badarg(),
+        SelectedTrace4Error::Badopt => context.raise_badopt(),
+    };
+    match result {
+        Ok(()) => Ok(YieldingBifStep::Complete { reductions }),
+        Err(error) if SelectedTrace4FlagParser::retryable(error) => {
+            Ok(YieldingBifStep::Yielded { reductions })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Selected private trace session producer. The flag list is parsed under a
+/// rooted, bounded continuation before scheduler-owned trace publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace",
+    arity = 4,
+    cost = 4,
+    wants_process = true
+)]
+pub fn bif_erts_internal_trace_4_selected<'call>(
+    caller: &DreamPid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    _process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    let argument = match args.with_term_ref(0, selected_session_argument) {
+        Ok(Ok(Some(argument))) => argument,
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Session),
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    let vm = trace_vm();
+    let handle = {
+        let sessions = vm
+            .trace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match argument {
+            SelectedSessionArgument::Strong { id, name, weak_id } => {
+                sessions.selected_session_handle(id).filter(|handle| {
+                    handle.identity().name() == &name && handle.identity().weak_id() == weak_id
+                })
+            }
+            SelectedSessionArgument::Weak { name, weak_id } => sessions
+                .selected_weak_session_id(&name, weak_id)
+                .and_then(|id| sessions.selected_session_handle(id)),
+        }
+    };
+    let Some(handle) = handle else {
+        return selected_monitor_raise(call, ExceptionSpec::Session);
+    };
+    // These scalar classifications are retained until after the complete
+    // flag-list parse, preserving OTP's badopt-before-How/target order.
+    let target = match args.with_term_ref(1, |term| term.with_pid(Clone::clone)) {
+        Ok(Ok(target)) => target,
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    let enable = match args.with_term_ref(2, |term| term.as_atom()) {
+        Ok(Ok(Some(atom))) if atom.as_str() == "true" => Some(true),
+        Ok(Ok(Some(atom))) if atom.as_str() == "false" => Some(false),
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedTrace4Seed {
+        handle,
+        caller: caller.clone(),
+        target,
+        enable,
+    }))
 }
 
 // ---------------------------------------------------------------------------

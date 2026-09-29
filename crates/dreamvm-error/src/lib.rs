@@ -2372,6 +2372,44 @@ pub enum YieldingResumeFailure {
     BackendInvariant,
 }
 
+/// Detached tracer identity carried into one selected trace publication.
+/// No member contains a resident word or borrows the caller heap.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum YieldingTraceDestination {
+    Process(dreamvm_term::Pid),
+    Port(dreamvm_term::Port),
+    Module {
+        module: erly_symbols::Atom,
+        state: dreamvm_term::OwnedTerm,
+    },
+}
+
+/// One source-free exact-process `erts_internal:trace/4` settlement.
+/// The yielding continuation pins the session magic-reference owner until
+/// this request has either committed or been retired.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct YieldingTrace4Request {
+    pub session_id: u64,
+    pub target: dreamvm_term::Pid,
+    pub enable: bool,
+    pub flags: u32,
+    /// With `enable=true`, `None` selects the live session's tracer. A
+    /// tracer-less session is resolved to the caller PID before this request
+    /// is admitted, so no selected association is left without a destination.
+    /// With `enable=false` this value is ignored after flag-list validation.
+    pub destination: Option<YieldingTraceDestination>,
+}
+
+/// Terminal installed by the scheduler's selected trace settlement.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingTrace4Settlement {
+    Returned,
+    Raised,
+}
+
 /// Object-safe receiver for one destination-scoped resident binary window.
 ///
 /// The destination may invoke this visitor exactly once when it reports an
@@ -2400,6 +2438,16 @@ pub trait YieldingBinaryWindowPairVisitor {
 /// changed roots and policy state or leaves them byte-for-byte unchanged.
 #[doc(hidden)]
 pub trait YieldingResumeDestination {
+    /// Install the exact count or badarg terminal before publishing selected
+    /// trace membership and its derived process flag aggregate.
+    fn settle_trace4(
+        &mut self,
+        request: &YieldingTrace4Request,
+    ) -> Result<YieldingTrace4Settlement, YieldingResumeFailure> {
+        let _ = request;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Classify a retained list root. A cons result atomically advances the
     /// source slot to its tail and retains its head in a fresh slab slot.
     fn pop_list_root(
@@ -2855,6 +2903,26 @@ pub struct YieldingResumeContext<'resume> {
 }
 
 impl<'resume> YieldingResumeContext<'resume> {
+    /// Settle one source-free selected trace request through the scheduler's
+    /// process owner and final destination transaction.
+    pub fn settle_trace4(
+        &mut self,
+        request: &YieldingTrace4Request,
+    ) -> Result<YieldingTrace4Settlement, YieldingResumeFailure> {
+        self.require_active()?;
+        match self.destination.settle_trace4(request) {
+            Ok(YieldingTrace4Settlement::Returned) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(YieldingTrace4Settlement::Returned)
+            }
+            Ok(YieldingTrace4Settlement::Raised) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(YieldingTrace4Settlement::Raised)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Bind the scheduler's exact resident destination for one slice.
     #[must_use]
     pub fn new(destination: &'resume mut dyn YieldingResumeDestination) -> Self {
