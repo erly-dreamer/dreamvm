@@ -2582,6 +2582,15 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Whether OTP's iovec encoder references this binary's aligned payload.
+    fn etf_iovec_scattered_payload(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<bool>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Copy one bounded, left-aligned bit chunk into a host scalar.
     fn etf_bitstring_chunk(
         &mut self,
@@ -3146,6 +3155,14 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<Option<u64>, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.etf_bitstring_len(root)
+    }
+
+    pub fn etf_iovec_scattered_payload(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<bool>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_iovec_scattered_payload(root)
     }
 
     pub fn etf_bitstring_chunk(

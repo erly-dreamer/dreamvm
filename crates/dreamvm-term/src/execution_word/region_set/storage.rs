@@ -2442,6 +2442,25 @@ impl PreparedResidentBinaryMatchSource {
         self.bit_end - self.bit_position
     }
 
+    /// Whether OTP's iovec encoder references this view's whole-byte payload.
+    ///
+    /// `external.c::enc_term_int` copies binaries at or below the 64-byte
+    /// on-heap threshold and copies unaligned views. A larger aligned lease
+    /// contributes its complete bytes as a separate iovec segment. The
+    /// partial final byte of a bitstring remains in the copied segment.
+    #[must_use]
+    pub fn etf_iovec_scattered_payload(&self) -> bool {
+        self.bits_remaining() > BINARY_INLINE_BITS_LIMIT
+            && matches!(
+                &self.backing,
+                PreparedResidentBinaryMatchBacking::Leased { .. }
+            )
+            && self
+                .backing_bit_start()
+                .checked_add(self.bit_position)
+                .is_some_and(|start| start.is_multiple_of(8))
+    }
+
     /// Copy the remaining whole-byte view, aligning an unaligned backing
     /// offset as OTP does for binary BIF inputs.
     pub fn copy_aligned_bytes(&self) -> Result<Option<Vec<u8>>, RegionSetTermProjectionRejection> {
@@ -11874,6 +11893,25 @@ impl RegionSetTermRef<'_> {
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
         lexical_binary_bit_len(&source).map_err(map_live_semantic_rejection)
+    }
+
+    /// Classify this binary's source layout for OTP's iovec payload split.
+    ///
+    /// The result contains no resident word, lease, or backing coordinate.
+    /// A non-bitstring value returns `None`. Allocation refusal leaves the
+    /// original source intact for a yielding caller to retry.
+    pub fn etf_iovec_scattered_payload(
+        &self,
+    ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        let Some(bit_len) = self.bitstring_bit_len()? else {
+            return Ok(None);
+        };
+        if bit_len <= BINARY_INLINE_BITS_LIMIT {
+            return Ok(Some(false));
+        }
+        Ok(self
+            .prepare_binary_match_source()?
+            .map(|source| source.etf_iovec_scattered_payload()))
     }
 
     /// Return the byte size of the allocation referenced by a bitstring.

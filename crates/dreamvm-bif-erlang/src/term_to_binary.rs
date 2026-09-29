@@ -872,7 +872,21 @@ impl SelectedEtfContinuation {
                 begun,
             } => {
                 if !begun {
-                    let result = Self::push_encode_event(stream, Event::BeginBinary { bit_len });
+                    let iovec_scatter = if stream.uses_iovec_layout() {
+                        let Some(scatter) = context.etf_iovec_scattered_payload(root)? else {
+                            return Ok(SelectedEtfEncodeAdvance::Badarg);
+                        };
+                        scatter
+                    } else {
+                        false
+                    };
+                    let result = Self::push_encode_event(
+                        stream,
+                        Event::BeginBinary {
+                            bit_len,
+                            iovec_scatter,
+                        },
+                    );
                     frames.push(SelectedEtfEncodeFrame::Binary {
                         root,
                         bit_len,
@@ -1762,7 +1776,11 @@ impl SelectedEtfContinuation {
             release: false,
         });
         Ok(SelectedEtfRuntime::Encoding {
-            stream: dreamvm_etf::SelectedEtfEncodeStream::new(options, u32::MAX as usize),
+            stream: if self.iovec {
+                dreamvm_etf::SelectedEtfEncodeStream::new_iovec(options, u32::MAX as usize)
+            } else {
+                dreamvm_etf::SelectedEtfEncodeStream::new(options, u32::MAX as usize)
+            },
             frames,
         })
     }

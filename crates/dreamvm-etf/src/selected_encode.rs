@@ -188,6 +188,8 @@ pub enum SelectedEtfEncodeEvent {
     BeginBinary {
         /// Exact significant bit count.
         bit_len: u64,
+        /// OTP iovec references the aligned whole-byte payload separately.
+        iovec_scatter: bool,
     },
     /// One left-aligned bounded bit chunk.
     BinaryChunk {
@@ -1226,7 +1228,7 @@ impl SelectedEtfChunkVisitor {
             SelectedEtfEncodeEvent::MagicReference { reference, .. } => self.reference(reference),
             SelectedEtfEncodeEvent::Port(port) => self.port(port),
             SelectedEtfEncodeEvent::Pid(pid) => self.pid(pid),
-            SelectedEtfEncodeEvent::BeginBinary { bit_len } => self.begin_binary(bit_len),
+            SelectedEtfEncodeEvent::BeginBinary { bit_len, .. } => self.begin_binary(bit_len),
             SelectedEtfEncodeEvent::BinaryChunk { bits, width } => self.binary_chunk(bits, width),
             SelectedEtfEncodeEvent::EndBinary => self.end_binary(),
             SelectedEtfEncodeEvent::BeginTuple { arity } => self.begin_tuple(arity),
@@ -1265,6 +1267,7 @@ impl SelectedEtfChunkVisitor {
 pub struct SelectedEtfEncodeStream {
     visitor: SelectedEtfChunkVisitor,
     options: SelectedEtfEncodeOptions,
+    iovec_hash: bool,
     deferred_magic: Vec<SelectedEtfMagicSave>,
     wire_limit: usize,
     shape_frames: Vec<(usize, usize)>,
@@ -1283,11 +1286,32 @@ impl SelectedEtfEncodeStream {
         Self {
             visitor,
             options,
+            iovec_hash: false,
             deferred_magic: Vec::new(),
             wire_limit,
             shape_frames: Vec::new(),
             root_values: 0,
         }
+    }
+
+    /// Start the selected iovec form. OTP disables iovec segmentation while
+    /// applying a nonzero compression level.
+    #[must_use]
+    pub fn new_iovec(options: SelectedEtfEncodeOptions, wire_limit: usize) -> Self {
+        let iovec_hash = options.local_domain.is_some()
+            && matches!(
+                options.compression,
+                SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0)
+            );
+        let mut stream = Self::new(options, wire_limit);
+        stream.iovec_hash = iovec_hash;
+        stream
+    }
+
+    /// Whether the caller must project OTP's source binary split.
+    #[must_use]
+    pub const fn uses_iovec_layout(&self) -> bool {
+        self.iovec_hash
     }
 
     /// Splice one complete version-free owned-term body as one semantic child.
@@ -2380,7 +2404,10 @@ mod tests {
         .unwrap();
         let mut stream = SelectedEtfEncodeStream::new(options, usize::MAX);
         stream
-            .push(SelectedEtfEncodeEvent::BeginBinary { bit_len: 4096 * 8 })
+            .push(SelectedEtfEncodeEvent::BeginBinary {
+                bit_len: 4096 * 8,
+                iovec_scatter: false,
+            })
             .unwrap();
         let mut state = 0x1234_5678_u32;
         for _ in 0..512 {

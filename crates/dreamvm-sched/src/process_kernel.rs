@@ -34880,6 +34880,15 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_etf_bitstring_len(self.heap_scope, root)
     }
 
+    fn etf_iovec_scattered_payload(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<bool>, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .resident_yielding_etf_iovec_scattered_payload(self.heap_scope, root)
+    }
+
     fn etf_bitstring_chunk(
         &mut self,
         root: dreamvm_error::YieldingRootId,
