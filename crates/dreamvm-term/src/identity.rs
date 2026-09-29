@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use crate::{ExternalNodeLease, VmIdentityDomain};
+use crate::{ExternalNodeLease, IdentityClassificationError, VmIdentityDomain};
 
 #[derive(Clone)]
 enum IdentityOrigin {
@@ -43,6 +43,13 @@ impl IdentityOrigin {
             (Self::Internal(left), Self::Internal(right)) => left.same_vm(right),
             (Self::External(left), Self::External(right)) => left.same_lease(right),
             _ => false,
+        }
+    }
+
+    fn retained_in(&self, domain: &VmIdentityDomain) -> Result<Self, IdentityClassificationError> {
+        match self {
+            Self::Internal(_) => Ok(self.clone()),
+            Self::External(lease) => Ok(Self::External(domain.retain_external_lease(lease)?)),
         }
     }
 
@@ -158,19 +165,23 @@ impl Pid {
         self.origin.internal_domain()
     }
 
+    /// Retain this external value in `domain` without changing its provenance.
+    ///
+    /// Internal values preserve their source domain; the destination's normal
+    /// authority check still rejects a foreign internal carrier.
+    #[doc(hidden)]
+    pub fn retained_in(
+        &self,
+        domain: &VmIdentityDomain,
+    ) -> Result<Self, IdentityClassificationError> {
+        let mut retained = self.clone();
+        retained.origin = self.origin.retained_in(domain)?;
+        Ok(retained)
+    }
+
     pub(crate) fn into_externalized_with(mut self, lease: ExternalNodeLease) -> Self {
         self.origin = IdentityOrigin::External(lease);
         self
-    }
-
-    pub(crate) fn external_reusing(
-        value: erly_symbols::Pid,
-        lease: Option<&ExternalNodeLease>,
-    ) -> Self {
-        match lease.filter(|lease| lease.matches(value.node(), value.creation())) {
-            Some(lease) => Self::external_with_lease(value, lease.clone()),
-            None => Self::external(value),
-        }
     }
 
     /// Mint a pid owned by `domain`.
@@ -470,19 +481,23 @@ impl Ref {
         self.origin.internal_domain()
     }
 
+    /// Retain this external value in `domain` without changing its provenance.
+    ///
+    /// Internal values preserve their source domain; the destination's normal
+    /// authority check still rejects a foreign internal carrier.
+    #[doc(hidden)]
+    pub fn retained_in(
+        &self,
+        domain: &VmIdentityDomain,
+    ) -> Result<Self, IdentityClassificationError> {
+        let mut retained = self.clone();
+        retained.origin = self.origin.retained_in(domain)?;
+        Ok(retained)
+    }
+
     pub(crate) fn into_externalized_with(mut self, lease: ExternalNodeLease) -> Self {
         self.origin = IdentityOrigin::External(lease);
         self
-    }
-
-    pub(crate) fn external_reusing(
-        value: erly_symbols::Ref,
-        lease: Option<&ExternalNodeLease>,
-    ) -> Self {
-        match lease.filter(|lease| lease.matches(value.node(), value.creation())) {
-            Some(lease) => Self::external_with_lease(value, lease.clone()),
-            None => Self::external(value),
-        }
     }
 
     /// Mint a reference owned by `domain`.
@@ -694,19 +709,23 @@ impl Port {
         self.origin.internal_domain()
     }
 
+    /// Retain this external value in `domain` without changing its provenance.
+    ///
+    /// Internal values preserve their source domain; the destination's normal
+    /// authority check still rejects a foreign internal carrier.
+    #[doc(hidden)]
+    pub fn retained_in(
+        &self,
+        domain: &VmIdentityDomain,
+    ) -> Result<Self, IdentityClassificationError> {
+        let mut retained = self.clone();
+        retained.origin = self.origin.retained_in(domain)?;
+        Ok(retained)
+    }
+
     pub(crate) fn into_externalized_with(mut self, lease: ExternalNodeLease) -> Self {
         self.origin = IdentityOrigin::External(lease);
         self
-    }
-
-    pub(crate) fn external_reusing(
-        value: erly_symbols::Port,
-        lease: Option<&ExternalNodeLease>,
-    ) -> Self {
-        match lease.filter(|lease| lease.matches(value.node(), value.creation())) {
-            Some(lease) => Self::external_with_lease(value, lease.clone()),
-            None => Self::external(value),
-        }
     }
 
     /// Mint a port owned by `domain`.

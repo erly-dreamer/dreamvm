@@ -130,6 +130,14 @@ Identity types retain canonical `erly-symbols` equality. `AtomIndex` keeps a
 process-wide registry index for immediate encoding, but equality follows its
 canonical `Atom`. Local pid, port, and reference routing validates the exact
 `VmIdentityDomain`; external values retain their node incarnation lease.
+VM qualification adds a reference to the receiving VM's name-keyed node entry
+while preserving the canonical collision lease, equality, hashing, and External
+provenance. Qualified clones retain one shared membership reference. Rebinding
+a foreign external carrier retains the receiving VM's entry without retaining
+the foreign VM. The directory retires unreferenced names after OTP's deletion
+delay, using generation-stamped slots and a bounded cursor rather than an
+immortal history of node names. The process-wide node/creation registry remains
+solely the collision owner and never supplies a VM's known-node inventory.
 
 ## Dependencies and non-goals
 

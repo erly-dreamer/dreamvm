@@ -4,6 +4,7 @@ use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use erly_symbols::{Atom, NodeName};
@@ -121,9 +122,15 @@ static LIVE_NODE_IDENTITIES: LazyLock<Mutex<LiveNodeIdentityRegistry>> = LazyLoc
 #[derive(Clone)]
 pub struct ExternalNodeLease(Arc<ExternalNodeLeaseState>);
 
-struct ExternalNodeLeaseState {
-    key: NodeIdentityKey,
-    generation: u64,
+enum ExternalNodeLeaseState {
+    Canonical {
+        key: NodeIdentityKey,
+        generation: u64,
+    },
+    Qualified {
+        collision: ExternalNodeLease,
+        membership: VmNodeEntryLease,
+    },
 }
 
 impl ExternalNodeLease {
@@ -155,7 +162,7 @@ impl ExternalNodeLease {
         }
 
         let generation = registry.next_generation();
-        let lease = Arc::new(ExternalNodeLeaseState {
+        let lease = Arc::new(ExternalNodeLeaseState::Canonical {
             key: key.clone(),
             generation,
         });
@@ -173,18 +180,34 @@ impl ExternalNodeLease {
     #[doc(hidden)]
     #[must_use]
     pub fn node_atom(&self) -> &Atom {
-        self.0.key.wire_atom()
+        self.canonical_key().wire_atom()
     }
 
     /// The retained creation.
     #[doc(hidden)]
     #[must_use]
     pub fn creation(&self) -> u32 {
-        self.0.key.creation
+        self.canonical_key().creation
+    }
+
+    fn canonical(&self) -> &Self {
+        match self.0.as_ref() {
+            ExternalNodeLeaseState::Canonical { .. } => self,
+            ExternalNodeLeaseState::Qualified { collision, .. } => collision,
+        }
+    }
+
+    fn canonical_key(&self) -> &NodeIdentityKey {
+        match self.canonical().0.as_ref() {
+            ExternalNodeLeaseState::Canonical { key, .. } => key,
+            ExternalNodeLeaseState::Qualified { .. } => {
+                unreachable!("qualified node leases retain a canonical collision lease")
+            }
+        }
     }
 
     pub(crate) fn same_lease(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.canonical().0, &other.canonical().0)
     }
 
     /// Whether this lease retains `node` at `creation`.
@@ -203,15 +226,215 @@ impl fmt::Debug for ExternalNodeLease {
 
 impl Drop for ExternalNodeLeaseState {
     fn drop(&mut self) {
+        let Self::Canonical { key, generation } = self else {
+            return;
+        };
         let mut registry = LIVE_NODE_IDENTITIES.lock().unwrap();
         let is_current = matches!(
-            registry.entries.get(&self.key),
-            Some(LiveNodeIdentityEntry::Live { generation, .. })
-                if *generation == self.generation
+            registry.entries.get(key),
+            Some(LiveNodeIdentityEntry::Live { generation: current, .. })
+                if current == generation
         );
         if is_current {
-            registry.entries.remove(&self.key);
+            registry.entries.remove(key);
         }
+    }
+}
+
+// This directory owns per-VM node-name retention. The global registry above
+// owns only canonical node/creation collision leases. OTP keeps these roles
+// separate: each ErlNode owns a reference to its name-keyed DistEntry
+// (erl_node_tables.c:832), and deleting the ErlNode releases it (:849).
+struct VmNodeEntryDirectory {
+    state: Mutex<VmNodeEntryDirectoryState>,
+}
+
+struct VmNodeEntryDirectoryState {
+    names: HashMap<Atom, usize>,
+    slots: Vec<VmNodeEntrySlot>,
+    free: Option<usize>,
+    next_generation: u64,
+    retirement_cursor: usize,
+    delete_delay: Duration,
+    #[cfg(test)]
+    fail_admission: bool,
+}
+
+struct VmNodeEntrySlot {
+    generation: u64,
+    entry: Option<VmNodeEntry>,
+    next_free: Option<usize>,
+}
+
+struct VmNodeEntry {
+    node: Atom,
+    identities: usize,
+    retire_at: Option<Instant>,
+}
+
+// One qualification owns one entry reference. Cloning the enclosing Arc lease
+// does not create another reference. Requalifying a foreign carrier replaces
+// only membership; its canonical collision identity remains shared.
+struct VmNodeEntryLease {
+    directory: Arc<VmNodeEntryDirectory>,
+    slot: usize,
+    generation: u64,
+}
+
+impl VmNodeEntryDirectory {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(VmNodeEntryDirectoryState {
+                names: HashMap::new(),
+                slots: Vec::new(),
+                free: None,
+                next_generation: 1,
+                retirement_cursor: 0,
+                // erl_node_tables.h:67, ERTS_NODE_TAB_DELAY_GC_DEFAULT.
+                delete_delay: Duration::from_secs(60),
+                #[cfg(test)]
+                fail_admission: false,
+            }),
+        }
+    }
+
+    fn retain_identity(
+        self: &Arc<Self>,
+        node: Atom,
+        now: Instant,
+    ) -> Result<VmNodeEntryLease, IdentityClassificationError> {
+        let mut state = self.state.lock().unwrap();
+        #[cfg(test)]
+        if state.fail_admission {
+            return Err(IdentityClassificationError::NodeEntryCapacity);
+        }
+        // A query or admission may do lazy deletion, but never scans unrelated
+        // names. The node driver's separate cursor bounds periodic retirement.
+        if let Some(&slot) = state.names.get(&node) {
+            state.expire_slot(slot, now);
+        }
+        let (slot, generation) = if let Some(&slot) = state.names.get(&node) {
+            let entry = state.slots[slot]
+                .entry
+                .as_mut()
+                .expect("published node entry");
+            entry.identities = entry
+                .identities
+                .checked_add(1)
+                .ok_or(IdentityClassificationError::NodeEntryCapacity)?;
+            entry.retire_at = None;
+            (slot, state.slots[slot].generation)
+        } else {
+            // Reserve and check every fallible scalar before publishing a name.
+            state
+                .names
+                .try_reserve(1)
+                .map_err(|_| IdentityClassificationError::NodeEntryCapacity)?;
+            if state.free.is_none() {
+                state
+                    .slots
+                    .try_reserve(1)
+                    .map_err(|_| IdentityClassificationError::NodeEntryCapacity)?;
+            }
+            let generation = state.next_generation;
+            let next_generation = generation
+                .checked_add(1)
+                .ok_or(IdentityClassificationError::NodeEntryCapacity)?;
+            let slot = match state.free {
+                Some(slot) => {
+                    state.free = state.slots[slot].next_free;
+                    state.slots[slot] = VmNodeEntrySlot {
+                        generation,
+                        entry: Some(VmNodeEntry {
+                            node: node.clone(),
+                            identities: 1,
+                            retire_at: None,
+                        }),
+                        next_free: None,
+                    };
+                    slot
+                }
+                None => {
+                    let slot = state.slots.len();
+                    state.slots.push(VmNodeEntrySlot {
+                        generation,
+                        entry: Some(VmNodeEntry {
+                            node: node.clone(),
+                            identities: 1,
+                            retire_at: None,
+                        }),
+                        next_free: None,
+                    });
+                    slot
+                }
+            };
+            state.next_generation = next_generation;
+            state.names.insert(node, slot);
+            (slot, generation)
+        };
+        Ok(VmNodeEntryLease {
+            directory: Arc::clone(self),
+            slot,
+            generation,
+        })
+    }
+
+    fn retire_step(&self, budget: usize, now: Instant) -> usize {
+        let mut state = self.state.lock().unwrap();
+        let work = budget.min(state.slots.len());
+        for _ in 0..work {
+            if state.retirement_cursor == state.slots.len() {
+                state.retirement_cursor = 0;
+            }
+            let slot = state.retirement_cursor;
+            state.retirement_cursor += 1;
+            state.expire_slot(slot, now);
+        }
+        work
+    }
+}
+
+impl VmNodeEntryDirectoryState {
+    fn expire_slot(&mut self, slot: usize, now: Instant) {
+        let expired = self.slots[slot].entry.as_ref().is_some_and(|entry| {
+            entry.identities == 0 && entry.retire_at.is_some_and(|deadline| deadline <= now)
+        });
+        if expired {
+            let entry = self.slots[slot].entry.take().expect("expired node entry");
+            self.names.remove(&entry.node);
+            self.slots[slot].next_free = self.free;
+            self.free = Some(slot);
+        }
+    }
+
+    fn release_identity(&mut self, slot: usize, generation: u64, now: Instant) {
+        let Some(held) = self
+            .slots
+            .get_mut(slot)
+            .filter(|held| held.generation == generation)
+        else {
+            return;
+        };
+        let Some(entry) = held.entry.as_mut() else {
+            return;
+        };
+        entry.identities = entry
+            .identities
+            .checked_sub(1)
+            .expect("node membership releases only its own live reference");
+        if entry.identities == 0 {
+            entry.retire_at = now.checked_add(self.delete_delay);
+        }
+    }
+}
+
+impl Drop for VmNodeEntryLease {
+    fn drop(&mut self) {
+        self.directory.state.lock().unwrap().release_identity(
+            self.slot,
+            self.generation,
+            Instant::now(),
+        );
     }
 }
 
@@ -366,7 +589,7 @@ impl NodeIdentityReservation {
             });
         }
 
-        let lease = Arc::new(ExternalNodeLeaseState {
+        let lease = Arc::new(ExternalNodeLeaseState::Canonical {
             key: self.key.clone(),
             generation: self.generation,
         });
@@ -635,6 +858,8 @@ impl std::error::Error for LocalTextRefError {}
 /// A source-erased canonical identity could not be classified for a VM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdentityClassificationError {
+    /// The VM could not reserve a retained external node entry.
+    NodeEntryCapacity,
     /// The exact-current value arrived after final VM teardown.
     Terminal,
     /// An exact-current pid exceeded OTP's internal 28-bit number bound.
@@ -650,6 +875,9 @@ pub enum IdentityClassificationError {
 impl fmt::Display for IdentityClassificationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NodeEntryCapacity => {
+                f.write_str("the VM could not reserve an external node entry")
+            }
             Self::Terminal => f.write_str("the VM identity domain is terminal"),
             Self::PidNumberOutOfRange => {
                 f.write_str("exact-current pid number exceeds OTP's internal limit")
@@ -910,6 +1138,7 @@ struct VmIdentityState {
     magic_reference_recovery: Mutex<Vec<Weak<dyn MagicReferenceRecovery>>>,
     local_ext_seed: u32,
     fragment_generation: Mutex<FragmentGenerationCursor>,
+    node_entries: Arc<VmNodeEntryDirectory>,
 }
 
 enum FragmentGenerationCursor {
@@ -1022,6 +1251,7 @@ impl VmIdentityDomain {
             fragment_generation: Mutex::new(FragmentGenerationCursor::Running(
                 std::num::NonZeroU64::new(1).expect("one is nonzero"),
             )),
+            node_entries: Arc::new(VmNodeEntryDirectory::new()),
         }))
     }
 
@@ -1383,6 +1613,42 @@ impl VmIdentityDomain {
         }
     }
 
+    /// Retire at most `budget` unreferenced node-entry slots whose delay elapsed.
+    ///
+    /// The distribution driver's ordinary polling owns this bounded timer work.
+    /// Nodes queries can also expire entries during their charged source walk.
+    #[doc(hidden)]
+    pub fn retire_node_entries(&self, budget: usize) -> usize {
+        self.0.node_entries.retire_step(budget, Instant::now())
+    }
+
+    /// Retain an external incarnation in this VM without changing its identity.
+    ///
+    /// The process-wide lease still prevents wire-identity collisions. This
+    /// qualification adds only this VM's live node-name membership, as an OTP
+    /// ErlNode retains its DistEntry. It does not reclassify External provenance.
+    #[doc(hidden)]
+    pub fn retain_external_lease(
+        &self,
+        lease: &ExternalNodeLease,
+    ) -> Result<ExternalNodeLease, IdentityClassificationError> {
+        if let ExternalNodeLeaseState::Qualified { membership, .. } = lease.0.as_ref()
+            && Arc::ptr_eq(&membership.directory, &self.0.node_entries)
+        {
+            return Ok(lease.clone());
+        }
+        let membership = self
+            .0
+            .node_entries
+            .retain_identity(lease.node_atom().clone(), Instant::now())?;
+        Ok(ExternalNodeLease(Arc::new(
+            ExternalNodeLeaseState::Qualified {
+                collision: lease.canonical().clone(),
+                membership,
+            },
+        )))
+    }
+
     /// Classify a source-erased canonical pid for this VM.
     #[doc(hidden)]
     pub fn classify_pid(
@@ -1391,7 +1657,14 @@ impl VmIdentityDomain {
         external_lease: Option<&ExternalNodeLease>,
     ) -> Result<Pid, IdentityClassificationError> {
         if !self.is_exact_current(value.node(), value.creation())? {
-            return Ok(Pid::external_reusing(value, external_lease));
+            let lease = external_lease
+                .filter(|lease| lease.matches(value.node(), value.creation()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    ExternalNodeLease::acquire_atom(value.node().clone(), value.creation())
+                });
+            let lease = self.retain_external_lease(&lease)?;
+            return Ok(Pid::external_with_lease(value, lease));
         }
         if value.id() >= 1 << 28 {
             return Err(IdentityClassificationError::PidNumberOutOfRange);
@@ -1407,7 +1680,14 @@ impl VmIdentityDomain {
         external_lease: Option<&ExternalNodeLease>,
     ) -> Result<Port, IdentityClassificationError> {
         if !self.is_exact_current(value.node(), value.creation())? {
-            return Ok(Port::external_reusing(value, external_lease));
+            let lease = external_lease
+                .filter(|lease| lease.matches(value.node(), value.creation()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    ExternalNodeLease::acquire_atom(value.node().clone(), value.creation())
+                });
+            let lease = self.retain_external_lease(&lease)?;
+            return Ok(Port::external_with_lease(value, lease));
         }
         if value.id() >= 1 << 60 {
             return Err(IdentityClassificationError::PortNumberOutOfRange);
@@ -1427,7 +1707,14 @@ impl VmIdentityDomain {
         external_lease: Option<&ExternalNodeLease>,
     ) -> Result<Ref, IdentityClassificationError> {
         if !self.is_exact_current(value.node(), value.creation())? {
-            return Ok(Ref::external_reusing(value, external_lease));
+            let lease = external_lease
+                .filter(|lease| lease.matches(value.node(), value.creation()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    ExternalNodeLease::acquire_atom(value.node().clone(), value.creation())
+                });
+            let lease = self.retain_external_lease(&lease)?;
+            return Ok(Ref::external_with_lease(value, lease));
         }
 
         let ids = value.ids();
@@ -2704,5 +2991,198 @@ mod tests {
             );
         }
         writer.join().expect("wire-identity writer");
+    }
+    #[test]
+    fn qualified_node_entries_preserve_canonical_identity_and_vm_isolation() {
+        use std::collections::hash_map::DefaultHasher;
+        fn hash(value: &impl Hash) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+        let node = Atom::known("qualified-isolation@host");
+        let canonical = ExternalNodeLease::acquire_atom(node.clone(), 23);
+        let plain =
+            Pid::external_with_lease(ErlPid::new(node.clone(), 51, 7, 23), canonical.clone());
+        let left = VmIdentityDomain::new();
+        let right = VmIdentityDomain::new();
+        let absent = VmIdentityDomain::new();
+        let pid = left
+            .classify_pid(plain.to_erly(), Some(&canonical))
+            .unwrap();
+        let reference = left
+            .classify_ref(
+                ErlRef::new(node.clone(), 23, &[5, 6, 7]).unwrap(),
+                Some(&canonical),
+            )
+            .unwrap();
+        let port = left
+            .classify_port(ErlPort::new(node.clone(), 42, 23), Some(&canonical))
+            .unwrap();
+        let plain_reference = Ref::external_with_lease(
+            ErlRef::new(node.clone(), 23, &[5, 6, 7]).unwrap(),
+            canonical.clone(),
+        );
+        let plain_port =
+            Port::external_with_lease(ErlPort::new(node.clone(), 42, 23), canonical.clone());
+        assert_eq!(plain_reference, reference);
+        assert_eq!(hash(&plain_reference), hash(&reference));
+        assert_eq!(plain_port, port);
+        assert_eq!(hash(&plain_port), hash(&port));
+        assert!(!reference.is_internal());
+        assert!(!port.is_internal());
+        assert_eq!(plain, pid);
+        assert_eq!(hash(&plain), hash(&pid));
+        assert!(!pid.is_internal());
+        assert!(pid.retains_external_lease(&canonical));
+        assert_eq!(
+            reference.to_erly(),
+            ErlRef::new(node.clone(), 23, &[5, 6, 7]).unwrap()
+        );
+        assert_eq!(port.to_erly(), ErlPort::new(node.clone(), 42, 23));
+        let clone = pid.retained_in(&left).unwrap();
+        let rebound = pid.retained_in(&right).unwrap();
+        assert_eq!(plain, rebound);
+        assert_eq!(hash(&plain), hash(&rebound));
+        let left_directory = Arc::clone(&left.0.node_entries);
+        {
+            let state = left_directory.state.lock().unwrap();
+            let slot = state.names[&node];
+            assert_eq!(state.slots[slot].entry.as_ref().unwrap().identities, 3);
+        }
+        assert_eq!(right.0.node_entries.state.lock().unwrap().names.len(), 1);
+        assert!(absent.0.node_entries.state.lock().unwrap().names.is_empty());
+        let probe = Arc::downgrade(&left.0);
+        drop(left);
+        assert!(
+            probe.upgrade().is_none(),
+            "qualification retains the directory, not the source VM"
+        );
+        drop((clone, pid, reference, port));
+        let state = left_directory.state.lock().unwrap();
+        let slot = state.names[&node];
+        assert_eq!(state.slots[slot].entry.as_ref().unwrap().identities, 0);
+        assert_eq!(
+            rebound, plain,
+            "another VM's live qualification is independent"
+        );
+    }
+
+    #[test]
+    fn qualified_node_entries_retire_with_bounded_work_and_reject_stale_generations() {
+        let directory = Arc::new(VmNodeEntryDirectory::new());
+        let start = Instant::now();
+        let first_node = Atom::known("qualified-retire-first@host");
+        let second_node = Atom::known("qualified-retire-second@host");
+        let first = directory
+            .retain_identity(first_node.clone(), start)
+            .unwrap();
+        let second = directory
+            .retain_identity(second_node.clone(), start)
+            .unwrap();
+        let first_slot = first.slot;
+        let old_generation = first.generation;
+        drop(first);
+        let deadline = directory.state.lock().unwrap().slots[first_slot]
+            .entry
+            .as_ref()
+            .unwrap()
+            .retire_at
+            .unwrap();
+        assert_eq!(
+            directory.retire_step(1, deadline - Duration::from_secs(1)),
+            1
+        );
+        assert!(
+            directory
+                .state
+                .lock()
+                .unwrap()
+                .names
+                .contains_key(&first_node)
+        );
+        // Both physical slots are visited in separate bounded turns. A live
+        // carrier prevents deletion regardless of the elapsed delay.
+        assert_eq!(
+            directory.retire_step(1, deadline + Duration::from_secs(1)),
+            1
+        );
+        assert_eq!(
+            directory.retire_step(1, deadline + Duration::from_secs(1)),
+            1
+        );
+        assert!(
+            !directory
+                .state
+                .lock()
+                .unwrap()
+                .names
+                .contains_key(&first_node)
+        );
+        assert!(
+            directory
+                .state
+                .lock()
+                .unwrap()
+                .names
+                .contains_key(&second_node)
+        );
+        let replacement_node = Atom::known("qualified-retire-replacement@host");
+        let replacement = directory
+            .retain_identity(replacement_node.clone(), deadline + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(replacement.slot, first_slot);
+        assert_ne!(replacement.generation, old_generation);
+        let mut state = directory.state.lock().unwrap();
+        state.release_identity(
+            first_slot,
+            old_generation,
+            deadline + Duration::from_secs(2),
+        );
+        let entry = state.slots[first_slot].entry.as_ref().unwrap();
+        assert_eq!(entry.identities, 1);
+        assert_eq!(entry.node, replacement_node);
+        drop(state);
+        drop((replacement, second));
+    }
+
+    #[test]
+    fn qualified_node_entry_admission_refusal_keeps_existing_retention_and_retries() {
+        let domain = VmIdentityDomain::new();
+        let node = Atom::known("qualified-admission@host");
+        let canonical = ExternalNodeLease::acquire_atom(node.clone(), 41);
+        let retained = domain.retain_external_lease(&canonical).unwrap();
+        domain.0.node_entries.state.lock().unwrap().fail_admission = true;
+        assert!(matches!(
+            domain.retain_external_lease(&canonical),
+            Err(IdentityClassificationError::NodeEntryCapacity)
+        ));
+        // Already qualified clones require no new admission, even under refusal.
+        let clone = domain.retain_external_lease(&retained).unwrap();
+        assert!(Arc::ptr_eq(&retained.0, &clone.0));
+        {
+            let state = domain.0.node_entries.state.lock().unwrap();
+            assert_eq!(state.names.len(), 1);
+            assert_eq!(
+                state.slots[state.names[&node]]
+                    .entry
+                    .as_ref()
+                    .unwrap()
+                    .identities,
+                1
+            );
+        }
+        domain.0.node_entries.state.lock().unwrap().fail_admission = false;
+        let retry = domain.retain_external_lease(&canonical).unwrap();
+        assert!(retry.same_lease(&canonical));
+        let state = domain.0.node_entries.state.lock().unwrap();
+        assert_eq!(
+            state.slots[state.names[&node]]
+                .entry
+                .as_ref()
+                .unwrap()
+                .identities,
+            2
+        );
     }
 }

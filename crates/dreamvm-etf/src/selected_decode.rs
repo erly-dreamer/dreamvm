@@ -185,7 +185,10 @@ impl std::error::Error for SelectedEtfTermBuildRecipeFailure {}
 
 impl From<IdentityClassificationError> for SelectedEtfTermBuildRecipeFailure {
     fn from(error: IdentityClassificationError) -> Self {
-        Self::Identity(error)
+        match error {
+            IdentityClassificationError::NodeEntryCapacity => Self::Capacity,
+            error => Self::Identity(error),
+        }
     }
 }
 
@@ -604,8 +607,13 @@ impl DirectRecipeDecoder {
             DirectIdentityNode::External(node) => self
                 .identity_domain
                 .classify_pid(ErlPid::new(node, id, serial, creation), None)
-                .map_err(|error| {
-                    SelectedEtfDecodeFailure::Badarg(EtfError::IdentityClassification(error))
+                .map_err(|error| match error {
+                    IdentityClassificationError::NodeEntryCapacity => {
+                        SelectedEtfDecodeFailure::Capacity
+                    }
+                    error => {
+                        SelectedEtfDecodeFailure::Badarg(EtfError::IdentityClassification(error))
+                    }
                 }),
         }
     }
@@ -624,8 +632,13 @@ impl DirectRecipeDecoder {
             DirectIdentityNode::External(node) => self
                 .identity_domain
                 .classify_port(ErlPort::new(node, id, creation), None)
-                .map_err(|error| {
-                    SelectedEtfDecodeFailure::Badarg(EtfError::IdentityClassification(error))
+                .map_err(|error| match error {
+                    IdentityClassificationError::NodeEntryCapacity => {
+                        SelectedEtfDecodeFailure::Capacity
+                    }
+                    error => {
+                        SelectedEtfDecodeFailure::Badarg(EtfError::IdentityClassification(error))
+                    }
                 }),
         }
     }
@@ -646,8 +659,13 @@ impl DirectRecipeDecoder {
                 )?;
                 self.identity_domain
                     .classify_ref(reference, None)
-                    .map_err(|error| {
-                        SelectedEtfDecodeFailure::Badarg(EtfError::IdentityClassification(error))
+                    .map_err(|error| match error {
+                        IdentityClassificationError::NodeEntryCapacity => {
+                            SelectedEtfDecodeFailure::Capacity
+                        }
+                        error => SelectedEtfDecodeFailure::Badarg(
+                            EtfError::IdentityClassification(error),
+                        ),
                     })
             }
             DirectIdentityNode::External(node) => {
@@ -658,8 +676,13 @@ impl DirectRecipeDecoder {
                 )?;
                 self.identity_domain
                     .classify_ref(reference, None)
-                    .map_err(|error| {
-                        SelectedEtfDecodeFailure::Badarg(EtfError::IdentityClassification(error))
+                    .map_err(|error| match error {
+                        IdentityClassificationError::NodeEntryCapacity => {
+                            SelectedEtfDecodeFailure::Capacity
+                        }
+                        error => SelectedEtfDecodeFailure::Badarg(
+                            EtfError::IdentityClassification(error),
+                        ),
                     })
             }
         }
