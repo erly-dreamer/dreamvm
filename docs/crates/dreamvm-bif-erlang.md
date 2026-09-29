@@ -367,6 +367,9 @@ Selected `erlang:delete_element/2` checks the tuple and small one-based index,
 then pins all surviving fields for one destination tuple build. Deleting the
 only field yields `{}`; invalid bounds raise `badarg` before any source field
 is retained.
+Selected `erlang:setelement/3` keeps the unchanged tuple fields as lexical
+pins and inserts the replacement argument at the validated small index in one
+destination build. A non-tuple or out-of-range index raises `badarg`.
 
 The complete selected local `counters` BIF surface uses that lexical boundary
 for `new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. Each returned

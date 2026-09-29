@@ -258,6 +258,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_make_tuple2_selected_shim as *const (),
         stdlib::bif_append_element_selected_shim as *const (),
         stdlib::bif_delete_element_selected_shim as *const (),
+        stdlib::bif_setelement_selected_shim as *const (),
         binary_mod::bif_binary_list_to_bin_1_selected_shim as *const (),
         binary_mod::bif_binary_match_2_selected_shim as *const (),
         binary_mod::bif_binary_match_3_selected_shim as *const (),

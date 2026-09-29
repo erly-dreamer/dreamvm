@@ -1191,7 +1191,9 @@ fn selected_append_element_exception<'call>(
 ///   - `Index` > `tuple_size(Tuple1)`, or
 ///   - `Tuple1` is not a tuple.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl:8809-8814` (spec; BIF body in C).
+/// OTP source: `erts/emulator/beam/bif.c::setelement_3` validates a small
+/// index and tuple before making a shallow copy with one replaced field.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "setelement", arity = 3, cost = 1)]
 pub fn bif_setelement(index: Term, tuple: Term, value: Term) -> Result<Term, Exception> {
     let n = match index.view() {
@@ -1211,6 +1213,134 @@ pub fn bif_setelement(index: Term, tuple: Term, value: Term) -> Result<Term, Exc
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedSetelementRejection {
+    SystemLimit,
+    Install(NativeCallInstallRejection),
+    Invariant,
+}
+
+/// Build a shallow tuple copy with one replacement under the selected caller
+/// destination. The source fields and replacement retain separate lexical
+/// roots until the result is installed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "setelement", arity = 3, cost = 1)]
+pub fn bif_setelement_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let index = match args.with_term_ref(0, |index| index.as_small()) {
+        Ok(Some(index)) if index >= 1 => match usize::try_from(index - 1) {
+            Ok(index) => index,
+            Err(_) => return selected_setelement_exception(call, ExceptionSpec::Badarg),
+        },
+        Ok(Some(_) | None) => return selected_setelement_exception(call, ExceptionSpec::Badarg),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_setelement_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_setelement_exception(call, ExceptionSpec::RustPanic),
+    };
+    let arity = match args.with_term_ref(1, |tuple| tuple.tuple_arity()) {
+        Ok(Ok(Some(arity))) if index < arity => arity,
+        Ok(Ok(Some(_) | None)) => {
+            return selected_setelement_exception(call, ExceptionSpec::Badarg);
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_setelement_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => {
+            return selected_setelement_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+
+    let pins = args.with_term_ref(1, |tuple| {
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(arity - 1)
+            .map_err(|_| SelectedSetelementRejection::SystemLimit)?;
+        for ordinal in 0..arity {
+            if ordinal == index {
+                continue;
+            }
+            match tuple.with_tuple_element(ordinal, |child| call.pin(child)) {
+                Ok(Some(Ok(pin))) => pins.push(pin),
+                Ok(Some(Err(failure))) => {
+                    return Err(SelectedSetelementRejection::Install(failure));
+                }
+                Err(RegionSetTermProjectionRejection::Allocation) => {
+                    return Err(SelectedSetelementRejection::SystemLimit);
+                }
+                Ok(None) | Err(_) => return Err(SelectedSetelementRejection::Invariant),
+            }
+        }
+        Ok(pins)
+    });
+    let pins = match pins {
+        Ok(Ok(pins)) => pins,
+        Ok(Err(SelectedSetelementRejection::SystemLimit))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_setelement_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(SelectedSetelementRejection::Install(failure))) => {
+            return selected_setelement_install_failure(call, failure);
+        }
+        Ok(Err(SelectedSetelementRejection::Invariant)) | Err(_) => {
+            return selected_setelement_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+
+    let outcome = call.return_built_with_pins(args, &[2], &pins, |builder| {
+        let replacement = builder.argument(0)?;
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(arity)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let mut source_ordinal = 0;
+        for ordinal in 0..arity {
+            if ordinal == index {
+                fields.push(replacement);
+            } else {
+                fields.push(builder.pinned(source_ordinal)?);
+                source_ordinal += 1;
+            }
+        }
+        let tuple = builder.tuple(&fields)?;
+        builder.select(tuple)
+    });
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_setelement_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_setelement_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_setelement_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_setelement_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected setelement terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
