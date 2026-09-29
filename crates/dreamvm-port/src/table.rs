@@ -32,7 +32,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_inet::{
     InetDriverBindEffectResult, InetDriverBindError, InetDriverBindRequest, InetDriverGetoptsError,
-    InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen, PreparedInetDriverSetopts,
+    InetDriverNameError, InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen,
+    PreparedInetDriverSetopts,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
@@ -3300,6 +3301,7 @@ impl PortTable {
     ) -> Result<Option<PreparedInetPortControl<'_>>, crate::ResidentPortControlError> {
         const INET_CONTROL_MAGIC: u32 = 0x03f1_a300;
         const INET_REQ_OPEN: u32 = 1;
+        const INET_REQ_NAME: u32 = 5;
         const INET_REQ_SETOPTS: u32 = 7;
         const INET_REQ_GETOPTS: u32 = 8;
 
@@ -3314,6 +3316,33 @@ impl PortTable {
         };
         let command = operation.checked_sub(INET_CONTROL_MAGIC);
         match command {
+            Some(INET_REQ_NAME) => {
+                let reply = match driver.local_name_reply() {
+                    Ok(reply) => reply,
+                    Err(InetDriverNameError::Unopened) => {
+                        let mut reply = Vec::new();
+                        reply
+                            .try_reserve_exact(1 + b"ebadf".len())
+                            .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+                        reply.push(0);
+                        reply.extend_from_slice(b"ebadf");
+                        reply
+                    }
+                    Err(InetDriverNameError::Host(error)) => {
+                        selected_inet_control_reply(Some(InetDriverOpenError::Host(error)))?
+                    }
+                    Err(InetDriverNameError::Invalid) => {
+                        selected_inet_control_reply(Some(InetDriverOpenError::Invalid))?
+                    }
+                    Err(InetDriverNameError::Storage) => {
+                        return Err(crate::ResidentPortControlError::SystemLimit);
+                    }
+                };
+                Ok(Some(PreparedInetPortControl {
+                    reply,
+                    effect: PreparedInetPortControlEffect::None,
+                }))
+            }
             Some(INET_REQ_GETOPTS) => {
                 let reply = match driver.local_getopts(data) {
                     Ok(reply) => reply,
@@ -6473,7 +6502,15 @@ mod tests {
             .commit();
         let port_id = table.require_local_port(&port).expect("local port");
         let open = 0x03f1_a300 + 1;
+        let name = 0x03f1_a300 + 5;
         let setopts = 0x03f1_a300 + 7;
+
+        let unopened_name = table
+            .prepare_inet_driver_control(&port, name, &[])
+            .expect("prepare unopened name")
+            .expect("inet control");
+        assert_eq!(unopened_name.reply_bytes(), b"\0ebadf");
+        unopened_name.commit();
 
         let options = [24, 0, 0, 0, 1, 20, 0, 0, 0, 0, 255];
         let dropped_options = table
@@ -6564,6 +6601,13 @@ mod tests {
         prepared.commit();
         assert!(table.inet_drivers[&port_id].0.has_socket());
 
+        let unbound_name = table
+            .prepare_inet_driver_control(&port, name, &[255])
+            .expect("prepare unbound name")
+            .expect("inet control");
+        assert_eq!(unbound_name.reply_bytes(), &[1, 1, 0, 0, 0, 0, 0, 0]);
+        unbound_name.commit();
+
         let parsed_bind = table
             .prepare_inet_bind_request(&port, &[3, 0, 0])
             .expect("local port")
@@ -6605,6 +6649,15 @@ mod tests {
         let reply = selected_inet_bind_reply(Ok(bound_port)).expect("bound reply bytes");
         assert_eq!(&reply[..1], &[1]);
         assert_eq!(&reply[1..], &bound_port.to_be_bytes());
+        let bound_name = table
+            .prepare_inet_driver_control(&port, name, &[])
+            .expect("prepare bound name")
+            .expect("inet control");
+        assert_eq!(
+            bound_name.reply_bytes(),
+            &[1, 1, reply[1], reply[2], 0, 0, 0, 0]
+        );
+        bound_name.commit();
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

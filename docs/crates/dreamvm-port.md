@@ -55,6 +55,8 @@ ignores a trailing 1-4 option bytes, and the selected parser does too. An
 unknown complete option returns `einval` while committing its valid prefix.
 `INET_REQ_GETOPTS` reads back the supported descriptor-local fields in request
 order, with OTP's 64 KiB reply bound and full `einval` reply for an invalid ID.
+`INET_REQ_NAME` reads the sole socket's local address into OTP's family, port,
+and address byte grammar; an unopened socket keeps OTP's `ebadf` reply.
 The lower `INET_REQ_BIND` seam parses an owned address and formats the private
 result bytes. Its separate one-shot method checks the saved socket generation,
 then binds the sole socket and returns the assigned port. The scheduler must

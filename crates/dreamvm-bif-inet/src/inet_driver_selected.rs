@@ -139,6 +139,19 @@ pub enum InetDriverGetoptsError {
     Storage,
 }
 
+/// Failure while reading the linked driver's `INET_REQ_NAME` reply.
+#[derive(Debug)]
+pub enum InetDriverNameError {
+    /// OTP's unopened descriptor produces the host bad-file-descriptor reply.
+    Unopened,
+    /// The host rejected `getsockname`.
+    Host(std::io::Error),
+    /// The returned family cannot be encoded in OTP's address grammar.
+    Invalid,
+    /// Reply storage could not be reserved before the caller result.
+    Storage,
+}
+
 /// Borrowing transaction for descriptor-local SETOPTS fields.
 ///
 /// Parsing changes only this copied snapshot. `commit` publishes every field
@@ -284,6 +297,66 @@ impl InetDriverPort {
             };
             reply.push(id);
             reply.extend_from_slice(&value.to_be_bytes());
+        }
+        Ok(reply)
+    }
+
+    /// Read and encode the socket's local address for `INET_REQ_NAME`.
+    ///
+    /// OTP ignores the request payload. This returns the full private byte
+    /// reply, including status 1, without changing socket or descriptor state.
+    pub fn local_name_reply(&self) -> Result<Vec<u8>, InetDriverNameError> {
+        use InetDriverNameError as Error;
+        use std::net::SocketAddr;
+
+        let socket = self.socket.as_ref().ok_or(Error::Unopened)?;
+        let address = socket.local_addr().map_err(Error::Host)?;
+        let mut reply = Vec::new();
+        match address.as_socket() {
+            Some(SocketAddr::V4(address)) => {
+                reply.try_reserve_exact(8).map_err(|_| Error::Storage)?;
+                reply.extend_from_slice(&[1, 1]);
+                reply.extend_from_slice(&address.port().to_be_bytes());
+                reply.extend_from_slice(&address.ip().octets());
+            }
+            Some(SocketAddr::V6(address)) => {
+                reply.try_reserve_exact(20).map_err(|_| Error::Storage)?;
+                reply.extend_from_slice(&[1, 2]);
+                reply.extend_from_slice(&address.port().to_be_bytes());
+                reply.extend_from_slice(&address.ip().octets());
+            }
+            #[cfg(not(target_os = "wasi"))]
+            None if address.is_unix() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let pathname = address
+                        .as_pathname()
+                        .map(|path| path.as_os_str().as_bytes());
+                    let abstract_name = address.as_abstract_namespace();
+                    let byte_len = if let Some(pathname) = pathname {
+                        pathname.len()
+                    } else if let Some(abstract_name) = abstract_name {
+                        1 + abstract_name.len()
+                    } else {
+                        0
+                    };
+                    let byte_len = u8::try_from(byte_len).map_err(|_| Error::Invalid)?;
+                    reply
+                        .try_reserve_exact(3 + usize::from(byte_len))
+                        .map_err(|_| Error::Storage)?;
+                    reply.extend_from_slice(&[1, 5, byte_len]);
+                    if let Some(pathname) = pathname {
+                        reply.extend_from_slice(pathname);
+                    } else if let Some(abstract_name) = abstract_name {
+                        reply.push(0);
+                        reply.extend_from_slice(abstract_name);
+                    }
+                }
+                #[cfg(not(unix))]
+                return Err(Error::Invalid);
+            }
+            None => return Err(Error::Invalid),
         }
         Ok(reply)
     }
