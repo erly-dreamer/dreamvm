@@ -32,7 +32,8 @@
 //!   it stores a back-pointer (`state->strm = strm`) that must stay valid for the
 //!   stream's life. Moving a `RawDeflate` only moves the `Box` pointer, not the
 //!   heap `z_stream`, so the back-pointer stays valid.
-//! - `deflateEnd` runs exactly once, in `Drop`, freeing zlib's internal state.
+//! - `deflateEnd` runs exactly once, either through `end` for OTP's explicit
+//!   end NIF or in `Drop`, freeing zlib's internal state.
 //! - `next_in`/`next_out` only point at borrowed slices for the duration of a
 //!   single FFI call and are reset to NULL afterwards; no dangling pointer
 //!   survives a call. A bad level, strategy, or windowBits is a clean zlib error
@@ -106,6 +107,7 @@ impl DeflateFlush {
 /// A live deflate `z_stream`, owned exclusively by one `DeflateStream`.
 pub(crate) struct RawDeflate {
     strm: Box<MaybeUninit<z_stream>>,
+    ended: bool,
 }
 
 /// Exact zlib initialization result needed by OTP's private NIF boundary.
@@ -130,6 +132,22 @@ pub(crate) enum DeflateStepStatus {
     VersionError,
     Errno,
     Other,
+}
+
+impl DeflateStepStatus {
+    fn from_zlib(code: c_int) -> Self {
+        match code {
+            Z_OK => Self::Ok,
+            Z_STREAM_END => Self::StreamEnd,
+            Z_BUF_ERROR => Self::Buffer,
+            Z_STREAM_ERROR => Self::StreamError,
+            Z_DATA_ERROR => Self::DataError,
+            Z_MEM_ERROR => Self::MemoryError,
+            Z_VERSION_ERROR => Self::VersionError,
+            Z_ERRNO => Self::Errno,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Work completed in exactly one zlib call, with no input or output retained
@@ -180,7 +198,7 @@ impl RawDeflate {
             )
         };
         if rc == Z_OK {
-            Ok(Self { strm })
+            Ok(Self { strm, ended: false })
         } else {
             // Init failed: no internal state was allocated, so there is nothing to
             // end; dropping the zeroed Box is sufficient.
@@ -241,17 +259,7 @@ impl RawDeflate {
             (*p).avail_out = 0;
             (rc, remaining_input, remaining_output)
         };
-        let status = match rc {
-            Z_OK => DeflateStepStatus::Ok,
-            Z_STREAM_END => DeflateStepStatus::StreamEnd,
-            Z_BUF_ERROR => DeflateStepStatus::Buffer,
-            Z_STREAM_ERROR => DeflateStepStatus::StreamError,
-            Z_DATA_ERROR => DeflateStepStatus::DataError,
-            Z_MEM_ERROR => DeflateStepStatus::MemoryError,
-            Z_VERSION_ERROR => DeflateStepStatus::VersionError,
-            Z_ERRNO => DeflateStepStatus::Errno,
-            _ => DeflateStepStatus::Other,
-        };
+        let status = DeflateStepStatus::from_zlib(rc);
         Ok(DeflateStep {
             consumed: (input_len - remaining_input) as usize,
             produced: (output_len - remaining_output) as usize,
@@ -372,10 +380,24 @@ impl RawDeflate {
         let rc = unsafe { deflateReset(p) };
         if rc == Z_OK { Ok(()) } else { Err(()) }
     }
+
+    /// End the stream once and return zlib's exact status. In particular,
+    /// `Z_DATA_ERROR` means the stream was freed before its finish flush.
+    /// Drop must not call `deflateEnd` again after this method.
+    pub(crate) fn end(mut self) -> DeflateStepStatus {
+        self.ended = true;
+        let p = self.strm.as_mut_ptr();
+        // SAFETY: the stream was initialised, has no borrowed input or output,
+        // and this method is the only explicit end call for this owner.
+        DeflateStepStatus::from_zlib(unsafe { deflateEnd(p) })
+    }
 }
 
 impl Drop for RawDeflate {
     fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
         let p = self.strm.as_mut_ptr();
         // SAFETY: `RawDeflate` is only constructed by `new`, which returns `Err`
         // (no `RawDeflate`) when `deflateInit2_` fails, so a live value always has
@@ -441,5 +463,19 @@ mod tests {
             .read_to_end(&mut decoded)
             .expect("bounded deflate emits a valid zlib stream");
         assert_eq!(decoded, input);
+        assert_eq!(encoder.end(), DeflateStepStatus::Ok);
+    }
+
+    #[test]
+    fn explicit_end_reports_unfinished_stream_without_a_second_drop_end() {
+        let mut encoder =
+            RawDeflate::new(6, DEFAULT_WINDOW_BITS, DEFAULT_MEM_LEVEL, STRATEGY_DEFAULT)
+                .expect("valid zlib stream");
+        let mut output = [0u8; 64];
+        let step = encoder
+            .step(b"unfinished", &mut output, DeflateFlush::None)
+            .expect("bounded windows fit zlib extents");
+        assert_eq!(step.consumed, b"unfinished".len());
+        assert_eq!(encoder.end(), DeflateStepStatus::DataError);
     }
 }

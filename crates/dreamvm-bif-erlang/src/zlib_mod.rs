@@ -2254,6 +2254,247 @@ impl YieldingBifContinuation for SelectedInflate {
     }
 }
 
+/// Both one-shot directions in pinned `zlib.erl` end their live stream before
+/// `close/1`. The host end call frees zlib state even when it reports an error,
+/// so retain its result in a continuation until the return or exception
+/// terminal installs. A refused terminal never ends the stream a second time.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedZlibEndKind {
+    Deflate,
+    Inflate,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_zlib_end_nif<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    kind: SelectedZlibEndKind,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    let active = {
+        let state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(
+            (kind, &*state),
+            (SelectedZlibEndKind::Deflate, StreamState::Deflate(_))
+                | (SelectedZlibEndKind::Inflate, StreamState::Inflate(_))
+        )
+    };
+    if !active {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_initialized"));
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedZlibEndSeed {
+        resource,
+        kind,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "deflateEnd_nif",
+    arity = 1,
+    cost = 16,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_deflate_end_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_zlib_end_nif(call, args, SelectedZlibEndKind::Deflate)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "inflateEnd_nif",
+    arity = 1,
+    cost = 16,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_inflate_end_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_zlib_end_nif(call, args, SelectedZlibEndKind::Inflate)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibEndSeed {
+    resource: ResourceRef,
+    kind: SelectedZlibEndKind,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedZlibEndSeed {
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+
+    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedZlibEnd {
+            resource: self.resource,
+            kind: self.kind,
+            terminal: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedZlibEndTerminal {
+    Atom(&'static str),
+    Error(&'static str),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibEnd {
+    resource: ResourceRef,
+    kind: SelectedZlibEndKind,
+    terminal: Option<SelectedZlibEndTerminal>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedZlibEnd {
+    fn compute(&mut self) {
+        let stream = self
+            .resource
+            .as_erased_any()
+            .downcast_ref::<ZlibStreamResource>()
+            .expect("the checked zlib resource retains its type");
+        let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut queue = stream
+            .selected_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut stash = stream
+            .selected_stash
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let active = matches!(
+            (self.kind, &*state),
+            (SelectedZlibEndKind::Deflate, StreamState::Deflate(_))
+                | (SelectedZlibEndKind::Inflate, StreamState::Inflate(_))
+        );
+        if !active {
+            self.terminal = Some(SelectedZlibEndTerminal::Error("not_initialized"));
+            return;
+        }
+        let queued = !queue.is_empty();
+        let old = std::mem::replace(&mut *state, StreamState::Uninit);
+        let terminal = match (self.kind, old) {
+            (SelectedZlibEndKind::Deflate, StreamState::Deflate(deflate)) => {
+                let DeflateStream { enc, .. } = *deflate;
+                match enc.end() {
+                    DeflateStepStatus::Ok if queued => SelectedZlibEndTerminal::Error("data_error"),
+                    DeflateStepStatus::Ok => SelectedZlibEndTerminal::Atom("ok"),
+                    DeflateStepStatus::StreamEnd => SelectedZlibEndTerminal::Atom("stream_end"),
+                    DeflateStepStatus::Buffer => SelectedZlibEndTerminal::Atom("buf_error"),
+                    DeflateStepStatus::DataError => SelectedZlibEndTerminal::Error("data_error"),
+                    DeflateStepStatus::StreamError => {
+                        SelectedZlibEndTerminal::Error("stream_error")
+                    }
+                    DeflateStepStatus::MemoryError => SelectedZlibEndTerminal::Atom("mem_error"),
+                    DeflateStepStatus::VersionError => {
+                        SelectedZlibEndTerminal::Atom("version_error")
+                    }
+                    _ => SelectedZlibEndTerminal::Atom("unknown_error"),
+                }
+            }
+            (SelectedZlibEndKind::Inflate, StreamState::Inflate(mut inflate)) => {
+                let eos = inflate.eos;
+                let decoder = inflate
+                    .selected_dec
+                    .take()
+                    .expect("selected inflate state retains its live decoder");
+                match decoder.end() {
+                    InflateStatus::Ok if !eos || queued => {
+                        SelectedZlibEndTerminal::Error("data_error")
+                    }
+                    InflateStatus::Ok => SelectedZlibEndTerminal::Atom("ok"),
+                    InflateStatus::StreamEnd => SelectedZlibEndTerminal::Atom("stream_end"),
+                    InflateStatus::Buffer => SelectedZlibEndTerminal::Atom("buf_error"),
+                    InflateStatus::DataError => SelectedZlibEndTerminal::Error("data_error"),
+                    InflateStatus::StreamError => SelectedZlibEndTerminal::Error("stream_error"),
+                    InflateStatus::MemoryError => SelectedZlibEndTerminal::Atom("mem_error"),
+                    InflateStatus::VersionError => SelectedZlibEndTerminal::Atom("version_error"),
+                    _ => SelectedZlibEndTerminal::Atom("unknown_error"),
+                }
+            }
+            _ => SelectedZlibEndTerminal::Error("not_initialized"),
+        };
+        queue.clear();
+        stash.take();
+        self.terminal = Some(terminal);
+    }
+
+    fn publish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self
+            .terminal
+            .expect("end status is retained until publication")
+        {
+            SelectedZlibEndTerminal::Atom(name) => {
+                context.return_term(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(name))?;
+                    builder.select_result(atom)
+                })?;
+            }
+            SelectedZlibEndTerminal::Error(reason) => {
+                context.raise_error(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(reason))?;
+                    builder.select_result(atom)
+                })?;
+            }
+        }
+        self.terminal = None;
+        Ok(YieldingBifStep::Complete { reductions: 16 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedZlibEnd {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.terminal.is_none() {
+            self.compute();
+        }
+        match self.publish(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
 /// `zlib:open/0 -> zstream()`
 ///
 /// Allocate a new zlib stream object (opaque reference).

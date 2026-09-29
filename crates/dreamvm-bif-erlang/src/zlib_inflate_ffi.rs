@@ -81,6 +81,7 @@ pub(crate) struct InflateStepExtent;
 /// A live inflate `z_stream` with exclusive ownership.
 pub(crate) struct RawInflate {
     strm: Box<MaybeUninit<z_stream>>,
+    ended: bool,
 }
 
 // SAFETY: RawInflate exclusively owns the stable-address stream. Its borrowed
@@ -105,7 +106,7 @@ impl RawInflate {
             )
         };
         if rc == Z_OK {
-            Ok(Self { strm })
+            Ok(Self { strm, ended: false })
         } else {
             // Failed init did not create a live stream to end.
             Err(match rc {
@@ -170,10 +171,23 @@ impl RawInflate {
         // no input or output borrows are active between calls.
         InflateStatus::from_zlib(unsafe { inflateReset(p) })
     }
+
+    /// End the stream once and return the exact zlib status. Consuming the
+    /// owner prevents a codec call after the stream has been freed.
+    pub(crate) fn end(mut self) -> InflateStatus {
+        self.ended = true;
+        let p = self.strm.as_mut_ptr();
+        // SAFETY: this owner holds one successfully initialised stream, with
+        // no borrowed input or output remaining between codec calls.
+        InflateStatus::from_zlib(unsafe { inflateEnd(p) })
+    }
 }
 
 impl Drop for RawInflate {
     fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
         let p = self.strm.as_mut_ptr();
         // SAFETY: only `new` constructs a live RawInflate, and Drop runs once.
         unsafe {
@@ -233,5 +247,6 @@ mod tests {
         assert!(finished, "bounded inflate did not finish");
         assert_eq!(decoded, input);
         assert_eq!(offset, compressed.len());
+        assert_eq!(decoder.end(), InflateStatus::Ok);
     }
 }

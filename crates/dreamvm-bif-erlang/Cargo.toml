@@ -41,10 +41,12 @@ chrono = { workspace = true }
 crc32fast = { workspace = true }
 erly-beam-format = { workspace = true }
 flate2 = { workspace = true }
-# Raw C `z_stream` access for the stateful `zlib:deflate*` path, used only by
-# `zlib_deflate_ffi.rs`. `zlib:deflateParams/3` must change the
+# Raw C `z_stream` access for stateful zlib streams, isolated in
+# `zlib_deflate_ffi.rs` and `zlib_inflate_ffi.rs`.
+# `zlib:deflateParams/3` must change the
 # compression level/strategy on a LIVE stream so the pre- and post-change
 # chunks form ONE inflatable stream (OTP's NIF calls the live `deflateParams`).
+# Selected inflate keeps OTP's exact `inflateInit2` window and framing modes.
 # No safe wrapper exists: flate2's `Compress::set_level` over the C `zlib`
 # backend returns `Z_STREAM_ERROR` (next_out is NULL after `compress_vec`), and
 # flate2's pure-Rust `zlib-rs` backend is NOT byte-identical to OTP's zlib (it
