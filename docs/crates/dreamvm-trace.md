@@ -85,7 +85,9 @@ Three modules, all pure (no per-VM container, no I/O):
   - `SystemMonitorSnapshot`: rootless thresholds and flags retained in each
     trace session, including the legacy session. The scheduler copies
     configured sessions at an event boundary and routes each matching event
-    to that session's receiver. The VM-coupled reader stays in
+    to that session's receiver. A rootless message-queue configuration version
+    invalidates a process's low-armed edge when the thresholds change; the
+    process retains one low-armed entry per session. The VM-coupled reader stays in
     `dreamvm-bif-erlang`.
 
 ## What it does NOT own (the layer-5 boundary)

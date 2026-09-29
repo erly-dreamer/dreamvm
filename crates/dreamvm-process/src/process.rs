@@ -2006,6 +2006,7 @@ pub struct ProcessFlags {
     ///
     /// OTP: `FS_MON_MSGQ_LEN_HIGH` (`1 << 12`); the toggle lives in
     /// `monitor_long_msgq_on`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub msgq_mon_high: bool,
 
     /// `system_monitor({long_message_queue, {Off, On}})` armed-LOW edge flag.
@@ -2017,7 +2018,13 @@ pub struct ProcessFlags {
     ///
     /// OTP: `FS_MON_MSGQ_LEN_LOW` (`1 << 13`); the toggle lives in
     /// `monitor_long_msgq_off`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub msgq_mon_low: bool,
+
+    /// Sessions whose low message-queue edge is armed, paired with the exact
+    /// configuration version. Session IDs and versions are rootless scalars.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub system_monitor_msgq_low: Vec<(u64, u64)>,
 
     /// This process is a fiber: its entire execution is one `FiberFuture` in
     /// `pending_trap`, and the scheduler resumes it through the fiber-aware
@@ -2197,8 +2204,12 @@ impl Default for ProcessFlags {
             save_calls_depth: None,
             system_process: false,
             seq_trace_token: None,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             msgq_mon_high: false,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             msgq_mon_low: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            system_monitor_msgq_low: Vec::new(),
             is_fiber: false,
         }
     }
@@ -2234,8 +2245,12 @@ impl ProcessFlags {
             save_calls_depth,
             system_process,
             seq_trace_token,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             msgq_mon_high,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             msgq_mon_low,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            system_monitor_msgq_low,
             is_fiber,
         } = self;
         let _: &bool = trap_exit;
@@ -2262,8 +2277,12 @@ impl ProcessFlags {
 
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<ResidentSeqTraceToken> = seq_trace_token;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &bool = msgq_mon_high;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &bool = msgq_mon_low;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Vec<(u64, u64)> = system_monitor_msgq_low;
         let _: &bool = is_fiber;
         let _: fn(&ProcessPriority) = ProcessPriority::assert_gc_field_contract;
         let _: fn(&MonitorNodesOpts) = MonitorNodesOpts::assert_gc_field_contract;

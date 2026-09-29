@@ -63,7 +63,7 @@ use crate::{DirectSpawnError, EntryPoint, RunResult, Scheduler, Task};
 use helpers::max_heap_size_do_kill;
 #[cfg(feature = "term-heap-kernel-migration")]
 use helpers::{
-    SelectedSystemMonitorEvent, check_long_msgq_edge, queue_selected_system_monitor_event,
+    SelectedSystemMonitorEvent, check_long_msgq_edges, queue_selected_system_monitor_event,
     selected_system_monitor_mfa_at_ip,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -7853,6 +7853,7 @@ impl Scheduler {
             // OTP: `erts_chk_sys_mon_long_msgq_on` / `_off`
             // (`erl_proc_sig_queue.h:1979-1993`).
             if dreamvm_bif_erlang::trace::system_monitor_long_msgq_on(&slot.env.vm_registries) {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
                     &slot.env.vm_registries,
                 );
@@ -7883,25 +7884,42 @@ impl Scheduler {
                         });
                     }
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                if let Some(mon_pid) = snap.pid.as_ref()
-                    && let Some(Some(high)) = active_kernel.with_process_mut(&erl_pid, |process| {
-                        check_long_msgq_edge(process, snap.long_msgq_on, snap.long_msgq_off)
+            }
+
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if dreamvm_bif_erlang::trace::system_monitor_msgq_edges_on(&slot.env.vm_registries)
+                || active_kernel
+                    .with_process(&erl_pid, |process| {
+                        !process.flags.system_monitor_msgq_low.is_empty()
                     })
-                {
-                    let monitor = mon_pid.clone();
-                    monitor
-                        .local_parts(active_kernel.identity_domain())
-                        .expect("system monitor target must belong to this VM");
-                    let event = SelectedSystemMonitorEvent::LongMessageQueue {
-                        process: erl_pid.clone(),
-                        high,
-                    };
-                    let _ = queue_selected_system_monitor_event(
-                        &selected_system_monitor_sender,
-                        &monitor,
-                        event,
-                    );
+                    .unwrap_or(false)
+            {
+                let sessions = dreamvm_bif_erlang::trace::system_monitor_sessions_on(
+                    &slot.env.vm_registries,
+                );
+                if let Ok(sessions) = sessions {
+                    let mut events = Vec::new();
+                    let prepared = active_kernel.with_process_mut(&erl_pid, |process| {
+                        check_long_msgq_edges(process, &sessions, &mut events)
+                    });
+                    if matches!(prepared, Some(Ok(()))) {
+                        for (monitor, high) in events {
+                            monitor
+                                .local_parts(active_kernel.identity_domain())
+                                .expect("system monitor target must belong to this VM");
+                            let event = SelectedSystemMonitorEvent::LongMessageQueue {
+                                process: erl_pid.clone(),
+                                high,
+                            };
+                            let _ = queue_selected_system_monitor_event(
+                                &selected_system_monitor_sender,
+                                &monitor,
+                                event,
+                            );
+                        }
+                    }
+                } else {
+                    tracing::error!(target: "dreamvm_sched::system_monitor", "system-monitor session snapshot capacity refused");
                 }
             }
 

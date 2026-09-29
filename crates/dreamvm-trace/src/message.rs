@@ -137,6 +137,10 @@ mod selected_timestamp_tests {
 pub struct SystemMonitorSnapshot {
     /// Monitor destination PID. `None` when no system monitor is configured.
     pub pid: Option<ErlPid>,
+    /// Version of this session's message-queue edge configuration. A process
+    /// retains the version with each armed low edge, so clearing and later
+    /// re-enabling the same thresholds cannot inherit the old edge.
+    pub long_msgq_epoch: u64,
     /// `{large_heap, N}` threshold in words. `0` means not configured.
     ///
     /// OTP: `erts_system_monitor_large_heap`.

@@ -682,40 +682,57 @@ pub(super) fn check_long_msgq(
     Some((pid.clone(), msg))
 }
 
-/// Advance one process's long-message-queue edge state.
+/// Advance the rootless low-armed state for every active trace session.
 ///
-/// `Some(true)` is the high-watermark transition and `Some(false)` is the
-/// low-watermark transition. The caller retains the exact configured monitor
-/// destination separately, so this scalar observation has no process root.
-pub(super) fn check_long_msgq_edge(
+/// A session's configuration version invalidates a prior low edge after the
+/// watermark changes. This matches OTP's per-session low-edge list rather than
+/// sharing one process-wide high/low toggle. Capacity is reserved before any
+/// state change, and each event retains its exact receiver identity.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) fn check_long_msgq_edges(
     proc: &mut dreamvm_process::Process,
-    on: usize,
-    off: usize,
-) -> Option<bool> {
-    if on == 0 {
-        // long_message_queue disabled: clear any armed state and bail.
-        proc.flags.msgq_mon_high = false;
-        proc.flags.msgq_mon_low = false;
-        return None;
-    }
-
-    // Arm HIGH on first observation after the option went live.
-    if !proc.flags.msgq_mon_high && !proc.flags.msgq_mon_low {
-        proc.flags.msgq_mon_high = true;
-    }
-
+    sessions: &[(u64, dreamvm_trace::message::SystemMonitorSnapshot)],
+    events: &mut Vec<(DreamPid, bool)>,
+) -> Result<(), ()> {
+    // Reserve every slot before changing edge state. A refused host allocation
+    // leaves both the process and the caller's event batch unchanged.
+    events.try_reserve(sessions.len()).map_err(|_| ())?;
+    proc.flags
+        .system_monitor_msgq_low
+        .try_reserve(sessions.len())
+        .map_err(|_| ())?;
+    proc.flags.system_monitor_msgq_low.retain(|(id, epoch)| {
+        sessions.iter().any(|(session_id, snap)| {
+            session_id == id && snap.long_msgq_epoch == *epoch && snap.long_msgq_on > 0
+        })
+    });
     let mq_len = proc.inbox.message_len();
-    if proc.flags.msgq_mon_high && mq_len >= on {
-        proc.flags.msgq_mon_high = false;
-        proc.flags.msgq_mon_low = true;
-        Some(true)
-    } else if proc.flags.msgq_mon_low && mq_len <= off {
-        proc.flags.msgq_mon_low = false;
-        proc.flags.msgq_mon_high = true;
-        Some(false)
-    } else {
-        None
+    for (id, snap) in sessions {
+        if snap.long_msgq_on == 0 {
+            continue;
+        }
+        let low_position = proc
+            .flags
+            .system_monitor_msgq_low
+            .iter()
+            .position(|entry| *entry == (*id, snap.long_msgq_epoch));
+        if let Some(position) = low_position {
+            if mq_len <= snap.long_msgq_off {
+                proc.flags.system_monitor_msgq_low.remove(position);
+                if let Some(monitor) = snap.pid.as_ref() {
+                    events.push((monitor.clone(), false));
+                }
+            }
+        } else if mq_len >= snap.long_msgq_on {
+            proc.flags
+                .system_monitor_msgq_low
+                .push((*id, snap.long_msgq_epoch));
+            if let Some(monitor) = snap.pid.as_ref() {
+                events.push((monitor.clone(), true));
+            }
+        }
     }
+    Ok(())
 }
 
 /// Build `{monitor, SusPid, busy_port|busy_dist_port, Port}` for the busy-port

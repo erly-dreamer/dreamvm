@@ -281,11 +281,11 @@ pub(crate) fn trace_session_destroy(session_term: &Term) -> Result<bool, Excepti
             decrement_session_counter(&vm.sessions_with_call_memory);
         }
     }
-    let feature_mask = map
-        .0
-        .values()
-        .fold(0, |mask, session| mask | system_monitor_snapshot_mask(&session.system_monitor));
-    vm.system_monitor_features.store(feature_mask, Ordering::Relaxed);
+    let feature_mask = map.0.values().fold(0, |mask, session| {
+        mask | system_monitor_snapshot_mask(&session.system_monitor)
+    });
+    vm.system_monitor_features
+        .store(feature_mask, Ordering::Relaxed);
     // Keep destruction and counter retirement in the same critical section.
     // Pattern updates maintain these counters while holding this lock too; if
     // we released it first, a racing update could increment before this path
@@ -4580,15 +4580,23 @@ pub fn set_system_monitor(pid: Option<DreamPid>, opts: Term) -> Term {
     let mut sessions = vm.trace.write().unwrap();
     let current = &mut sessions.get_or_default_mut(SESSION_DEFAULT).system_monitor;
     let prev = render_system_monitor(current);
-    *current = match pid {
+    let mut next = match pid {
         Some(pid) => monitor_snapshot_from_opts(pid, &opts),
         None => SystemMonitorSnapshot::default(),
     };
-    let feature_mask = sessions
-        .0
-        .values()
-        .fold(0, |mask, session| mask | system_monitor_snapshot_mask(&session.system_monitor));
-    vm.system_monitor_features.store(feature_mask, Ordering::Relaxed);
+    next.long_msgq_epoch = current.long_msgq_epoch;
+    if (next.long_msgq_on, next.long_msgq_off) != (current.long_msgq_on, current.long_msgq_off) {
+        next.long_msgq_epoch = next
+            .long_msgq_epoch
+            .checked_add(1)
+            .expect("system monitor update counter exhausted");
+    }
+    *current = next;
+    let feature_mask = sessions.0.values().fold(0, |mask, session| {
+        mask | system_monitor_snapshot_mask(&session.system_monitor)
+    });
+    vm.system_monitor_features
+        .store(feature_mask, Ordering::Relaxed);
     prev
 }
 
@@ -4616,24 +4624,45 @@ pub fn read_system_monitor_session(session_id: u64) -> Result<Term, Exception> {
             .map(|session| render_system_monitor(&session.system_monitor))
             .unwrap_or_else(atom_undefined));
     }
-    let session = sessions.get(session_id).ok_or_else(Exception::badarg_no_interner)?;
+    let session = sessions
+        .get(session_id)
+        .ok_or_else(Exception::badarg_no_interner)?;
     Ok(render_system_monitor(&session.system_monitor))
 }
 
-/// Copy every configured session under one lock for a scheduler event. The
-/// caller releases the trace owner before publishing to destination mailboxes.
+/// Copy every session under one lock for a scheduler event. A session with no
+/// receiver can still retain message-queue edge state while its limits remain
+/// configured. The caller releases the trace owner before publication.
 pub fn system_monitor_sessions_on(
     vm: &crate::vm_registries::VmRegistries,
-) -> Vec<(u64, SystemMonitorSnapshot)> {
+) -> Result<Vec<(u64, SystemMonitorSnapshot)>, SystemMonitorSnapshotAllocationFailure> {
     let sessions = vm.trace.read().unwrap();
-    let mut active: Vec<_> = sessions
-        .0
-        .iter()
-        .filter(|(_, session)| session.system_monitor.pid.is_some())
-        .map(|(id, session)| (*id, session.system_monitor.clone()))
-        .collect();
-    active.sort_unstable_by_key(|(id, _)| *id);
+    let mut active = Vec::new();
     active
+        .try_reserve(sessions.0.len())
+        .map_err(|_| SystemMonitorSnapshotAllocationFailure)?;
+    for (id, session) in &sessions.0 {
+        active.push((*id, session.system_monitor.clone()));
+    }
+    active.sort_unstable_by_key(|(id, _)| *id);
+    Ok(active)
+}
+
+/// The scheduler could not reserve a complete per-session monitor snapshot.
+/// No event edge is consumed when this happens.
+#[derive(Debug, Clone, Copy)]
+pub struct SystemMonitorSnapshotAllocationFailure;
+
+/// Whether any trace session has a live message-queue watermark, including a
+/// session whose receiver has exited. The latter still owns its edge state.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn system_monitor_msgq_edges_on(vm: &crate::vm_registries::VmRegistries) -> bool {
+    vm.trace
+        .read()
+        .unwrap()
+        .0
+        .values()
+        .any(|session| session.system_monitor.long_msgq_on > 0)
 }
 
 /// Read and parse the active system monitor settings into a typed snapshot.
@@ -4673,7 +4702,10 @@ pub fn get_system_monitor_snapshot_on(
 
 /// Convert already-validated canonical legacy options to a rootless snapshot.
 fn monitor_snapshot_from_opts(pid: DreamPid, opts: &Term) -> SystemMonitorSnapshot {
-    let mut snap = SystemMonitorSnapshot { pid: Some(pid), ..Default::default() };
+    let mut snap = SystemMonitorSnapshot {
+        pid: Some(pid),
+        ..Default::default()
+    };
     let mut cur = opts.clone();
     while let ReprView::Cons(boxed_h, boxed_t) = cur.view() {
         let (head, tail) = (boxed_h, boxed_t);
@@ -4718,16 +4750,21 @@ fn monitor_snapshot_from_opts(pid: DreamPid, opts: &Term) -> SystemMonitorSnapsh
 }
 
 fn render_system_monitor(snap: &SystemMonitorSnapshot) -> Term {
-    let Some(pid) = &snap.pid else { return atom_undefined(); };
+    let Some(pid) = &snap.pid else {
+        return atom_undefined();
+    };
     let mut opts = term_nil();
     if snap.long_msgq_on != 0 {
-        opts = Term::cons(Term::tuple(vec![
-            atom_named("long_message_queue"),
+        opts = Term::cons(
             Term::tuple(vec![
-                Term::int(snap.long_msgq_off as i64),
-                Term::int(snap.long_msgq_on as i64),
+                atom_named("long_message_queue"),
+                Term::tuple(vec![
+                    Term::int(snap.long_msgq_off as i64),
+                    Term::int(snap.long_msgq_on as i64),
+                ]),
             ]),
-        ]), opts);
+            opts,
+        );
     }
     for (name, value) in [
         ("long_gc", snap.long_gc_ms),
@@ -4735,22 +4772,47 @@ fn render_system_monitor(snap: &SystemMonitorSnapshot) -> Term {
         ("large_heap", snap.large_heap as u64),
     ] {
         if value != 0 {
-            opts = Term::cons(Term::tuple(vec![atom_named(name), Term::int(value as i64)]), opts);
+            opts = Term::cons(
+                Term::tuple(vec![atom_named(name), Term::int(value as i64)]),
+                opts,
+            );
         }
     }
-    if snap.busy_port { opts = Term::cons(atom_named("busy_port"), opts); }
-    if snap.busy_dist_port { opts = Term::cons(atom_named("busy_dist_port"), opts); }
+    if snap.busy_port {
+        opts = Term::cons(atom_named("busy_port"), opts);
+    }
+    if snap.busy_dist_port {
+        opts = Term::cons(atom_named("busy_dist_port"), opts);
+    }
     Term::tuple(vec![Term::pid(pid.clone()), opts])
 }
 
 fn system_monitor_snapshot_mask(snap: &SystemMonitorSnapshot) -> usize {
-    if snap.pid.is_none() { return 0; }
-    (if snap.large_heap != 0 { SYSMON_LARGE_HEAP } else { 0 })
-        | (if snap.long_gc_ms != 0 { SYSMON_LONG_GC } else { 0 })
-        | (if snap.long_schedule_ms != 0 { SYSMON_LONG_SCHEDULE } else { 0 })
-        | (if snap.long_msgq_on != 0 { SYSMON_LONG_MSGQ } else { 0 })
-        | (if snap.busy_port { SYSMON_BUSY_PORT } else { 0 })
-        | (if snap.busy_dist_port { SYSMON_BUSY_DIST_PORT } else { 0 })
+    if snap.pid.is_none() {
+        return 0;
+    }
+    (if snap.large_heap != 0 {
+        SYSMON_LARGE_HEAP
+    } else {
+        0
+    }) | (if snap.long_gc_ms != 0 {
+        SYSMON_LONG_GC
+    } else {
+        0
+    }) | (if snap.long_schedule_ms != 0 {
+        SYSMON_LONG_SCHEDULE
+    } else {
+        0
+    }) | (if snap.long_msgq_on != 0 {
+        SYSMON_LONG_MSGQ
+    } else {
+        0
+    }) | (if snap.busy_port { SYSMON_BUSY_PORT } else { 0 })
+        | (if snap.busy_dist_port {
+            SYSMON_BUSY_DIST_PORT
+        } else {
+            0
+        })
 }
 
 fn system_monitor_feature_mask(opts: &Term) -> usize {
@@ -5079,17 +5141,33 @@ pub(crate) fn apply_session_system_monitor(
     }
     let vm = trace_vm();
     let mut sessions = vm.trace.write().unwrap();
-    let session = sessions.get(session_id).ok_or_else(Exception::badarg_no_interner)?;
-    let tracer = session.session_tracer.clone().ok_or_else(Exception::badarg_no_interner)?;
+    let session = sessions
+        .get(session_id)
+        .ok_or_else(Exception::badarg_no_interner)?;
+    let tracer = session
+        .session_tracer
+        .clone()
+        .ok_or_else(Exception::badarg_no_interner)?;
     let mut next = session.system_monitor.clone();
     next.pid = Some(tracer);
     apply_system_monitor_option_diff(options, &mut next)?;
+    if (next.long_msgq_on, next.long_msgq_off)
+        != (
+            session.system_monitor.long_msgq_on,
+            session.system_monitor.long_msgq_off,
+        )
+    {
+        next.long_msgq_epoch = next
+            .long_msgq_epoch
+            .checked_add(1)
+            .expect("system monitor update counter exhausted");
+    }
     sessions.get_or_default_mut(session_id).system_monitor = next;
-    let feature_mask = sessions
-        .0
-        .values()
-        .fold(0, |mask, session| mask | system_monitor_snapshot_mask(&session.system_monitor));
-    vm.system_monitor_features.store(feature_mask, Ordering::Relaxed);
+    let feature_mask = sessions.0.values().fold(0, |mask, session| {
+        mask | system_monitor_snapshot_mask(&session.system_monitor)
+    });
+    vm.system_monitor_features
+        .store(feature_mask, Ordering::Relaxed);
     Ok(atom_named("ok"))
 }
 
