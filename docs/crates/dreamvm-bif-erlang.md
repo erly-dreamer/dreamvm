@@ -1487,6 +1487,18 @@ The BIF descriptor charges the same one baseline reduction as OTP's
 not trap, so this provider does not introduce a sibling interleaving point on
 a long valid leading-zero input.
 
+Selected `erts_internal:binary_to_integer/2` returns OTP's private
+`integer | big | badarg` value protocol. The real `erlang:binary_to_integer/1,2`
+BEAM wrappers own the large-integer fallback and public exception. A retained
+binary root is read in bounded byte windows, including byte-length binary
+views with an unaligned backing bit offset. The parser skips leading zeroes
+and checks the significant length before validating a later digit, as in
+`erts/emulator/beam/big.c::chars_to_integer`. The retired raw callback stays
+inverse-only until the old runtime is removed. Once parsing reaches a result,
+the continuation retains that scalar reply while preparing and publishing the
+destination term, so allocation and root-inventory refusals retry publication
+without scanning the binary again.
+
 ## Verification
 
 Run the crate suite and strict rustdoc:

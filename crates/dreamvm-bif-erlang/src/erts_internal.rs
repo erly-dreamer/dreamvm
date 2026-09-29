@@ -58,6 +58,12 @@ use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
 };
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingMapSnapshotId, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
+    YieldingRootSeed,
+};
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 use erly_symbols::Atom;
 
@@ -626,12 +632,13 @@ pub fn bif_atomics_sub_get(ref_term: Term, index: Term, decr: Term) -> Result<Te
 // erts_internal:binary_to_integer/2
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:binary_to_integer(Binary, Base) -> integer()`.
+/// `erts_internal:binary_to_integer(Binary, Base) -> integer() | big | badarg`.
 ///
 /// Called from `erlang.erl` `binary_to_integer/2` (and /1 via `Base = 10`).
-/// Aliases the `erlang:binary_to_integer/2` implementation.
+/// The OTP BEAM wrapper owns the big-integer fallback and public exception.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl:1094` -> `erts_internal:binary_to_integer`.
+/// OTP source: `erts/emulator/beam/big.c::chars_to_integer`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "binary_to_integer",
@@ -644,11 +651,284 @@ pub fn bif_erts_internal_binary_to_integer(binary: Term, base: Term) -> Result<T
 }
 
 /// Extract an integer base in 2..=36 from a term, or return `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn extract_base(base: &Term) -> Result<u32, Exception> {
     match base.view() {
         ReprView::Int(b) if (2..=36).contains(&b) => Ok(b as u32),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// OTP 29 `big.c::digits_per_small_lookup` for this target word size.
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+const BINARY_DIGITS_PER_SMALL: [u8; 35] = [
+    59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
+    12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
+];
+
+#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "32"))]
+const BINARY_DIGITS_PER_SMALL: [u8; 35] = [
+    27, 17, 13, 11, 10, 9, 9, 8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5,
+];
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const BINARY_INTEGER_WINDOW: usize = 512;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinaryToIntegerSeed {
+    base: u32,
+    len: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for BinaryToIntegerSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [source] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(BinaryToIntegerContinuation {
+            source: *source,
+            base: self.base,
+            len: self.len,
+            cursor: 0,
+            negative: false,
+            phase: BinaryIntegerPhase::Sign,
+            magnitude: 0,
+            pending: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum BinaryIntegerPhase {
+    Sign,
+    LeadingZeros,
+    Digits,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum BinaryIntegerTerminal {
+    Atom(&'static str),
+    Integer(i64),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinaryToIntegerContinuation {
+    source: YieldingRootId,
+    base: u32,
+    len: usize,
+    cursor: usize,
+    negative: bool,
+    phase: BinaryIntegerPhase,
+    magnitude: i64,
+    pending: Option<BinaryIntegerTerminal>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl BinaryToIntegerContinuation {
+    fn publish(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let terminal = self
+            .pending
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = match terminal {
+                BinaryIntegerTerminal::Atom(name) => builder.atom(Atom::known(name))?,
+                BinaryIntegerTerminal::Integer(value) => builder.signed_integer(value)?,
+            };
+            builder.select_result(result)
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(
+                dreamvm_term::RegionSetTermBuildRejection::Allocation
+                | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+            ) => return Ok(YieldingBifStep::Yielded { reductions }),
+            Err(_) => return Err(YieldingResumeFailure::Build),
+        };
+        match context.return_prepared_term_plan(plan) {
+            Ok(()) => Ok(YieldingBifStep::Complete { reductions }),
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => Ok(YieldingBifStep::Yielded { reductions }),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn finish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        terminal: BinaryIntegerTerminal,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        self.pending = Some(terminal);
+        self.publish(context, reductions)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for BinaryToIntegerContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.pending.is_some() {
+            return self.publish(context, 0);
+        }
+        let take = (self.len - self.cursor).min(BINARY_INTEGER_WINDOW);
+        let mut bytes = [0u8; BINARY_INTEGER_WINDOW];
+        match context.copy_binary_window(self.source, self.cursor, &mut bytes[..take]) {
+            Ok(true) => {}
+            Ok(false) => return Err(YieldingResumeFailure::BackendInvariant),
+            Err(YieldingResumeFailure::Allocation | YieldingResumeFailure::RootInventory) => {
+                return Ok(YieldingBifStep::Yielded { reductions: 0 });
+            }
+            Err(error) => return Err(error),
+        }
+        for (index, byte) in bytes[..take].iter().copied().enumerate() {
+            let position = self.cursor + index;
+            let reductions = (index + 1).div_ceil(64) as u32;
+            if matches!(self.phase, BinaryIntegerPhase::Sign) {
+                self.phase = BinaryIntegerPhase::LeadingZeros;
+                if byte == b'-' || byte == b'+' {
+                    self.negative = byte == b'-';
+                    if position + 1 == self.len {
+                        return self.finish(
+                            context,
+                            BinaryIntegerTerminal::Atom("badarg"),
+                            reductions,
+                        );
+                    }
+                    continue;
+                }
+            }
+            if matches!(self.phase, BinaryIntegerPhase::LeadingZeros) {
+                if byte == b'0' {
+                    continue;
+                }
+                // big.c checks the significant length before the first
+                // nonzero byte's digit, including when that byte is invalid.
+                if self.len - position
+                    > usize::from(BINARY_DIGITS_PER_SMALL[(self.base - 2) as usize])
+                {
+                    return self.finish(context, BinaryIntegerTerminal::Atom("big"), reductions);
+                }
+                self.phase = BinaryIntegerPhase::Digits;
+            }
+            let digit = match byte {
+                b'0'..=b'9' => u32::from(byte - b'0'),
+                b'A'..=b'Z' => u32::from(byte - b'A') + 10,
+                b'a'..=b'z' => u32::from(byte - b'a') + 10,
+                _ => {
+                    return self.finish(context, BinaryIntegerTerminal::Atom("badarg"), reductions);
+                }
+            };
+            if digit >= self.base {
+                return self.finish(context, BinaryIntegerTerminal::Atom("badarg"), reductions);
+            }
+            self.magnitude = self
+                .magnitude
+                .checked_mul(i64::from(self.base))
+                .and_then(|value| value.checked_add(i64::from(digit)))
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        }
+        self.cursor += take;
+        let reductions = take.div_ceil(64) as u32;
+        if self.cursor < self.len {
+            return Ok(YieldingBifStep::Yielded { reductions });
+        }
+        let value = if matches!(self.phase, BinaryIntegerPhase::Digits) {
+            if self.negative {
+                -self.magnitude
+            } else {
+                self.magnitude
+            }
+        } else {
+            0
+        };
+        self.finish(context, BinaryIntegerTerminal::Integer(value), reductions)
+    }
+}
+
+/// Return OTP's internal small-integer parser protocol without owning bytes.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "binary_to_integer",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_erts_internal_binary_to_integer_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let base = match args.with_term_ref(1, |value| value.as_small()) {
+        Ok(Some(base)) if (2..=36).contains(&base) => base as u32,
+        Ok(_) => {
+            return call
+                .return_atom(args, Atom::known("badarg"))
+                .unwrap_or_else(|failure| selected_scalar_install_failure(call, failure));
+        }
+        Err(failure) => {
+            return call
+                .raise(crate::arith::selected_access_exception(failure))
+                .expect("binary integer base access terminal");
+        }
+    };
+    let bit_len = match args.with_term_ref(0, |value| value.bitstring_bit_len()) {
+        Ok(Ok(Some(bit_len))) if bit_len % 8 == 0 => bit_len,
+        Ok(Ok(_)) => {
+            return call
+                .return_atom(args, Atom::known("badarg"))
+                .unwrap_or_else(|failure| selected_scalar_install_failure(call, failure));
+        }
+        Ok(Err(failure)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(failure))
+                .expect("binary integer source projection terminal");
+        }
+        Err(failure) => {
+            return call
+                .raise(crate::arith::selected_access_exception(failure))
+                .expect("binary integer source access terminal");
+        }
+    };
+    let Ok(len) = usize::try_from(bit_len / 8) else {
+        return call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("binary integer length terminal");
+    };
+    if len == 0 {
+        return call
+            .return_atom(args, Atom::known("badarg"))
+            .unwrap_or_else(|failure| selected_scalar_install_failure(call, failure));
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(BinaryToIntegerSeed { base, len }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1451,6 +1731,7 @@ pub fn bif_erts_internal_trace_info_3(
 /// tracked separately in the backlog.
 ///
 /// OTP source: `erlang.erl::system_monitor/0` -> `erts_internal:system_monitor(legacy)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_monitor", arity = 1, cost = 1)]
 pub fn bif_erts_internal_system_monitor_1(session: Term) -> Result<Term, Exception> {
     let session_id = validate_monitor_session(&session)?;
@@ -3108,6 +3389,7 @@ mod tests {
 
     // ---- binary_to_integer ----
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_integer_decimal() {
         let b = Term::binary(b"255".to_vec());
@@ -3115,6 +3397,7 @@ mod tests {
         assert_eq!(r, int(255));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_to_integer_hex() {
         let b = Term::binary(b"FF".to_vec());
