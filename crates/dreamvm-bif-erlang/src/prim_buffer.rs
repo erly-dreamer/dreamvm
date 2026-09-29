@@ -19,10 +19,11 @@
 //! | `prim_buffer:copying_read/2`   | `copying_read_nif` |
 //! | `prim_buffer:write/2`          | `write_nif`        |
 //! | `prim_buffer:skip/2`           | `skip_nif`         |
-//! | `prim_buffer:wipe/1`           | Erlang: skip(Buf, size(Buf)) |
 //! | `prim_buffer:find_byte_index/2`| `find_nif`         |
 //! | `prim_buffer:try_lock/1`       | `trylock_nif`      |
 //! | `prim_buffer:unlock/1`         | `unlock_nif`       |
+//!
+//! OTP's `wipe/1` is a BEAM function that calls `skip(Buf, size(Buf))`.
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -418,24 +419,6 @@ pub fn bif_prim_buffer_skip(buf: Term, size: Term) -> Result<Term, Exception> {
             return Err(badarg());
         }
         v.drain(..n);
-        Ok(atom_ok())
-    })
-}
-
-// ---------------------------------------------------------------------------
-// prim_buffer:wipe/1
-// ---------------------------------------------------------------------------
-
-/// `prim_buffer:wipe(Buf) -> ok`.
-///
-/// Clears all bytes from the buffer. Equivalent to
-/// `prim_buffer:skip(Buf, prim_buffer:size(Buf))` as defined in OTP's
-/// Erlang layer (`prim_buffer.erl` `wipe/1`). DREAM exposes it as a direct
-/// NIF for efficiency.
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "wipe", arity = 1, cost = 1)]
-pub fn bif_prim_buffer_wipe(buf: Term) -> Result<Term, Exception> {
-    with_buf(&buf, |v| {
-        v.clear();
         Ok(atom_ok())
     })
 }
