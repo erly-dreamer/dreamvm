@@ -1077,9 +1077,10 @@ Selected `erlang:iolist_to_binary/1` shares the bounded list-to-binary
 traversal for iolists. A whole-byte top-level bitstring returns its exact
 root; a partial-bit value raises `badarg` as in OTP.
 
-The selected binary conversion and current `erlang:iolist_size/1` walk with
-explicit frames, mirroring the `ESTACK` in OTP's `erts_iolist_to_buf` and
-`erts_iolist_size`. OTP imposes no nesting limit there, so neither can DREAM:
+The selected binary conversion and selected `erlang:iolist_size/1` walk with
+the same explicit frames, mirroring the `ESTACK` in OTP's `erts_iolist_to_buf`
+and `erts_iolist_size`. The size path counts bytes without making an output
+binary and can publish a bignum. OTP imposes no nesting limit there, so neither can DREAM:
 carrying the input's nesting on the scheduler thread's stack would reject
 input OTP accepts, and would do it by aborting the OS process rather than
 raising something a BEAM program can catch.

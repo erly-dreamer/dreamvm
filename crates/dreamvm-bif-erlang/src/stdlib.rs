@@ -6830,6 +6830,20 @@ pub fn bif_iolist_to_iovec_selected<'call>(
     }))
 }
 
+/// Count an iodata tree through the same rooted, yielding walk used for
+/// binary conversion, without allocating a destination binary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_size", arity = 1, cost = 1)]
+pub fn bif_iolist_size_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ListToBinarySeed {
+        top_form: IolistTopForm::Iodata,
+        result_form: IolistResultForm::Size,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // erlang:bump_reductions/1
 // ---------------------------------------------------------------------------
@@ -6983,6 +6997,7 @@ enum IolistTopForm {
 enum IolistResultForm {
     Binary,
     Iovec,
+    Size,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7119,6 +7134,16 @@ impl ListToBinaryContinuation {
         context: &mut YieldingResumeContext<'_>,
         work: usize,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.result_form == IolistResultForm::Size {
+            let size = self.size;
+            context.return_term(&[], |builder, _| {
+                let value = builder.bigint(num_bigint::BigInt::from(size))?;
+                builder.select_result(value)
+            })?;
+            return Ok(YieldingBifStep::Complete {
+                reductions: Self::reductions(work.max(1)),
+            });
+        }
         // Keep the completed output until publication succeeds. In particular,
         // an allocation or destination refusal cannot consume the only copy.
         let mut bytes = Vec::new();
@@ -7144,6 +7169,7 @@ impl ListToBinaryContinuation {
                     let list = builder.cons(binary, empty)?;
                     builder.select_result(list)
                 }
+                IolistResultForm::Size => unreachable!("size publishes before binary output"),
             }
         })
         .map_err(|_| YieldingResumeFailure::Build)?;
@@ -7180,6 +7206,12 @@ impl ListToBinaryContinuation {
         }
         loop {
             if self.stack.is_empty() {
+                if self.result_form == IolistResultForm::Size {
+                    if let Some(binary) = self.singleton_binary.take() {
+                        context.release_root(binary)?;
+                    }
+                    return self.publish(context, work);
+                }
                 if self.result_form == IolistResultForm::Binary
                     && self.phase == ListToBinaryPhase::Size
                     && self.top_cells == 1
@@ -7253,14 +7285,16 @@ impl ListToBinaryContinuation {
                         let Some(size) = self.size.checked_add(len) else {
                             return Self::system_limit(context, work);
                         };
-                        let Some(bits) = size.checked_mul(8) else {
-                            return Self::system_limit(context, work);
-                        };
-                        let Ok(bits) = u64::try_from(bits) else {
-                            return Self::system_limit(context, work);
-                        };
-                        if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
-                            return Self::system_limit(context, work);
+                        if self.result_form != IolistResultForm::Size {
+                            let Some(bits) = size.checked_mul(8) else {
+                                return Self::system_limit(context, work);
+                            };
+                            let Ok(bits) = u64::try_from(bits) else {
+                                return Self::system_limit(context, work);
+                            };
+                            if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                                return Self::system_limit(context, work);
+                            }
                         }
                         self.size = size;
                         if frame.position == IolistPosition::Tail
@@ -7290,14 +7324,16 @@ impl ListToBinaryContinuation {
                             let Some(size) = self.size.checked_add(1) else {
                                 return Self::system_limit(context, work);
                             };
-                            let Some(bits) = size.checked_mul(8) else {
-                                return Self::system_limit(context, work);
-                            };
-                            let Ok(bits) = u64::try_from(bits) else {
-                                return Self::system_limit(context, work);
-                            };
-                            if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
-                                return Self::system_limit(context, work);
+                            if self.result_form != IolistResultForm::Size {
+                                let Some(bits) = size.checked_mul(8) else {
+                                    return Self::system_limit(context, work);
+                                };
+                                let Ok(bits) = u64::try_from(bits) else {
+                                    return Self::system_limit(context, work);
+                                };
+                                if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                                    return Self::system_limit(context, work);
+                                }
                             }
                             self.size = size;
                         } else {
@@ -7379,6 +7415,7 @@ impl YieldingBifContinuation for ListToBinaryContinuation {
 /// OTP source: `erts/emulator/beam/erl_iolist.c:1029` (`iolist_size_1`):
 /// validates structure via `erts_iolist_size`, returns a small or
 /// bignum byte count.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_size", arity = 1, cost = 1)]
 pub fn bif_iolist_size(iolist: Term) -> Result<Term, Exception> {
     let mut total: u64 = 0;
