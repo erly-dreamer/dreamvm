@@ -18,6 +18,7 @@ use dreamvm_bif_traits::{
     NifLoadTermDocument, NifLoadTermDocumentParts, NifLoadTermNode, NifLoadTermNodeId,
     NifLoadTermNodeKind, NifLoadTermRange,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
@@ -25,13 +26,18 @@ use dreamvm_error::{
     YieldingEtfDecodeOptions, YieldingEtfEncodeOptions, YieldingEtfMinorVersion, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::DecodeLimits;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Pid;
-use dreamvm_term::{FunKind, ReprView, Term, VmIdentityDomain};
+use dreamvm_term::VmIdentityDomain;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{FunKind, ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 #[cfg(feature = "term-heap-kernel-migration")]
 use num_traits::ToPrimitive;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use smallvec::SmallVec;
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::Arc;
@@ -40,6 +46,7 @@ use std::sync::Arc;
 ///
 /// Returns `None` for an improper list (non-`Nil`, non-`Cons` tail) or a
 /// non-list term, both of which the option parsers treat as `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn proper_list(term: &Term) -> Option<Vec<Term>> {
     let mut out = Vec::new();
     let mut cur = term;
@@ -56,14 +63,17 @@ fn proper_list(term: &Term) -> Option<Vec<Term>> {
 }
 
 /// Match an atom term by name.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_is(term: &Term, name: &str) -> bool {
     matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == name)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ascii_atom(name: &'static [u8]) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII atom"))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn proper_list_from_vec(elems: Vec<Term>) -> Term {
     let mut acc = Term::nil();
     for elem in elems.into_iter().rev() {
@@ -72,6 +82,7 @@ fn proper_list_from_vec(elems: Vec<Term>) -> Term {
     acc
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn erl_erts_errors_info_map() -> Term {
     Term::map_from_pairs(vec![(
         ascii_atom(b"module"),
@@ -79,6 +90,7 @@ fn erl_erts_errors_info_map() -> Term {
     )])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_to_binary_2_badarg(term: &Term, opts: &Term) -> Exception {
     Exception::error_3(
         ascii_atom(b"badarg"),
@@ -87,6 +99,7 @@ fn term_to_binary_2_badarg(term: &Term, opts: &Term) -> Exception {
     )
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn binary_to_term_2_badopt() -> Exception {
     Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
         (ascii_atom(b"cause"), ascii_atom(b"badopt")),
@@ -95,6 +108,7 @@ fn binary_to_term_2_badopt() -> Exception {
 }
 
 /// Extract a small integer from a term, if it is one.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn as_int(term: &Term) -> Option<i64> {
     match term.view() {
         ReprView::Int(v) => Some(v),
@@ -103,6 +117,7 @@ fn as_int(term: &Term) -> Option<i64> {
 }
 
 /// Parsed options from `term_to_binary/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Default)]
 pub(crate) struct T2bOptions {
     /// Compression level: `None` means uncompressed; `Some(0)` means no
@@ -135,6 +150,7 @@ pub(crate) struct T2bOptions {
 /// [`parse_t2b_option_iovec`]. The `deterministic && local` mutual-exclusion is
 /// enforced by the caller after the full option list is parsed (matching OTP's
 /// post-loop check).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_t2b_option(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
     if atom_is(opt, "compressed") {
         // Default compression level is 6 (matching OTP's `term_to_binary(T, [compressed])`).
@@ -187,6 +203,7 @@ fn parse_t2b_option(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
 /// Enforce OTP's post-parse rule: `deterministic` and `local` together is
 /// `badarg` (`external.c::parse_t2b_opts`: `if (deterministic && local) return
 /// 0;`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn check_t2b_option_combo(opts: &T2bOptions) -> Result<(), Exception> {
     if opts.deterministic && opts.local {
         return Err(Exception::badarg_no_interner());
@@ -202,6 +219,7 @@ fn check_t2b_option_combo(opts: &T2bOptions) -> Result<(), Exception> {
 /// `term_to_iovec_2`, and `external_size_2`). It enforces the proper-list
 /// requirement, per-option validation, and the `deterministic`/`local`
 /// mutual-exclusion. `badarg` on any malformed input.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn parse_t2b_option_list(opts: &Term) -> Result<T2bOptions, Exception> {
     let options = proper_list(opts).ok_or_else(Exception::badarg_no_interner)?;
     let mut parsed = T2bOptions::default();
@@ -228,6 +246,7 @@ pub(crate) fn parse_t2b_option_list(opts: &Term) -> Result<T2bOptions, Exception
 /// ```
 ///
 /// OTP source: `external.c` `erts_term_to_binary_simple`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn encode_term(
     term: &Term,
     opts: &T2bOptions,
@@ -256,6 +275,7 @@ pub(crate) fn encode_term(
 }
 
 /// Trait to let `.pipe(Ok)` flow idiomatically.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 trait Pipe: Sized {
     fn pipe<F, R>(self, f: F) -> R
     where
@@ -264,11 +284,13 @@ trait Pipe: Sized {
         f(self)
     }
 }
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl<T> Pipe for T {}
 
 /// Deflate `raw_etf` (the post-131 bytes) and wrap in the COMPRESSED_EXT
 /// framing.  Returns `None` if the compressed output would be >= the
 /// uncompressed size (OTP's fallback condition) or if zlib fails.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn compress_raw_etf(raw: &[u8], uncompressed_len: usize, level: u8) -> Option<Vec<u8>> {
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
@@ -311,6 +333,7 @@ fn compress_raw_etf(raw: &[u8], uncompressed_len: usize, level: u8) -> Option<Ve
 // transform).
 
 /// Options for the Rust-callable external-term encoder ([`term_to_external`]).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, Clone, Default)]
 pub struct EncodeOptions {
     /// Reproducible-across-runs encoding (OTP 26+ `deterministic`). DREAM's
@@ -337,6 +360,7 @@ pub struct EncodeOptions {
 /// Why a [`term_to_external`] encode was rejected. Mirrors the BIF's `badarg`
 /// surface as a typed Rust error (a native caller gets a value, not an
 /// Erlang exception).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {
     /// `deterministic` and `local` were both set (OTP's
@@ -364,6 +388,7 @@ pub enum EncodeError {
 /// `deterministic` and `local` (OTP rejects the combination with `badarg`),
 /// [`EncodeError::LocalRequiresVm`] when this context-free helper is asked for
 /// `LOCAL_EXT`, or [`EncodeError::Encode`] when the term cannot be encoded.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn term_to_external(term: &Term, opts: &EncodeOptions) -> Result<Vec<u8>, EncodeError> {
     // OTP's post-parse mutual-exclusion (see `check_t2b_option_combo`).
     if opts.deterministic && opts.local {
@@ -400,6 +425,7 @@ pub fn term_to_external(term: &Term, opts: &EncodeOptions) -> Result<Vec<u8>, En
 /// semantic traversal, bulk-copy, and compression work as each phase advances.
 /// That selected charge is owned by the continuation, so retrying a published
 /// phase never charges or executes the phase twice.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const B2T_BYTES_PER_REDUCTION: usize = 128;
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2345,6 +2371,7 @@ pub fn bif_binary_to_term_2_selected<'call>(
 /// `byte_len` input bytes. The interpreter's process-BIF dispatch path drains
 /// and charges it after the body returns (see
 /// `dreamvm_error::extra_reductions`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn charge_b2t_reductions(byte_len: usize) {
     let reds = (byte_len / B2T_BYTES_PER_REDUCTION).min(u32::MAX as usize) as u32;
     dreamvm_error::extra_reductions::charge_extra_reductions(reds);
@@ -2500,6 +2527,7 @@ pub fn bif_term_to_iovec_2_process(
 /// for `term_to_iovec/2` (`external.c::parse_t2b_opts` guards it behind
 /// `iovecp`). DREAM always returns a single-binary iovec, so `iovec` is
 /// accepted-and-validated with no effect.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_t2b_option_iovec(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
     if atom_is(opt, "iovec") {
         return Ok(());
@@ -2508,6 +2536,7 @@ fn parse_t2b_option_iovec(opt: &Term, out: &mut T2bOptions) -> Result<(), Except
 }
 
 /// Extract the byte slice from a binary term, or `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn binary_bytes(term: &Term) -> Result<&[u8], Exception> {
     match term.view() {
         ReprView::Binary(bytes) => Ok(bytes),
@@ -2791,6 +2820,7 @@ pub fn bif_binary_to_term_2(
 /// (`external.c:5081-5155` has no `erts_active_export_entry` call). The walk
 /// still recurses into a local fun's captured environment so an active-entry
 /// gate nested inside one is not missed.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn all_external_mfas_active(term: &Term, export_lookup: Option<&dyn ExportLookup>) -> bool {
     /// A suspended part of the recursive traversal this replaces. Iterators
     /// retain only the unvisited siblings, so a wide compound does not put all
@@ -2943,6 +2973,7 @@ fn all_external_mfas_active(term: &Term, export_lookup: Option<&dyn ExportLookup
 /// [`dreamvm_etf::binary_to_term_with_opts`] or
 /// [`dreamvm_etf::binary_to_term_used_with_opts`]; BEAM code should call
 /// `erlang:binary_to_term/1,2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub fn decode_nif_external_term(
     data: &[u8],
@@ -3053,8 +3084,6 @@ fn extend_nif_call_document_bytes(storage: &mut Vec<u8>, bytes: &[u8]) -> Option
 fn build_nif_call_document(
     source: &erly_etf::Term,
     identity_domain: &VmIdentityDomain,
-    export_lookup: Option<&dyn ExportLookup>,
-    safe: bool,
 ) -> Option<Arc<NifCallTermDocument>> {
     let mut parts = NifLoadTermDocumentParts {
         nodes: Vec::new(),
@@ -3279,29 +3308,6 @@ fn build_nif_call_document(
                     )?;
                 }
                 erly_etf::Term::Export(fun) => {
-                    if !crate::process::is_builtin_atoms(
-                        &fun.module,
-                        &fun.function,
-                        u32::from(fun.arity),
-                    ) {
-                        if safe {
-                            if !export_lookup.is_some_and(|lookup| {
-                                lookup.is_etf_export_entry_active(
-                                    &fun.module,
-                                    &fun.function,
-                                    u32::from(fun.arity),
-                                )
-                            }) {
-                                return None;
-                            }
-                        } else if let Some(lookup) = export_lookup {
-                            lookup.stage_etf_export_entries(&[(
-                                fun.module.clone(),
-                                fun.function.clone(),
-                                u32::from(fun.arity),
-                            )]);
-                        }
-                    }
                     append_nif_call_document_node(
                         &mut parts,
                         NifLoadTermNodeKind::Fun(NifLoadFunHeader {
@@ -3363,6 +3369,92 @@ fn build_nif_call_document(
     }))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn admit_selected_nif_etf_prefix(
+    prefix: &[u8],
+    safe: bool,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    export_lookup: Option<&dyn ExportLookup>,
+    identity_domain: &VmIdentityDomain,
+) -> Option<()> {
+    use dreamvm_etf::{
+        SelectedEtfDecodeAdmission as Admission, SelectedEtfDecodeEffect as Effect,
+        SelectedEtfDecodeEffectResolution as Resolution, SelectedEtfDecodeProgress as Progress,
+    };
+
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(prefix.len()).ok()?;
+    raw.extend_from_slice(prefix);
+    let mut session = dreamvm_etf::SelectedEtfDecodeSession::new_bounded(
+        raw.into_boxed_slice(),
+        dreamvm_etf::SelectedEtfDecodeOptions::new(safe, false),
+        identity_domain.clone(),
+        dreamvm_etf::SelectedEtfTermBuildLimits::new(usize::MAX, usize::MAX),
+        dreamvm_etf::DecodeLimits::default(),
+    );
+    loop {
+        match session.resume(32 * 1024) {
+            Progress::Pending { session: next, .. } => session = next,
+            Progress::NeedEffect { request, .. } => {
+                let resolution = match request.effect() {
+                    Effect::Atom { atom, admission } => {
+                        let accepted = match admission {
+                            Admission::ExistingOnly | Admission::ActiveOnly => {
+                                atom_table.existing(atom.as_str()).is_some()
+                            }
+                            Admission::Admit => atom_table.intern(atom.as_str()).is_ok(),
+                        };
+                        if accepted {
+                            Resolution::Accepted
+                        } else {
+                            Resolution::Rejected
+                        }
+                    }
+                    Effect::Export {
+                        module,
+                        function,
+                        arity,
+                        admission,
+                    } => {
+                        let accepted = if crate::process::is_builtin_atoms(module, function, *arity)
+                        {
+                            true
+                        } else {
+                            match admission {
+                                Admission::ExistingOnly | Admission::ActiveOnly => export_lookup
+                                    .is_some_and(|lookup| {
+                                        lookup.is_etf_export_entry_active(module, function, *arity)
+                                    }),
+                                Admission::Admit => {
+                                    if let Some(lookup) = export_lookup {
+                                        lookup.stage_etf_export_entries(&[(
+                                            module.clone(),
+                                            function.clone(),
+                                            *arity,
+                                        )]);
+                                    }
+                                    true
+                                }
+                            }
+                        };
+                        if accepted {
+                            Resolution::Accepted
+                        } else {
+                            Resolution::Rejected
+                        }
+                    }
+                    Effect::RecoverMagic { .. } => Resolution::Recovered(None),
+                };
+                session = request.resolve(resolution).ok()?;
+            }
+            Progress::Ready { decoded, .. } => {
+                return (decoded.consumed_width() == prefix.len()).then_some(());
+            }
+            Progress::Failed { .. } => return None,
+        }
+    }
+}
+
 /// Decode one Rustler callback ETF value into an immutable selected document.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -3376,22 +3468,18 @@ pub fn decode_nif_external_term_selected(
     if data.first() != Some(&131) || data.get(1) == Some(&80) {
         return None;
     }
-    let limits = DecodeLimits::default();
-    let prefix_len =
-        dreamvm_etf::external_term_prefix_len_with_opts_in_domain(data, limits, identity_domain)
-            .ok()?;
+    let prefix_len = dreamvm_etf::selected_nif_first_term_prefix_len(
+        data,
+        dreamvm_etf::DecodeLimits::default().max_size_bytes,
+    )?;
     let prefix = &data[..prefix_len];
-    if safe {
-        dreamvm_etf::prescan_atoms_safe(&prefix[1..], atom_table).ok()?;
-    } else {
-        dreamvm_etf::intern_atoms(&prefix[1..], atom_table).ok()?;
-    }
+    admit_selected_nif_etf_prefix(prefix, safe, atom_table, export_lookup, identity_domain)?;
     let decoded = erly_etf::decode_with_prefix(prefix).ok()?;
-    let document = build_nif_call_document(&decoded, identity_domain, export_lookup, safe)?;
+    let document = build_nif_call_document(&decoded, identity_domain)?;
     Some((document, prefix_len))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use dreamvm_term::ReprOwned;
     use std::sync::Arc;
@@ -4195,83 +4283,6 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_nif_document_conversion_is_iterative_and_normalizes_new_fun_creator() {
-        const DEPTH: usize = 20_000;
-        let valid = deep_unary_tuple_etf(DEPTH, &[97, 7]);
-        std::thread::Builder::new()
-            .name("deep-selected-nif-etf".into())
-            .stack_size(128 * 1024)
-            .spawn(move || {
-                let atoms = AtomTable::default();
-                let domain = VmIdentityDomain::new();
-                let (document, used) =
-                    decode_nif_external_term_selected(&valid, false, &atoms, None, &domain)
-                        .expect("selected Rustler decode has no semantic depth ceiling");
-                assert_eq!(used, valid.len());
-                assert_eq!(document.tuple_arity(), Some(1));
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-
-        let domain = VmIdentityDomain::new();
-        let creator = ErlPid::new(Atom::known("creator@callback.test"), 37, 41, 3);
-        let expected = domain
-            .mint_pid(0, 0)
-            .expect("the receiving VM has an init pid");
-        let encoded = erly_etf::encode_with_prefix(&erly_etf::Term::new_fun(erly_etf::NewFun {
-            size: 0,
-            arity: 1,
-            uniq: [7; 16],
-            index: 11,
-            module: Atom::known("callback_fun"),
-            old_index: 13,
-            old_uniq: 17,
-            pid: creator,
-            free_vars: Vec::new(),
-        }));
-        let atoms = AtomTable::default();
-        let (document, used) =
-            decode_nif_external_term_selected(&encoded, false, &atoms, None, &domain)
-                .expect("selected Rustler decode accepts a valid NEW_FUN_EXT");
-        assert_eq!(used, encoded.len());
-        let NifCallTermDocument::Bounded { document, node } = document.as_ref() else {
-            panic!("ETF input produces a bounded callback document")
-        };
-        let NifLoadTermNodeKind::Fun(header) = document.kind(*node).expect("fun root") else {
-            panic!("NEW_FUN_EXT produces a fun node")
-        };
-        assert_eq!(header.creator.as_ref(), Some(&expected));
-        assert_eq!(header.module.as_str(), "callback_fun");
-        assert_eq!(header.function.as_str(), "callback_fun");
-        assert_eq!(header.arity, 1);
-        assert_eq!(header.fun_label, u32::MAX);
-        assert_eq!(header.index, 11);
-        assert_eq!(header.old_index, 13);
-        assert_eq!(header.old_uniq, 17);
-        assert_eq!(header.new_uniq, Some([7; 16]));
-        assert_eq!(header.env_len, 0);
-
-        let malformed_creator = ErlPid::new(Atom::known("creator@callback.test"), 1 << 28, 0, 3);
-        let malformed = erly_etf::encode_with_prefix(&erly_etf::Term::new_fun(erly_etf::NewFun {
-            size: 0,
-            arity: 0,
-            uniq: [9; 16],
-            index: 1,
-            module: Atom::known("callback_fun"),
-            old_index: 2,
-            old_uniq: 3,
-            pid: malformed_creator,
-            free_vars: Vec::new(),
-        }));
-        assert!(
-            decode_nif_external_term_selected(&malformed, false, &atoms, None, &domain).is_none(),
-            "an invalid wire creator must fail before init-pid normalization"
-        );
     }
 
     // --- term_to_binary/1 round-trips through binary_to_term/1 ---
@@ -5821,5 +5832,99 @@ mod tests {
         let bin = Term::binary(flat);
         let decoded = bif_binary_to_term_1_inner(bin).unwrap();
         assert_eq!(decoded, term);
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use erly_symbols::{Atom, Pid as ErlPid};
+
+    fn deep_unary_tuple_etf(depth: usize, leaf: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(1 + depth * 2 + leaf.len());
+        bytes.push(131);
+        for _ in 0..depth {
+            bytes.extend_from_slice(&[104, 1]);
+        }
+        bytes.extend_from_slice(leaf);
+        bytes
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_nif_document_conversion_is_iterative_and_normalizes_new_fun_creator() {
+        const DEPTH: usize = 20_000;
+        let valid = deep_unary_tuple_etf(DEPTH, &[97, 7]);
+        std::thread::Builder::new()
+            .name("deep-selected-nif-etf".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let atoms = AtomTable::default();
+                let domain = VmIdentityDomain::new();
+                let (document, used) =
+                    decode_nif_external_term_selected(&valid, false, &atoms, None, &domain)
+                        .expect("selected Rustler decode has no semantic depth ceiling");
+                assert_eq!(used, valid.len());
+                assert_eq!(document.tuple_arity(), Some(1));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let domain = VmIdentityDomain::new();
+        let creator = ErlPid::new(Atom::known("creator@callback.test"), 37, 41, 3);
+        let expected = domain
+            .mint_pid(0, 0)
+            .expect("the receiving VM has an init pid");
+        let encoded = erly_etf::encode_with_prefix(&erly_etf::Term::new_fun(erly_etf::NewFun {
+            size: 0,
+            arity: 1,
+            uniq: [7; 16],
+            index: 11,
+            module: Atom::known("callback_fun"),
+            old_index: 13,
+            old_uniq: 17,
+            pid: creator,
+            free_vars: Vec::new(),
+        }));
+        let atoms = AtomTable::default();
+        let (document, used) =
+            decode_nif_external_term_selected(&encoded, false, &atoms, None, &domain)
+                .expect("selected Rustler decode accepts a valid NEW_FUN_EXT");
+        assert_eq!(used, encoded.len());
+        let NifCallTermDocument::Bounded { document, node } = document.as_ref() else {
+            panic!("ETF input produces a bounded callback document")
+        };
+        let NifLoadTermNodeKind::Fun(header) = document.kind(*node).expect("fun root") else {
+            panic!("NEW_FUN_EXT produces a fun node")
+        };
+        assert_eq!(header.creator.as_ref(), Some(&expected));
+        assert_eq!(header.module.as_str(), "callback_fun");
+        assert_eq!(header.function.as_str(), "callback_fun");
+        assert_eq!(header.arity, 1);
+        assert_eq!(header.fun_label, u32::MAX);
+        assert_eq!(header.index, 11);
+        assert_eq!(header.old_index, 13);
+        assert_eq!(header.old_uniq, 17);
+        assert_eq!(header.new_uniq, Some([7; 16]));
+        assert_eq!(header.env_len, 0);
+
+        let malformed_creator = ErlPid::new(Atom::known("creator@callback.test"), 1 << 28, 0, 3);
+        let malformed = erly_etf::encode_with_prefix(&erly_etf::Term::new_fun(erly_etf::NewFun {
+            size: 0,
+            arity: 0,
+            uniq: [9; 16],
+            index: 1,
+            module: Atom::known("callback_fun"),
+            old_index: 2,
+            old_uniq: 3,
+            pid: malformed_creator,
+            free_vars: Vec::new(),
+        }));
+        assert!(
+            decode_nif_external_term_selected(&malformed, false, &atoms, None, &domain).is_none(),
+            "an invalid wire creator must fail before init-pid normalization"
+        );
     }
 }

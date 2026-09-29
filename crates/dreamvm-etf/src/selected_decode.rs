@@ -27,8 +27,9 @@ pub fn selected_nif_first_term_prefix_len(bytes: &[u8], max_size_bytes: usize) -
     }
     let limit = bytes.len().min(max_size_bytes.saturating_add(1));
     let (_, suffix) = erly_etf::decode_term(bytes.get(1..limit)?).ok()?;
+    // `limit` includes the version byte while `suffix` refers only to the
+    // post-version body, so this subtraction already includes that byte.
     let width = limit.checked_sub(suffix.len())?;
-    let width = width.checked_add(1)?;
     (width <= max_size_bytes).then_some(width)
 }
 
@@ -2703,6 +2704,19 @@ mod tests {
     use erly_symbols::Pid;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Weak};
+
+    #[test]
+    fn selected_nif_prefix_keeps_one_term_and_ignores_trailing_bytes() {
+        let mut bytes = vec![131, 97, 7];
+        bytes.extend([255; 4096]);
+        assert_eq!(selected_nif_first_term_prefix_len(&bytes, 3), Some(3));
+        assert_eq!(selected_nif_first_term_prefix_len(&bytes, 2), None);
+        assert_eq!(
+            selected_nif_first_term_prefix_len(&[131, 104, 2, 97, 7], 16),
+            None
+        );
+        assert_eq!(selected_nif_first_term_prefix_len(&[131, 80, 0], 16), None);
+    }
 
     fn limits() -> SelectedEtfTermBuildLimits {
         SelectedEtfTermBuildLimits::new(256, 16 * 1024)
