@@ -3666,52 +3666,55 @@ pub fn bif_get_keys_1_selected<'call>(
 // erlang:make_fun/3
 // ---------------------------------------------------------------------------
 
-/// `erlang:make_fun/3` -- create an external fun from `(Module, Function, Arity)`.
+/// Create an external `fun Module:Function/Arity` in the caller's destination.
 ///
-/// Produces a `Repr::Fun` term representing `fun Module:Function/Arity`.
-/// This fun can be called with `call_fun`/`call_fun2`. The dispatch loop
-/// handles it via cross-module dispatch when the fun_label sentinel value
-/// (`u32::MAX`) is set.
+/// OTP's `make_fun_3` accepts two atoms and a small arity in `0..=255`, then
+/// creates an export stub even when that MFA is not currently loaded. The
+/// selected builder retains the same external identity for call-time lookup.
 ///
-/// OTP source: `bif.c` `make_fun_3` / `erts_make_export_sub_binary`.
-///
-/// OTP semantics: `erlang:make_fun(M, F, A)` where `M` and `F` are atoms
-/// and `A` is a non-negative integer returns a fun term equivalent to writing
-/// `fun M:F/A` in Erlang source code.
+/// OTP source: `erts/emulator/beam/bif.c::make_fun_3` and
+/// `erts/emulator/beam/erl_vm.h::MAX_ARG`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_fun", arity = 3, cost = 1)]
-pub fn bif_make_fun_3(module: Term, function: Term, arity: Term) -> Result<Term, Exception> {
-    let mod_idx = match module.view() {
-        ReprView::Atom(idx) => idx.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
+pub fn bif_make_fun_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let parsed = (|| {
+        let module = args
+            .with_term_ref(0, |value| value.as_atom())
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        let function = args
+            .with_term_ref(1, |value| value.as_atom())
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        let arity = args
+            .with_term_ref(2, |value| value.as_small())
+            .map_err(crate::arith::selected_access_exception)?
+            .filter(|arity| (0..=255).contains(arity))
+            .ok_or(ExceptionSpec::Badarg)? as u32;
+        Ok::<_, ExceptionSpec>((module, function, arity))
+    })();
+    let (module, function, arity) = match parsed {
+        Ok(value) => value,
+        Err(error) => {
+            return call
+                .raise(error)
+                .expect("rejected make_fun input leaves the exception terminal available");
+        }
     };
-    let fun_idx = match function.view() {
-        ReprView::Atom(idx) => idx.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let arity_u32 = match arity.view() {
-        ReprView::Int(n) if (0..=255).contains(&n) => n as u32,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    // Use u32::MAX as a sentinel label value meaning "external fun: dispatch
-    // via module_table at call time". The interpreter's CallFun/CallFun2 arms
-    // check for this sentinel and perform cross-module dispatch.
-    Ok(Term::fun(dreamvm_term::FunClosure {
-        module: mod_idx,
-        function: fun_idx,
-        arity: arity_u32,
-        fun_label: u32::MAX,
-        env: Vec::new(),
-        index: 0,
-        old_index: 0,
-        old_uniq: 0,
-        // External funs have no module MD5 checksum; new_uniq is undefined.
-        new_uniq: None,
-        // `erlang:make_fun/3` produces an external `fun M:F/A` reference
-        // (OTP `bif.c` `make_fun_3` builds an export fun). It dispatches by
-        // MFA, carries no env, and has no creator pid.
-        kind: dreamvm_term::FunKind::External,
-        creator: None,
-    }))
+    match call.return_built(args, &[], move |builder| {
+        let fun = builder.external_fun(module, function, arity)?;
+        builder.select(fun)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected make_fun return leaves the exception terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------

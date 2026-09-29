@@ -94,6 +94,15 @@ frame_probe(Fun) ->
     end.
 
 main() ->
+    MakeFun = fun(M, F, A) ->
+        try is_function(erlang:make_fun(M, F, A))
+        catch error:badarg -> badarg end
+    end,
+    io:format("make_fun_args -> ~p~n",
+              [[MakeFun(42, abs, 1), MakeFun(erlang, 42, 1),
+                MakeFun(erlang, abs, -1), MakeFun(erlang, abs, 256),
+                MakeFun(erlang, abs, 1 bsl 80),
+                MakeFun(dream_no_such_module_xyz, foo, 255)]]),
     io:format("present    -> ~p~n", [probe("lists", "reverse")]),
     io:format("no_function-> ~p~n", [probe("lists", "__info__")]),
     io:format("no_module  -> ~p~n", [probe("dream_no_such_module_xyz", "foo")]),
