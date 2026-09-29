@@ -1669,16 +1669,6 @@ pub fn bif_external_size_2_process(
 ///
 /// OTP source: `erl_map.c:146-153` (`map_size_1`): sets `fvalue = BIF_ARG_1`
 /// then `BIF_ERROR(BIF_P, BADMAP)`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "map_size", arity = 1, cost = 1)]
-pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
-    match map.view() {
-        ReprView::Map(sm) => Ok(Term::from(sm.len() as i64)),
-        ReprView::HamtMap(h) => Ok(Term::from(h.len() as i64)),
-        _ => Err(Exception::badmap_no_interner(map)),
-    }
-}
-
 /// Selected lexical `erlang:map_size/1` implementation.
 ///
 /// The resident classifier exposes the exact map pair count without walking
@@ -1754,20 +1744,6 @@ fn selected_map_size_exception<'call>(
 // erlang:map_get/2
 // ---------------------------------------------------------------------------
 
-/// Flat-map lookup with the ordinary binary-search fast path and OTP's
-/// bounded exact-equality scan when lifecycle changed a retained identity
-/// key's visible ordering.
-fn flat_map_get<'a>(entries: &'a [(Term, Term)], key: &Term) -> Option<&'a Term> {
-    if let Ok(index) = entries.binary_search_by(|(candidate, _)| candidate.cmp(key))
-        && &entries[index].0 == key
-    {
-        return Some(&entries[index].1);
-    }
-    entries
-        .iter()
-        .find_map(|(candidate, value)| (candidate == key).then_some(value))
-}
-
 /// `erlang:map_get/2` -- return the value associated with a key in a map.
 ///
 /// Raises `error:{badkey, Key}` if the key is not present.
@@ -1775,21 +1751,6 @@ fn flat_map_get<'a>(entries: &'a [(Term, Term)], key: &Term) -> Option<&'a Term>
 ///
 /// OTP source: `erl_map.c:250-263` (`maps_get_2`): on a non-map second arg
 /// sets `fvalue = BIF_ARG_2` then `BIF_ERROR(BIF_P, BADMAP)`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "map_get", arity = 2, cost = 1)]
-pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
-    match map.view() {
-        ReprView::Map(sm) => flat_map_get(sm.as_slice(), &key)
-            .cloned()
-            .ok_or_else(|| Exception::badkey_no_interner(key)),
-        ReprView::HamtMap(hamt) => match hamt.get(&key) {
-            Some(v) => Ok(v.clone()),
-            None => Err(Exception::badkey_no_interner(key)),
-        },
-        _ => Err(Exception::badmap_no_interner(map)),
-    }
-}
-
 /// Selected lexical `erlang:map_get/2` fallback.
 ///
 /// A map argument is intercepted before stateless dispatch and resolved by the
@@ -1864,19 +1825,6 @@ fn selected_map_get_exception<'call>(
 ///
 /// OTP source: `erl_map.c:1185-1190` (`maps_is_key_2`): on a non-map second
 /// arg sets `fvalue = BIF_ARG_2` then `BIF_ERROR(BIF_P, BADMAP)`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_map_key", arity = 2, cost = 1)]
-pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
-    match map.view() {
-        ReprView::Map(sm) => {
-            let found = flat_map_get(sm.as_slice(), &key).is_some();
-            Ok(bool_term(found))
-        }
-        ReprView::HamtMap(hamt) => Ok(bool_term(hamt.contains_key(&key))),
-        _ => Err(Exception::badmap_no_interner(map)),
-    }
-}
-
 /// Selected lexical `erlang:is_map_key/2` fallback.
 ///
 /// A map argument is intercepted before stateless dispatch and resolved by the
