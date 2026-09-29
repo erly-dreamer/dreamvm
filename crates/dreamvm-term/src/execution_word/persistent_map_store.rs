@@ -12739,6 +12739,334 @@ impl OwnedSemanticNestedStoreOrderBuilder {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OwnedSemanticNestedStoreSortCompare {
+    store: usize,
+    left_entry: usize,
+    right_entry: usize,
+}
+
+pub(super) enum OwnedSemanticNestedStoreSortProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required_scratch: usize,
+    },
+    Compare {
+        work_charged: usize,
+        request: OwnedSemanticNestedStoreSortCompare,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum OwnedSemanticNestedStoreSortStep {
+    Prepare,
+    Merge {
+        width: usize,
+        start: usize,
+        left: usize,
+        right: usize,
+        output: usize,
+    },
+    CopyBack {
+        width: usize,
+        index: usize,
+    },
+    Validate {
+        index: usize,
+    },
+    CompleteStore,
+}
+
+/// Stable dynamic HAMT order over immutable checkpoint ordinals. Comparison
+/// requests name Store and physical entry ordinals only; the later semantic
+/// adapter reborrows each key from the retained Store on every resume.
+pub(super) struct OwnedSemanticNestedStoreSorter {
+    builder: OwnedSemanticNestedStoreOrderBuilder,
+    scratch: Vec<usize>,
+    store_index: usize,
+    step: OwnedSemanticNestedStoreSortStep,
+    awaiting: Option<OwnedSemanticNestedStoreSortCompare>,
+}
+
+impl OwnedSemanticNestedStoreSorter {
+    pub(super) fn new(
+        builder: OwnedSemanticNestedStoreOrderBuilder,
+    ) -> Result<Self, PersistentMapRejection> {
+        if builder.store_index != builder.discovery.stores.len() {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store order is incomplete",
+            });
+        }
+        Ok(Self {
+            builder,
+            scratch: Vec::new(),
+            store_index: 0,
+            step: OwnedSemanticNestedStoreSortStep::Prepare,
+            awaiting: None,
+        })
+    }
+
+    pub(super) fn reserve_scratch(&mut self, required: usize) -> Result<(), PersistentMapRejection> {
+        if required > self.scratch.len() {
+            let additional = required - self.scratch.len();
+            reserve_semantic_vec(
+                &mut self.scratch,
+                additional,
+                false,
+                "owned semantic nested Store merge scratch",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn current_order(&self) -> Result<NestedMapOrder, PersistentMapRejection> {
+        self.builder
+            .orders
+            .get(self.store_index)
+            .copied()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn indices(&self) -> Result<&[usize], PersistentMapRejection> {
+        let order = self.current_order()?;
+        let end = order
+            .order_start
+            .checked_add(order.len)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.builder
+            .order_indices
+            .get(order.order_start..end)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn indices_mut(&mut self) -> Result<&mut [usize], PersistentMapRejection> {
+        let order = self.current_order()?;
+        let end = order
+            .order_start
+            .checked_add(order.len)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.builder
+            .order_indices
+            .get_mut(order.order_start..end)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn merge_start(width: usize, start: usize, len: usize) -> OwnedSemanticNestedStoreSortStep {
+        OwnedSemanticNestedStoreSortStep::Merge {
+            width,
+            start,
+            left: start,
+            right: start.saturating_add(width).min(len),
+            output: start,
+        }
+    }
+
+    pub(super) fn supply_comparison(
+        &mut self,
+        ordering: Ordering,
+    ) -> Result<(), PersistentMapRejection> {
+        let request = self.awaiting.ok_or(PersistentMapRejection::SemanticContract {
+            message: "owned semantic nested Store sort has no comparison request",
+        })?;
+        if request.store != self.store_index {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        match self.step {
+            OwnedSemanticNestedStoreSortStep::Merge {
+                width,
+                start,
+                mut left,
+                mut right,
+                output,
+            } => {
+                let physical = if ordering == Ordering::Greater {
+                    right += 1;
+                    request.right_entry
+                } else {
+                    left += 1;
+                    request.left_entry
+                };
+                *self
+                    .scratch
+                    .get_mut(output)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)? = physical;
+                self.step = OwnedSemanticNestedStoreSortStep::Merge {
+                    width,
+                    start,
+                    left,
+                    right,
+                    output: output + 1,
+                };
+            }
+            OwnedSemanticNestedStoreSortStep::Validate { index } => {
+                if ordering == Ordering::Equal {
+                    return Err(PersistentMapRejection::DuplicateKey);
+                }
+                self.step = OwnedSemanticNestedStoreSortStep::Validate { index: index + 1 };
+            }
+            _ => {
+                return Err(PersistentMapRejection::SemanticContract {
+                    message: "owned semantic nested Store sort comparison phase changed",
+                });
+            }
+        }
+        self.awaiting = None;
+        Ok(())
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticNestedStoreSortProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store sort needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            let Some(store) = self.builder.discovery.stores.get(self.store_index) else {
+                return Ok(OwnedSemanticNestedStoreSortProgress::Ready {
+                    work_charged: charged,
+                });
+            };
+            if let Some(request) = self.awaiting {
+                return Ok(OwnedSemanticNestedStoreSortProgress::Compare {
+                    work_charged: charged,
+                    request,
+                });
+            }
+            let len = self.current_order()?.len;
+            if !store.order_lineage.is_dynamic() {
+                self.store_index += 1;
+                charged += 1;
+                continue;
+            }
+            match self.step {
+                OwnedSemanticNestedStoreSortStep::Prepare => {
+                    if self.scratch.len() < len {
+                        let required = self.scratch.len() + 1;
+                        if self.scratch.capacity() < required {
+                            return Ok(OwnedSemanticNestedStoreSortProgress::NeedCapacity {
+                                work_charged: charged,
+                                required_scratch: required,
+                            });
+                        }
+                        self.scratch.push(0);
+                        charged += 1;
+                        continue;
+                    }
+                    self.step = if len < 2 {
+                        OwnedSemanticNestedStoreSortStep::CompleteStore
+                    } else {
+                        Self::merge_start(1, 0, len)
+                    };
+                }
+                OwnedSemanticNestedStoreSortStep::Merge {
+                    width,
+                    start,
+                    mut left,
+                    mut right,
+                    output,
+                } => {
+                    let mid = start.saturating_add(width).min(len);
+                    let end = mid.saturating_add(width).min(len);
+                    if output == end {
+                        self.step = if end == len {
+                            OwnedSemanticNestedStoreSortStep::CopyBack { width, index: 0 }
+                        } else {
+                            Self::merge_start(width, end, len)
+                        };
+                        charged += 1;
+                        continue;
+                    }
+                    let indices = self.indices()?;
+                    if left < mid && right < end {
+                        let request = OwnedSemanticNestedStoreSortCompare {
+                            store: self.store_index,
+                            left_entry: indices[left],
+                            right_entry: indices[right],
+                        };
+                        self.awaiting = Some(request);
+                        return Ok(OwnedSemanticNestedStoreSortProgress::Compare {
+                            work_charged: charged,
+                            request,
+                        });
+                    }
+                    let physical = if left < mid {
+                        let entry = indices[left];
+                        left += 1;
+                        entry
+                    } else {
+                        let entry = indices[right];
+                        right += 1;
+                        entry
+                    };
+                    self.scratch[output] = physical;
+                    self.step = OwnedSemanticNestedStoreSortStep::Merge {
+                        width,
+                        start,
+                        left,
+                        right,
+                        output: output + 1,
+                    };
+                    charged += 1;
+                }
+                OwnedSemanticNestedStoreSortStep::CopyBack { width, index } => {
+                    if index < len {
+                        let physical = self.scratch[index];
+                        self.indices_mut()?[index] = physical;
+                        self.step = OwnedSemanticNestedStoreSortStep::CopyBack {
+                            width,
+                            index: index + 1,
+                        };
+                        charged += 1;
+                        continue;
+                    }
+                    let next_width = width.checked_mul(2).unwrap_or(len);
+                    self.step = if next_width >= len {
+                        OwnedSemanticNestedStoreSortStep::Validate { index: 1 }
+                    } else {
+                        Self::merge_start(next_width, 0, len)
+                    };
+                    charged += 1;
+                }
+                OwnedSemanticNestedStoreSortStep::Validate { index } => {
+                    if index < len {
+                        let indices = self.indices()?;
+                        let request = OwnedSemanticNestedStoreSortCompare {
+                            store: self.store_index,
+                            left_entry: indices[index - 1],
+                            right_entry: indices[index],
+                        };
+                        self.awaiting = Some(request);
+                        return Ok(OwnedSemanticNestedStoreSortProgress::Compare {
+                            work_charged: charged,
+                            request,
+                        });
+                    }
+                    self.step = OwnedSemanticNestedStoreSortStep::CompleteStore;
+                    charged += 1;
+                }
+                OwnedSemanticNestedStoreSortStep::CompleteStore => {
+                    self.store_index += 1;
+                    self.step = OwnedSemanticNestedStoreSortStep::Prepare;
+                    charged += 1;
+                }
+            }
+        }
+        Ok(OwnedSemanticNestedStoreSortProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 fn fragment_object_field_count(
     owner: &impl FragmentSemanticOwner,
     backing: &FragmentBackingV1,
@@ -17528,7 +17856,72 @@ mod tests {
         assert_eq!(builder.order_indices.len(), 3);
         assert_eq!(builder.order_indices[0..2], [0, 1]);
         assert_eq!(builder.order_indices[2], 0);
-        drop(builder);
+        let mut sorter = OwnedSemanticNestedStoreSorter::new(builder).unwrap();
+        loop {
+            match sorter.resume(1).unwrap() {
+                OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticNestedStoreSortProgress::NeedCapacity {
+                    required_scratch, ..
+                } => sorter.reserve_scratch(required_scratch).unwrap(),
+                OwnedSemanticNestedStoreSortProgress::Compare { request, .. } => {
+                    let order = sorter.builder.orders[request.store];
+                    let store = &sorter.builder.discovery.stores[request.store];
+                    let left = store
+                        .map
+                        .entry_from_checkpoint(
+                            sorter.builder.discovery.entry_checkpoints
+                                [order.checkpoint_start + request.left_entry],
+                        )
+                        .unwrap();
+                    let right = store
+                        .map
+                        .entry_from_checkpoint(
+                            sorter.builder.discovery.entry_checkpoints
+                                [order.checkpoint_start + request.right_entry],
+                        )
+                        .unwrap();
+                    let left_source = PersistentRootSemanticSource::new(left.key()).unwrap();
+                    let right_source = PersistentRootSemanticSource::new(right.key()).unwrap();
+                    let mut pair = OwnedSemanticPairCursor::<ResolvedFragmentRoot>::new();
+                    let ordering = loop {
+                        match pair.resume(&left_source, &right_source, 1).unwrap() {
+                            OwnedSemanticPairProgress::Pending { work_charged: 1 } => {}
+                            OwnedSemanticPairProgress::NeedCapacity {
+                                required_tasks,
+                                required_seen,
+                                ..
+                            } => pair
+                                .reserve_capacity(required_tasks, required_seen)
+                                .unwrap(),
+                            OwnedSemanticPairProgress::Ready { ordering, .. } => break ordering,
+                            _ => panic!("Store key comparison exceeded its one-step budget"),
+                        }
+                    };
+                    sorter.supply_comparison(ordering).unwrap();
+                }
+                OwnedSemanticNestedStoreSortProgress::Ready { .. } => break,
+                _ => panic!("nested Store sort exceeded its one-step budget"),
+            }
+        }
+        let order = sorter.builder.orders[0];
+        let store = &sorter.builder.discovery.stores[0];
+        let first = store
+            .map
+            .entry_from_checkpoint(
+                sorter.builder.discovery.entry_checkpoints
+                    [order.checkpoint_start + sorter.builder.order_indices[0]],
+            )
+            .unwrap();
+        let second = store
+            .map
+            .entry_from_checkpoint(
+                sorter.builder.discovery.entry_checkpoints
+                    [order.checkpoint_start + sorter.builder.order_indices[1]],
+            )
+            .unwrap();
+        let mut workspace = PersistentSemanticWorkspace::default();
+        assert_eq!(workspace.compare_roots(first.key(), second.key()).unwrap(), Ordering::Less);
+        drop(sorter);
         drop(source);
         assert!(source_probe.upgrade().is_none());
         assert!(foreign_probe.upgrade().is_none());
