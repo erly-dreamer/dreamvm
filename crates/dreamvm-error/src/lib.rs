@@ -3598,6 +3598,8 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Prepare and atomically publish one graph as the final BIF result.
+    /// A rejected plan or destination install leaves the context active so
+    /// the continuation can retry the same retained source.
     ///
     /// # Errors
     ///
@@ -3612,13 +3614,22 @@ impl<'resume> YieldingResumeContext<'resume> {
         ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
     ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
-        self.terminal = YieldingResumeTerminal::Failed;
         let plan = dreamvm_term::PreparedTermBuildPlan::build(local_roots.len(), build)
             .map_err(|_| YieldingResumeFailure::Build)?;
-        self.destination
-            .install_term_plan(plan, local_roots, YieldingBuildTarget::Return)?;
-        self.terminal = YieldingResumeTerminal::Returned;
-        Ok(())
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_term_plan(plan, local_roots, YieldingBuildTarget::Return)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
     }
 
     /// Atomically publish one already prepared destination-local build plan.
@@ -4156,8 +4167,13 @@ mod selected_yielding_resume_tests {
             target: YieldingBuildTarget,
         ) -> Result<(), YieldingResumeFailure> {
             self.install_attempts += 1;
-            assert_eq!(local_roots, &[self.valid]);
-            assert_eq!(target, YieldingBuildTarget::Retained(self.valid));
+            match target {
+                YieldingBuildTarget::Retained(root) => {
+                    assert_eq!(root, self.valid);
+                    assert_eq!(local_roots, &[self.valid]);
+                }
+                YieldingBuildTarget::Return => assert!(local_roots.is_empty()),
+            }
             if self.reject_install {
                 return Err(YieldingResumeFailure::RootInventory);
             }
@@ -4506,6 +4522,54 @@ mod selected_yielding_resume_tests {
         );
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         assert_eq!(rejecting.length_badarg, None);
+    }
+
+    #[test]
+    fn return_term_rejection_retains_active_context_for_exact_retry() {
+        let valid = root(1, 0, 1);
+        let mut destination = ProjectionDestination {
+            valid,
+            length_badarg: None,
+            reject_length_badarg: false,
+            window_behavior: WindowBehavior::Available,
+            installed_target: None,
+            install_attempts: 0,
+            reject_install: true,
+        };
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context.return_term(&[], |_, _| {
+                Err(dreamvm_term::RegionSetTermBuildRejection::Allocation)
+            }),
+            Err(YieldingResumeFailure::Build)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.install_attempts, 0);
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context.return_term(&[], |builder, _| {
+                let value = builder.small(7)?;
+                builder.select_result(value)
+            }),
+            Err(YieldingResumeFailure::RootInventory)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.install_attempts, 1);
+        assert_eq!(destination.installed_target, None);
+
+        destination.reject_install = false;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        context
+            .return_term(&[], |builder, _| {
+                let value = builder.small(7)?;
+                builder.select_result(value)
+            })
+            .unwrap();
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(destination.install_attempts, 2);
+        assert_eq!(destination.installed_target, Some(valid));
     }
 
     struct SemanticDestination {
