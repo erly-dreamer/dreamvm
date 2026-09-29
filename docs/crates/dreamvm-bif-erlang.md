@@ -309,7 +309,9 @@ of an owning-term compatibility conversion.
 Selected `erlang:now/0` and `timestamp/0` use the same source-free microsecond
 clock and destination-owned triple. `now/0` shares the process-wide monotonic
 emission state with the inverse callback, while `timestamp/0` returns the
-unmodified wall-clock sample.
+unmodified wall-clock sample. The old `timestamp/0` owning-term callback and
+its direct tests are retired; the existing real BEAM calendar differential
+checks the selected timestamp triple and field ranges.
 Selected `erlang:universaltime_to_posixtime/1` reads the nested calendar
 tuple through lexical child views, validates its fields, and installs only
 the resulting seconds in the destination region.

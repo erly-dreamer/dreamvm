@@ -297,18 +297,6 @@ pub fn bif_erlang_now_0_selected<'call>(
 /// OTP source: `erlang:timestamp/0` is defined in `erlang.erl` as
 /// `erlang:now()` conceptually but without the strictly-increasing patch;
 /// the BEAM emulator exposes it via a separate NIF stub.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "timestamp", arity = 0, cost = 2)]
-pub fn bif_erlang_timestamp_0() -> Result<Term, Exception> {
-    let us = os_system_time_us();
-    let (mega, secs, micros) = us_to_triple(us);
-    Ok(Term::tuple(vec![
-        Term::int(mega),
-        Term::int(secs),
-        Term::int(micros),
-    ]))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "timestamp", arity = 0, cost = 2)]
 pub fn bif_erlang_timestamp_0_selected<'call>(
@@ -1059,36 +1047,6 @@ mod tests {
             mega * 1_000_000_000_000 + secs * 1_000_000 + us
         }
         assert!(to_us(&t2) > to_us(&t1), "now/0 must be strictly increasing");
-    }
-
-    // -- timestamp/0 --
-
-    #[test]
-    fn timestamp_returns_three_tuple() {
-        let t = bif_erlang_timestamp_0_inner().expect("timestamp ok");
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!("expected tuple")
-        };
-        assert_eq!(elems.len(), 3, "timestamp/0 must return a 3-tuple");
-        for e in elems.iter() {
-            assert!(
-                matches!(e.view(), ReprView::Int(_)),
-                "each element must be Int"
-            );
-        }
-    }
-
-    #[test]
-    fn timestamp_megasecs_positive() {
-        let t = bif_erlang_timestamp_0_inner().expect("timestamp ok");
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!()
-        };
-        let ReprView::Int(mega) = elems[0].view() else {
-            panic!()
-        };
-        // We are well past year 2000; MegaSecs >= 1
-        assert!(mega >= 1, "megasecs should be >= 1 post-2000");
     }
 
     // -- date/0 --
