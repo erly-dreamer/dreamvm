@@ -3622,6 +3622,40 @@ impl<'plan> FragmentMapScheduleView<'plan> {
     fn order(&self, map: usize) -> Option<CanonicalFragmentMapOrder> {
         self.orders.get(map).copied()
     }
+
+    fn ordered_pair(
+        &self,
+        owner: &impl FragmentSemanticOwner,
+        object: ResolvedFragmentRoot,
+        index: usize,
+    ) -> Result<(FragmentStorageWord, FragmentStorageWord), PersistentMapRejection> {
+        if owner.fragment_identity() != self.identity {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let map = self
+            .map_index(object)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let order = self
+            .order(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if index >= order.pair_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let physical = *self
+            .pair_indices
+            .get(
+                order
+                    .order_start
+                    .checked_add(index)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        owner
+            .fragment_backing()?
+            .structural_map_projection(object)?
+            .pair(physical)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
 }
 
 impl<'owner, Owner> FragmentMapSemanticSource<'owner, Owner>
@@ -4154,13 +4188,29 @@ pub(super) struct PreparedSemanticSource<'source> {
     owners: PreparedSemanticOwners<'source>,
     fragment_edge_indices: &'source SemanticTable<UniqueFragmentIdentity, usize>,
     fragment_owner_schedule_indices: &'source [Option<usize>],
-    fragment_schedules: &'source [CanonicalFragmentMapSchedule],
+    fragment_schedules: PreparedFragmentSchedules<'source>,
     fragment_map_store_overrides:
         Option<&'source SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>>,
     nested_store_indices: &'source SemanticTable<PersistentNestedStoreIdentity, usize>,
     nested_orders: &'source [Option<NestedMapOrder>],
     nested_entry_checkpoints: &'source [OtpHamtCursorCheckpoint],
     nested_order_indices: &'source [usize],
+}
+
+enum PreparedFragmentSchedules<'source> {
+    Canonical(&'source [CanonicalFragmentMapSchedule]),
+    Borrowed(&'source [FragmentMapScheduleView<'source>]),
+}
+
+impl<'source> PreparedFragmentSchedules<'source> {
+    fn get(&self, index: usize) -> Option<FragmentMapScheduleView<'source>> {
+        match self {
+            Self::Canonical(schedules) => {
+                schedules.get(index).map(FragmentMapScheduleView::from_canonical)
+            }
+            Self::Borrowed(views) => views.get(index).copied(),
+        }
+    }
 }
 
 enum PreparedSemanticOwners<'source> {
@@ -4222,7 +4272,7 @@ impl<'source> PreparedSemanticSource<'source> {
     fn fragment_plan(
         &self,
         owner: SemanticFragmentOwnerLocus,
-    ) -> Result<&'source CanonicalFragmentMapSchedule, PersistentMapRejection> {
+    ) -> Result<FragmentMapScheduleView<'source>, PersistentMapRejection> {
         let schedule = self
             .fragment_owner_schedule_indices
             .get(owner.0)
@@ -7497,7 +7547,7 @@ impl PersistentSemanticPlanBindingSession {
             },
             fragment_edge_indices: &plan.fragment_edge_indices,
             fragment_owner_schedule_indices: &plan.fragment_owner_schedule_indices,
-            fragment_schedules: &plan.fragment_schedules,
+            fragment_schedules: PreparedFragmentSchedules::Canonical(&plan.fragment_schedules),
             fragment_map_store_overrides: None,
             nested_store_indices: &plan.nested_store_indices,
             nested_orders: &plan.nested_orders,
@@ -7970,7 +8020,7 @@ impl PersistentSemanticPlan {
             },
             fragment_edge_indices: &self.fragment_edge_indices,
             fragment_owner_schedule_indices: &self.fragment_owner_schedule_indices,
-            fragment_schedules: &self.fragment_schedules,
+            fragment_schedules: PreparedFragmentSchedules::Canonical(&self.fragment_schedules),
             fragment_map_store_overrides,
             nested_store_indices,
             nested_orders,
@@ -8815,7 +8865,7 @@ impl PersistentSemanticWorkspace {
             },
             fragment_edge_indices: &self.fragment_edge_indices,
             fragment_owner_schedule_indices: &self.fragment_owner_schedule_indices,
-            fragment_schedules: &self.fragment_schedules,
+            fragment_schedules: PreparedFragmentSchedules::Canonical(&self.fragment_schedules),
             fragment_map_store_overrides: Some(&self.fragment_map_store_overrides),
             nested_store_indices: &self.nested_store_indices,
             nested_orders: &self.nested_orders,
