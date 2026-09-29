@@ -2169,6 +2169,11 @@ impl LongestCommonContinuation {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
         for _ in 0..COMMON_SETUP_CELLS_PER_SLICE {
+            // The next Cons advances the list root. Reserve before that
+            // mutation so allocation refusal cannot skip one input on retry.
+            self.binaries
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
             match context.pop_list_root(self.list)? {
                 YieldingListCell::Nil => return self.finish_setup(context),
                 YieldingListCell::Improper => {
@@ -2180,9 +2185,6 @@ impl LongestCommonContinuation {
                         context.raise_badarg()?;
                         return Ok(Some(YieldingBifStep::Complete { reductions: 0 }));
                     };
-                    self.binaries
-                        .try_reserve(1)
-                        .map_err(|_| YieldingResumeFailure::Allocation)?;
                     self.binaries.push((head, length));
                     self.min_len = self.min_len.min(length);
                 }
