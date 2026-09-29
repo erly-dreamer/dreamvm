@@ -775,7 +775,7 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
 ) -> NativeOutcome<'call> {
     let argument = match args.with_term_ref(0, selected_session_argument) {
         Ok(Ok(Some(argument))) => argument,
-        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::BadOption),
         Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
         Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
     };
@@ -787,14 +787,14 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
                 && (handle.identity().name() != &name || handle.identity().weak_id() != weak_id)
             {
                 drop(sessions);
-                return selected_monitor_raise(call, ExceptionSpec::Badarg);
+                return selected_monitor_raise(call, ExceptionSpec::BadOption);
             }
             id
         }
         SelectedSessionArgument::Weak { name, weak_id } => {
             let Some(id) = sessions.selected_weak_session_id(&name, weak_id) else {
                 drop(sessions);
-                return selected_monitor_raise(call, ExceptionSpec::Badarg);
+                return selected_monitor_raise(call, ExceptionSpec::BadOption);
             };
             id
         }
