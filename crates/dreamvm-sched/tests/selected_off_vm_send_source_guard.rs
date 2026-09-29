@@ -49,13 +49,7 @@ fn selected_ingress_carries_one_source_without_a_detached_term() {
     let selected = operation
         .find("OffVmSendSource")
         .expect("selected HostOp variant remains present");
-    let default = operation
-        .find("OffVmSend {")
-        .expect("default compatibility variant remains present");
-    assert!(
-        operation[default.saturating_sub(80)..default]
-            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
-    );
+    assert!(!operation.contains("OffVmSend {"));
     let selected_variant = &operation[selected..];
     assert!(selected_variant.contains("source: SelectedHostSendSource"));
     assert!(!selected_variant[..selected_variant.find("},").unwrap()].contains("OffHeapTerm"));
@@ -330,11 +324,5 @@ fn local_drop_and_remote_outbox_share_the_owned_terminal() {
 
     let drain = include_str!("../src/run_loop/drain.rs");
     assert!(drain.contains("HostOp::OffVmSendSource { from, dest, source }"));
-    let legacy = drain
-        .find("fn apply_off_vm_send(")
-        .expect("default detached consumer remains present");
-    assert!(
-        drain[legacy.saturating_sub(80)..legacy]
-            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
-    );
+    assert!(!drain.contains("HostOp::OffVmSend {"));
 }

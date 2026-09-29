@@ -5370,8 +5370,6 @@ impl Scheduler {
             // queue the daemon already flushes.
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Send { from, dest, msg } => self.apply_host_send(from, dest, msg.into_term()),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::OffVmSend { from, dest, msg } => self.apply_off_vm_send(from, dest, msg),
             #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::OffVmSendSource { from, dest, source } => {
                 self.kernel.accept_selected_off_vm_send(from, dest, source)

@@ -5432,7 +5432,11 @@ fn send_resolution_error(error: ResolveDestError) -> SendError {
 fn send_dispatch_error(error: EvalDispatchError) -> SendError {
     match error {
         EvalDispatchError::SchedulerGone | EvalDispatchError::Full => SendError::VmStopped,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        EvalDispatchError::Unavailable => SendError::VmStopped,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         EvalDispatchError::Transfer(TermTransferError::DestinationTerminal) => SendError::VmStopped,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         EvalDispatchError::Transfer(error) => SendError::Transfer(error),
     }
 }
@@ -7029,38 +7033,28 @@ mod detached_reply_tests {
         from
     }
 
-    fn fill_ingress(ingress: &tokio::sync::mpsc::Sender<HostOp>) {
-        ingress
-            .try_send(HostOp::Unregister {
-                name: Atom::known("filler"),
-            })
-            .expect("one-slot ingress accepts filler");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn fill_ingress(ingress: &TestIngress) {
+        assert!(
+            ingress
+                .try_send(HostOp::Unregister {
+                    name: Atom::known("filler"),
+                })
+                .is_ok(),
+            "one-slot ingress accepts filler"
+        );
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn assert_reply_op(op: HostOp, target: &DreamPid, value: i64) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let HostOp::OffVmSend { dest, msg, .. } = op else {
-                panic!("expected reply send op, got {op:?}");
-            };
-            assert_eq!(dest, SendDest::LocalPid(target.clone()));
-            let msg = msg.into_term();
-            let ReprView::Tuple(fields) = msg.view() else {
-                panic!("reply is a tagged tuple");
-            };
-            assert_eq!(fields.len(), 2);
-            assert_eq!(fields[1].as_int(), Some(value));
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let HostOp::OffVmSendSource { dest, .. } = op else {
-                panic!("expected selected semantic reply send op, got {op:?}");
-            };
-            assert_eq!(dest, SendDest::LocalPid(target.clone()));
-            let _ = value;
-        }
+        let HostOp::OffVmSendSource { dest, .. } = op else {
+            panic!("expected selected semantic reply send op, got {op:?}");
+        };
+        assert_eq!(dest, SendDest::LocalPid(target.clone()));
+        let _ = value;
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test]
     async fn async_reply_waits_for_ingress_capacity() {
         let (node, ingress, mut ingress_rx, domain, scope, target) = fixture();
@@ -7085,6 +7079,7 @@ mod detached_reply_tests {
         );
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test]
     async fn cancelling_reply_before_ingress_acceptance_does_not_queue_it() {
         let (node, ingress, mut ingress_rx, domain, scope, target) = fixture();
@@ -7131,6 +7126,7 @@ mod detached_reply_tests {
         ));
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn blocking_reply_waits_for_capacity_and_uses_the_same_route() {
         let (node, ingress, mut ingress_rx, domain, scope, target) = fixture();

@@ -52440,8 +52440,6 @@ impl ProcessKernel {
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::OffVmSend { from, dest, msg } => self.off_vm_send(from, dest, msg.into_term()),
             #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::OffVmSendSource { from, dest, source } => {
                 self.accept_selected_off_vm_send(from, dest, source)
@@ -53219,34 +53217,6 @@ impl ProcessKernel {
         };
         let _ = self
             .with_resident_ops(|residents| residents.deliver_send(&from_key, &target, &msg, true));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn off_vm_send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
-        if from.local_parts(self.state().identity_domain()).is_none() {
-            return;
-        }
-        let target = match dest {
-            SendDest::LocalPid(pid) => Some(pid),
-            SendDest::LocalName(name) => self
-                .state()
-                .whereis_name(&AtomIndex::pack(name, 0, 0))
-                .and_then(|target| match target {
-                    RegName::Pid(pid) => Some(pid),
-                    RegName::Port(_) => None,
-                }),
-            SendDest::LocalAliasRef { alias_ref } => {
-                self.deliver_external_alias(&alias_ref, msg, None, false);
-                return;
-            }
-            SendDest::RemotePid(_) | SendDest::RemoteName { .. } | SendDest::AliasRef { .. } => {
-                tracing::warn!("remote or alias send rejected by native process kernel");
-                return;
-            }
-        };
-        if let Some(target) = target {
-            self.deliver_off_vm_send(&target, &msg);
-        }
     }
 
     pub(crate) fn take_queries(&mut self) -> Vec<SubstrateQuery> {
@@ -63070,7 +63040,6 @@ mod tests {
             "    fn drain_host_ops(&mut self) -> bool {",
             "    fn apply_host_op(&mut self, op: HostOp) {",
             "    fn send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {",
-            "    fn off_vm_send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {",
             "    fn drain_queries(&mut self) -> bool {",
             "    fn drain_native_signals(&mut self) -> bool {",
         ] {

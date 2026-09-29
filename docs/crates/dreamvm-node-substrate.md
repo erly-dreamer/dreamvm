@@ -221,9 +221,10 @@ Rust value; the scheduler creates a destination recipe only after the FIFO
 admits the request.
 The inverse composition retains detached `OffHeapTerm` arguments and its
 term-transfer error variant; selected dispatch has no owning-term transfer.
-Inverse off-VM message sends remain a separate `HostOp::OffVmSend` boundary.
-The selected sibling is `HostOp::OffVmSendSource`. Its single
-`SelectedHostSendSource` can retain either an ordinary typed message or the
+The inverse off-VM send entry points return a typed `Unavailable` error until
+their feature tree is retired; they no longer enqueue a detached term. The
+selected `HostOp::OffVmSendSource` carries one
+`SelectedHostSendSource`, which can retain either an ordinary typed message or the
 complete scoped tag and value of a detached reply. Both remain semantic while
 bounded ingress owns the FIFO head, including across scheduler-local capacity
 retry, and every rejection retires the exact source once.

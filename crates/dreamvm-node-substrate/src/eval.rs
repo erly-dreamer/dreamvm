@@ -125,6 +125,9 @@ pub enum EvalDispatchError {
     /// A non-blocking `try_*` operation found the bounded ingress lane full.
     /// Async operations wait for capacity instead of returning this.
     Full,
+    /// The inverse off-VM send route has no owning-term terminal.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    Unavailable,
     /// A term carried an identity that cannot enter this VM.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     Transfer(TermTransferError),
@@ -135,6 +138,8 @@ impl std::fmt::Display for EvalDispatchError {
         match self {
             Self::SchedulerGone => write!(f, "eval scheduler ingress channel closed"),
             Self::Full => write!(f, "eval external-ingress lane is full"),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::Unavailable => write!(f, "inverse off-VM send route is unavailable"),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Transfer(error) => write!(f, "term transfer into eval VM failed: {error}"),
         }
@@ -510,27 +515,12 @@ impl EvalHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`EvalDispatchError::SchedulerGone`] if the VM stops accepting
-    /// sends before this one is queued.
+    /// Returns [`EvalDispatchError::Unavailable`] while the inverse send
+    /// authority is retired.
     ///
-    /// # Cancellation
-    ///
-    /// Dropping the future while waiting for ingress capacity cancels the send
-    /// with no VM-side effect. The message is delivered only once the future
-    /// completes successfully.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn send(&self, dest: SendDest, msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
-        let msg = transfer_off_heap_term_to_vm(msg, self.vm_identity_domain())?;
-        let result = self
-            .ingress
-            .send(HostOp::OffVmSend {
-                from: self.caller.clone(),
-                dest,
-                msg,
-            })
-            .await;
-        self.wake();
-        result.map_err(|_| EvalDispatchError::SchedulerGone)
+    pub async fn send(&self, _dest: SendDest, _msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
+        Err(EvalDispatchError::Unavailable)
     }
 
     /// Selected counterpart to [`Self::send`] retaining one semantic source
@@ -565,23 +555,12 @@ impl EvalHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`EvalDispatchError::SchedulerGone`] if the VM is no longer
-    /// accepting sends.
+    /// Returns [`EvalDispatchError::Unavailable`] while the inverse send
+    /// authority is retired.
     ///
-    /// # Panics
-    ///
-    /// Panics when called from an asynchronous Tokio execution context. Use it
-    /// from an ordinary OS thread or DREAM's thread process home.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send_blocking(&self, dest: SendDest, msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
-        let msg = transfer_off_heap_term_to_vm(msg, self.vm_identity_domain())?;
-        let result = self.ingress.blocking_send(HostOp::OffVmSend {
-            from: self.caller.clone(),
-            dest,
-            msg,
-        });
-        self.wake();
-        result.map_err(|_| EvalDispatchError::SchedulerGone)
+    pub fn send_blocking(&self, _dest: SendDest, _msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
+        Err(EvalDispatchError::Unavailable)
     }
 
     /// Selected blocking counterpart to [`Self::send`].
@@ -609,19 +588,11 @@ impl EvalHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`EvalDispatchError::Full`] when the ingress lane is full, or
-    /// [`EvalDispatchError::SchedulerGone`] when it has closed.
+    /// Returns [`EvalDispatchError::Unavailable`] while the inverse send
+    /// authority is retired.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn try_send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
-        let msg =
-            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&msg), self.vm_identity_domain())?;
-        let result = self.ingress.try_send(HostOp::OffVmSend {
-            from: self.caller.clone(),
-            dest,
-            msg,
-        });
-        self.wake();
-        result.map_err(bounded_dispatch_error)
+    pub fn try_send(&self, _dest: SendDest, _msg: DreamTerm) -> Result<(), EvalDispatchError> {
+        Err(EvalDispatchError::Unavailable)
     }
 
     /// Selected non-blocking counterpart to [`Self::send`].

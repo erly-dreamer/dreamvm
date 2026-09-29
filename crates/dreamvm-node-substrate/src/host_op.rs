@@ -2138,22 +2138,6 @@ pub enum HostOp {
         msg: OffHeapTerm,
     },
 
-    /// Fire-and-forget send from an off-VM [`EvalHandle`](crate::EvalHandle).
-    ///
-    /// Unlike [`Self::Send`], the caller is a synthetic wire identity and is
-    /// deliberately not resident in the Store. Keeping this operation
-    /// distinct prevents the scheduler from weakening the resident-host
-    /// authority required by ordinary native process sends.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    OffVmSend {
-        /// Synthetic caller retained as the distribution `From` identity.
-        from: Pid,
-        /// Where the message goes.
-        dest: SendDest,
-        /// The already-DREAM-converted message term.
-        msg: OffHeapTerm,
-    },
-
     /// Source-free selected send from an off-VM [`EvalHandle`](crate::EvalHandle).
     ///
     /// The scheduler retains this exact source at the HostOp FIFO head while
