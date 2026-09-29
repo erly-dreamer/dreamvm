@@ -31,6 +31,11 @@ intercept. The port feature selects every direct dependency whose term or trap
 protocol is feature-split, and the interpreter's selected feature forwards the
 port selection. Cargo therefore cannot compile the default registry or
 two-argument trap adapter against selected error and destination-build traits.
+The selected crate tests exercise the identity and source-owned open, command,
+and exit paths directly. Retired owning-term port BIF and message-shape tests
+remain in the inverse composition; they do not bring `Term` or legacy
+`Exception` providers into the selected test build. Packet framing tests use
+the selected fallible framer in the selected composition.
 
 Classic and modern network sockets belong to
 [`dreamvm-bif-inet`](dreamvm-bif-inet.md). This crate only owns the generic port

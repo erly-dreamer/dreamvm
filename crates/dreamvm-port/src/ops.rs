@@ -14,22 +14,22 @@
 //! - `port_close/1`: `close_port`.
 //! - `port_info/1-2`: `erts_internal_port_info_1/2`; `erts_bld_port_info`.
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::sync::OnceLock;
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprOwned, ReprView, Term};
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use num_bigint::Sign;
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::port::{BusyLimits, Direction, PacketMode, PortConfig, SpawnIo};
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::port::{PortWrite, PortWriteCompletion};
@@ -41,23 +41,23 @@ use crate::table::{PortIdentityError, PortTable};
 // Atom helpers
 // ---------------------------------------------------------------------------
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom(name: &str) -> Atom {
     // OnceLock cache per atom-literal call site -- avoids repeated allocations.
     Atom::from_utf8(name.as_bytes()).unwrap_or_else(|_| panic!("atom({name:?}) is not valid UTF-8"))
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_term(name: &str) -> Term {
     Term::atom(atom(name))
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn badarg() -> Exception {
     Exception::badarg_no_interner()
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn system_limit() -> Exception {
     Exception::system_limit_no_interner()
 }
@@ -69,7 +69,7 @@ fn system_limit() -> Exception {
 /// Build the standard `{Port, {data, Data}}` port data message.
 ///
 /// OTP: `deliver_read_message`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_data_message(port_id: &DreamPort, data: Vec<u8>, binary_mode: bool) -> Term {
     let port_term = local_port_term(port_id);
     let data_atom = atom_term("data");
@@ -82,7 +82,7 @@ pub fn port_data_message(port_id: &DreamPort, data: Vec<u8>, binary_mode: bool) 
 ///
 /// OTP default port mode is list mode, so bytes are delivered as a proper
 /// list of integers unless the caller passed `binary` (or `{mode,binary}`).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_data_payload(data: Vec<u8>, binary_mode: bool) -> Term {
     if binary_mode {
         Term::binary(data)
@@ -102,7 +102,7 @@ pub fn port_data_payload(data: Vec<u8>, binary_mode: bool) -> Term {
 /// partial line at EOF.
 ///
 /// OTP: `deliver_read_message`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_line_data_payload(data: Vec<u8>, eol: bool, binary_mode: bool) -> Term {
     let line = port_data_payload(data, binary_mode);
     let tag = if eol {
@@ -116,7 +116,7 @@ pub fn port_line_data_payload(data: Vec<u8>, eol: bool, binary_mode: bool) -> Te
 /// Build `{Port, eof}`.
 ///
 /// OTP: `deliver_read_message` EOF path.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_eof_message(port_id: &DreamPort) -> Term {
     let port_term = local_port_term(port_id);
     let eof = atom_term("eof");
@@ -126,7 +126,7 @@ pub fn port_eof_message(port_id: &DreamPort) -> Term {
 /// Build `{Port, closed}`.
 ///
 /// OTP: the close-port delivery path.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_closed_message(port_id: &DreamPort) -> Term {
     let port_term = local_port_term(port_id);
     let closed = atom_term("closed");
@@ -143,7 +143,7 @@ pub fn port_closed_message(port_id: &DreamPort) -> Term {
 /// `trap_exit`). `Reason` is an atom (`normal`).
 ///
 /// OTP: `terminate_port` link-exit propagation.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_exit_message(port_id: &DreamPort, reason: &str) -> Term {
     let port_term = local_port_term(port_id);
     let exit_atom = atom_term("EXIT");
@@ -154,7 +154,7 @@ pub fn port_exit_message(port_id: &DreamPort, reason: &str) -> Term {
 /// Build `{Port, {exit_status, N}}`.
 ///
 /// OTP: `deliver_exit_status`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_exit_status_message(port_id: &DreamPort, status: i32) -> Term {
     let port_term = local_port_term(port_id);
     let exit_status_atom = atom_term("exit_status");
@@ -186,7 +186,7 @@ pub fn port_exit_status_message(port_id: &DreamPort, status: i32) -> Term {
 /// when the port table is full.
 ///
 /// OTP: `erlang:open_port(PortName, PortSettings)`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn open_port(
     port_name: Term,
     opts: Term,
@@ -347,7 +347,7 @@ fn parse_trace_ip_drv_cmd(cmd: &str) -> Option<IpTracerSpec> {
 ///
 /// OTP: `erlang:open_port({spawn, ?RAM_FILE_DRV}, Opts)` with
 /// `?RAM_FILE_DRV = "ram_file_drv"`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn is_ram_file_drv(port_name: &Term) -> bool {
     let ReprView::Tuple(elems) = port_name.view() else {
         return false;
@@ -375,7 +375,7 @@ fn is_ram_file_drv(port_name: &Term) -> bool {
 ///
 /// OTP: `open_port({fd, In, Out}, Opts)` opens the `fd` driver over the two
 /// already-open descriptors.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn fd_port_fds(port_name: &Term) -> Option<(i64, i64)> {
     let ReprView::Tuple(elems) = port_name.view() else {
         return None;
@@ -404,7 +404,7 @@ fn fd_port_fds(port_name: &Term) -> Option<(i64, i64)> {
 /// `open_port` option (`lib/kernel/src/ram_file.erl`), which sets the port to
 /// binary delivery mode. Non-list opts (already validated elsewhere) read as
 /// list mode.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn opts_contains_binary(opts: &Term) -> bool {
     let mut cur = opts.clone();
     loop {
@@ -457,7 +457,7 @@ fn open_ip_tracer_port(
 /// `spawn_executable` (passing explicit args to a `spawn` port has no OTP
 /// equivalent; OTP ignores them or raises `badarg` depending on the version).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) enum PortNameTag {
     /// `{spawn, Cmd}`: run `Cmd` via `/bin/sh -c Cmd`.
     Spawn,
@@ -483,7 +483,7 @@ pub(crate) enum PortNameTag {
 /// command/path the user passed (the `Cmd` for `{spawn, Cmd}`, not the
 /// `/bin/sh` DREAM execs it through, and the `Path` for
 /// `{spawn_executable, Path}`).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_port_name(t: Term) -> Result<(String, Vec<String>, String, PortNameTag), Exception> {
     let ReprOwned::Tuple(elems) = t.into_repr_owned() else {
         return Err(badarg());
@@ -538,7 +538,7 @@ fn parse_port_name(t: Term) -> Result<(String, Vec<String>, String, PortNameTag)
 /// `badarg` (OTP raises `badarg` in this case too: the shell gets the full
 /// command string and explicit `{args, [...]}` has no defined semantics
 /// there).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_port_opts(
     program: String,
     mut args: Vec<String>,
@@ -611,7 +611,7 @@ fn parse_port_opts(
 /// check needs (`line_set` / `byte_packet_set` to detect `line` + `packet`,
 /// `use_stdio` for the `stderr_to_stdout` + `nouse_stdio` conflict, and the
 /// `in` / `out` direction bits).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct OptAcc {
     arg0: Option<String>,
     cd: Option<String>,
@@ -636,7 +636,7 @@ struct OptAcc {
     busy_limits_port: BusyLimits,
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Default for OptAcc {
     fn default() -> Self {
         Self {
@@ -658,7 +658,7 @@ impl Default for OptAcc {
     }
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_one_opt(
     opt: &Term,
     name_tag: PortNameTag,
@@ -838,7 +838,7 @@ fn parse_one_opt(
 ///
 /// OTP: `open_port` `env` option; the port driver spawns the child with the
 /// VM-owned environment table as the base, then merges the per-port overrides.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_env_list(t: &Term) -> Result<Vec<(String, Option<String>)>, Exception> {
     let mut out = Vec::new();
     let mut cur = t.clone();
@@ -879,7 +879,7 @@ fn parse_env_list(t: &Term) -> Result<Vec<(String, Option<String>)>, Exception> 
 ///
 /// OTP: the `am_packet` branch switches on the prefix byte count and goes to
 /// `bad_settings` for anything other than 1/2/4.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
     match t.view() {
         ReprView::Int(n) => match n {
@@ -912,7 +912,7 @@ fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
 /// OTP: `am_busy_limits_port` / `am_busy_limits_msgq` option parsing
 /// (`erts/emulator/beam/erl_bif_port.c:920-975`); `ERL_DRV_BUSY_MSGQ_*`
 /// constants in `erl_driver.h:320-323`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_busy_limits(value: &Term) -> Result<BusyLimits, Exception> {
     // `LIM_MAX = ERL_DRV_BUSY_MSGQ_DISABLED - 1`, where the sentinel is the
     // all-ones machine word (`~0`). On any host that is `usize::MAX`.
@@ -960,7 +960,7 @@ fn parse_busy_limits(value: &Term) -> Result<BusyLimits, Exception> {
 /// OTP: `term_to_Uint` (`erts/emulator/beam/big.c:2312`), which takes a
 /// non-negative small or a non-negative bignum of at most `sizeof(Uint)*8`
 /// bits and answers `BADARG` / `SYSTEM_LIMIT` for everything else.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_to_uint(t: &Term) -> Option<u64> {
     match t.view() {
         ReprView::Int(n) => u64::try_from(n).ok(),
@@ -1103,7 +1103,7 @@ pub fn port_command_owned_policy(
 /// and `$p` on a non-IP-trace port).
 ///
 /// OTP: `erts_port_control` and `trace_ip_control`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_control(
     port_term: Term,
     operation: Term,
@@ -1222,7 +1222,7 @@ pub fn port_close(
 ///
 /// Returns `Exception::badarg` if `port_term` is not a port term local to this
 /// table's identity domain. A merely dead port is not an error.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_unlink(
     port_term: Term,
     caller: &DreamPid,
@@ -1569,7 +1569,7 @@ pub fn port_get_data(port_term: Term, table: &PortTable) -> Result<Term, Excepti
 ///
 /// OTP: `erts_internal_port_info_1`; `make_port_info_term`;
 /// `ERTS_PORT_INFO_1_ITEMS`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_handle = extract_port(table, &port_term)?;
     let Some(port) = table.info_snapshot(&port_handle).map_err(|_| badarg())? else {
@@ -1647,7 +1647,7 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 /// `port_info/2` item).
 ///
 /// OTP: `erts_internal_port_info_2`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Term, Exception> {
     let port_handle = extract_port(table, &port_term)?;
     let item_str = match item.view() {
@@ -1825,7 +1825,7 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
 /// connected}` to the old owner. Only the bang-op path
 /// (`Port ! {self(), {connect, Pid}}`) sends that acknowledgement. See OTP's
 /// `set_port_connected` for the distinction.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub type PortConnectInfo = (DreamPort, DreamPid, DreamPid);
 
 /// Transfer port ownership to a new process (the `erlang:port_connect/2` BIF).
@@ -1852,7 +1852,7 @@ pub type PortConnectInfo = (DreamPort, DreamPid, DreamPid);
 ///
 /// OTP: `erlang:port_connect(Port, Pid)`; `erts_internal_port_connect_2`;
 /// `set_port_connected`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_connect(
     port_term: Term,
     new_owner_term: Term,
@@ -1887,7 +1887,7 @@ pub fn port_connect(
 ///
 /// OTP: `set_port_connected` bang-op path: `deliver_result` builds
 /// `{PortId, connected}` and queues it into the old owner's mailbox.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_connected_message(port_id: &DreamPort) -> Term {
     let port_term = local_port_term(port_id);
     let connected = atom_term("connected");
@@ -2188,7 +2188,7 @@ fn dispatch_bang_op_validated(
 }
 
 /// Extract a VM-owned pid from a local `Repr::Pid` term.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn extract_pid(table: &PortTable, t: &Term) -> Result<DreamPid, Exception> {
     match t.view() {
         ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => Ok(p.clone()),
@@ -2200,7 +2200,7 @@ fn extract_pid(table: &PortTable, t: &Term) -> Result<DreamPid, Exception> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn extract_port(table: &PortTable, t: &Term) -> Result<DreamPort, Exception> {
     match t.view() {
         ReprView::Port(port) if port.local_parts(table.identity_domain()).is_some() => {
@@ -2210,18 +2210,18 @@ fn extract_port(table: &PortTable, t: &Term) -> Result<DreamPort, Exception> {
     }
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn local_port_term(port: &DreamPort) -> Term {
     Term::port(port.clone())
 }
 
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn local_pid_term(pid: &DreamPid) -> Term {
     Term::pid(pid.clone())
 }
 
 /// Convert a `Term` to a `String` (accepts `Repr::Binary` or `Repr::Atom`).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_to_string(t: &Term) -> Result<String, Exception> {
     match t.view() {
         ReprView::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| badarg()),
@@ -2263,7 +2263,7 @@ fn term_to_string(t: &Term) -> Result<String, Exception> {
 /// A byte integer is valid only as a list head. A binary is also valid as the
 /// root or as an improper list tail.
 #[derive(Clone, Copy)]
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum IodataPosition {
     ListHead,
     RootOrTail,
@@ -2275,7 +2275,7 @@ enum IodataPosition {
 /// `ErtsEStack`. Keeping the same traversal state on the heap prevents a long
 /// charlist or deeply nested iolist from consuming one native stack frame per
 /// cons cell.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn flatten_iodata(t: Term) -> Result<Vec<u8>, Exception> {
     let mut out = Vec::new();
     let mut work = vec![(t, IodataPosition::RootOrTail)];
@@ -2303,7 +2303,7 @@ fn flatten_iodata(t: Term) -> Result<Vec<u8>, Exception> {
 }
 
 /// Walk a proper list of `Term`, converting each element to a `String`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn list_to_strings(t: &Term) -> Result<Vec<String>, Exception> {
     let mut out = Vec::new();
     let mut cur = t.clone();
@@ -2322,7 +2322,7 @@ fn list_to_strings(t: &Term) -> Result<Vec<String>, Exception> {
 }
 
 /// Build a `{Key, Value}` 2-tuple.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn info_pair(key: &str, value: Term) -> Term {
     Term::tuple(vec![atom_term(key), value])
 }
@@ -2335,7 +2335,7 @@ fn info_pair(key: &str, value: Term) -> Term {
 /// branch) uses `buf_to_intlist(hpp, prt->name, count, NIL)`. OTP code that
 /// does `is_list(Name)` or pattern-matches `{name, [_|_]}` on the return value
 /// relies on this; returning a binary is a silent BEAM divergence.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn string_to_charlist(s: &str) -> Term {
     s.chars()
         .rev()
@@ -2346,7 +2346,7 @@ fn string_to_charlist(s: &str) -> Term {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use crate::port::PortMessage;
@@ -2378,42 +2378,11 @@ mod tests {
         data: Term,
         table: &mut PortTable,
     ) -> Result<(), Exception> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            port_command(port_term, data, table).map(drop)
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let port = extract_port(table, &port_term)?;
-            let bytes = flatten_iodata(data)?;
-            port_command_owned_policy(
-                &port,
-                bytes,
-                crate::ResidentPortCommandPolicy::default(),
-                table,
-            )
-            .map(drop)
-            .map_err(|_| badarg())
-        }
+        port_command(port_term, data, table).map(drop)
     }
 
     fn take_test_port_messages(table: &mut PortTable) -> Vec<(DreamPort, DreamPid, PortMessage)> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            table.drain_port_messages()
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let mut guard = table
-                .guard_port_deliveries()
-                .expect("test port-delivery staging");
-            let mut messages = Vec::new();
-            while let Some(delivery) = guard.commit_front() {
-                let (port, owner, _binary_mode, _owner_linked, message) = delivery.into_parts();
-                messages.push((port, owner, message));
-            }
-            messages
-        }
+        table.drain_port_messages()
     }
 
     fn make_cat_port(table: &mut PortTable, handle: &tokio::runtime::Handle) -> Term {
@@ -2814,120 +2783,6 @@ mod tests {
         );
         assert!(port_get_data(dead.clone(), &table).is_err());
         assert!(port_set_data(dead, atom_term("x"), &mut table).is_err());
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_owned_port_exit_rewrites_kill_and_closes_once() {
-        let handle = local_handle();
-        let mut table = PortTable::new(VmIdentityDomain::new());
-        let owner = test_owner(&table);
-        let port = table
-            .open_port(
-                &PortConfig {
-                    program: "/bin/cat".to_string(),
-                    binary_mode: true,
-                    ..Default::default()
-                },
-                owner.clone(),
-                &handle,
-            )
-            .expect("open selected port");
-        let prepared = prepare_port_exit_owned(
-            port.clone(),
-            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("kill")),
-            &mut table,
-        )
-        .unwrap_or_else(|rejection| {
-            let (error, _source) = rejection.into_parts();
-            panic!("local selected port rejected: {error:?}")
-        });
-        let SelectedPortExitPreparation::Live(prepared) = prepared else {
-            panic!("selected port remains live")
-        };
-        let PreparedPortLinkExit::Abnormal {
-            owner: linked_owner,
-            from,
-            reason,
-        } = prepared.prepare_link_exit().expect("open-time owner link")
-        else {
-            panic!("kill must rewrite to ordinary abnormal killed");
-        };
-        assert_eq!(linked_owner, &owner);
-        assert_eq!(from, &port);
-        assert_eq!(
-            reason.as_portable_atom().map(erly_symbols::Atom::as_str),
-            Some("killed")
-        );
-        let committed = prepared.commit(&handle);
-        let (closed, reason, replaced_reason) = committed.into_parts();
-        let (closed_port, closed_owner, port_data) = closed.into_parts();
-        assert_eq!(closed_port, port);
-        assert_eq!(closed_owner, owner);
-        assert!(port_data.is_none());
-        assert_eq!(
-            reason.as_portable_atom().map(erly_symbols::Atom::as_str),
-            Some("killed")
-        );
-        assert_eq!(
-            replaced_reason
-                .as_ref()
-                .and_then(dreamvm_term::OwnedTerm::as_portable_atom)
-                .map(erly_symbols::Atom::as_str),
-            Some("kill")
-        );
-        assert!(table.is_empty());
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_dead_port_exit_returns_the_exact_reason_source() {
-        let mut table = PortTable::new(VmIdentityDomain::new());
-        let dead = table
-            .identity_domain()
-            .mint_port(97)
-            .expect("local dead selected port");
-        let source = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
-        let prepared = prepare_port_exit_owned(dead, source, &mut table)
-            .unwrap_or_else(|_| panic!("a dead local port is not a rejection"));
-        let SelectedPortExitPreparation::Missing(source) = prepared else {
-            panic!("a dead selected port cannot acquire close authority")
-        };
-        assert_eq!(
-            source.as_portable_atom().map(erly_symbols::Atom::as_str),
-            Some("boom")
-        );
-        assert!(table.is_empty());
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_port_exit_reservation_rejection_returns_the_exact_reason_source() {
-        let handle = local_handle();
-        let mut table = PortTable::new(VmIdentityDomain::new());
-        let owner = test_owner(&table);
-        let port = table
-            .register_ram_file(true, owner)
-            .expect("register selected port");
-        table.fail_next_monitor_down_reservation_for_test();
-        let source = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
-
-        let rejection = prepare_port_exit_owned(port.clone(), source, &mut table)
-            .err()
-            .expect("selected close reserve must reject before mutation");
-        let (error, source) = rejection.into_parts();
-        assert_eq!(error, PortIdentityError::Storage);
-        assert_eq!(
-            source.as_portable_atom().map(erly_symbols::Atom::as_str),
-            Some("boom")
-        );
-        assert!(table.is_port_open(&port).expect("local selected port"));
-        table
-            .close_port(&port, &handle)
-            .expect("selected port close")
-            .expect("selected port remains live")
-            .retire_port_data()
-            .expect("portable data retirement");
     }
 
     #[test]
@@ -3448,34 +3303,6 @@ mod tests {
     // port_command
     // ------------------------------------------------------------------
 
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_open_returns_identity_and_scalar_limit_failure() {
-        let handle = local_handle();
-        let mut table = PortTable::new(VmIdentityDomain::new());
-        let owner = test_owner(&table);
-        let port = open_port_selected(
-            crate::ResidentPortOpen::RamFile { binary_mode: true },
-            owner.clone(),
-            &mut table,
-            &handle,
-        )
-        .expect("selected RAM-file open");
-        assert_eq!(table.is_port_open(&port), Ok(true));
-
-        table.set_max_ports(1);
-        assert_eq!(
-            open_port_selected(
-                crate::ResidentPortOpen::RamFile { binary_mode: false },
-                owner,
-                &mut table,
-                &handle,
-            ),
-            Err(crate::ResidentPortOpenError::SystemLimit)
-        );
-        assert_eq!(table.len(), 1);
-    }
-
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn port_command_writes_to_cat_stdin() {
@@ -3509,39 +3336,6 @@ mod tests {
                 unreachable!("port BIFs are not HO BIFs")
             }
         }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_port_command_keeps_identity_bytes_and_result_host_owned() {
-        let handle = local_handle();
-        let mut table = PortTable::new(VmIdentityDomain::new());
-        let port = table
-            .register_ram_file(true, test_owner(&table))
-            .expect("local owner");
-        let admission = {
-            let _guard = handle.enter();
-            port_command_owned_policy(
-                &port,
-                vec![2],
-                crate::ResidentPortCommandPolicy::default(),
-                &mut table,
-            )
-        }
-        .expect("linked-in command succeeds without a term result");
-        let crate::ResidentPortCommandAdmission::Write(write) = admission else {
-            panic!("default command policy cannot return nosuspend")
-        };
-        assert!(matches!(
-            write.outcome,
-            crate::SelectedPortWriteOutcome::Command(
-                dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(
-                    PortWriteCompletion::Success
-                )
-            )
-        ));
-        assert!(!write.suspended);
-        assert!(table.has_pending_messages());
     }
 
     #[test]
@@ -5060,5 +4854,196 @@ mod tests {
             }
         }
         assert!(found_owner, "port_info/1 links must include the owner pid");
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+    use crate::port::PortConfig;
+    use dreamvm_term::VmIdentityDomain;
+
+    fn local_handle() -> tokio::runtime::Handle {
+        use std::sync::OnceLock;
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        let rt = RT.get_or_init(|| tokio::runtime::Runtime::new().expect("rt"));
+        rt.handle().clone()
+    }
+
+    fn test_owner(table: &PortTable) -> DreamPid {
+        table
+            .identity_domain()
+            .mint_pid(1, 0)
+            .expect("valid test pid")
+    }
+
+    #[test]
+    fn selected_owned_port_exit_rewrites_kill_and_closes_once() {
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = test_owner(&table);
+        let port = table
+            .open_port(
+                &PortConfig {
+                    program: "/bin/cat".to_string(),
+                    binary_mode: true,
+                    ..Default::default()
+                },
+                owner.clone(),
+                &handle,
+            )
+            .expect("open selected port");
+        let prepared = prepare_port_exit_owned(
+            port.clone(),
+            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("kill")),
+            &mut table,
+        )
+        .unwrap_or_else(|rejection| {
+            let (error, _source) = rejection.into_parts();
+            panic!("local selected port rejected: {error:?}")
+        });
+        let SelectedPortExitPreparation::Live(prepared) = prepared else {
+            panic!("selected port remains live")
+        };
+        let PreparedPortLinkExit::Abnormal {
+            owner: linked_owner,
+            from,
+            reason,
+        } = prepared.prepare_link_exit().expect("open-time owner link")
+        else {
+            panic!("kill must rewrite to ordinary abnormal killed");
+        };
+        assert_eq!(linked_owner, &owner);
+        assert_eq!(from, &port);
+        assert_eq!(
+            reason.as_portable_atom().map(erly_symbols::Atom::as_str),
+            Some("killed")
+        );
+        let committed = prepared.commit(&handle);
+        let (closed, reason, replaced_reason) = committed.into_parts();
+        let (closed_port, closed_owner, port_data) = closed.into_parts();
+        assert_eq!(closed_port, port);
+        assert_eq!(closed_owner, owner);
+        assert!(port_data.is_none());
+        assert_eq!(
+            reason.as_portable_atom().map(erly_symbols::Atom::as_str),
+            Some("killed")
+        );
+        assert_eq!(
+            replaced_reason
+                .as_ref()
+                .and_then(dreamvm_term::OwnedTerm::as_portable_atom)
+                .map(erly_symbols::Atom::as_str),
+            Some("kill")
+        );
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn selected_dead_port_exit_returns_the_exact_reason_source() {
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let dead = table
+            .identity_domain()
+            .mint_port(97)
+            .expect("local dead selected port");
+        let source = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
+        let prepared = prepare_port_exit_owned(dead, source, &mut table)
+            .unwrap_or_else(|_| panic!("a dead local port is not a rejection"));
+        let SelectedPortExitPreparation::Missing(source) = prepared else {
+            panic!("a dead selected port cannot acquire close authority")
+        };
+        assert_eq!(
+            source.as_portable_atom().map(erly_symbols::Atom::as_str),
+            Some("boom")
+        );
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn selected_port_exit_reservation_rejection_returns_the_exact_reason_source() {
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = test_owner(&table);
+        let port = table
+            .register_ram_file(true, owner)
+            .expect("register selected port");
+        table.fail_next_monitor_down_reservation_for_test();
+        let source = dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
+
+        let rejection = prepare_port_exit_owned(port.clone(), source, &mut table)
+            .err()
+            .expect("selected close reserve must reject before mutation");
+        let (error, source) = rejection.into_parts();
+        assert_eq!(error, PortIdentityError::Storage);
+        assert_eq!(
+            source.as_portable_atom().map(erly_symbols::Atom::as_str),
+            Some("boom")
+        );
+        assert!(table.is_port_open(&port).expect("local selected port"));
+        table
+            .close_port(&port, &handle)
+            .expect("selected port close")
+            .expect("selected port remains live")
+            .retire_port_data()
+            .expect("portable data retirement");
+    }
+
+    #[test]
+    fn selected_open_returns_identity_and_scalar_limit_failure() {
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = test_owner(&table);
+        let port = open_port_selected(
+            crate::ResidentPortOpen::RamFile { binary_mode: true },
+            owner.clone(),
+            &mut table,
+            &handle,
+        )
+        .expect("selected RAM-file open");
+        assert_eq!(table.is_port_open(&port), Ok(true));
+
+        table.set_max_ports(1);
+        assert_eq!(
+            open_port_selected(
+                crate::ResidentPortOpen::RamFile { binary_mode: false },
+                owner,
+                &mut table,
+                &handle,
+            ),
+            Err(crate::ResidentPortOpenError::SystemLimit)
+        );
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn selected_port_command_keeps_identity_bytes_and_result_host_owned() {
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let port = table
+            .register_ram_file(true, test_owner(&table))
+            .expect("local owner");
+        let admission = {
+            let _guard = handle.enter();
+            port_command_owned_policy(
+                &port,
+                vec![2],
+                crate::ResidentPortCommandPolicy::default(),
+                &mut table,
+            )
+        }
+        .expect("linked-in command succeeds without a term result");
+        let crate::ResidentPortCommandAdmission::Write(write) = admission else {
+            panic!("default command policy cannot return nosuspend")
+        };
+        assert!(matches!(
+            write.outcome,
+            crate::SelectedPortWriteOutcome::Command(
+                dreamvm_resources::native_trap::SelectedTrapAdmission::Immediate(
+                    PortWriteCompletion::Success
+                )
+            )
+        ));
+        assert!(!write.suspended);
+        assert!(table.has_pending_messages());
     }
 }

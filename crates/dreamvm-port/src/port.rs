@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::NativeOutcome;
@@ -2075,14 +2075,14 @@ fn selected_port_command_badarg_recipe() -> Box<dyn dreamvm_error::ResumeRecipe 
 /// length header. `Raw` and `Line` modes write the payload unframed. A payload
 /// whose length does not fit the header width returns `badarg` (OTP fails the
 /// port with `EINVAL`; see [`Port::write`] for the deviation note).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exception> {
     frame_packet_output_owned(mode, payload.to_vec())
 }
 
 /// Frame an owned payload in place, retaining its allocation when capacity
 /// permits and always retaining it for raw and line modes.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn frame_packet_output_owned(mode: PacketMode, mut payload: Vec<u8>) -> Result<Vec<u8>, Exception> {
     let pb = match mode {
         PacketMode::Raw | PacketMode::Line(_) => return Ok(payload),
@@ -2489,6 +2489,17 @@ fn port_exit_status(status: std::process::ExitStatus) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use super::frame_packet_output_owned_selected as frame_packet_output_owned;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn frame_packet_output(
+        mode: PacketMode,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, SelectedPortWriteError> {
+        frame_packet_output_owned_selected(mode, payload.to_vec())
+    }
 
     fn local_handle() -> tokio::runtime::Handle {
         // Create a single-threaded runtime for tests.
