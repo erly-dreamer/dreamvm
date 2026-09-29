@@ -1918,6 +1918,10 @@ parsing its C-string prefix. It accepts OTP's dot and comma radix spellings,
 including signed zero and exponent forms. Malformed lists and nonlists raise
 `badarg`; the raw owning-Term callback has been deleted.
 
+Selected `erlang:float_to_binary/1` and `float_to_list/1` use OTP's default
+20-digit scientific rendering. They read a lexical float and build the binary
+or charlist in the destination; their raw owning-Term callbacks are deleted.
+
 Selected `erts_internal:term_type/1` classifies the caller's lexical term
 without copying its graph. It returns the pinned OTP type atoms for scalar,
 list, tuple, function, and flat versus large map inputs. The current selected

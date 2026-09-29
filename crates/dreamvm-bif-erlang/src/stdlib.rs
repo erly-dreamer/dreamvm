@@ -6686,14 +6686,23 @@ fn format_float_with_opts(f: f64, opts: &Term) -> Result<String, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/bif.c::float_to_binary_1`
 /// (delegates to `do_float_to_binary` with `opts = NIL`).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_binary", arity = 1, cost = 1)]
-pub fn bif_float_to_binary_1(float: Term) -> Result<Term, Exception> {
-    let f = match float.view() {
-        ReprView::Float(v) => v,
-        _ => return Err(Exception::badarg_no_interner()),
+pub fn bif_float_to_binary_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let text = match selected_float_scientific_20(args) {
+        Ok(text) => text,
+        Err(exception) => return selected_float_format_exception(call, exception),
     };
-    let s = format_float_with_opts(f, &Term::nil())?;
-    Ok(Term::binary(s.into_bytes()))
+    match call.return_binary(args, text.into_bytes()) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_float_format_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
 }
 
 /// `erlang:float_to_binary/2` -- format a float per the option list.
@@ -6712,14 +6721,51 @@ pub fn bif_float_to_binary_2(float: Term, opts: Term) -> Result<Term, Exception>
 /// `erlang:float_to_list/1` -- equivalent to `float_to_list(F, [{scientific, 20}])`.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::float_to_list_1`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_list", arity = 1, cost = 1)]
-pub fn bif_float_to_list_1(float: Term) -> Result<Term, Exception> {
-    let f = match float.view() {
-        ReprView::Float(v) => v,
-        _ => return Err(Exception::badarg_no_interner()),
+pub fn bif_float_to_list_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let text = match selected_float_scientific_20(args) {
+        Ok(text) => text,
+        Err(exception) => return selected_float_format_exception(call, exception),
     };
-    let s = format_float_with_opts(f, &Term::nil())?;
-    Ok(string_to_charlist(&s))
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for byte in text.bytes().rev() {
+            let character = builder.small(i64::from(byte))?;
+            list = builder.cons(character, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_float_format_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_float_scientific_20(args: BifArgs<'_>) -> Result<String, ExceptionSpec> {
+    let float = args
+        .with_term_ref(0, |value| value.as_number())
+        .map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    let Some(TermNumber::Float(float)) = float else {
+        return Err(ExceptionSpec::Badarg);
+    };
+    Ok(format_float_scientific(float, 20))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_float_format_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("one float format call installs one terminal")
 }
 
 /// `erlang:float_to_list/2` -- format a float per the option list as a charlist.
@@ -11709,12 +11755,6 @@ mod phase4_iter_tests {
     }
 
     #[test]
-    fn float_to_binary_1_legacy_matches_otp_scientific_20() {
-        let r = bif_float_to_binary_1_inner(flt(1.0)).unwrap();
-        assert_eq!(bin_str(&r), "1.00000000000000000000e+00");
-    }
-
-    #[test]
     fn float_to_binary_2_short_matches_otp_shortest() {
         let opts = list_of(&[atom("short")]);
         let r = bif_float_to_binary_2_inner(flt(0.1), opts).unwrap();
@@ -11815,12 +11855,6 @@ mod phase4_iter_tests {
         let opts = list_of(&[atom("hex")]);
         let r = bif_float_to_binary_2_inner(flt(1.0), opts);
         assert!(r.is_err());
-    }
-
-    #[test]
-    fn float_to_list_1_returns_charlist() {
-        let r = bif_float_to_list_1_inner(flt(1.0)).unwrap();
-        assert_eq!(charlist_to_string(&r), "1.00000000000000000000e+00");
     }
 
     #[test]

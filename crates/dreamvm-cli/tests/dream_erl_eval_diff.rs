@@ -238,6 +238,7 @@ const VALUE_CASES: &[&str] = &[
     "[$a, $b, $c].",
     "$z - $a.",
     "float_to_list(1.5, [{decimals,2}]).",
+    "{float_to_binary(0.1), float_to_list(0.1), try float_to_binary(1) catch error:badarg -> badarg end, try float_to_list(1) catch error:badarg -> badarg end}.",
     // binary_to_float/1 uses OTP's C-string prefix and accepts either radix.
     "begin F = fun(B) -> try <<(binary_to_float(B)):64/float>> catch error:badarg -> badarg end end, [F(<<\"1.5\">>), F(<<\"1,5\">>), F(<<\"-0,0\">>), F(<<\"1.5\",0,\"junk\">>), F(<<\"1\">>), F(<<\"1.5\",1:1>>), F(<<>>), F(3)] end.",
     // list_to_float/1 validates the full byte list before parsing its prefix.
