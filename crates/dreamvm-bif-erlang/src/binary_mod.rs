@@ -2707,39 +2707,6 @@ fn resolve_scope(pos: i64, len: i64, size: usize) -> Result<(usize, usize), Exce
 
 /// `binary:join(BinList, Separator) -> binary()`.
 ///
-/// Concatenates `BinList` interleaved with `Separator`.  Returns `<<>>`
-/// for an empty list.  Raises `badarg` if any element of `BinList` or
-/// `Separator` is not a binary.
-///
-/// OTP source: `lib/stdlib/src/binary.erl` `join/2` (~line 1122).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "binary",
-    name = "join",
-    arity = 2,
-    cost = 1,
-    charge_owner = "continuation"
-)]
-pub fn bif_binary_join_2(bin_list: Term, separator: Term) -> Result<NativeOutcome, Exception> {
-    if !matches!(separator.view(), ReprView::Binary(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    let (first, tail) = match bin_list.into_repr_owned() {
-        ReprOwned::Nil => return Ok(NativeOutcome::Return(Term::binary(Vec::new()))),
-        ReprOwned::Cons(first, tail) => (first, tail),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    if !matches!(first.view(), ReprView::Binary(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    if matches!(tail.view(), ReprView::Nil) {
-        return Ok(NativeOutcome::Return(first));
-    }
-
-    Ok(start_binary_join(first, tail, separator))
-}
-
 /// Selected lexical `binary:join/2` admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
@@ -2756,181 +2723,16 @@ pub fn bif_binary_join_2_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_binary_join())
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
 const JOIN_BYTES_PER_REDUCTION: usize = 256;
+#[cfg(feature = "term-heap-kernel-migration")]
 const JOIN_LIST_CELLS_PER_REDUCTION: usize = 16;
+#[cfg(feature = "term-heap-kernel-migration")]
 const JOIN_LIST_CELL_UNITS: usize = JOIN_BYTES_PER_REDUCTION / JOIN_LIST_CELLS_PER_REDUCTION;
+#[cfg(feature = "term-heap-kernel-migration")]
 const JOIN_REDUCTIONS_PER_SLICE: usize = 4_000;
+#[cfg(feature = "term-heap-kernel-migration")]
 const JOIN_UNITS_PER_SLICE: usize = JOIN_BYTES_PER_REDUCTION * JOIN_REDUCTIONS_PER_SLICE;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn start_binary_join(first: Term, list: Term, separator: Term) -> NativeOutcome {
-    let mut continuation = Box::new(BinaryJoinContinuation {
-        list,
-        separator,
-        part: Some(BinaryJoinCursor {
-            term: first,
-            offset: 0,
-        }),
-        separator_offset: None,
-        output: Vec::new(),
-    });
-    match continuation.resume() {
-        YieldingBifStep::Yielded { reductions } => {
-            charge_extra_reductions(reductions);
-            NativeOutcome::Yielding(continuation)
-        }
-        YieldingBifStep::Complete { result, reductions } => {
-            charge_extra_reductions(reductions);
-            match result {
-                Ok(value) => NativeOutcome::Return(value),
-                Err(exception) => NativeOutcome::Except(exception),
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct BinaryJoinCursor {
-    term: Term,
-    offset: usize,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct BinaryJoinContinuation {
-    list: Term,
-    separator: Term,
-    part: Option<BinaryJoinCursor>,
-    separator_offset: Option<usize>,
-    output: Vec<u8>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl BinaryJoinContinuation {
-    fn reductions_for(units: usize) -> u32 {
-        units
-            .div_ceil(JOIN_BYTES_PER_REDUCTION)
-            .try_into()
-            .expect("one binary join slice is bounded to 4,000 reductions")
-    }
-
-    fn complete(&mut self, units: usize) -> YieldingBifStep {
-        YieldingBifStep::Complete {
-            result: Ok(Term::binary(std::mem::take(&mut self.output))),
-            reductions: Self::reductions_for(units),
-        }
-    }
-
-    fn badarg(units: usize) -> YieldingBifStep {
-        YieldingBifStep::Complete {
-            result: Err(Exception::badarg_no_interner()),
-            reductions: Self::reductions_for(units),
-        }
-    }
-
-    fn append_segment(
-        output: &mut Vec<u8>,
-        term: &Term,
-        offset: &mut usize,
-        limit: usize,
-    ) -> usize {
-        let ReprView::Binary(bytes) = term.view() else {
-            unreachable!("validated retained binary changed representation");
-        };
-        let take = (bytes.len() - *offset).min(limit);
-        output.extend_from_slice(&bytes[*offset..*offset + take]);
-        *offset += take;
-        take
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl YieldingBifContinuation for BinaryJoinContinuation {
-    fn resume(&mut self) -> YieldingBifStep {
-        let mut units = 0usize;
-        loop {
-            if let Some(mut offset) = self.separator_offset.take() {
-                let copied = Self::append_segment(
-                    &mut self.output,
-                    &self.separator,
-                    &mut offset,
-                    JOIN_UNITS_PER_SLICE - units,
-                );
-                units += copied;
-                let ReprView::Binary(separator) = self.separator.view() else {
-                    return Self::badarg(units);
-                };
-                if offset < separator.len() {
-                    self.separator_offset = Some(offset);
-                }
-                if units == JOIN_UNITS_PER_SLICE {
-                    return YieldingBifStep::Yielded {
-                        reductions: JOIN_REDUCTIONS_PER_SLICE as u32,
-                    };
-                }
-                continue;
-            }
-
-            if let Some(mut cursor) = self.part.take() {
-                let copied = Self::append_segment(
-                    &mut self.output,
-                    &cursor.term,
-                    &mut cursor.offset,
-                    JOIN_UNITS_PER_SLICE - units,
-                );
-                units += copied;
-                let ReprView::Binary(part) = cursor.term.view() else {
-                    return Self::badarg(units);
-                };
-                if cursor.offset < part.len() {
-                    self.part = Some(cursor);
-                }
-                if units == JOIN_UNITS_PER_SLICE {
-                    return YieldingBifStep::Yielded {
-                        reductions: JOIN_REDUCTIONS_PER_SLICE as u32,
-                    };
-                }
-                continue;
-            }
-
-            if matches!(self.list.view(), ReprView::Cons(_, _))
-                && units + JOIN_LIST_CELL_UNITS > JOIN_UNITS_PER_SLICE
-            {
-                return YieldingBifStep::Yielded {
-                    reductions: Self::reductions_for(units),
-                };
-            }
-            let current = std::mem::replace(&mut self.list, Term::nil());
-            match current.into_repr_owned() {
-                ReprOwned::Nil => return self.complete(units),
-                ReprOwned::Cons(head, tail) => {
-                    units += JOIN_LIST_CELL_UNITS;
-                    if !matches!(head.view(), ReprView::Binary(_)) {
-                        return Self::badarg(units);
-                    }
-                    self.list = tail;
-                    self.part = Some(BinaryJoinCursor {
-                        term: head,
-                        offset: 0,
-                    });
-                    self.separator_offset = Some(0);
-                }
-                _ => return Self::badarg(units),
-            }
-        }
-    }
-
-    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-        Box::new(
-            [&mut self.list, &mut self.separator]
-                .into_iter()
-                .chain(self.part.iter_mut().map(|cursor| &mut cursor.term)),
-        )
-    }
-
-    fn term_root_count(&self) -> usize {
-        2 + usize::from(self.part.is_some())
-    }
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn start_binary_join() -> YieldingBifStart {
@@ -2969,8 +2771,11 @@ impl YieldingBifSeed for BinaryJoinSeed {
             separator_len: None,
             part: None,
             pending_part: None,
+            pending_head: None,
             separator_offset: None,
             output: Vec::new(),
+            return_copy: Vec::new(),
+            pending_terminal: None,
             initialized: false,
         }))
     }
@@ -2990,9 +2795,20 @@ struct BinaryJoinContinuation {
     separator_len: Option<usize>,
     part: Option<BinaryJoinCursor>,
     pending_part: Option<BinaryJoinCursor>,
+    pending_head: Option<YieldingRootId>,
     separator_offset: Option<usize>,
     output: Vec<u8>,
+    return_copy: Vec<u8>,
+    pending_terminal: Option<BinaryJoinTerminal>,
     initialized: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum BinaryJoinTerminal {
+    Badarg,
+    ReturnRoot(YieldingRootId),
+    ReturnBinary,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3004,14 +2820,27 @@ impl BinaryJoinContinuation {
             .expect("one binary join slice is bounded")
     }
 
+    fn retry(
+        error: YieldingResumeFailure,
+        units: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match error {
+            YieldingResumeFailure::Allocation
+            | YieldingResumeFailure::Build
+            | YieldingResumeFailure::RootInventory => Ok(YieldingBifStep::Yielded {
+                reductions: Self::reductions_for(units).max(1),
+            }),
+            other => Err(other),
+        }
+    }
+
     fn badarg(
+        &mut self,
         context: &mut YieldingResumeContext<'_>,
         units: usize,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        context.raise_badarg()?;
-        Ok(YieldingBifStep::Complete {
-            reductions: Self::reductions_for(units),
-        })
+        self.pending_terminal = Some(BinaryJoinTerminal::Badarg);
+        self.finish_terminal(context, units)
     }
 
     fn complete(
@@ -3019,12 +2848,67 @@ impl BinaryJoinContinuation {
         context: &mut YieldingResumeContext<'_>,
         units: usize,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let bytes = std::mem::take(&mut self.output);
-        context.return_term(&[], move |builder, roots| {
-            debug_assert!(roots.is_empty());
-            let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
-            builder.select_result(binary)
-        })?;
+        self.pending_terminal = Some(BinaryJoinTerminal::ReturnBinary);
+        self.finish_terminal(context, units)
+    }
+
+    fn return_root(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        root: YieldingRootId,
+        units: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        self.pending_terminal = Some(BinaryJoinTerminal::ReturnRoot(root));
+        self.finish_terminal(context, units)
+    }
+
+    fn finish_terminal(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        mut units: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.pending_terminal.expect("join terminal is retained") {
+            BinaryJoinTerminal::Badarg => {
+                if let Err(error) = context.raise_badarg() {
+                    return Self::retry(error, units);
+                }
+            }
+            BinaryJoinTerminal::ReturnRoot(root) => {
+                if let Err(error) = context.return_root(root) {
+                    return Self::retry(error, units);
+                }
+            }
+            BinaryJoinTerminal::ReturnBinary => {
+                let copied = self.return_copy.len();
+                let remaining = self.output.len() - copied;
+                let take = remaining.min(JOIN_UNITS_PER_SLICE - units);
+                if let Err(error) = Self::reserve_output(&mut self.return_copy, take) {
+                    return Self::retry(error, units);
+                }
+                self.return_copy
+                    .extend_from_slice(&self.output[copied..copied + take]);
+                units += take;
+                if copied + take != self.output.len() {
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: Self::reductions_for(units),
+                    });
+                }
+                let bytes = std::mem::take(&mut self.return_copy);
+                let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                    builder.select_result(binary)
+                });
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(_) => return Self::retry(YieldingResumeFailure::Build, units),
+                };
+                if let Err(error) = context.return_prepared_term_plan(plan) {
+                    return Self::retry(error, units);
+                }
+            }
+        }
+        self.pending_terminal = None;
         Ok(YieldingBifStep::Complete {
             reductions: Self::reductions_for(units),
         })
@@ -3067,36 +2951,71 @@ impl YieldingBifContinuation for BinaryJoinContinuation {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let mut units = 0usize;
+        if self.pending_terminal.is_some() {
+            return self.finish_terminal(context, units);
+        }
         if !self.initialized {
-            let Some(separator_len) = context.binary_len(self.separator)? else {
-                return Self::badarg(context, 0);
-            };
-            self.separator_len = Some(separator_len);
-            let first = match context.pop_list_root(self.list)? {
-                YieldingListCell::Nil => return self.complete(context, 0),
-                YieldingListCell::Improper => return Self::badarg(context, 0),
-                YieldingListCell::Cons { head } => head,
-            };
-            let Some(first_len) = context.binary_len(first)? else {
-                return Self::badarg(context, 0);
-            };
-            let second = match context.pop_list_root(self.list)? {
-                YieldingListCell::Nil => {
-                    context.return_root(first)?;
-                    return Ok(YieldingBifStep::Complete { reductions: 0 });
+            if self.separator_len.is_none() {
+                let separator_len = match context.binary_len(self.separator) {
+                    Ok(Some(len)) => len,
+                    Ok(None) => return self.badarg(context, units),
+                    Err(error) => return Self::retry(error, units),
+                };
+                self.separator_len = Some(separator_len);
+            }
+            if self.part.is_none() {
+                let first = if let Some(head) = self.pending_head.take() {
+                    head
+                } else {
+                    let first = match context.pop_list_root(self.list) {
+                        Ok(first) => first,
+                        Err(error) => return Self::retry(error, units),
+                    };
+                    match first {
+                        YieldingListCell::Nil => return self.complete(context, 0),
+                        YieldingListCell::Improper => return self.badarg(context, 0),
+                        YieldingListCell::Cons { head } => head,
+                    }
+                };
+                let first_len = match context.binary_len(first) {
+                    Ok(Some(len)) => len,
+                    Ok(None) => return self.badarg(context, 0),
+                    Err(error) => {
+                        self.pending_head = Some(first);
+                        return Self::retry(error, units);
+                    }
+                };
+                self.part = Some(BinaryJoinCursor {
+                    root: first,
+                    len: first_len,
+                    offset: 0,
+                });
+            }
+            let second = if let Some(head) = self.pending_head.take() {
+                YieldingListCell::Cons { head }
+            } else {
+                match context.pop_list_root(self.list) {
+                    Ok(second) => second,
+                    Err(error) => return Self::retry(error, units),
                 }
-                YieldingListCell::Improper => return Self::badarg(context, 0),
+            };
+            let second = match second {
+                YieldingListCell::Nil => {
+                    let first = self.part.take().expect("first join part is retained");
+                    return self.return_root(context, first.root, 0);
+                }
+                YieldingListCell::Improper => return self.badarg(context, 0),
                 YieldingListCell::Cons { head } => head,
             };
             units += JOIN_LIST_CELL_UNITS;
-            let Some(second_len) = context.binary_len(second)? else {
-                return Self::badarg(context, units);
+            let second_len = match context.binary_len(second) {
+                Ok(Some(len)) => len,
+                Ok(None) => return self.badarg(context, units),
+                Err(error) => {
+                    self.pending_head = Some(second);
+                    return Self::retry(error, units);
+                }
             };
-            self.part = Some(BinaryJoinCursor {
-                root: first,
-                len: first_len,
-                offset: 0,
-            });
             self.pending_part = Some(BinaryJoinCursor {
                 root: second,
                 len: second_len,
@@ -3122,7 +3041,7 @@ impl YieldingBifContinuation for BinaryJoinContinuation {
                     Ok(copied) => copied,
                     Err(error) => {
                         self.separator_offset = Some(offset);
-                        return Err(error);
+                        return Self::retry(error, units);
                     }
                 };
                 units += copied;
@@ -3150,7 +3069,7 @@ impl YieldingBifContinuation for BinaryJoinContinuation {
                     Ok(copied) => copied,
                     Err(error) => {
                         self.part = Some(cursor);
-                        return Err(error);
+                        return Self::retry(error, units);
                     }
                 };
                 units += copied;
@@ -3158,7 +3077,7 @@ impl YieldingBifContinuation for BinaryJoinContinuation {
                     self.part = Some(cursor);
                 } else if let Err(error) = context.release_root(cursor.root) {
                     self.part = Some(cursor);
-                    return Err(error);
+                    return Self::retry(error, units);
                 }
                 if units == JOIN_UNITS_PER_SLICE {
                     return Ok(YieldingBifStep::Yielded {
@@ -3178,13 +3097,26 @@ impl YieldingBifContinuation for BinaryJoinContinuation {
                     reductions: Self::reductions_for(units),
                 });
             }
-            match context.pop_list_root(self.list)? {
+            let next = if let Some(head) = self.pending_head.take() {
+                YieldingListCell::Cons { head }
+            } else {
+                match context.pop_list_root(self.list) {
+                    Ok(next) => next,
+                    Err(error) => return Self::retry(error, units),
+                }
+            };
+            match next {
                 YieldingListCell::Nil => return self.complete(context, units),
-                YieldingListCell::Improper => return Self::badarg(context, units),
+                YieldingListCell::Improper => return self.badarg(context, units),
                 YieldingListCell::Cons { head } => {
                     units += JOIN_LIST_CELL_UNITS;
-                    let Some(len) = context.binary_len(head)? else {
-                        return Self::badarg(context, units);
+                    let len = match context.binary_len(head) {
+                        Ok(Some(len)) => len,
+                        Ok(None) => return self.badarg(context, units),
+                        Err(error) => {
+                            self.pending_head = Some(head);
+                            return Self::retry(error, units);
+                        }
                     };
                     self.part = Some(BinaryJoinCursor {
                         root: head,
@@ -3204,7 +3136,7 @@ mod selected_binary_join_tests {
     use std::collections::VecDeque;
 
     use super::{
-        BinaryJoinContinuation, JOIN_LIST_CELL_UNITS, JOIN_REDUCTIONS_PER_SLICE,
+        BinaryJoinContinuation, BinaryJoinTerminal, JOIN_LIST_CELL_UNITS, JOIN_REDUCTIONS_PER_SLICE,
         JOIN_UNITS_PER_SLICE,
     };
     use dreamvm_error::{
@@ -3258,9 +3190,18 @@ mod selected_binary_join_tests {
         observed: Vec<u8>,
         visits: usize,
         windows_available: bool,
+        refuse_window_once: bool,
         returned_root: Option<YieldingRootId>,
         returned_build: bool,
         raised_badarg: bool,
+        refuse_term_once: bool,
+        refuse_root_once: bool,
+        refuse_badarg_once: bool,
+        invalid_head_at: Option<usize>,
+        invalid_root: Option<YieldingRootId>,
+        refuse_binary_len_at: Option<usize>,
+        refused_binary_len_root: Option<YieldingRootId>,
+        popped_parts: usize,
     }
 
     impl Destination {
@@ -3284,9 +3225,18 @@ mod selected_binary_join_tests {
                 observed: Vec::new(),
                 visits: 0,
                 windows_available: true,
+                refuse_window_once: false,
                 returned_root: None,
                 returned_build: false,
                 raised_badarg: false,
+                refuse_term_once: false,
+                refuse_root_once: false,
+                refuse_badarg_once: false,
+                invalid_head_at: None,
+                invalid_root: None,
+                refuse_binary_len_at: None,
+                refused_binary_len_root: None,
+                popped_parts: 0,
             }
         }
 
@@ -3333,8 +3283,11 @@ mod selected_binary_join_tests {
                 separator_len: None,
                 part: None,
                 pending_part: None,
+                pending_head: None,
                 separator_offset: None,
                 output: Vec::new(),
+                return_copy: Vec::new(),
+                pending_terminal: None,
                 initialized: false,
             }
         }
@@ -3349,8 +3302,17 @@ mod selected_binary_join_tests {
                 return Err(YieldingResumeFailure::InvalidRoot);
             }
             if let Some(bytes) = self.parts.pop_front() {
+                let index = self.popped_parts;
+                self.popped_parts += 1;
+                let head = self.allocate_binary(bytes);
+                if self.invalid_head_at == Some(index) {
+                    self.invalid_root = Some(head);
+                }
+                if self.refuse_binary_len_at == Some(index) {
+                    self.refused_binary_len_root = Some(head);
+                }
                 return Ok(YieldingListCell::Cons {
-                    head: self.allocate_binary(bytes),
+                    head,
                 });
             }
             Ok(if self.improper_tail {
@@ -3414,6 +3376,13 @@ mod selected_binary_join_tests {
             &mut self,
             binary: YieldingRootId,
         ) -> Result<Option<usize>, YieldingResumeFailure> {
+            if self.refused_binary_len_root == Some(binary) {
+                self.refused_binary_len_root = None;
+                return Err(YieldingResumeFailure::Allocation);
+            }
+            if self.invalid_root == Some(binary) {
+                return Ok(None);
+            }
             Ok(self.binary(binary).map(<[u8]>::len))
         }
 
@@ -3433,6 +3402,9 @@ mod selected_binary_join_tests {
             len: usize,
             visitor: &mut dyn YieldingBinaryWindowVisitor,
         ) -> Result<bool, YieldingResumeFailure> {
+            if std::mem::take(&mut self.refuse_window_once) {
+                return Err(YieldingResumeFailure::Allocation);
+            }
             if !self.windows_available {
                 return Ok(false);
             }
@@ -3484,6 +3456,9 @@ mod selected_binary_join_tests {
         ) -> Result<(), YieldingResumeFailure> {
             assert!(roots.is_empty());
             assert_eq!(target, YieldingBuildTarget::Return);
+            if std::mem::take(&mut self.refuse_term_once) {
+                return Err(YieldingResumeFailure::Allocation);
+            }
             assert!(!self.returned_build);
             self.returned_build = true;
             Ok(())
@@ -3493,6 +3468,9 @@ mod selected_binary_join_tests {
             &mut self,
             returned: YieldingRootId,
         ) -> Result<(), YieldingResumeFailure> {
+            if std::mem::take(&mut self.refuse_root_once) {
+                return Err(YieldingResumeFailure::Allocation);
+            }
             assert!(self.binary(returned).is_some());
             assert!(self.returned_root.is_none());
             self.returned_root = Some(returned);
@@ -3500,6 +3478,9 @@ mod selected_binary_join_tests {
         }
 
         fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+            if std::mem::take(&mut self.refuse_badarg_once) {
+                return Err(YieldingResumeFailure::Allocation);
+            }
             assert!(!self.raised_badarg);
             self.raised_badarg = true;
             Ok(())
@@ -3643,6 +3624,120 @@ mod selected_binary_join_tests {
         assert_eq!(offset, 0);
         assert_eq!(output, b"kept");
         assert_eq!(destination.visits, 0);
+    }
+
+    #[test]
+    fn selected_join_retries_each_terminal_without_losing_its_source() {
+        let mut multi = Destination::new([b"a".to_vec(), b"b".to_vec()], b",".to_vec());
+        multi.refuse_term_once = true;
+        let mut continuation = multi.continuation();
+        let mut context = YieldingResumeContext::new(&mut multi);
+        assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(continuation.output, b"a,b");
+        assert!(matches!(
+            continuation.pending_terminal,
+            Some(BinaryJoinTerminal::ReturnBinary)
+        ));
+        let (step, terminal) = resume(&mut continuation, &mut multi);
+        assert_complete(step, 1);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert!(multi.returned_build);
+        assert_eq!(continuation.output, b"a,b");
+
+        let mut single = Destination::new([b"only".to_vec()], b",".to_vec());
+        single.refuse_root_once = true;
+        let mut continuation = single.continuation();
+        let mut context = YieldingResumeContext::new(&mut single);
+        assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        let Some(BinaryJoinTerminal::ReturnRoot(expected)) = continuation.pending_terminal else {
+            panic!("singleton root must remain pending");
+        };
+        let (step, terminal) = resume(&mut continuation, &mut single);
+        assert_complete(step, 0);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert_eq!(single.returned_root, Some(expected));
+        assert_eq!(single.binary(expected), Some(b"only".as_slice()));
+
+        let mut invalid = Destination::new([b"good".to_vec(), b"bad".to_vec()], b",".to_vec());
+        invalid.invalid_head_at = Some(1);
+        invalid.refuse_badarg_once = true;
+        let mut continuation = invalid.continuation();
+        let mut context = YieldingResumeContext::new(&mut invalid);
+        assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert!(matches!(
+            continuation.pending_terminal,
+            Some(BinaryJoinTerminal::Badarg)
+        ));
+        let (step, terminal) = resume(&mut continuation, &mut invalid);
+        assert_complete(step, 0);
+        assert_eq!(terminal, YieldingResumeTerminal::Raised);
+        assert!(invalid.raised_badarg);
+        assert_eq!(invalid.popped_parts, 2);
+    }
+
+    #[test]
+    fn selected_join_retries_binary_projection_after_popping_a_head() {
+        let mut destination = Destination::new([b"a".to_vec(), b"b".to_vec()], b",".to_vec());
+        destination.refuse_binary_len_at = Some(1);
+        let mut continuation = destination.continuation();
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_yielded(
+            continuation.resume(&mut context).expect("refusal yields"),
+            1,
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert!(continuation.pending_head.is_some());
+        assert_eq!(destination.popped_parts, 2);
+        let (step, terminal) = resume(&mut continuation, &mut destination);
+        assert_complete(step, 1);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert_eq!(destination.observed, b"a,b");
+        assert_eq!(destination.popped_parts, 2);
+    }
+
+    #[test]
+    fn selected_join_retries_a_refused_binary_window_without_copying_twice() {
+        let mut destination = Destination::new([b"a".to_vec(), b"b".to_vec()], b",".to_vec());
+        destination.refuse_window_once = true;
+        let mut continuation = destination.continuation();
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(continuation.part.as_ref().map(|part| part.offset), Some(0));
+        assert!(continuation.output.is_empty());
+        let (step, terminal) = resume(&mut continuation, &mut destination);
+        assert_complete(step, 1);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert_eq!(destination.observed, b"a,b");
+    }
+
+    #[test]
+    fn selected_join_copies_the_return_plan_with_a_bounded_slice() {
+        let large = vec![b'a'; JOIN_UNITS_PER_SLICE + 1];
+        let mut destination = Destination::new([large, b"b".to_vec()], Vec::new());
+        let mut continuation = destination.continuation();
+        let (step, terminal) = resume(&mut continuation, &mut destination);
+        assert_yielded(step, JOIN_REDUCTIONS_PER_SLICE as u32);
+        assert_eq!(terminal, YieldingResumeTerminal::Active);
+
+        let (step, terminal) = resume(&mut continuation, &mut destination);
+        assert_yielded(step, JOIN_REDUCTIONS_PER_SLICE as u32);
+        assert_eq!(terminal, YieldingResumeTerminal::Active);
+        assert_eq!(continuation.output.len(), JOIN_UNITS_PER_SLICE + 2);
+        assert!(continuation.return_copy.len() < continuation.output.len());
+        assert!(matches!(
+            continuation.pending_terminal,
+            Some(BinaryJoinTerminal::ReturnBinary)
+        ));
+
+        let (step, terminal) = resume(&mut continuation, &mut destination);
+        assert_complete(step, 1);
+        assert_eq!(terminal, YieldingResumeTerminal::Returned);
+        assert!(destination.returned_build);
+        assert_eq!(continuation.output[JOIN_UNITS_PER_SLICE + 1], b'b');
     }
 }
 
@@ -4144,23 +4239,6 @@ mod tests {
             .fold(Term::nil(), |acc, &b| Term::cons(bin(b), acc))
     }
 
-    fn finish_native(mut outcome: NativeOutcome) -> Term {
-        loop {
-            match outcome {
-                NativeOutcome::Return(term) => return term,
-                NativeOutcome::Yielding(mut continuation) => match continuation.resume() {
-                    YieldingBifStep::Yielded { .. } => {
-                        outcome = NativeOutcome::Yielding(continuation);
-                    }
-                    YieldingBifStep::Complete { result, .. } => {
-                        return result.expect("native continuation completes");
-                    }
-                },
-                _ => panic!("unexpected native outcome"),
-            }
-        }
-    }
-
     fn compile_pattern(pattern: Term) -> Result<Term, Exception> {
         crate::stdlib::with_test_reference_env(|env| {
             bif_binary_compile_pattern_1_inner(env, pattern)
@@ -4329,94 +4407,6 @@ mod tests {
         let result = bif_binary_split_3_inner(bin(b"a,b,c"), bin(b","), global_opt()).unwrap();
         let expected = build_list(vec![bin(b"a"), bin(b"b"), bin(b"c")]);
         assert_eq!(result, expected);
-    }
-
-    // -----------------------------------------------------------------------
-    // binary:join/2
-    // -----------------------------------------------------------------------
-
-    fn little_opt() -> Term {
-        atom_named("little")
-    }
-
-    /// `binary:join([<<"a">>, <<"b">>, <<"c">>], <<", ">>) -> <<"a, b, c">>`.
-    ///
-    /// OTP: `lib/stdlib/src/binary.erl` `join/2` ~line 1117.
-    #[test]
-    fn join_2_basic() {
-        let parts = list_of_bins(&[b"a", b"b", b"c"]);
-        let result = finish_native(bif_binary_join_2_inner(parts, bin(b", ")).unwrap());
-        assert_eq!(result, bin(b"a, b, c"));
-    }
-
-    /// `binary:join([], <<"sep">>) -> <<>>`.
-    ///
-    /// OTP: `join([], Separator) when is_binary(Separator) -> <<>>`.
-    #[test]
-    fn join_2_empty_list() {
-        let result = finish_native(bif_binary_join_2_inner(Term::nil(), bin(b"sep")).unwrap());
-        assert_eq!(result, bin(b""));
-    }
-
-    /// `binary:join([<<"alone">>], <<", ">>) -> <<"alone">>`.
-    ///
-    /// OTP: `join([H], Separator) ... -> H`.
-    #[test]
-    fn join_2_single_element() {
-        let parts = list_of_bins(&[b"alone"]);
-        let result = finish_native(bif_binary_join_2_inner(parts, bin(b", ")).unwrap());
-        assert_eq!(result, bin(b"alone"));
-    }
-
-    /// Non-binary element in list is badarg.
-    #[test]
-    fn join_2_non_binary_element_is_badarg() {
-        let list = Term::cons(Term::int(42), Term::nil());
-        assert!(bif_binary_join_2_inner(list, bin(b",")).is_err());
-    }
-
-    /// Non-binary separator is badarg.
-    #[test]
-    fn join_2_non_binary_separator_is_badarg() {
-        let parts = list_of_bins(&[b"a", b"b"]);
-        assert!(bif_binary_join_2_inner(parts, Term::int(0)).is_err());
-    }
-
-    #[test]
-    fn join_2_yields_at_the_bounded_copy_budget() {
-        let large = Term::binary(vec![b'a'; JOIN_UNITS_PER_SLICE + 1]);
-        let parts = Term::cons(large, Term::cons(bin(b"b"), Term::nil()));
-        let NativeOutcome::Yielding(mut continuation) =
-            bif_binary_join_2_inner(parts, Term::binary(Vec::new())).expect("valid join starts")
-        else {
-            panic!("copying beyond one activation must yield");
-        };
-        assert_eq!(continuation.term_root_count(), 3);
-        assert_eq!(continuation.term_roots_mut().count(), 3);
-
-        let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
-            panic!("the remaining byte completes in the second activation");
-        };
-        let result = result.expect("valid join completes");
-        let ReprView::Binary(bytes) = result.view() else {
-            panic!("join result must be binary");
-        };
-        assert_eq!(bytes.len(), JOIN_UNITS_PER_SLICE + 2);
-        assert_eq!(bytes[0], b'a');
-        assert_eq!(bytes[JOIN_UNITS_PER_SLICE], b'a');
-        assert_eq!(bytes[JOIN_UNITS_PER_SLICE + 1], b'b');
-        assert!(reductions <= JOIN_REDUCTIONS_PER_SLICE as u32);
-    }
-
-    #[test]
-    fn join_2_bounds_empty_binary_list_traversal() {
-        let empty = Term::binary(Vec::new());
-        let parts = (0..(JOIN_UNITS_PER_SLICE / JOIN_LIST_CELL_UNITS + 2))
-            .fold(Term::nil(), |tail, _| Term::cons(empty.clone(), tail));
-        assert!(matches!(
-            bif_binary_join_2_inner(parts, empty),
-            Ok(NativeOutcome::Yielding(_))
-        ));
     }
 
     // -----------------------------------------------------------------------

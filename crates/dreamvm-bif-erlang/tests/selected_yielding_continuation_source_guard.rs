@@ -225,7 +225,6 @@ fn selected_continuations_keep_only_opaque_roots_and_host_state() {
     }
 
     for (source, legacy) in [
-        (binary, "struct BinaryJoinContinuation"),
         (checksum, "struct Crc32Continuation"),
         (stdlib, "struct LengthContinuation"),
         (stdlib, "struct BinaryToListContinuation"),

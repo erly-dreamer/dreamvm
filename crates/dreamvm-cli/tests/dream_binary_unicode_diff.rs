@@ -28,6 +28,7 @@
 //! - `first/1`, `last/1`, `at/2` -- valid and out-of-range badarg.
 //! - `referenced_byte_size/1`: inline partial bits and retained subbinary roots.
 //! - `list_to_bin/1` and `erlang:iolist_to_binary/1` (iodata).
+//! - `join/2`: empty, singleton, interleaving, and invalid input.
 //! - `compile_pattern/1`: shape tags `bm`/`ac` (the Resource is opaque --
 //!   shape-asserted, not printed).
 //! - `size/1`, `byte_size/1`, `bit_size/1`: partial-bit floor, ceiling, and
@@ -347,6 +348,10 @@ main(_) ->
     Pr("join_basic",  binary:join([<<"a">>, <<"b">>, <<"c">>], <<",">>)),
     Pr("join_empty",  binary:join([], <<",">>)),
     Pr("join_single", binary:join([<<"only">>], <<",">>)),
+    Pr("join_single_same", erts_debug:same(Sub, binary:join([Sub], <<",">>))),
+    Pr("join_bad_separator", Bg(fun() -> binary:join([<<"a">>], wrong) end)),
+    Pr("join_bad_head", Bg(fun() -> binary:join([<<"a">>, wrong], <<",">>) end)),
+    Pr("join_bad_tail", Bg(fun() -> binary:join([<<"a">> | wrong], <<",">>) end)),
 
     halt(0).
 "#;
