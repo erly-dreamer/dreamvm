@@ -445,13 +445,56 @@ pub enum OwnedMessageBuildRecipe {
         reference: i64,
         result: InetAsyncResult,
     },
-    /// One `prim_tty` readiness edge delivered to its exact reader.
-    PrimTtySelect { tty: ResourceRef, reader_ref: Ref },
+    /// One `prim_tty` readiness edge delivered to its exact reader. OTP's
+    /// enif_select carries argv[1] unchanged, including a non-reference term.
+    PrimTtySelect {
+        tty: ResourceRef,
+        reader_token: OwnedTerm,
+    },
 }
 
 impl OwnedMessageBuildRecipe {
     fn atom(name: &[u8]) -> Atom {
         Atom::from_utf8(name).expect("native message recipe atom is valid UTF-8")
+    }
+
+    /// Prepare a destination build with any source-free owned input roles.
+    ///
+    /// `prim_tty` may receive an arbitrary BEAM token in argv[1]. Its token
+    /// remains an exact owned role until the destination imports it alongside
+    /// the `{select, TTY, Token, ready_input}` tuple build. Other recipes have
+    /// no owned roles and use the ordinary rootless plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection before publishing a mailbox value when the
+    /// plan or owned-role vector cannot be prepared.
+    pub fn prepare_plan_with_owned(
+        self,
+    ) -> Result<(PreparedTermBuildPlan, Option<Vec<OwnedTerm>>), RegionSetTermBuildRejection> {
+        match self {
+            Self::PrimTtySelect { tty, reader_token } => {
+                let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+                    let tag = builder.atom(Self::atom(b"select"))?;
+                    let tty = builder.resource(tty)?;
+                    let reader_token = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let ready_input = builder.atom(Self::atom(b"ready_input"))?;
+                    let result = builder.tuple(&[tag, tty, reader_token, ready_input])?;
+                    builder.select_result(result)
+                })?;
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(1)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                owned.push(reader_token);
+                Ok((plan, Some(owned)))
+            }
+            other => other.prepare_plan().map(|plan| (plan, None)),
+        }
     }
 
     /// Materialize this host DTO as one destination-scoped semantic plan.
@@ -515,12 +558,8 @@ impl OwnedMessageBuildRecipe {
                     let result = builder.tuple(&[status, value])?;
                     builder.tuple(&[tag, listener, reference, result])?
                 }
-                Self::PrimTtySelect { tty, reader_ref } => {
-                    let tag = builder.atom(Self::atom(b"select"))?;
-                    let tty = builder.resource(tty)?;
-                    let reader_ref = builder.reference(reader_ref)?;
-                    let ready_input = builder.atom(Self::atom(b"ready_input"))?;
-                    builder.tuple(&[tag, tty, reader_ref, ready_input])?
+                Self::PrimTtySelect { .. } => {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
             };
             builder.select_result(result)
