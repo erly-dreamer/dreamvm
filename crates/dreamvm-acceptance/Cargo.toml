@@ -91,6 +91,8 @@ dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 # substrate have an owner draining them. Same
 # test-only dev-dep stance as the runtime crates above.
 dreamvm-sched = { path = "../dreamvm-sched" }
+# The TLS mesh drives resident selected sends through the ordinary fiber API.
+dreamvm-fiber = { path = "../dreamvm-fiber" }
 erly-etf = { workspace = true }
 # Real-erly-peer differential oracle for the distributed-spawn end-to-end test
 # (`dist_spawn_link_monitor.rs`): a genuine erly initiator dials DREAM, sends a

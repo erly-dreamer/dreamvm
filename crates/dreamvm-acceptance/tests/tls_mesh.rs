@@ -1,93 +1,102 @@
-//! In-process 3-node TLS-dist MESH oracle (v0.5 C8/C9 -- the G1 mesh upgrade).
+//! Real TLS mesh formation, resident registered-name delivery, and nodedown.
 //!
-//! G1a proved cluster formation + crash handling at the *EPMD-registration*
-//! level (the spawned daemons register, and a `kill -9`'d node drops out of
-//! EPMD). That is registration-level evidence; it does not prove the daemons
-//! actually DIALED each other and formed a dist mesh, nor that a dropped peer
-//! fires `{nodedown, Node}` at the dist-link (net_kernel) level rather than just
-//! disappearing from EPMD.
+//! Selected schedulers own every resident mailbox and distribution event.
+//! The tests preserve mutual TLS, private EPMD, off-tick accept, the visible
+//! peer pool, three-node registered-name fanout, survivor nodedown, and
+//! simultaneous-connect convergence without a spurious nodedown.
 //!
-//! These tests upgrade the assertion to the MESH level, in-process, because the
-//! spawned daemons expose no control-plane RPC to read their pool from outside.
-//! They stand up REAL [`DreamNode`]s -- mutual-TLS dist, visible, each
-//! registered with a private EPMD -- and connect them using the SAME primitives
-//! the daemon drives: `dial_seeds` for the outbound side, and the C8 off-tick
-//! path (`detach_acceptor` -> spawned `InboundAcceptor::accept` ->
-//! `reattach_acceptor` + `register_inbound_peer`) for the inbound TLS handshake
-//! -- NOT the older C3 `accept_one`, so the C8 seam has real default-test
-//! coverage here.
-//!
-//! `three_node_tls_mesh_forms_converges_and_nodedowns` asserts:
-//!
-//! 1. **`nodes/0` converges over the wire.** Each node's `nodes()` (the visible
-//!    set) lists the OTHER TWO, established over real loopback mutual-TLS dist
-//!    handshakes -- the actual peer pool, not an EPMD listing.
-//! 2. **A broadcast crosses nodes.** A REG_SEND fanned out from m1 reaches a
-//!    process registered on m2 and m3, over the TLS links.
-//! 3. **Dist-link nodedown.** Dropping m2's links makes the survivors deliver
-//!    `{nodedown, m2@...}` to a `monitor_nodes` subscriber -- the net_kernel
-//!    nodedown (C4), distinct from the EPMD-level drop G1a observed.
-//!
-//! `simultaneous_connect_converges_to_one_link_no_spurious_nodedown` covers the
-//! seeded-mesh boot race: two nodes dialing each other AT THE SAME INSTANT
-//! converge to exactly ONE connection each, with NO spurious `{nodedown}`, via
-//! the OTP `MyNode > Node` tiebreak (`DreamNode::fold_peer`).
-//!
-//! Everything here is real: real TLS sockets, real EPMD, real dist handshakes,
-//! real `DreamNode` routing. No mocking (ADR 0008 spirit). Self-skips when
-//! `epmd` is not runnable (headless-CI convention).
-//!
-//! Run (single-threaded -- they bind dist sockets + a private EPMD):
-//!   cargo test -p dreamvm-acceptance --test tls_mesh -- --test-threads=1
-//!
-//! # OTP reference
-//!
-//! `lib/kernel/src/net_kernel.erl`: `nodes/0` enumerates the `connections`
-//! table (the dist mesh, not EPMD); `monitor_nodes` subscribers get `{nodedown,
-//! Node}` when a dist connection drops (`erts_do_net_exits`); the
-//! simultaneous-connect tiebreak is the `accept_pending` handler's `MyNode >
-//! Node` arbitration + `dist_util:mark_pending`.
+//! OTP references: net_kernel.erl's connection table and monitor_nodes,
+//! dist_util's simultaneous-connect arbitration, and erts_do_net_exits.
 
 mod harness;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_atom_table::AtomTable;
-use dreamvm_distribution::{DistTlsConfig, apply_events_to_table};
-use dreamvm_node::DreamNode;
-use dreamvm_process::{ProcessTable, RegName, SpawnOpts};
-use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
-use erly_symbols::{NodeName, Pid as ErlPid};
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_distribution::DistTlsConfig;
+use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
+use dreamvm_node::{DreamNode, PendingDistSendBatch};
+use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::fiber::spawn_fiber;
+use dreamvm_sched::{RootRustHostConfig, Scheduler};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid};
+use erly_symbols::{Atom, NodeName};
 
 use harness::{EpmdGuard, epmd_available};
 
 const COOKIE: &str = "c9meshcookie";
 const NODE_NAMES: [&str; 3] = ["m1@127.0.0.1", "m2@127.0.0.1", "m3@127.0.0.1"];
 
-/// One mesh member: a real `DreamNode` + its `ProcessTable` + the shared atom
-/// table (kept so the test can intern registered names).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MeshMessage {
+    Ping,
+    NodeDown(String),
+    Other,
+}
+
+type Observations = Arc<Mutex<Vec<MeshMessage>>>;
+
+struct MeshReceiver(Observations);
+struct MessageVisitor(Vec<OwnedTermVisitEvent>);
+
+impl OwnedTermVisitor for MessageVisitor {
+    type Error = ();
+
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        self.0.push(event);
+        Ok(())
+    }
+}
+
+impl RustProcess for MeshReceiver {
+    fn handle_message_owned(&mut self, message: OwnedTerm) -> Vec<OwnedTerm> {
+        let mut visitor = MessageVisitor(Vec::new());
+        message
+            .visit_consuming(&mut visitor)
+            .expect("resident message projects");
+        let message = match visitor.0.as_slice() {
+            [
+                OwnedTermVisitEvent::BeginTuple { arity: 2 },
+                OwnedTermVisitEvent::Atom(tag),
+                OwnedTermVisitEvent::Small(42),
+                OwnedTermVisitEvent::End,
+            ] if tag.as_str() == "ping" => MeshMessage::Ping,
+            [
+                OwnedTermVisitEvent::BeginTuple { arity: 2 },
+                OwnedTermVisitEvent::Atom(tag),
+                OwnedTermVisitEvent::Atom(node),
+                OwnedTermVisitEvent::End,
+            ] if tag.as_str() == "nodedown" => MeshMessage::NodeDown(node.as_str().to_owned()),
+            _ => MeshMessage::Other,
+        };
+        self.0.lock().expect("mesh observations").push(message);
+        Vec::new()
+    }
+}
+
+/// A real TLS node and its sole scheduler authority, driven on this thread.
 struct MeshNode {
     node: DreamNode,
-    proc_table: ProcessTable,
-    atoms: Arc<AtomTable>,
+    scheduler: Scheduler,
+    observations: HashMap<String, Observations>,
     name: NodeName,
-    // Chunk-3b: inbox for poll_all -> apply_events_to_table pattern.
-    dist_tx: DistInboxSender,
-    dist_rx: DistInboxReceiver,
 }
 
 impl MeshNode {
     /// Build a visible, mutual-TLS `DreamNode` registered with the private EPMD,
     /// and bind its dist listener.
     async fn start(name: &str, epmd_addr: SocketAddr, cert: &Path, key: &Path, ca: &Path) -> Self {
-        let atoms = Arc::new(AtomTable::default());
-        let proc_table = ProcessTable::new(Arc::clone(&atoms));
-        let identity_domain = proc_table.identity_domain().clone();
+        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let atoms = scheduler.arc_atom_table();
+        let identity_domain = scheduler.vm_identity_domain().clone();
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
         let name = NodeName::parse(name).expect("valid node name");
         let mut node = DreamNode::with_epmd_in_domain(
@@ -103,41 +112,106 @@ impl MeshNode {
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .expect("mesh node must listen + register with EPMD");
-        let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
         Self {
             node,
-            proc_table,
-            atoms,
+            scheduler,
+            observations: HashMap::new(),
             name,
-            dist_tx,
-            dist_rx,
         }
     }
 
-    /// Spawn a process and register it under `name`, returning its pid.
+    /// Admit an owned-callback resident and register its ordinary mailbox.
     fn spawn_registered(&mut self, name: &str) -> DreamPid {
-        let pid = self.proc_table.spawn(SpawnOpts::default());
-        let idx = self.atoms.intern(name).expect("intern reg name");
-        self.proc_table
-            .register_name(idx, pid.clone())
-            .expect("register name");
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let pid = self
+            .scheduler
+            .admit_root_rust_host(
+                MeshReceiver(Arc::clone(&observations)),
+                RootRustHostConfig::new(SpawnOpts::default(), "tls-mesh-receiver"),
+            )
+            .expect("mesh receiver is admitted");
+        let atom = self
+            .scheduler
+            .arc_atom_table()
+            .intern(name)
+            .expect("registered name");
+        self.scheduler
+            .register_name(atom, pid.clone())
+            .expect("register resident name");
+        self.observations.insert(name.to_owned(), observations);
         pid
     }
 
-    /// The mailbox terms of the process registered under `name` (empty if the
-    /// name is unregistered or the process is gone).
-    fn mailbox_of(&self, name: &str) -> Vec<Term> {
-        let Some(idx) = self.atoms.intern(name).ok() else {
-            return Vec::new();
-        };
-        match self.proc_table.whereis_name(&idx) {
-            Some(RegName::Pid(pid)) => self
-                .proc_table
-                .get(&pid)
-                .map(|p| p.inbox.peek_all())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+    fn mailbox_of(&self, name: &str) -> Vec<MeshMessage> {
+        self.observations
+            .get(name)
+            .map(|messages| messages.lock().expect("mesh observations").clone())
+            .unwrap_or_default()
+    }
+
+    /// Set the already-parsed bare subscription on the actual resident.
+    fn monitor_nodes(&mut self, pid: &DreamPid) {
+        self.scheduler
+            .test_with_resident_mut_preserving_membership(pid, |process| {
+                process.flags.monitor_nodes.push(MonitorNodesOpts::BARE);
+            })
+            .expect("subscriber stays resident");
+    }
+
+    async fn drive(&mut self) {
+        self.node
+            .drive_scheduler_boot_once(&mut self.scheduler)
+            .await
+            .expect("selected TLS distribution drive");
+        for _ in 0..32 {
+            let _ = self.scheduler.run_one();
         }
+    }
+
+    /// Fan out through the same resident send and prepared FIFO as production.
+    async fn broadcast_ping(&mut self) {
+        let targets = self.node.nodes_connected();
+        assert_eq!(targets.len(), 2, "the fanout has both mesh peers");
+        let sent = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::clone(&sent);
+        let fiber = FiberFuture::from_body(
+            FiberBuild {
+                label: "tls-mesh-fanout".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                for node in targets {
+                    fiber
+                        .send(
+                            (Atom::known("mesh_rx"), node),
+                            (Atom::known("ping"), 42_i64),
+                        )
+                        .expect("resident registered-name send");
+                    completed.fetch_add(1, Ordering::Release);
+                }
+                selected_normal_completion()
+            },
+        )
+        .expect("fanout fiber allocates");
+        let _sender = spawn_fiber(&mut self.scheduler, fiber);
+        for _ in 0..64 {
+            let _ = self.scheduler.run_one();
+            let batch = PendingDistSendBatch::take_from(&mut self.scheduler);
+            if !batch.is_empty() {
+                self.node.flush_dist_send_batch(batch).await;
+            }
+            self.drive().await;
+            if sent.load(Ordering::Acquire) == 2 {
+                break;
+            }
+        }
+        assert_eq!(
+            sent.load(Ordering::Acquire),
+            2,
+            "both resident sends acknowledge"
+        );
     }
 
     /// Accept ONE inbound peer through the real C8 off-tick path -- the exact
@@ -243,8 +317,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
     // pathological per-poll stall ever returns.
     let settle = std::time::Instant::now();
     for mn in &mut nodes {
-        let _ = mn.node.poll_all(&mn.dist_tx).await;
-        apply_events_to_table(mn.dist_rx.drain(), &mut mn.proc_table, &mn.atoms);
+        mn.drive().await;
     }
     assert!(
         settle.elapsed() < Duration::from_secs(5),
@@ -274,31 +347,14 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
     {
         let (head, tail) = nodes.split_at_mut(1);
         let m1 = &mut head[0];
-        let from = dreamvm_term::Pid::external(ErlPid::new(
-            NODE_NAMES[0].parse().unwrap(),
-            1,
-            0,
-            m1.node.node_creation(),
-        ));
-        let msg = Term::tuple(vec![
-            Term::atom_indexed(m1.atoms.intern("ping").unwrap()),
-            Term::int(42),
-        ]);
-        let msg = dreamvm_term::OffHeapTerm::detach(&msg);
-        let sent = m1
-            .node
-            .broadcast("mesh_rx", &msg, &from)
-            .await
-            .expect("broadcast must fan out to both peers");
-        assert_eq!(sent, 2, "broadcast must reach both peers");
+        m1.broadcast_ping().await;
 
         // Drive the receivers so the inbound REG_SEND routes into the mailbox.
         for mn in tail.iter_mut() {
             let mut got = false;
             for _ in 0..100 {
-                let _ = mn.node.poll_all(&mn.dist_tx).await;
-                apply_events_to_table(mn.dist_rx.drain(), &mut mn.proc_table, &mn.atoms);
-                if !mn.mailbox_of("mesh_rx").is_empty() {
+                mn.drive().await;
+                if mn.mailbox_of("mesh_rx").contains(&MeshMessage::Ping) {
                     got = true;
                     break;
                 }
@@ -319,11 +375,11 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
     let rx2 = rx_pids[2].clone();
     {
         let n = &mut nodes[0];
-        n.node.monitor_nodes(&rx0, false, false, &mut n.proc_table);
+        n.monitor_nodes(&rx0);
     }
     {
         let n = &mut nodes[2];
-        n.node.monitor_nodes(&rx2, false, false, &mut n.proc_table);
+        n.monitor_nodes(&rx2);
     }
 
     // Drop m2: tear down its links + listener. The survivors observe the dist
@@ -337,12 +393,11 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
         let mut saw_nodedown = false;
         for _ in 0..200 {
             let mn = &mut nodes[survivor_idx];
-            let _ = mn.node.poll_all(&mn.dist_tx).await;
-            apply_events_to_table(mn.dist_rx.drain(), &mut mn.proc_table, &mn.atoms);
+            mn.drive().await;
             if mn
                 .mailbox_of("mesh_rx")
                 .iter()
-                .any(|m| is_nodedown(m.view(), &victim))
+                .any(|m| *m == MeshMessage::NodeDown(victim.clone()))
             {
                 saw_nodedown = true;
                 break;
@@ -397,10 +452,8 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
     // during the connect race would land in a mailbox we can inspect.
     let rx1 = n1.spawn_registered("mesh_rx");
     let rx2 = n2.spawn_registered("mesh_rx");
-    n1.node
-        .monitor_nodes(&rx1, false, false, &mut n1.proc_table);
-    n2.node
-        .monitor_nodes(&rx2, false, false, &mut n2.proc_table);
+    n1.monitor_nodes(&rx1);
+    n2.monitor_nodes(&rx2);
 
     // Detach both acceptors onto spawned tasks so each node's dial can run
     // concurrently with its own accept (the daemon's exact shape).
@@ -465,17 +518,15 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
     // surface as a {nodedown} on either survivor. Poll generously so a stray
     // close would have time to be observed if the tiebreak were wrong.
     for _ in 0..50 {
-        let _ = n1.node.poll_all(&n1.dist_tx).await;
-        apply_events_to_table(n1.dist_rx.drain(), &mut n1.proc_table, &n1.atoms);
-        let _ = n2.node.poll_all(&n2.dist_tx).await;
-        apply_events_to_table(n2.dist_rx.drain(), &mut n2.proc_table, &n2.atoms);
+        n1.drive().await;
+        n2.drive().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     for (mn, who) in [(&n1, NODE_NAMES[0]), (&n2, NODE_NAMES[1])] {
-        let down = mn.mailbox_of("mesh_rx").iter().any(|m| {
-            matches!(m.view(), ReprView::Tuple(e) if !e.is_empty()
-                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "nodedown"))
-        });
+        let down = mn
+            .mailbox_of("mesh_rx")
+            .iter()
+            .any(|message| matches!(message, MeshMessage::NodeDown(_)));
         assert!(
             !down,
             "node {who} must NOT see a spurious nodedown after a simultaneous connect"
@@ -491,21 +542,4 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
         }
         mn.node.stop_listening();
     }
-}
-
-/// Whether `msg` (a mailbox term head) is a `{nodedown, Node}` for `victim`.
-fn is_nodedown(msg: ReprView, victim: &str) -> bool {
-    let ReprView::Tuple(elems) = msg else {
-        return false;
-    };
-    if elems.len() != 2 {
-        return false;
-    }
-    let ReprView::Atom(tag) = elems[0].view() else {
-        return false;
-    };
-    let ReprView::Atom(node) = elems[1].view() else {
-        return false;
-    };
-    tag.atom().as_str() == "nodedown" && node.atom().as_str() == victim
 }

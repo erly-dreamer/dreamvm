@@ -1216,6 +1216,7 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-distribution",
  "dreamvm-error",
+ "dreamvm-fiber",
  "dreamvm-host-runtime",
  "dreamvm-node",
  "dreamvm-node-substrate",
