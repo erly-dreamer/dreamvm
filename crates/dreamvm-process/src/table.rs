@@ -3785,6 +3785,19 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Bind one destination-built ordinary receive event to this route.
+    #[doc(hidden)]
+    pub fn prepare_receive_trace(
+        self,
+        message: OwnedTerm,
+        tracee: Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentSendTraceFailure> {
+        self.prepare_send_trace(crate::ResidentSendTraceRecipe::receive(
+            message, tracee, timestamp,
+        ))
+    }
+
     /// Bind one destination-built selected sequential SEND to this route.
     #[doc(hidden)]
     pub fn prepare_seq_trace_send(

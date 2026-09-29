@@ -6967,6 +6967,32 @@ impl Process {
         result.map(Some)
     }
 
+    /// Copy the exact visible message into an immutable trace source.
+    ///
+    /// The inbox retains its bookmarked root on every refusal. The scheduler
+    /// can retry this operation before it admits another arrival or lets the
+    /// receiver execute, without replaying the message publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn detach_selected_receive_trace_message(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<Option<OwnedTerm>, dreamvm_gc::ProcessOwnedTermDetachFailure> {
+        let Some(holder) = self
+            .rare_opt()
+            .and_then(|rare| rare.selected_receive_trace.as_ref())
+        else {
+            return Ok(None);
+        };
+        self.inbox
+            .with_selected_bookmarked_message(holder.bookmark, |word| {
+                scope.detach_owned_term(lease, word)
+            })
+            .expect("a pending receive trace retains its exact published mailbox entry")
+            .map(Some)
+    }
+
     /// Take the process-owned holder for one bounded scheduler service step.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]

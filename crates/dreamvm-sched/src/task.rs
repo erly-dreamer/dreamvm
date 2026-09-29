@@ -2091,6 +2091,7 @@ impl PendingSelectedPortTrace {
         use dreamvm_process::inbox::{ResidentTracePortParts, ResidentTracePortTarget};
         match (&self.parts, index) {
             (ResidentTracePortParts::Exit { reason, .. }, 0) => Some(reason),
+            (ResidentTracePortParts::Receive { message, .. }, 0) => Some(message),
             (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
             (ResidentTracePortParts::Send { message, .. }, 0) => Some(message),
             (
@@ -2261,6 +2262,9 @@ impl PendingSelectedPortTrace {
             Parts::Exit {
                 tracee, timestamp, ..
             } => (tracee, *timestamp, 4, "exit"),
+            Parts::Receive {
+                tracee, timestamp, ..
+            } => (tracee, *timestamp, 4, "receive"),
             Parts::Call {
                 tracee, timestamp, ..
             } => (tracee, *timestamp, 4, "call"),
@@ -2280,6 +2284,9 @@ impl PendingSelectedPortTrace {
                     dreamvm_process::ResidentSendTraceOperation::Send => "send",
                     dreamvm_process::ResidentSendTraceOperation::SendToNonExistingProcess => {
                         "send_to_non_existing_process"
+                    }
+                    dreamvm_process::ResidentSendTraceOperation::Receive => {
+                        unreachable!("a receive event has its own port parts")
                     }
                 },
             ),
@@ -2318,11 +2325,14 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
             }
-            Parts::Exit { .. } | Parts::Send { .. } => {}
+            Parts::Exit { .. } | Parts::Receive { .. } | Parts::Send { .. } => {}
         }
         match &self.parts {
             Parts::Call { .. } => {}
             Parts::Exit { .. } => {
+                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+            }
+            Parts::Receive { .. } => {
                 push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
             }
             Parts::ExceptionFrom { class, .. } => {

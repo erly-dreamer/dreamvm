@@ -1120,6 +1120,7 @@ pub enum ResidentSeqTraceSendReceiver {
 pub enum ResidentSendTraceOperation {
     Send,
     SendToNonExistingProcess,
+    Receive,
 }
 
 /// Destination-built ordinary selected send trace.
@@ -1175,6 +1176,12 @@ pub enum ResidentTracePortParts {
         operation: ResidentSendTraceOperation,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     },
+    /// `{trace, Tracee, 'receive', Message}` and its timestamped form.
+    Receive {
+        tracee: dreamvm_term::Pid,
+        message: OwnedTerm,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
 }
 
 /// The exact authored target named in a selected send trace.
@@ -1193,6 +1200,7 @@ pub enum ResidentTracePortTarget {
 enum ResidentSendTraceRecipeTarget {
     Rootless(ResidentSendTraceTarget),
     Owned(OwnedTerm),
+    None,
 }
 
 /// Destination-built selected sequential SEND event.
@@ -1288,6 +1296,13 @@ impl ResidentSendTraceRecipe {
     /// Consume the exact source recipe for a source-free IP port encoder.
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {
+        if self.operation == ResidentSendTraceOperation::Receive {
+            return ResidentTracePortParts::Receive {
+                tracee: self.tracee,
+                message: self.message,
+                timestamp: self.timestamp,
+            };
+        }
         ResidentTracePortParts::Send {
             tracee: self.tracee,
             message: self.message,
@@ -1297,6 +1312,9 @@ impl ResidentSendTraceRecipe {
                 }
                 ResidentSendTraceRecipeTarget::Owned(target) => {
                     ResidentTracePortTarget::Owned(target)
+                }
+                ResidentSendTraceRecipeTarget::None => {
+                    unreachable!("a send trace has an authored target")
                 }
             },
             operation: self.operation,
@@ -1312,11 +1330,28 @@ impl ResidentSendTraceRecipe {
         operation: ResidentSendTraceOperation,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
+        assert_ne!(operation, ResidentSendTraceOperation::Receive);
         Self {
             message,
             tracee,
             target: ResidentSendTraceRecipeTarget::Rootless(target),
             operation,
+            timestamp,
+        }
+    }
+
+    /// Keep a copied receiver message for one ordinary enqueue trace.
+    #[doc(hidden)]
+    pub fn receive(
+        message: OwnedTerm,
+        tracee: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            message,
+            tracee,
+            target: ResidentSendTraceRecipeTarget::None,
+            operation: ResidentSendTraceOperation::Receive,
             timestamp,
         }
     }
@@ -1335,6 +1370,7 @@ impl ResidentSendTraceRecipe {
         operation: ResidentSendTraceOperation,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
+        assert_ne!(operation, ResidentSendTraceOperation::Receive);
         Self {
             message,
             tracee,
@@ -1370,7 +1406,7 @@ impl ResidentSendTraceRecipe {
         let root_count = self.root_count();
         let target = match &self.target {
             ResidentSendTraceRecipeTarget::Rootless(target) => Some(target.clone()),
-            ResidentSendTraceRecipeTarget::Owned(_) => None,
+            ResidentSendTraceRecipeTarget::Owned(_) | ResidentSendTraceRecipeTarget::None => None,
         };
         let operation = self.operation;
         let timestamp = self.timestamp;
@@ -1382,37 +1418,40 @@ impl ResidentSendTraceRecipe {
                 _ => "trace_ts",
             }))?;
             let tracee = builder.pid(plan_tracee)?;
-            let operation = builder.atom(erly_symbols::Atom::known(match operation {
+            let operation_atom = builder.atom(erly_symbols::Atom::known(match operation {
                 ResidentSendTraceOperation::Send => "send",
                 ResidentSendTraceOperation::SendToNonExistingProcess => {
                     "send_to_non_existing_process"
                 }
+                ResidentSendTraceOperation::Receive => "receive",
             }))?;
             let message = builder.existing(
                 roots
                     .get(0)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
-            let target = match plan_target {
-                Some(ResidentSendTraceTarget::Pid(pid)) => builder.pid(pid)?,
-                Some(ResidentSendTraceTarget::Alias(alias)) => builder.reference(alias)?,
-                Some(ResidentSendTraceTarget::Port(port)) => builder.port(port)?,
-                Some(ResidentSendTraceTarget::Registered(atom)) => builder.atom(atom)?,
-                Some(ResidentSendTraceTarget::RegisteredAtNode { name, node }) => {
+            let target = match (operation, plan_target) {
+                (ResidentSendTraceOperation::Receive, _) => None,
+                (_, Some(ResidentSendTraceTarget::Pid(pid))) => Some(builder.pid(pid)?),
+                (_, Some(ResidentSendTraceTarget::Alias(alias))) => Some(builder.reference(alias)?),
+                (_, Some(ResidentSendTraceTarget::Port(port))) => Some(builder.port(port)?),
+                (_, Some(ResidentSendTraceTarget::Registered(atom))) => Some(builder.atom(atom)?),
+                (_, Some(ResidentSendTraceTarget::RegisteredAtNode { name, node })) => {
                     let name = builder.atom(name)?;
                     let node = builder.atom(node)?;
-                    builder.tuple(&[name, node])?
+                    Some(builder.tuple(&[name, node])?)
                 }
-                None => builder.existing(
+                (_, None) => Some(builder.existing(
                     roots
                         .get(1)
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?,
+                )?),
             };
             let event = match timestamp {
-                TraceTimestampSnapshot::None => {
-                    builder.tuple(&[trace, tracee, operation, message, target])?
-                }
+                TraceTimestampSnapshot::None => match target {
+                    Some(target) => builder.tuple(&[trace, tracee, operation_atom, message, target])?,
+                    None => builder.tuple(&[trace, tracee, operation_atom, message])?,
+                },
                 TraceTimestampSnapshot::Now {
                     mega_seconds,
                     seconds,
@@ -1422,17 +1461,26 @@ impl ResidentSendTraceRecipe {
                     let seconds = builder.signed_integer(seconds)?;
                     let microseconds = builder.signed_integer(microseconds)?;
                     let timestamp = builder.tuple(&[mega_seconds, seconds, microseconds])?;
-                    builder.tuple(&[trace, tracee, operation, message, target, timestamp])?
+                    match target {
+                        Some(target) => builder.tuple(&[trace, tracee, operation_atom, message, target, timestamp])?,
+                        None => builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?,
+                    }
                 }
                 TraceTimestampSnapshot::Monotonic(time) => {
                     let timestamp = builder.signed_integer(time)?;
-                    builder.tuple(&[trace, tracee, operation, message, target, timestamp])?
+                    match target {
+                        Some(target) => builder.tuple(&[trace, tracee, operation_atom, message, target, timestamp])?,
+                        None => builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?,
+                    }
                 }
                 TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
                     let time = builder.signed_integer(time)?;
                     let unique = builder.signed_integer(unique)?;
                     let timestamp = builder.tuple(&[time, unique])?;
-                    builder.tuple(&[trace, tracee, operation, message, target, timestamp])?
+                    match target {
+                        Some(target) => builder.tuple(&[trace, tracee, operation_atom, message, target, timestamp])?,
+                        None => builder.tuple(&[trace, tracee, operation_atom, message, timestamp])?,
+                    }
                 }
             };
             builder.select_result(event)
@@ -1474,6 +1522,9 @@ impl ResidentSendTraceRecipe {
             .expect("one send trace retains its message root");
         let target = match target {
             Some(target) => ResidentSendTraceRecipeTarget::Rootless(target),
+            None if operation == ResidentSendTraceOperation::Receive => {
+                ResidentSendTraceRecipeTarget::None
+            }
             None => ResidentSendTraceRecipeTarget::Owned(
                 roots
                     .next()
