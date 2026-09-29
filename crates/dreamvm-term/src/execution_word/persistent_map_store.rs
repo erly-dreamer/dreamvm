@@ -4191,6 +4191,7 @@ pub(super) struct PreparedSemanticSource<'source> {
     fragment_schedules: PreparedFragmentSchedules<'source>,
     fragment_map_store_overrides:
         Option<&'source SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>>,
+    available_stores: Option<&'source [bool]>,
     nested_store_indices: &'source SemanticTable<PersistentNestedStoreIdentity, usize>,
     nested_orders: PreparedNestedOrders<'source>,
     nested_entry_checkpoints: &'source [OtpHamtCursorCheckpoint],
@@ -4393,6 +4394,7 @@ impl<'source> PreparedSemanticSource<'source> {
                 .and_then(|overrides| overrides.get(&(owner, object)))
                 .copied()
             {
+                self.require_available_store(store)?;
                 return Ok(SemanticValue::Object(PreparedSemanticObject::Map(
                     SemanticMapLocation::Store(store),
                 )));
@@ -4482,7 +4484,19 @@ impl<'source> PreparedSemanticSource<'source> {
         }
     }
 
+    fn require_available_store(&self, store: usize) -> Result<(), PersistentMapRejection> {
+        if self.available_stores.is_some_and(|available| {
+            !available.get(store).copied().unwrap_or(false)
+        }) {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "Store map was used before dependency sorting completed",
+            });
+        }
+        Ok(())
+    }
+
     fn nested_order(&self, store: usize) -> Result<NestedMapOrder, PersistentMapRejection> {
+        self.require_available_store(store)?;
         self.nested_orders
             .get(store)
             .ok_or(PersistentMapRejection::InvalidHamtInvariant {
@@ -4554,6 +4568,7 @@ impl<'source> PreparedSemanticSource<'source> {
                     .get(&identity)
                     .copied()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                self.require_available_store(store)?;
                 Ok(SemanticValue::Object(PreparedSemanticObject::Map(
                     SemanticMapLocation::Store(store),
                 )))
@@ -7641,6 +7656,7 @@ impl PersistentSemanticPlanBindingSession {
             ),
             fragment_schedules: PreparedFragmentSchedules::Canonical(&plan.fragment_schedules),
             fragment_map_store_overrides: None,
+            available_stores: None,
             nested_store_indices: &plan.nested_store_indices,
             nested_orders: PreparedNestedOrders::Canonical(&plan.nested_orders),
             nested_entry_checkpoints: &plan.nested_entry_checkpoints,
@@ -8118,6 +8134,7 @@ impl PersistentSemanticPlan {
             ),
             fragment_schedules: PreparedFragmentSchedules::Canonical(&self.fragment_schedules),
             fragment_map_store_overrides,
+            available_stores: None,
             nested_store_indices,
             nested_orders: PreparedNestedOrders::Canonical(nested_orders),
             nested_entry_checkpoints,
@@ -8967,6 +8984,7 @@ impl PersistentSemanticWorkspace {
             ),
             fragment_schedules: PreparedFragmentSchedules::Canonical(&self.fragment_schedules),
             fragment_map_store_overrides: Some(&self.fragment_map_store_overrides),
+            available_stores: None,
             nested_store_indices: &self.nested_store_indices,
             nested_orders: PreparedNestedOrders::Canonical(&self.nested_orders),
             nested_entry_checkpoints: &self.nested_entry_checkpoints,
@@ -14714,9 +14732,8 @@ impl OwnedSemanticNestedStoreSortComparator {
     }
 }
 
-/// Compares Store keys against the already sorted Fragment schedules. A key
-/// whose backing contains an opaque Store map still needs dependency ordering
-/// between Store schedules, so this adapter leaves that case unpublished.
+/// Compares Store keys against finished Fragment and child Store schedules.
+/// The source checks each Store projection against completed postorder bits.
 struct OwnedSemanticCrossBackingStoreComparator {
     active: Option<OwnedSemanticNestedStoreSortCompare>,
     pair: OwnedSemanticPairCursor<PreparedSemanticObject>,
@@ -14744,6 +14761,7 @@ impl OwnedSemanticCrossBackingStoreComparator {
         fragments: &[OwnedSemanticMapSorter],
         initial_identity: Option<UniqueFragmentIdentity>,
         foreign_indices: &SemanticTable<UniqueFragmentIdentity, usize>,
+        overrides: &SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>,
         work_budget: usize,
     ) -> Result<OwnedSemanticNestedStoreCompareProgress, PersistentMapRejection> {
         if work_budget == 0 {
@@ -14796,11 +14814,11 @@ impl OwnedSemanticCrossBackingStoreComparator {
             };
             let nested_store = |index: usize| sorter.builder.discovery.stores.get(index);
             let left_source = OwnedSemanticCrossBackingSchedule::borrowed_source_with_sorter(
-                left.key(), sorter, fragments, initial_identity, foreign_indices, None,
+                left.key(), sorter, fragments, initial_identity, foreign_indices, Some(overrides),
                 &fragment_edge, &nested_store, true,
             )?;
             let right_source = OwnedSemanticCrossBackingSchedule::borrowed_source_with_sorter(
-                right.key(), sorter, fragments, initial_identity, foreign_indices, None,
+                right.key(), sorter, fragments, initial_identity, foreign_indices, Some(overrides),
                 &fragment_edge, &nested_store, true,
             )?;
             self.pair.resume(&left_source, &right_source, work_budget)?
@@ -14877,8 +14895,8 @@ pub(super) enum OwnedSemanticOverrideProgress {
 }
 
 /// Retains all finished Fragment schedules while building one nested Store
-/// checkpoint order. Fragment map keys use completed Fragment schedules;
-/// Store-dependent map keys remain an explicit unpublished dependency.
+/// checkpoint order. Exact retained-root dependencies place child Stores
+/// before map-valued parent keys; the source checks completion on use.
 pub(super) struct OwnedSemanticCrossBackingSchedule {
     scalar_initial: Option<OwnedSemanticMapDiscovery>,
     initial_identity: Option<UniqueFragmentIdentity>,
@@ -15140,19 +15158,6 @@ impl OwnedSemanticCrossBackingSchedule {
                 }
                 .get(&identity)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                if sorting_store_key
-                    && !fragments
-                        .get(owner)
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                        .builder
-                        .discovery
-                        .opaque_maps
-                        .is_empty()
-                {
-                    return Err(PersistentMapRejection::SemanticContract {
-                        message: "Store key Fragment has an unsorted opaque Store dependency",
-                    });
-                }
                 PreparedSemanticRoot::Object(PreparedSemanticObject::Fragment {
                     owner: SemanticFragmentOwnerLocus(owner),
                     object: resolved,
@@ -15195,6 +15200,7 @@ impl OwnedSemanticCrossBackingSchedule {
             fragment_owner_schedule_indices: PreparedFragmentScheduleIndices::Direct,
             fragment_schedules: PreparedFragmentSchedules::Borrowed(fragments),
             fragment_map_store_overrides: overrides,
+            available_stores: sorting_store_key.then_some(&sorter.sorted_stores),
             nested_store_indices: &sorter.builder.discovery.indices,
             nested_orders: PreparedNestedOrders::Borrowed(&sorter.builder.orders),
             nested_entry_checkpoints: &sorter.builder.discovery.entry_checkpoints,
@@ -15319,6 +15325,7 @@ impl OwnedSemanticCrossBackingSchedule {
                                 &self.fragments,
                                 self.initial_identity,
                                 &self.foreign_indices,
+                                &self.fragment_map_store_overrides,
                                 1,
                             )? {
                                 OwnedSemanticNestedStoreCompareProgress::Pending { work_charged } => {
@@ -20206,17 +20213,27 @@ mod tests {
             .unwrap(),
         );
         let (opaque_root, opaque_probe) = domains.opaque_store_map(Arc::clone(&opaque_child));
-        let outer = Arc::new(
-            PersistentMapStore::from_hamt_pairs_last_wins(
-                domains.vm.clone(),
-                vec![
-                    (foreign_root, small(1)),
-                    (leaf, small(3)),
-                    (small(4), opaque_root),
-                ],
-            )
-            .unwrap(),
-        );
+        // This test exercises the read-only semantic sorter. The point
+        // insertion hash path does not admit an opaque Fragment key, so use
+        // distinct preplanned physical hashes as other Store tests do.
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let map = match OtpHamtMap::build_preplanned(
+            vec![
+                PreplannedRow::new(MapKeyHash64::from_raw(1), foreign_root, small(1)),
+                PreplannedRow::new(MapKeyHash64::from_raw(2), leaf, small(3)),
+                PreplannedRow::new(MapKeyHash64::from_raw(3), opaque_root, small(4)),
+            ],
+            &PersistentSemantics,
+            &mut workspace,
+        ) {
+            Ok(map) => map,
+            Err(_) => panic!("preplanned cross-backing Store rows must build"),
+        };
+        let outer = Arc::new(PersistentMapStore {
+            vm: domains.vm.clone(),
+            map,
+            order_lineage: PersistentMapOrderLineage::HamtDynamic,
+        });
         drop(opaque_child);
         initial.opaque_maps.push(OwnedSemanticOpaqueMap {
             locus: initial.maps[0],
