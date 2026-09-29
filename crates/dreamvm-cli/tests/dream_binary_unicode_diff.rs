@@ -304,6 +304,16 @@ main(_) ->
     Pr("l2b_basic",   binary:list_to_bin([97, 98, 99])),
     Pr("l2b_nested",  binary:list_to_bin([97, [98, <<"c">>]])),
     Pr("l2b_empty",   binary:list_to_bin([])),
+    Pr("l2b_tail",    binary:list_to_bin([1|<<2>>])),
+    Pr("l2b_bare",    Bg(fun() -> binary:list_to_bin(Sub) end)),
+    Pr("l2b_partial", Bg(fun() -> binary:list_to_bin([Partial]) end)),
+    Pr("l2b_single_same", erts_debug:same(Sub, binary:list_to_bin([Sub]))),
+    Pr("l2b_single_backing", binary:referenced_byte_size(binary:list_to_bin([Sub]))),
+    Pr("l2b_copy_backing", binary:referenced_byte_size(binary:list_to_bin([Sub,<<>>]))),
+    Pr("erl_l2b_tail", erlang:list_to_binary([1|<<2>>])),
+    Pr("erl_l2b_bare", Bg(fun() -> erlang:list_to_binary(Sub) end)),
+    Pr("erl_l2b_partial", Bg(fun() -> erlang:list_to_binary([Partial]) end)),
+    Pr("erl_l2b_single_same", erts_debug:same(Sub, erlang:list_to_binary([Sub]))),
 
     %% --- binary:compile_pattern/1: shape only (tag atom, resource is opaque) ---
     {bm, _} = binary:compile_pattern(<<"rain">>),

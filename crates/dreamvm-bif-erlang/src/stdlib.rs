@@ -6979,6 +6979,7 @@ pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
 /// is the dominant, cheaply-computed term, and exact divisors are latitude per
 /// the reduction-cost-model fidelity decision). Proportional-without-trap per
 /// Gap C.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "list_to_binary",
@@ -6993,6 +6994,371 @@ pub fn bif_list_to_binary(list: Term) -> Result<Term, Exception> {
             Ok(Term::binary(buf))
         }
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+// OTP's binary:list_to_bin/1 and erlang:list_to_binary/1 both enter
+// list_to_bitstring_bif with Unit=8 (erl_iolist.c:903-913). Keep one selected
+// traversal and one destination terminal for the two lexical registrations.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn start_list_to_binary_selected() -> YieldingBifStart {
+    YieldingBifStart::new(ListToBinarySeed)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_binary", arity = 1, cost = 1)]
+pub fn bif_list_to_binary_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_list_to_binary_selected())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ListToBinarySeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for ListToBinarySeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [source] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(ListToBinaryContinuation {
+            source: *source,
+            phase: ListToBinaryPhase::Size,
+            stack: Vec::new(),
+            top_cursor: None,
+            top_cells: 0,
+            top_binary_tail: false,
+            first_head: None,
+            singleton_binary: None,
+            size: 0,
+            output: Vec::new(),
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const LIST_TO_BINARY_WORK_PER_SLICE: usize = 32_000;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListToBinaryPhase {
+    Size,
+    Copy,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IolistPosition {
+    Top,
+    Head,
+    Tail,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+struct IolistFrame {
+    root: YieldingRootId,
+    position: IolistPosition,
+    binary: Option<(usize, usize)>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ListToBinaryContinuation {
+    source: YieldingRootId,
+    phase: ListToBinaryPhase,
+    stack: Vec<IolistFrame>,
+    top_cursor: Option<YieldingRootId>,
+    top_cells: u8,
+    top_binary_tail: bool,
+    first_head: Option<YieldingRootId>,
+    singleton_binary: Option<YieldingRootId>,
+    size: usize,
+    output: Vec<u8>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ListToBinaryContinuation {
+    fn reductions(work: usize) -> u32 {
+        u32::try_from(work.div_ceil(32)).expect("one iolist slice has bounded work")
+    }
+
+    fn badarg(
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_badarg()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn system_limit(
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.raise_system_limit()?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn start_cursor(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.stack
+            .try_reserve(1)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        let root = context.retain_root(self.source)?;
+        self.top_cursor = Some(root);
+        self.stack.push(IolistFrame {
+            root,
+            position: IolistPosition::Top,
+            binary: None,
+        });
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        // Keep the completed output until publication succeeds. In particular,
+        // an allocation or destination refusal cannot consume the only copy.
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.output.len())
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        bytes.extend_from_slice(&self.output);
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+            builder.select_result(binary)
+        })
+        .map_err(|_| YieldingResumeFailure::Build)?;
+        // This terminal restores the context to Active on refusal.
+        context.return_prepared_term_plan(plan)?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ListToBinaryContinuation {
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0usize;
+        if self.top_cursor.is_none() {
+            self.start_cursor(context)?;
+        }
+        loop {
+            if self.stack.is_empty() {
+                if self.phase == ListToBinaryPhase::Size
+                    && self.top_cells == 1
+                    && !self.top_binary_tail
+                {
+                    if let Some(binary) = self.singleton_binary {
+                        // OTP returns the exact head for [Binary], preserving
+                        // the subbinary's backing and sharing identity.
+                        context.return_root(binary)?;
+                        return Ok(YieldingBifStep::Complete {
+                            reductions: Self::reductions(work),
+                        });
+                    }
+                }
+                if self.phase == ListToBinaryPhase::Size {
+                    if let Some(binary) = self.singleton_binary {
+                        context.release_root(binary)?;
+                        self.singleton_binary = None;
+                    }
+                }
+                if self.phase == ListToBinaryPhase::Copy || self.size == 0 {
+                    if self.output.len() != self.size {
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    }
+                    return self.publish(context, work);
+                }
+                self.start_cursor(context)?;
+                self.phase = ListToBinaryPhase::Copy;
+            }
+            if work >= LIST_TO_BINARY_WORK_PER_SLICE {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: Self::reductions(work),
+                });
+            }
+
+            let index = self.stack.len() - 1;
+            let frame = self.stack[index];
+            if let Some((len, offset)) = frame.binary {
+                if offset == len {
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                    work += 4;
+                    continue;
+                }
+                let take = (len - offset).min(LIST_TO_BINARY_WORK_PER_SLICE - work);
+                self.output
+                    .try_reserve(take)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                let before = self.output.len();
+                let projected = context.with_binary_window(frame.root, offset, take, |bytes| {
+                    self.output.extend_from_slice(bytes);
+                });
+                match projected {
+                    Ok(Some(())) => self.stack[index].binary = Some((len, offset + take)),
+                    Ok(None) => {
+                        self.output.truncate(before);
+                        return Err(YieldingResumeFailure::Projection);
+                    }
+                    Err(error) => {
+                        self.output.truncate(before);
+                        return Err(error);
+                    }
+                }
+                work += take;
+                continue;
+            }
+
+            if frame.position != IolistPosition::Top {
+                if let Some(len) = context.binary_len(frame.root)? {
+                    if self.phase == ListToBinaryPhase::Size {
+                        let Some(size) = self.size.checked_add(len) else {
+                            return Self::system_limit(context, work);
+                        };
+                        let Some(bits) = size.checked_mul(8) else {
+                            return Self::system_limit(context, work);
+                        };
+                        let Ok(bits) = u64::try_from(bits) else {
+                            return Self::system_limit(context, work);
+                        };
+                        if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                            return Self::system_limit(context, work);
+                        }
+                        self.size = size;
+                        if frame.position == IolistPosition::Tail
+                            && Some(frame.root) == self.top_cursor
+                        {
+                            self.top_binary_tail = true;
+                        }
+                        if self.first_head == Some(frame.root) {
+                            self.singleton_binary = Some(frame.root);
+                            self.first_head = None;
+                        } else {
+                            context.release_root(frame.root)?;
+                        }
+                        self.stack.pop();
+                    } else {
+                        self.stack[index].binary = Some((len, 0));
+                    }
+                    work += 4;
+                    continue;
+                }
+                if frame.position == IolistPosition::Head {
+                    if let Some(byte) = context.small_integer(frame.root)? {
+                        if !(0..=255).contains(&byte) {
+                            return Self::badarg(context, work);
+                        }
+                        if self.phase == ListToBinaryPhase::Size {
+                            let Some(size) = self.size.checked_add(1) else {
+                                return Self::system_limit(context, work);
+                            };
+                            let Some(bits) = size.checked_mul(8) else {
+                                return Self::system_limit(context, work);
+                            };
+                            let Ok(bits) = u64::try_from(bits) else {
+                                return Self::system_limit(context, work);
+                            };
+                            if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                                return Self::system_limit(context, work);
+                            }
+                            self.size = size;
+                        } else {
+                            self.output
+                                .try_reserve(1)
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                            self.output.push(byte as u8);
+                        }
+                        if self.first_head == Some(frame.root) {
+                            self.first_head = None;
+                        }
+                        context.release_root(frame.root)?;
+                        self.stack.pop();
+                        work += 4;
+                        continue;
+                    }
+                }
+            }
+
+            // Reserve the child frame before the destructive list pop. The
+            // destination's pop is itself method-atomic on every refusal.
+            self.stack
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            if self.first_head == Some(frame.root) {
+                self.first_head = None;
+            }
+            match context.pop_list_root(frame.root)? {
+                YieldingListCell::Nil => {
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                }
+                YieldingListCell::Improper => return Self::badarg(context, work),
+                YieldingListCell::Cons { head } => {
+                    if self.phase == ListToBinaryPhase::Size && Some(frame.root) == self.top_cursor
+                    {
+                        if self.top_cells == 0 {
+                            self.first_head = Some(head);
+                        }
+                        self.top_cells = self.top_cells.saturating_add(1);
+                    }
+                    self.stack[index].position = IolistPosition::Tail;
+                    self.stack.push(IolistFrame {
+                        root: head,
+                        position: IolistPosition::Head,
+                        binary: None,
+                    });
+                }
+            }
+            work += 4;
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for ListToBinaryContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
     }
 }
 

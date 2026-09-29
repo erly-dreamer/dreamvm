@@ -860,6 +860,13 @@ happened. The count comes from the body because a `len(argN)` descriptor sees
 neither shape that matters: only the top-level spine of a nested iolist, and a
 binary argument's bytes where OTP visits one element.
 
+Selected `erlang:list_to_binary/1` and `binary:list_to_bin/1` share a bounded
+two-pass walk over retained roots. The first pass validates and sizes nested
+iolists, including a binary improper tail; the second copies bytes into a
+destination build. A singleton binary list returns its exact head, retaining
+its backing. Publication refusal leaves the traversal and roots available for
+retry, and a result beyond the resident binary extent raises `system_limit`.
+
 ### Read-only binary payloads
 
 A BIF that only reads its binary argument reads it where it already is.

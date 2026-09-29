@@ -3677,23 +3677,34 @@ fn parse_endianness(endianness: &Term) -> Result<bool, Exception> {
 // as `erlang:list_to_binary/1`. In DREAM, we call our existing `list_to_binary`
 // logic directly.
 //
-// Note: the top-level argument must be a proper list (like `erlang:list_to_binary`);
-// a bare binary at the top level is NOT accepted (OTP: `is_list/1` check before
-// delegation).
+// The top-level argument must be a list, though its final improper tail may
+// be a whole-byte binary. A bare binary is not accepted.
 
 /// `binary:list_to_bin(IoList) -> binary()`.
 ///
 /// Works exactly like `erlang:list_to_binary/1`.  The input must be an iolist
-/// (a proper list of bytes, binaries, and nested iolists); a bare binary at
-/// the top level is `badarg`.
+/// (a list of bytes, binaries, and nested iolists, optionally ending in a
+/// binary tail); a bare binary at the top level is `badarg`.
 ///
 /// OTP source: `lib/stdlib/src/binary.erl` `list_to_bin/1` (~line 427):
 /// `list_to_bin(_) -> erlang:nif_error(undef)` -- NIF delegating to
 /// `erlang:list_to_binary/1`'s C path.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "list_to_bin", arity = 1, cost = 1)]
 pub fn bif_binary_list_to_bin_1(iolist: Term) -> Result<Term, Exception> {
     // Delegate directly to the erlang:list_to_binary inner function.
     crate::stdlib::bif_list_to_binary_inner(iolist)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "list_to_bin", arity = 1, cost = 1)]
+pub fn bif_binary_list_to_bin_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(
+        crate::stdlib::start_list_to_binary_selected(),
+    )
 }
 
 // ---------------------------------------------------------------------------
