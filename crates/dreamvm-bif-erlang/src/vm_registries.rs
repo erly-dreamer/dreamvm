@@ -306,6 +306,8 @@ pub struct ModuleTracer {
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
+    /// Per-VM source for `erlang:unique_integer/{0,1}`.
+    pub(crate) unique_integer_counter: AtomicU64,
     /// Canonical VM identity domain for references minted by selected BIFs.
     identity_domain: dreamvm_term::VmIdentityDomain,
     /// Weak same-VM recovery authority for canonical counters references.
@@ -871,6 +873,16 @@ pub struct VmRegistries {
 pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 impl VmRegistries {
+    /// Mint the next VM-local unique integer without wrapping or reuse.
+    pub(crate) fn next_unique_integer(&self) -> Option<i64> {
+        self.unique_integer_counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |next| {
+                (next <= i64::MAX as u64).then(|| next + 1)
+            })
+            .ok()
+            .and_then(|value| i64::try_from(value).ok())
+    }
+
     /// Whether a tracer identity is an internal process of this VM.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn accepts_selected_trace_pid(&self, pid: &dreamvm_term::Pid) -> bool {
@@ -1071,6 +1083,7 @@ impl VmRegistries {
         let counters_magic_references =
             crate::counters::CountersMagicReferenceDomain::new(identity_domain.clone());
         Self {
+            unique_integer_counter: AtomicU64::new(1),
             identity_domain: identity_domain.clone(),
             counters_magic_references,
             blocking_pool: Arc::new(
@@ -1334,6 +1347,19 @@ pub fn spawn_defaults_snapshot() -> dreamvm_process::SpawnDefaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_integer_source_is_per_vm_and_never_wraps() {
+        let a = VmRegistries::new();
+        let b = VmRegistries::new();
+        assert_eq!(a.next_unique_integer(), Some(1));
+        assert_eq!(a.next_unique_integer(), Some(2));
+        assert_eq!(b.next_unique_integer(), Some(1));
+        a.unique_integer_counter
+            .store(i64::MAX as u64, Ordering::SeqCst);
+        assert_eq!(a.next_unique_integer(), Some(i64::MAX));
+        assert_eq!(a.next_unique_integer(), None);
+    }
 
     #[test]
     fn debugger_boot_mode_is_isolated_per_vm() {

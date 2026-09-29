@@ -167,6 +167,10 @@ clock values in the caller's destination. Unit-converting `/1` getters retain
 one native tick sample and the unit root through a bounded yielding
 conversion. They admit positive arbitrary-size frequencies, floor signed
 results exactly, and install the result before retiring the source.
+Selected `erlang:unique_integer/{0,1}` mints from a per-VM counter. The `/1`
+form validates the complete proper modifier list in bounded slices before
+minting once, then retains that value across destination refusal. The counter
+stops before signed machine overflow rather than reusing a value.
 Selected `io:printable_range/0` reads the VM's `+pc` setting and installs
 `latin1` or `unicode` as a scalar atom in the caller's destination.
 The pinned preloaded `erts_internal:dynamic_node_name/{0,1}` BEAM bodies own

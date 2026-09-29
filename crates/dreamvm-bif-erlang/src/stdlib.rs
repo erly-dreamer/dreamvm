@@ -4613,9 +4613,30 @@ fn next_unique_integer() -> i64 {
 ///
 /// OTP source: `erlang.erl` `unique_integer/0`. DREAM returns a strictly
 /// increasing positive value (a superset of the `[]` contract -- still unique).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 0, cost = 1)]
 pub fn bif_unique_integer_0() -> Result<Term, Exception> {
     Ok(Term::int(next_unique_integer()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 0, cost = 1)]
+pub fn bif_unique_integer_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let value = crate::vm_registries::with_current_or_fallback(|vm| vm.next_unique_integer());
+    let Some(value) = value else {
+        return call.raise(ExceptionSpec::SystemLimit)
+            .expect("an exhausted unique integer source leaves the exception terminal available");
+    };
+    call.return_built(args, &[], move |builder| {
+        let integer = builder.signed_integer(value)?;
+        builder.select(integer)
+    }).unwrap_or_else(|rejection| {
+        call.raise(crate::arith::selected_install_exception(rejection))
+            .expect("a rejected unique integer leaves the exception terminal available")
+    })
 }
 
 /// `erlang:unique_integer/1` -- a unique integer with the requested properties.
@@ -4632,6 +4653,7 @@ pub fn bif_unique_integer_0() -> Result<Term, Exception> {
 ///
 /// OTP source: `erlang.erl` `unique_integer/1` (badarg on improper list or
 /// bad modifier).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 1, cost = 1)]
 pub fn bif_unique_integer_1(modifiers: Term) -> Result<Term, Exception> {
     // Validate the modifier list: proper list of `positive` | `monotonic`.
@@ -4651,6 +4673,111 @@ pub fn bif_unique_integer_1(modifiers: Term) -> Result<Term, Exception> {
         }
     }
     Ok(Term::int(next_unique_integer()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 1, cost = 1)]
+pub fn bif_unique_integer_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(UniqueIntegerSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct UniqueIntegerSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for UniqueIntegerSeed {
+    fn root_seed_count(&self) -> usize { 1 }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        maps: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [modifiers] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !maps.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(UniqueIntegerContinuation {
+            modifiers: *modifiers,
+            outcome: UniqueIntegerOutcome::Validating,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct UniqueIntegerContinuation {
+    modifiers: YieldingRootId,
+    outcome: UniqueIntegerOutcome,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum UniqueIntegerOutcome {
+    Validating,
+    Value(i64),
+    Badarg,
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for UniqueIntegerContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if matches!(self.outcome, UniqueIntegerOutcome::Validating) {
+            for _ in 0..64 {
+                match context.pop_list_root(self.modifiers)? {
+                    YieldingListCell::Nil => {
+                        context.release_root(self.modifiers)?;
+                        self.outcome = crate::vm_registries::with_current_or_fallback(|vm| vm.next_unique_integer())
+                            .map_or(UniqueIntegerOutcome::SystemLimit, UniqueIntegerOutcome::Value);
+                        break;
+                    }
+                    YieldingListCell::Improper => {
+                        self.outcome = UniqueIntegerOutcome::Badarg;
+                        break;
+                    }
+                    YieldingListCell::Cons { head } => {
+                        let valid = context.atom_identity(head)?
+                            .is_some_and(|atom| matches!(atom.as_str(), "positive" | "monotonic"));
+                        context.release_root(head)?;
+                        if !valid {
+                            self.outcome = UniqueIntegerOutcome::Badarg;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matches!(self.outcome, UniqueIntegerOutcome::Validating) {
+                return Ok(YieldingBifStep::Yielded { reductions: 2 });
+            }
+        }
+        let terminal = match self.outcome {
+            UniqueIntegerOutcome::Value(value) => context.return_term(&[], |builder, _| {
+                let integer = builder.signed_integer(value)?;
+                builder.select_result(integer)
+            }),
+            UniqueIntegerOutcome::Badarg => context.raise_badarg(),
+            UniqueIntegerOutcome::SystemLimit => context.raise_system_limit(),
+            UniqueIntegerOutcome::Validating => unreachable!("the scan returns before its terminal"),
+        };
+        match terminal {
+            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+            Err(YieldingResumeFailure::Allocation | YieldingResumeFailure::Build | YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 1 })
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Used by `proc_lib:init_p/5` to record the initial call in the process
