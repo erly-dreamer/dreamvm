@@ -828,15 +828,46 @@ pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
 
     match beam.chunk(&chunk_id) {
         Some(raw) if !raw.data.is_empty() => {
-            let mut result = Vec::new();
-            if result.try_reserve_exact(raw.data.len()).is_err() {
+            let Some(start) = (raw.data.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)
+            else {
+                return call
+                    .raise(ExceptionSpec::RustPanic)
+                    .expect("beamfile chunk offset terminal");
+            };
+            if bytes.get(start..start.saturating_add(raw.data.len())) != Some(raw.data) {
+                return call
+                    .raise(ExceptionSpec::RustPanic)
+                    .expect("beamfile chunk slice terminal");
+            }
+            let (Ok(start), Ok(len)) = (u64::try_from(start), u64::try_from(raw.data.len())) else {
                 return call
                     .raise(ExceptionSpec::SystemLimit)
-                    .expect("beamfile chunk allocation terminal");
+                    .expect("beamfile chunk range terminal");
+            };
+            match args.with_term_ref(0, |source| {
+                let range = source.prepare_binary_part_range(start, len)?;
+                Ok(match range {
+                    Some(range) => call
+                        .return_built(args, &[], move |builder| {
+                            let chunk = builder.binary_part_range(range)?;
+                            builder.select(chunk)
+                        })
+                        .unwrap_or_else(|rejection| {
+                            selected_scalar_install_failure(call, rejection)
+                        }),
+                    None => call
+                        .raise(ExceptionSpec::RustPanic)
+                        .expect("beamfile chunk source range terminal"),
+                })
+            }) {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(failure)) => call
+                    .raise(crate::arith::selected_projection_exception(failure))
+                    .expect("beamfile chunk range projection terminal"),
+                Err(failure) => call
+                    .raise(crate::arith::selected_access_exception(failure))
+                    .expect("beamfile chunk range access terminal"),
             }
-            result.extend_from_slice(raw.data);
-            call.return_binary(args, result)
-                .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection))
         }
         _ => call
             .return_atom(args, Atom::known("undefined"))

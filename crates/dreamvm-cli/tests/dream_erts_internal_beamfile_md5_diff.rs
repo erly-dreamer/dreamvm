@@ -13,6 +13,7 @@ main([Path]) ->
     io:format("invalid=~p~n", [erts_internal:beamfile_module_md5(<<"bad">>)]),
     Chunk = erts_internal:beamfile_chunk(Beam, "Code"),
     io:format("chunk=~s~n", [binary:encode_hex(Chunk)]),
+    io:format("backing=~p~n", [binary:referenced_byte_size(Chunk)]),
     io:format("missing=~p~n", [erts_internal:beamfile_chunk(Beam, "Nope")]),
     io:format("invalid_chunk=~p~n",
               [erts_internal:beamfile_chunk(<<"bad">>, "Code")]),
@@ -29,6 +30,7 @@ fn result_lines(output: &str) -> Vec<&str> {
                 "md5=",
                 "invalid=",
                 "chunk=",
+                "backing=",
                 "missing=",
                 "invalid_chunk=",
                 "invalid_name=",
@@ -54,21 +56,29 @@ fn dream_beamfile_module_md5_matches_pinned_otp() {
     let otp = run_otp_escript(&otp_root, &script, &[fixture]);
     let dream = run_dream_escript(&otp_root, &script, &[fixture]);
     let expected = result_lines(&otp);
-    assert_eq!(expected.len(), 6, "pinned OTP oracle was incomplete: {otp}");
+    assert_eq!(expected.len(), 7, "pinned OTP oracle was incomplete: {otp}");
     assert_eq!(
         expected[1], "invalid=undefined",
         "pinned OTP oracle drifted: {otp}"
     );
+    let fixture_len = std::fs::metadata(fixture)
+        .expect("committed BEAM fixture")
+        .len();
     assert_eq!(
-        expected[3], "missing=undefined",
+        expected[3],
+        format!("backing={fixture_len}"),
         "pinned OTP oracle drifted: {otp}"
     );
     assert_eq!(
-        expected[4], "invalid_chunk=undefined",
+        expected[4], "missing=undefined",
         "pinned OTP oracle drifted: {otp}"
     );
     assert_eq!(
-        expected[5], "invalid_name=badarg",
+        expected[5], "invalid_chunk=undefined",
+        "pinned OTP oracle drifted: {otp}"
+    );
+    assert_eq!(
+        expected[6], "invalid_name=badarg",
         "pinned OTP oracle drifted: {otp}"
     );
     assert_eq!(

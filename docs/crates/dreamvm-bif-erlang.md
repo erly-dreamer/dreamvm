@@ -1913,7 +1913,7 @@ checked host storage, parses the same BEAM chunk set as the loader, and returns
 the module digest or `undefined` for malformed bytes. Its raw callback is
 retired. Selected `erts_internal:beamfile_chunk/2` reads the four-byte
 chunk name as an Erlang string, following OTP's `read_iff_list`, and
-returns a checked copy of a nonempty chunk or `undefined` when it is
+returns a checked binary slice of a nonempty chunk or `undefined` when it is
 absent, empty, or the BEAM bytes are malformed. Its raw callback is
 retired too.
 
