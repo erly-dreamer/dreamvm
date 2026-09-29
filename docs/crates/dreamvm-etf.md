@@ -31,9 +31,10 @@ borrow a process heap after its destination scope ends.
   portable handles across yields. Wide tuple, list, map-pair, and native-record
   child staging and binary payload copying yield within an operation.
   Canonical-map merge ordering and key comparison also yield through the
-  term-owned session. The direct decoder already stages scalar bytes in
-  bounded slices. Canonical-map source census and final plan sealing still
-  need bounded cursors before unrestricted scheduler fairness holds.
+  term-owned session. Its key-graph census advances through wide nested keys
+  in bounded slices. The direct decoder already stages scalar bytes in
+  bounded slices. Final plan sealing still needs a bounded cursor before
+  unrestricted scheduler fairness holds.
 - `owned_to_etf` consumes an `OwnedTerm` into an `erly_etf::Term` for
   distribution. It retires the owner on both success and failure.
 - `DecodeLimits` bounds version-prefixed input and declared inflated size.

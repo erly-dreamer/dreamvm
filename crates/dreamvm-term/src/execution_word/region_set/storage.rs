@@ -13229,6 +13229,119 @@ fn canonical_map_semantic_source_work(
     Ok(work)
 }
 
+impl TermBuildNode {
+    fn selected_census_child_count(&self) -> Result<usize, RegionSetTermBuildRejection> {
+        let count = match self {
+            Self::Fun { env, .. } => env.len().checked_add(2),
+            Self::Cons { .. } => Some(2),
+            Self::Tuple { fields } => Some(fields.len()),
+            Self::TupleUpdate { fields, .. } => fields.len().checked_add(1),
+            Self::NativeRecord {
+                field_names,
+                fields,
+                ..
+            } => field_names
+                .len()
+                .checked_add(fields.len())
+                .and_then(|count| count.checked_add(2)),
+            Self::NativeRecordUpdate { updates, .. } => updates.len().checked_add(3),
+            Self::FlatMap { children, .. } => Some(children.len()),
+            Self::MatchContext { .. } => Some(1),
+            _ => Some(0),
+        };
+        count.ok_or(RegionSetTermBuildRejection::Capacity)
+    }
+
+    fn selected_census_child(&self, index: usize) -> Option<usize> {
+        match self {
+            Self::Fun {
+                module,
+                function,
+                env,
+                ..
+            } => match index {
+                0 => Some(*module),
+                1 => Some(*function),
+                _ => env.get(index - 2).copied(),
+            },
+            Self::Cons { head, tail } => match index {
+                0 => Some(*head),
+                1 => Some(*tail),
+                _ => None,
+            },
+            Self::Tuple { fields } => fields.get(index).copied(),
+            Self::TupleUpdate { source, fields } => {
+                if index == 0 {
+                    Some(*source)
+                } else {
+                    fields.get(index - 1).copied().flatten()
+                }
+            }
+            Self::NativeRecord {
+                module,
+                name,
+                field_names,
+                fields,
+                ..
+            } => match index {
+                0 => Some(*module),
+                1 => Some(*name),
+                _ if index - 2 < field_names.len() => field_names.get(index - 2).copied(),
+                _ => fields.get(index - 2 - field_names.len()).copied(),
+            },
+            Self::NativeRecordUpdate {
+                source,
+                module,
+                name,
+                updates,
+                ..
+            } => match index {
+                0 => Some(*source),
+                1 => Some(*module),
+                2 => Some(*name),
+                _ => updates.get(index - 3).map(|(_, value)| *value),
+            },
+            Self::FlatMap { children, .. } => children.get(index).copied(),
+            Self::MatchContext { source, .. } if index == 0 => Some(*source),
+            _ => None,
+        }
+    }
+
+    fn selected_census_extra_work(&self) -> Result<usize, RegionSetTermBuildRejection> {
+        match self {
+            Self::Ref { identity } => Ok(identity.node_atom().as_str().len()),
+            Self::MagicRef { descriptor } => Ok(descriptor
+                .as_ref()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                .get()
+                .identity
+                .node_atom()
+                .as_str()
+                .len()),
+            Self::Port { identity } => Ok(identity.node_atom().as_str().len()),
+            Self::Pid { identity } => Ok(identity.node_atom().as_str().len()),
+            Self::Fun { creator, .. } => Ok(creator
+                .as_ref()
+                .map_or(0, |creator| creator.node_atom().as_str().len())),
+            Self::Resource { descriptor } if descriptor.is_none() => {
+                Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+            }
+            Self::BigInt { limbs, .. } => Ok(limbs.len()),
+            Self::Float { .. } => Ok(1),
+            Self::Binary {
+                bit_len, payload, ..
+            } => {
+                if payload.is_none() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                usize::try_from(bit_len.div_ceil(8))
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
 fn canonical_map_comparison_bound(pair_count: usize) -> Result<usize, RegionSetTermBuildRejection> {
     let levels = if pair_count <= 1 {
         0
@@ -14701,18 +14814,36 @@ impl<'build> TermBuilder<'build> {
             pairs.iter().map(|(key, _value)| key.value),
             budget.maximum_semantic_work,
         )?;
+        Self::check_canonical_map_budget_after_source_work(
+            pairs.len(),
+            budget,
+            semantic_source_work,
+        )
+    }
+
+    fn check_canonical_map_budget_after_source_work(
+        pair_count: usize,
+        budget: CanonicalMapBuildBudget,
+        semantic_source_work: usize,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        if pair_count > budget.maximum_pairs {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        let comparison_bound = canonical_map_comparison_bound(pair_count)?;
+        if comparison_bound > budget.maximum_comparisons {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
         let per_comparison_work = semantic_source_work
             .checked_mul(semantic_source_work)
             .map(|work| work.max(1))
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let ordering_moves = pairs
-            .len()
-            .checked_mul(if pairs.len() <= 1 {
+        let ordering_moves = pair_count
+            .checked_mul(if pair_count <= 1 {
                 0
             } else {
-                usize::BITS as usize - (pairs.len() - 1).leading_zeros() as usize
+                usize::BITS as usize - (pair_count - 1).leading_zeros() as usize
             })
-            .and_then(|moves| moves.checked_add(pairs.len()))
+            .and_then(|moves| moves.checked_add(pair_count))
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let required_semantic_work = comparison_bound
             .checked_mul(per_comparison_work)
@@ -15295,6 +15426,7 @@ enum SelectedTermBuildPending {
         next: usize,
         pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
     },
+    MapCensus(SelectedTermBuildMapCensus),
     MapSort(SelectedTermBuildMapSort),
     NativeRecord {
         start: usize,
@@ -15304,6 +15436,179 @@ enum SelectedTermBuildPending {
         field_names: Vec<usize>,
         fields: Vec<usize>,
     },
+}
+
+struct SelectedTermBuildMapCensus {
+    start: usize,
+    budget: CanonicalMapBuildBudget,
+    pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+    seen_values: Vec<bool>,
+    seen_nodes: Vec<bool>,
+    stack: Vec<SelectedTermBuildCensusTask>,
+    next_root: usize,
+    semantic_work: usize,
+}
+
+enum SelectedTermBuildCensusTask {
+    Value(usize),
+    Children { node: usize, next: usize },
+}
+
+impl SelectedTermBuildMapCensus {
+    fn new(
+        start: usize,
+        pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+        budget: CanonicalMapBuildBudget,
+        builder: &TermBuilder<'static>,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        if builder.values.len().saturating_add(builder.nodes.len())
+            > budget.maximum_semantic_work
+        {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        let mut seen_values = Vec::new();
+        let mut seen_nodes = Vec::new();
+        let mut stack = Vec::new();
+        seen_values
+            .try_reserve_exact(builder.values.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        seen_nodes
+            .try_reserve_exact(builder.nodes.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        stack
+            .try_reserve_exact(builder.values.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        Ok(Self {
+            start,
+            budget,
+            pairs,
+            seen_values,
+            seen_nodes,
+            stack,
+            next_root: 0,
+            semantic_work: 0,
+        })
+    }
+
+    fn charge(&mut self, additional: usize) -> Result<(), RegionSetTermBuildRejection> {
+        self.semantic_work = self
+            .semantic_work
+            .checked_add(additional)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if self.semantic_work > self.budget.maximum_semantic_work {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        Ok(())
+    }
+
+    fn resume(
+        &mut self,
+        builder: &TermBuilder<'static>,
+        budget: usize,
+    ) -> Result<(Option<usize>, usize), RegionSetTermBuildRejection> {
+        if builder.values.len() > self.seen_values.capacity()
+            || builder.nodes.len() > self.seen_nodes.capacity()
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let mut work = 0usize;
+        while work < budget {
+            if self.seen_values.len() < builder.values.len() {
+                self.seen_values.push(false);
+                work += 1;
+                continue;
+            }
+            if self.seen_nodes.len() < builder.nodes.len() {
+                self.seen_nodes.push(false);
+                work += 1;
+                continue;
+            }
+            if self.stack.is_empty() {
+                if let Some((key, _value)) = self.pairs.get(self.next_root) {
+                    self.stack
+                        .try_reserve(1)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    self.stack.push(SelectedTermBuildCensusTask::Value(key.value));
+                    self.next_root += 1;
+                    work += 1;
+                    continue;
+                }
+                return Ok((Some(self.semantic_work), work.max(1)));
+            }
+            match self.stack.pop().expect("nonempty census stack") {
+                SelectedTermBuildCensusTask::Value(value) => {
+                    let visited = self
+                        .seen_values
+                        .get_mut(value)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    if !core::mem::replace(visited, true) {
+                        self.charge(1)?;
+                        match builder
+                            .values
+                            .get(value)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        {
+                            TermBuildValue::ExistingRoot(_) => {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                            }
+                            TermBuildValue::Small(_) | TermBuildValue::Nil => {}
+                            TermBuildValue::Atom(atom) => self.charge(atom.as_str().len())?,
+                            TermBuildValue::Node(node_index) => {
+                                let node_index = *node_index;
+                                let visited = self
+                                    .seen_nodes
+                                    .get_mut(node_index)
+                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                                if !core::mem::replace(visited, true) {
+                                    self.charge(1)?;
+                                    let node = builder
+                                        .nodes
+                                        .get(node_index)
+                                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                                    self.charge(node.selected_census_extra_work()?)?;
+                                    if node.selected_census_child_count()? != 0 {
+                                        self.stack
+                                            .try_reserve(1)
+                                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                                        self.stack.push(SelectedTermBuildCensusTask::Children {
+                                            node: node_index,
+                                            next: 0,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SelectedTermBuildCensusTask::Children { node, next } => {
+                    let node_ref = builder
+                        .nodes
+                        .get(node)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let count = node_ref.selected_census_child_count()?;
+                    if next >= count {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let child = node_ref.selected_census_child(next);
+                    self.stack
+                        .try_reserve(2)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    if next + 1 < count {
+                        self.stack.push(SelectedTermBuildCensusTask::Children {
+                            node,
+                            next: next + 1,
+                        });
+                    }
+                    if let Some(child) = child {
+                        self.charge(1)?;
+                        self.stack.push(SelectedTermBuildCensusTask::Value(child));
+                    }
+                }
+            }
+            work += 1;
+        }
+        Ok((None, work.max(1)))
+    }
 }
 
 struct SelectedTermBuildMapSort {
@@ -15875,6 +16180,28 @@ impl SelectedTermBuildSession {
             .checked_mul(2)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let (start, mut next, mut pairs) = match self.pending.take() {
+            Some(SelectedTermBuildPending::MapCensus(mut census))
+                if census.pairs.len() == pair_count && census.budget == map_budget =>
+            {
+                let (source_work, work) = census.resume(&self.builder, budget)?;
+                if let Some(source_work) = source_work {
+                    TermBuilder::check_canonical_map_budget_after_source_work(
+                        pair_count,
+                        map_budget,
+                        source_work,
+                    )?;
+                    self.pending = Some(SelectedTermBuildPending::MapSort(
+                        SelectedTermBuildMapSort::new(
+                            census.start,
+                            census.pairs,
+                            map_budget,
+                        )?,
+                    ));
+                } else {
+                    self.pending = Some(SelectedTermBuildPending::MapCensus(census));
+                }
+                return Ok(SelectedTermBuildProgress::Pending { work });
+            }
             Some(SelectedTermBuildPending::MapSort(mut sort))
                 if sort.pairs.len() == pair_count && sort.budget == map_budget =>
             {
@@ -15908,6 +16235,8 @@ impl SelectedTermBuildSession {
         let mut work = 0;
         while next < pair_count && work < budget {
             let index = start + next * 2;
+            self.builder.validate_value(self.stack[index])?;
+            self.builder.validate_value(self.stack[index + 1])?;
             pairs.push((self.stack[index], self.stack[index + 1]));
             next += 1;
             work += 1;
@@ -15916,9 +16245,13 @@ impl SelectedTermBuildSession {
             self.pending = Some(SelectedTermBuildPending::Map { start, next, pairs });
             return Ok(SelectedTermBuildProgress::Pending { work });
         }
-        self.builder.check_canonical_map_budget(&pairs, map_budget)?;
-        let sort = SelectedTermBuildMapSort::new(start, pairs, map_budget)?;
-        self.pending = Some(SelectedTermBuildPending::MapSort(sort));
+        if pair_count > map_budget.maximum_pairs
+            || canonical_map_comparison_bound(pair_count)? > map_budget.maximum_comparisons
+        {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        let census = SelectedTermBuildMapCensus::new(start, pairs, map_budget, &self.builder)?;
+        self.pending = Some(SelectedTermBuildPending::MapCensus(census));
         Ok(SelectedTermBuildProgress::Pending { work: work.max(1) })
     }
 
@@ -67382,6 +67715,99 @@ mod tests {
             plan.values[children[11]],
             TermBuildValue::Small(50)
         ));
+    }
+
+    #[test]
+    fn selected_term_build_session_yields_inside_nested_map_source_census() {
+        let mut session = SelectedTermBuildSession::new();
+        for value in 0..128 {
+            session
+                .apply_bounded(SelectedTermBuildStep::Small(value), 7)
+                .unwrap();
+        }
+        while matches!(
+            session.apply_bounded(SelectedTermBuildStep::Tuple(128), 7).unwrap(),
+            SelectedTermBuildProgress::Pending { .. }
+        ) {}
+        for step in [
+            SelectedTermBuildStep::Small(1),
+            SelectedTermBuildStep::Small(0),
+            SelectedTermBuildStep::Small(2),
+        ] {
+            session.apply_bounded(step, 7).unwrap();
+        }
+        let budget = CanonicalMapBuildBudget::new(
+            2,
+            8,
+            1_000_000,
+            MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+        );
+        let mut census_yields = 0;
+        loop {
+            let progress = session
+                .apply_bounded(
+                    SelectedTermBuildStep::Map {
+                        pair_count: 2,
+                        budget,
+                    },
+                    7,
+                )
+                .unwrap();
+            match progress {
+                SelectedTermBuildProgress::Pending { work } => {
+                    assert!((1..=7).contains(&work));
+                    census_yields += usize::from(matches!(
+                        session.pending.as_ref(),
+                        Some(SelectedTermBuildPending::MapCensus(_))
+                    ));
+                }
+                SelectedTermBuildProgress::Complete { work } => {
+                    assert!((1..=7).contains(&work));
+                    break;
+                }
+            }
+        }
+        assert!(census_yields > 1);
+        assert!(session.finish().is_ok());
+    }
+
+    #[test]
+    fn selected_map_census_preserves_unreachable_builder_value_budget() {
+        let budget = CanonicalMapBuildBudget::new(1, 1, 50, 1024);
+        let direct = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            for value in 0..100 {
+                builder.small(value)?;
+            }
+            let key = builder.small(1)?;
+            let value = builder.small(2)?;
+            let map = builder.canonical_map(&[(key, value)], budget)?;
+            builder.select_result(map)
+        });
+        assert_eq!(direct.err(), Some(RegionSetTermBuildRejection::Capacity));
+
+        let mut session = SelectedTermBuildSession::new();
+        for value in 0..100 {
+            session
+                .apply_bounded(SelectedTermBuildStep::Small(value), 7)
+                .unwrap();
+        }
+        session
+            .apply_bounded(SelectedTermBuildStep::Small(1), 7)
+            .unwrap();
+        session
+            .apply_bounded(SelectedTermBuildStep::Small(2), 7)
+            .unwrap();
+        let rejection = match session.apply_bounded(
+                SelectedTermBuildStep::Map {
+                    pair_count: 1,
+                    budget,
+                },
+                7,
+            ) {
+                Ok(_) => panic!("the selected census must retain the direct budget"),
+                Err(rejection) => rejection,
+            };
+        assert_eq!(rejection, RegionSetTermBuildRejection::Capacity);
     }
 
     #[test]

@@ -50,8 +50,9 @@ heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.
   buffer moves into its fallibly allocated shared owner without another byte
   copy. Canonical-map merge ordering and exact key comparisons retain a
   bounded pair cursor across yields, with last-input values winning exact
-  duplicate keys. Canonical-map source census and final plan sealing still
-  require bounded cursors.
+  duplicate keys. The pre-sort key-graph census now retains visited state and
+  advances by one root, value, or child edge per slice. Final plan sealing
+  still requires a bounded cursor.
 - `ResourceRef`, `MagicPayload`, native resource binary leases, and the
   external manifest retain typed payloads without granting an execution-word
   projection to a higher layer.
