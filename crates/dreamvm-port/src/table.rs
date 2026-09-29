@@ -931,7 +931,7 @@ pub struct PortTable {
     max_ports: u32,
     /// Busy-port suspend events pending delivery to `system_monitor`.
     ///
-    /// Each entry is `(SusPid, Port)`: a process that called `port_command/2`
+    /// Each source is `(SusPid, Port)`: a process that called `port_command/2`
     /// on an already-busy port and therefore suspended. The scheduler drains
     /// this via [`Self::take_busy_suspends`] once per slot and, when
     /// `system_monitor` has the `busy_port` flag set, delivers
@@ -948,7 +948,7 @@ pub struct PortTable {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     busy_suspends: Vec<(DreamPid, DreamPort)>,
     #[cfg(feature = "term-heap-kernel-migration")]
-    busy_suspends: VecDeque<(DreamPid, DreamPort)>,
+    busy_suspends: VecDeque<SelectedBusyPortSuspend>,
     /// Processes monitoring each port (`erlang:monitor(port, PortOrName)`),
     /// keyed by the port's numeric id. The target half of a port monitor; the
     /// origin half lives on the monitoring process
@@ -1171,15 +1171,23 @@ pub struct GuardedPortDeliveries<'table> {
     table: &'table mut PortTable,
 }
 
-/// Borrowing selected view of rootless busy-port suspend events.
+/// One selected busy-port FIFO entry with its immutable delivery set.
 ///
-/// The scheduler prepares the system-monitor destination before committing
-/// one front. Dropping the guard leaves every uncommitted identity pair in
-/// FIFO order for retry.
+/// The scheduler freezes OTP-ordered recipients at the first attempt and
+/// advances the front's cursor only after each recipient publication. Dropping
+/// the guard leaves both source and progress installed for retry.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedBusyPortSuspend {
+    source: (DreamPid, DreamPort),
+    recipients: Option<Vec<DreamPid>>,
+    delivered: usize,
+}
+
+/// Borrowing selected view of rootless busy-port suspend events.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct GuardedBusyPortSuspends<'table> {
-    pending: &'table mut VecDeque<(DreamPid, DreamPort)>,
+    pending: &'table mut VecDeque<SelectedBusyPortSuspend>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1187,13 +1195,67 @@ impl GuardedBusyPortSuspends<'_> {
     /// Inspect the exact FIFO front without withdrawing either identity.
     #[must_use]
     pub fn front(&self) -> Option<&(DreamPid, DreamPort)> {
-        self.pending.front()
+        self.pending.front().map(|front| &front.source)
     }
 
-    /// Commit one front after its monitor delivery is prepared.
+    /// Whether the front has an immutable recipient snapshot.
+    #[must_use]
+    pub fn front_recipients_frozen(&self) -> bool {
+        self.pending
+            .front()
+            .is_some_and(|front| front.recipients.is_some())
+    }
+
+    /// Freeze the complete ordered recipient set before the first send.
+    ///
+    /// The caller reserves and fills `recipients` before this mutation. A
+    /// retry keeps the same set even if monitor configuration changes later.
+    pub fn freeze_front_recipients(&mut self, recipients: Vec<DreamPid>) {
+        let front = self.pending.front_mut().expect("a busy-port front exists");
+        assert!(
+            front.recipients.is_none(),
+            "busy-port recipients freeze once"
+        );
+        front.recipients = Some(recipients);
+    }
+
+    /// Next recipient whose publication has not completed.
+    #[must_use]
+    pub fn next_front_recipient(&self) -> Option<&DreamPid> {
+        let front = self.pending.front()?;
+        front.recipients.as_ref()?.get(front.delivered)
+    }
+
+    /// Advance exactly once after the next recipient's publication settles.
+    pub fn mark_front_recipient_delivered(&mut self) {
+        let front = self.pending.front_mut().expect("a busy-port front exists");
+        let count = front
+            .recipients
+            .as_ref()
+            .expect("busy-port recipients are frozen")
+            .len();
+        assert!(front.delivered < count, "a busy-port recipient is pending");
+        front.delivered += 1;
+    }
+
+    /// Whether every frozen recipient has settled.
+    #[must_use]
+    pub fn front_complete(&self) -> bool {
+        self.pending.front().is_some_and(|front| {
+            front
+                .recipients
+                .as_ref()
+                .is_some_and(|recipients| front.delivered == recipients.len())
+        })
+    }
+
+    /// Commit one front only after every frozen recipient has settled.
     #[must_use]
     pub fn commit_front(&mut self) -> Option<(DreamPid, DreamPort)> {
-        self.pending.pop_front()
+        if !self.front_complete() {
+            return None;
+        }
+        self.pending.pop_front().map(|front| front.source)
     }
 
     /// Whether no selected busy-port event remains installed.
@@ -2709,7 +2771,11 @@ impl PortTable {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.busy_suspends.push((pid, port));
         #[cfg(feature = "term-heap-kernel-migration")]
-        self.busy_suspends.push_back((pid, port));
+        self.busy_suspends.push_back(SelectedBusyPortSuspend {
+            source: (pid, port),
+            recipients: None,
+            delivered: 0,
+        });
     }
 
     /// Whether the port's owner is still linked to it.
@@ -4246,7 +4312,16 @@ mod tests {
         {
             let mut guard = table.guard_busy_suspends();
             let mut events = Vec::new();
-            while let Some(event) = guard.commit_front() {
+            while guard.front().is_some() {
+                if !guard.front_recipients_frozen() {
+                    guard.freeze_front_recipients(Vec::new());
+                }
+                while guard.next_front_recipient().is_some() {
+                    guard.mark_front_recipient_delivered();
+                }
+                let event = guard
+                    .commit_front()
+                    .expect("an empty frozen recipient set is complete");
                 events.push(event);
             }
             events
@@ -5332,12 +5407,24 @@ mod tests {
         };
         dreamvm_resources::async_bif::clear_current_pid();
         assert!(write.expect("selected busy write").suspended);
+        let monitor_a = make_pid(&table, 3);
+        let monitor_b = make_pid(&table, 4);
 
         {
-            let guard = table.guard_busy_suspends();
+            let mut guard = table.guard_busy_suspends();
             assert_eq!(guard.front(), Some(&(sender.clone(), port.clone())));
+            assert!(!guard.front_recipients_frozen());
+            guard.freeze_front_recipients(vec![monitor_a.clone(), monitor_b.clone()]);
+            assert_eq!(guard.next_front_recipient(), Some(&monitor_a));
+            guard.mark_front_recipient_delivered();
+            assert!(!guard.front_complete());
         }
         let mut guard = table.guard_busy_suspends();
+        assert!(guard.front_recipients_frozen());
+        assert_eq!(guard.next_front_recipient(), Some(&monitor_b));
+        assert_eq!(guard.commit_front(), None);
+        guard.mark_front_recipient_delivered();
+        assert!(guard.front_complete());
         assert_eq!(guard.commit_front(), Some((sender, port.clone())));
         assert!(guard.is_empty());
         drop(guard);

@@ -269,8 +269,13 @@ open host preparation, or monitor preparation fails after the process owner was
 replaced, the scheduler reports the committed retirement and preserves the
 same failure rather than retrying the port operation.
 Busy-port system-monitor events use the same borrowing-front law. Their pid and
-port identities remain installed until the monitor destination is prepared,
-rather than being withdrawn as a whole batch before message construction.
+port identities remain installed until the monitor destinations settle. The
+selected front freezes the ordered recipients before the first publication and
+retains a cursor after each recipient succeeds. A later destination refusal
+leaves the source and cursor in the same FIFO slot, so retry cannot replay an
+earlier receiver or skip a later one. Snapshot allocation refusal leaves the
+front unfrozen and unchanged. The source commits only after every frozen
+receiver has settled.
 The scheduler drains the queue at run-loop entry and again in the slot epilogue,
 so a DOWN never waits on an unrelated process happening to be scheduled, and a
 watcher of both an owner and its port sees the owner's process DOWN first.

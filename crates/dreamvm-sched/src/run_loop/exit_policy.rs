@@ -234,43 +234,59 @@ impl Scheduler {
     /// guarded rootless FIFO.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(super) fn flush_busy_port_suspends(&mut self) {
-        let snapshot =
-            dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(&self.env.vm_registries);
-        let monitor = snapshot.busy_port.then(|| snapshot.pid).flatten();
         loop {
             let mut suspends = self.io.port_table.guard_busy_suspends();
             let Some((suspended, port)) = suspends.front() else {
                 break;
             };
-            let publication = match &monitor {
-                Some(monitor) => {
-                    let plan = match dreamvm_port::prepare_selected_busy_port_plan(suspended, port)
+            let suspended = suspended.clone();
+            let port = port.clone();
+            if !suspends.front_recipients_frozen() {
+                let sessions = match dreamvm_bif_erlang::trace::system_monitor_sessions_on(
+                    &self.env.vm_registries,
+                ) {
+                    Ok(sessions) => sessions,
+                    Err(_) => break,
+                };
+                let mut recipients = Vec::new();
+                if recipients.try_reserve_exact(sessions.len()).is_err() {
+                    break;
+                }
+                for (_, snapshot) in sessions {
+                    if snapshot.busy_port
+                        && let Some(receiver) = snapshot.pid
                     {
-                        Ok(plan) => plan,
-                        Err(_) => break,
-                    };
-                    match self
-                        .kernel
-                        .publish_selected_message_build_plan(monitor, plan, true)
-                    {
-                        Ok(publication) => publication,
-                        Err(_) => break,
+                        recipients.push(receiver);
                     }
                 }
-                None => None,
-            };
+                suspends.freeze_front_recipients(recipients);
+            }
+            while let Some(monitor) = suspends.next_front_recipient() {
+                let plan = match dreamvm_port::prepare_selected_busy_port_plan(&suspended, &port) {
+                    Ok(plan) => plan,
+                    Err(_) => return,
+                };
+                let publication = match self
+                    .kernel
+                    .publish_selected_message_build_plan(monitor, plan, true)
+                {
+                    Ok(publication) => publication,
+                    Err(_) => return,
+                };
+                suspends.mark_front_recipient_delivered();
+                if publication
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.retirement_incident)
+                {
+                    tracing::error!(
+                        target: "dreamvm_sched::port_delivery",
+                        "busy-port monitor publication contained a destination retirement panic"
+                    );
+                }
+            }
             let _event = suspends
                 .commit_front()
-                .expect("one selected busy-port event remains at the front");
-            if publication
-                .as_ref()
-                .is_some_and(|outcome| outcome.retirement_incident)
-            {
-                tracing::error!(
-                    target: "dreamvm_sched::port_delivery",
-                    "busy-port monitor publication contained a destination retirement panic"
-                );
-            }
+                .expect("all frozen busy-port recipients completed before FIFO commit");
         }
     }
 

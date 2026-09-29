@@ -2526,6 +2526,15 @@ before mailbox publication. Plan or destination capacity restores the event;
 an unarmed monitor or vanished destination settles it without leaving a retry
 owner behind.
 
+Selected local busy-port observations fan out to every configured system
+monitor session in OTP's default-then-newest order. The scheduler freezes that
+recipient sequence on the guarded port FIFO front before sending to anyone.
+Each destination publication is a prepublication-failure-safe transaction;
+the front's cursor advances only after it settles. A later refusal resumes at
+the first undelivered recipient, while the FIFO source commits only after the
+whole frozen sequence completes. Snapshot allocation refusal leaves the source
+unfrozen and unchanged.
+
 The behavioral busy-distribution-port controls use a paired selected
 transaction. A suspend first routes the untouched event to the sender's exact
 scheduler owner, then reserves both the process's forward port set and the
