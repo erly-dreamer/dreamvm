@@ -6739,122 +6739,104 @@ pub fn bif_float_to_list_2(float: Term, opts: Term) -> Result<Term, Exception> {
 // erlang:list_to_float/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:list_to_float/1` -- parse a charlist as a float.
-///
-/// OTP requires an explicit decimal point: `list_to_float("3")` is `badarg`,
-/// `list_to_float("3.0")` is `3.0`. An optional exponent suffix (`e+0`,
-/// `E-12`, ...) is accepted. The lexer in `bif.c::list_to_float_1` is the
-/// state machine `SIGN -> INT -> FRAC -> EXP_SIGN -> EXP0 -> EXP1 -> END`.
-///
-/// We collect the charlist into a Rust `String` (mirroring `list_to_atom`'s
-/// walk), validate the OTP-required shape, then defer to `f64::from_str`
-/// for the numeric conversion.
-///
-/// Raises `badarg` on:
-///   - non-list / improper list input,
-///   - a list element that is not a small integer codepoint,
-///   - input that does not match the OTP float grammar (no decimal point,
-///     empty integer part, empty fractional part, malformed exponent),
-///   - a numeric value that does not round-trip to a finite f64.
-///
-/// OTP source: `erts/emulator/beam/bif.c::list_to_float_1`.
+/// Selected `erlang:list_to_float/1` validates the entire proper byte list
+/// before parsing, including bytes after an embedded NUL. OTP's
+/// `intlist_to_buf` rejects a non-byte head or improper tail before the shared
+/// C-string parser sees the prefix. Source: `bif.c::list_to_float_1` and
+/// `utils.c::intlist_to_buf` in the pinned OTP emulator.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_float", arity = 1, cost = 1)]
-pub fn bif_list_to_float_1(list: Term) -> Result<Term, Exception> {
-    // Step 1: charlist -> String (ASCII only -- the OTP grammar tolerates
-    // no other codepoints).
-    let mut buf = String::new();
-    let mut cur = list;
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                let cp = match head.view() {
-                    ReprView::Int(n) => n,
-                    _ => return Err(Exception::badarg_no_interner()),
+pub fn bif_list_to_float_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let mut bytes = Vec::new();
+    let mut stopped_by = None;
+    let visited = args.with_term_ref(0, |list| {
+        list.visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(value) => {
+                let Some(byte) = value
+                    .as_small()
+                    .and_then(|number| u8::try_from(number).ok())
+                else {
+                    stopped_by = Some(ExceptionSpec::Badarg);
+                    return false;
                 };
-                let ch = u8::try_from(cp).map_err(|_| Exception::badarg_no_interner())? as char;
-                if !ch.is_ascii() {
-                    return Err(Exception::badarg_no_interner());
+                if bytes.try_reserve(1).is_err() {
+                    stopped_by = Some(ExceptionSpec::SystemLimit);
+                    return false;
                 }
-                buf.push(ch);
-                cur = tail;
+                bytes.push(byte);
+                true
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            TermRefListItem::ImproperTail(_) => true,
+        })
+    });
+    let visited = match visited {
+        Ok(Ok(visited)) => visited,
+        Ok(Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("one float call installs one terminal");
         }
-    }
-
-    // Step 2: OTP grammar validation. The minimal form is `<sign>?<int>.<int>(<exp>)?`
-    // -- an explicit decimal point is mandatory. Walk through the bytes
-    // once to enforce shape before handing off to `f64::from_str`.
-    let bytes = buf.as_bytes();
-    let mut i = 0;
-    // Optional sign.
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    // Integer part: at least one digit.
-    let int_start = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == int_start {
-        return Err(Exception::badarg_no_interner());
-    }
-    // Mandatory decimal point.
-    if i >= bytes.len() || bytes[i] != b'.' {
-        return Err(Exception::badarg_no_interner());
-    }
-    i += 1;
-    // Fractional part: at least one digit.
-    let frac_start = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == frac_start {
-        return Err(Exception::badarg_no_interner());
-    }
-    // Optional exponent.
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("one float call installs one terminal");
         }
-        let exp_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
+    };
+    if let Some(exception) = stopped_by {
+        return call
+            .raise(if matches!(visited, TermRefListVisit::Stopped { .. }) {
+                exception
+            } else {
+                ExceptionSpec::RustPanic
+            })
+            .expect("one float call installs one terminal");
+    }
+    if !matches!(visited, TermRefListVisit::Proper { .. }) {
+        let exception = if matches!(visited, TermRefListVisit::Improper { .. }) {
+            ExceptionSpec::Badarg
+        } else {
+            ExceptionSpec::RustPanic
+        };
+        return call
+            .raise(exception)
+            .expect("one float call installs one terminal");
+    }
+    let value = match parse_selected_float_c_string(&bytes) {
+        Ok(value) => value,
+        Err(exception) => {
+            return call
+                .raise(exception)
+                .expect("one float call installs one terminal");
         }
-        if i == exp_start {
-            return Err(Exception::badarg_no_interner());
-        }
+    };
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.float(value)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("a rejected float build leaves the exception terminal available"),
     }
-    // No trailing garbage.
-    if i != bytes.len() {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // Step 3: parse. Rust's `f64::from_str` accepts the validated grammar.
-    let f: f64 = buf.parse().map_err(|_| Exception::badarg_no_interner())?;
-    if !f.is_finite() {
-        return Err(Exception::badarg_no_interner());
-    }
-    Ok(Term::from(f))
 }
 
 // ---------------------------------------------------------------------------
 // erlang:binary_to_float/1
 // ---------------------------------------------------------------------------
 
-/// Parse the C string that OTP obtains after copying a whole-byte bitstring.
-/// `binary_to_float_1` appends a NUL before calling `sys_chars_to_double`, so
-/// an embedded NUL also ends the parsed prefix. The scanner accepts either
-/// comma or dot as the radix character, then `strtod` tries both radix forms.
+/// Parse the C string that OTP obtains after copying a byte list or bitstring.
+/// Both BIFs append a NUL before calling `sys_chars_to_double`, so an embedded
+/// NUL also ends the parsed prefix. The scanner accepts either comma or dot
+/// as the radix character, then `strtod` tries both radix forms.
 /// A comma needs one fallible private copy for Rust's locale-free float parser.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::binary_to_float_1` and
 /// `erts/emulator/sys/unix/sys_float.c::sys_chars_to_double`.
 #[cfg(feature = "term-heap-kernel-migration")]
-fn parse_selected_binary_float(bytes: &[u8]) -> Result<f64, ExceptionSpec> {
+fn parse_selected_float_c_string(bytes: &[u8]) -> Result<f64, ExceptionSpec> {
     let end = bytes
         .iter()
         .position(|byte| *byte == 0)
@@ -6927,7 +6909,7 @@ pub fn bif_binary_to_float_1_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let value = match args.with_term_ref(0, |value| {
-        value.with_binary_bytes(parse_selected_binary_float)
+        value.with_binary_bytes(parse_selected_float_c_string)
     }) {
         Ok(Ok(Some(Ok(value)))) => value,
         Ok(Ok(Some(Err(exception)))) => {
@@ -11957,78 +11939,6 @@ mod phase4_iter_tests {
             r.is_err(),
             "scientific=250 must raise badarg (OTP 256-byte buffer limit)"
         );
-    }
-
-    // ---- list_to_float/1 ----
-
-    fn charlist(s: &str) -> Term {
-        let mut t = Term::nil();
-        for ch in s.chars().rev() {
-            t = Term::cons(Term::int(ch as i64), t);
-        }
-        t
-    }
-
-    #[test]
-    fn list_to_float_1_decimal() {
-        let r = bif_list_to_float_1_inner(charlist("2.71")).unwrap();
-        match r.into_repr_owned() {
-            ReprOwned::Float(v) => assert!((v - 2.71).abs() < f64::EPSILON),
-            _ => panic!(),
-        }
-    }
-
-    #[test]
-    fn list_to_float_1_scientific_round_trips() {
-        let r = bif_list_to_float_1_inner(charlist("2.2017764e+0")).unwrap();
-        match r.into_repr_owned() {
-            ReprOwned::Float(v) => assert!((v - 2.2017764).abs() < 1e-9),
-            _ => panic!(),
-        }
-    }
-
-    #[test]
-    fn list_to_float_1_negative_with_exponent() {
-        let r = bif_list_to_float_1_inner(charlist("-1.5e-5")).unwrap();
-        match r.into_repr_owned() {
-            ReprOwned::Float(v) => assert!((v - (-1.5e-5)).abs() < 1e-20),
-            _ => panic!(),
-        }
-    }
-
-    #[test]
-    fn list_to_float_1_rejects_no_decimal() {
-        let r = bif_list_to_float_1_inner(charlist("3"));
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn list_to_float_1_rejects_no_fraction() {
-        let r = bif_list_to_float_1_inner(charlist("3."));
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn list_to_float_1_rejects_empty() {
-        let r = bif_list_to_float_1_inner(Term::nil());
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn list_to_float_1_rejects_non_ascii() {
-        let r = bif_list_to_float_1_inner(charlist("\u{0100}"));
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn float_to_list_then_list_to_float_round_trips_short() {
-        let opts = list_of(&[atom("short")]);
-        let formatted = bif_float_to_list_2_inner(flt(123456.789), opts).unwrap();
-        let r = bif_list_to_float_1_inner(formatted).unwrap();
-        match r.into_repr_owned() {
-            ReprOwned::Float(v) => assert!((v - 123456.789).abs() < 1e-9),
-            _ => panic!(),
-        }
     }
 
     // ref_to_list / pid_to_list / port_to_list moved to process.rs and

@@ -1516,9 +1516,9 @@ libz steps and retains its completed reply across destination refusal.
 Selected stash, inflate, and end leaves hold their resource state and exact
 terminal across refusal. Together these private leaves run the preloaded
 `zlib.erl` one-shot `compress`, `uncompress`, `zip`, `unzip`, `gzip`, and
-`gunzip` wrappers; their displaced raw callbacks are deleted. Other private
-leaves remain before all public streaming BEAM wrappers can execute through
-this path, so their raw callbacks still serve the inverse composition.
+`gunzip` wrappers. The same private leaves own the public streaming wrappers
+through the pinned preloaded BEAM code. The raw public callbacks, flate2
+decoder state, and direct-only callback tests are deleted.
 Selected `deflateReset_nif/1` and `inflateReset_nif/1` reset the live codecs,
 clear queued input and progress stash, and retain each libz result for retry.
 The preloaded reset wrappers replace their raw public callbacks.
@@ -1913,6 +1913,11 @@ before an embedded NUL, then installs a finite float in the destination.
 Malformed input, empty binaries, partial bitstrings, and non-binaries raise
 `badarg`; the raw owning-Term callback has been deleted.
 
+Selected `erlang:list_to_float/1` validates the entire proper byte list before
+parsing its C-string prefix. It accepts OTP's dot and comma radix spellings,
+including signed zero and exponent forms. Malformed lists and nonlists raise
+`badarg`; the raw owning-Term callback has been deleted.
+
 Selected `erts_internal:term_type/1` classifies the caller's lexical term
 without copying its graph. It returns the pinned OTP type atoms for scalar,
 list, tuple, function, and flat versus large map inputs. The current selected
@@ -1973,10 +1978,9 @@ The most useful focused suites are:
   runs the CRC32 observable projection unchanged on pinned C BEAM and DREAM;
 - `arith_bifs`, `cmp_bifs`, `type_test_bifs`, `data_bifs`, and the integer,
   binary, iolist, math, and string differential sweeps for term behavior;
-- `zlib_oracle`, `zlib_edge_gaps`, and `zlib_arg_family` for inverse stream
-  compatibility, argument rejection, and MemLevel byte-identity;
-  `dream_compression_pkg_diff` checks selected one-shot and parameter-change
-  compressed bytes against pinned OTP;
+- `dream_compression_pkg_diff` and the other real BEAM zlib differentials for
+  selected stream compatibility, dictionary recovery, MemLevel, and byte-identical
+  compressed output against pinned OTP;
 - `re_oracle`, `re_differential_sweep`, and
   `re_c_pcre2_differential` for regex behavior;
 - `process_introspection_differential`, `erts_internal_bifs`,

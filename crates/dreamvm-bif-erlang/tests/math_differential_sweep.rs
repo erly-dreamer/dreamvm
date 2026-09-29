@@ -12,8 +12,8 @@
 //! The discipline (per CLAUDE.md): math-domain errors raise `badarith`,
 //! never a silent non-finite return; `math:ceil`/`floor` return FLOAT
 //! while `erlang:ceil`/`floor` return INTEGER; `erlang:round/1` rounds
-//! half AWAY FROM ZERO (not banker's); `list_to_float` requires an explicit
-//! decimal point. The selected `binary_to_float` route has real BEAM coverage.
+//! half AWAY FROM ZERO (not banker's). The selected float parsers have real
+//! BEAM coverage in the `erl_eval` differential.
 //!
 //! OTP source authority: `erts/emulator/beam/erl_math.c` (math module),
 //! `erl_bif_guard.c` / `erl_bif_misc.c` (float/round/trunc/ceil/floor),
@@ -568,36 +568,6 @@ fn float_to_list_option_forms() {
         .unwrap(),
         charlist("100.0"),
     );
-}
-
-// ===========================================================================
-// erlang:list_to_float -- explicit decimal point required.
-// ===========================================================================
-
-#[test]
-fn list_to_float_accepts_scientific_and_leading_plus() {
-    // OTP: list_to_float("1.0e10") -> 1.0e10 (bits=4202A05F20000000).
-    assert_float_bits(
-        &call("erlang", "list_to_float", 1, &[charlist("1.0e10")]).unwrap(),
-        0x4202A05F20000000,
-    );
-    // OTP: list_to_float("+1.5") -> 1.5 (leading + accepted at runtime).
-    assert_float_bits(
-        &call("erlang", "list_to_float", 1, &[charlist("+1.5")]).unwrap(),
-        0x3FF8000000000000,
-    );
-}
-
-#[test]
-fn list_to_float_requires_decimal_point() {
-    // OTP: each of these is badarg -- no decimal point, or empty int/frac.
-    for s in ["1", ".5", "1.", "", "1.0e"] {
-        assert_reason(
-            &call("erlang", "list_to_float", 1, &[charlist(s)]).unwrap_err(),
-            Class::Error,
-            "badarg",
-        );
-    }
 }
 
 // ===========================================================================

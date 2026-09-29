@@ -30,6 +30,7 @@ main(_) ->
     zlib_params(),
     zlib_dictionary_window(),
     zlib_dictionary_stream(),
+    zlib_memlevel(),
     ok.
 
 emit(Tag, Val) -> io:format("~s|~s~n", [Tag, Val]).
@@ -128,6 +129,26 @@ zlib_dictionary_stream() ->
     emit("dictionary_roundtrip", atom_to_list(
         Checksum =:= Wanted andalso Output =:= Plain)),
     ok = zlib:close(I).
+
+%% memLevel changes zlib's internal table and its observable stream bytes.
+zlib_memlevel() ->
+    Data = binary:copy(<<"Content-Type: application/json\r\n">>, 2800),
+    Low = compress_memlevel(Data, 1),
+    High = compress_memlevel(Data, 9),
+    emit("memlevel_roundtrip", atom_to_list(
+        zlib:uncompress(Low) =:= Data andalso
+        zlib:uncompress(High) =:= Data)),
+    emit("memlevel_distinct", atom_to_list(Low =/= High)),
+    emit("memlevel_low_sha", hex(crypto:hash(sha256, Low))),
+    emit("memlevel_high_sha", hex(crypto:hash(sha256, High))).
+
+compress_memlevel(Data, MemLevel) ->
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z, default, deflated, 15, MemLevel, default),
+    Bytes = b(zlib:deflate(Z, Data, finish)),
+    ok = zlib:deflateEnd(Z),
+    ok = zlib:close(Z),
+    Bytes.
 "##;
 
 /// `zstd` and `zlib` (zlib, raw deflate, and gzip) round-trip cleanly AND produce
@@ -158,6 +179,8 @@ fn dream_compression_matches_otp() {
             && otp.iter().any(|l| l == "inflate_dict_fresh|true")
             && otp.iter().any(|l| l == "inflate_dict_partial|true")
             && otp.iter().any(|l| l == "dictionary_roundtrip|true")
+            && otp.iter().any(|l| l == "memlevel_roundtrip|true")
+            && otp.iter().any(|l| l == "memlevel_distinct|true")
             && otp.iter().any(|l| l == "zstd_shrinks|true"),
         "OTP 29.0.5 compression oracle did not round-trip cleanly:\n{}",
         otp.join("\n")
