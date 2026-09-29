@@ -1236,7 +1236,14 @@ nonterminal raw init returns `{error,enotsup}`; a cooked init succeeds. The
 selected `setlocale/1` refreshes libc LC_CTYPE on a worker and returns OTP's
 `primitive` sentinel. The width and printability NIFs serialize their libc
 reads with that refresh, so a later locale change cannot race them.
-`tty_select`/read/write host actions remain separate terminal boundaries.
+Selected `write_nif/2` projects the flat binary iovec in bounded slices,
+then writes from source-free bytes on one blocking worker. It validates the
+resource first and retains OTP's `enif_inspect_iovec` group order: a malformed
+later group raises `badarg` after earlier complete groups reach the fd.
+The selected projection is limited to 32 MiB and 65,536 binary elements;
+larger writes raise `system_limit` after any complete earlier groups. Its
+saved worker reply is installed without replaying a host write on retry.
+`tty_select` and read host actions remain separate terminal boundaries.
 Selected `prim_tty:sizeof_wchar/0` installs the host C `wchar_t` width as a
 scalar.
 Selected `prim_tty:isprint/1` reads the host libc byte classification in the

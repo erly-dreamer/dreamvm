@@ -1014,7 +1014,7 @@ impl dreamvm_error::ResumeRecipe for TtyInitResumeRecipe {
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_is_open", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
     // Resolve atom fd name to fd_in (stdin) vs fd_out (stdout/stderr),
     // matching OTP's `tty_get_fd` atom dispatch (prim_tty_nif.c:228-239).
@@ -1057,7 +1057,7 @@ pub fn bif_prim_tty_tty_is_open_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
     if let Err(reason) = selected_tty_state(args, |_| ()) {
         return selected_tty_raise(call, reason);
@@ -1425,34 +1425,365 @@ async fn await_readable(fd: BorrowedFd<'_>) -> bool {
 
 /// `prim_tty:write_nif(TTY, IoVec) -> ok | {error, Reason}`.
 ///
-/// OTP source: `prim_tty_nif.c::tty_write_nif`. The C NIF unwraps the
-/// iovec list of binaries and emits them via `writev(2)`. DREAM
-/// flattens to a single buffer (simpler, identical observable output)
-/// and uses `rustix::io::write` for the syscall.
+/// The selected producer retains the iovec root while a bounded continuation
+/// copies its flat binary elements. The worker receives only host-owned bytes.
+/// A malformed later group remains an error after earlier complete groups have
+/// reached the fd, as in `tty_write_nif` and `enif_inspect_iovec`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "write_nif", arity = 2, cost = 1)]
-pub fn bif_prim_tty_write_nif(tty: Term, iovec: Term) -> Result<Term, Exception> {
-    let bytes = flatten_iovec(&iovec)?;
-    with_state(&tty, |state| {
-        let mut remaining = &bytes[..];
-        while !remaining.is_empty() {
-            match rustix::io::write(state.fd_out(), remaining) {
-                Ok(0) => return Ok(err_tuple(atom_closed())),
-                Ok(n) => {
-                    remaining = &remaining[n..];
+pub fn bif_prim_tty_write_nif_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(TtyWriteSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const TTY_WRITE_SLICE_WORK: usize = 32 * 1024;
+#[cfg(feature = "term-heap-kernel-migration")]
+const TTY_WRITE_MAX_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(feature = "term-heap-kernel-migration")]
+const TTY_WRITE_MAX_SEGMENTS: usize = 65_536;
+// Pinned OTP uses IOV_MAX when defined and UIO_MAXIOV otherwise.
+#[cfg(feature = "term-heap-kernel-migration")]
+const TTY_WRITE_MAX_IOV: usize = libc::UIO_MAXIOV as usize;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyWriteSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for TtyWriteSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < 2).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [resource, iovec] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(TtyWriteContinuation {
+            resource: *resource,
+            iovec: *iovec,
+            state: None,
+            pending: None,
+            pieces: Vec::new(),
+            byte_count: 0,
+            end: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum TtyWriteEnd {
+    Valid,
+    InvalidHead,
+    ImproperTail,
+    Limit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyWritePending {
+    root: YieldingRootId,
+    length: Option<usize>,
+    bytes: Vec<u8>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyWriteContinuation {
+    resource: YieldingRootId,
+    iovec: YieldingRootId,
+    state: Option<Arc<ShellState>>,
+    pending: Option<TtyWritePending>,
+    pieces: Vec<Vec<u8>>,
+    byte_count: usize,
+    end: Option<TtyWriteEnd>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl TtyWriteContinuation {
+    fn retry(
+        error: YieldingResumeFailure,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match error {
+            YieldingResumeFailure::Allocation
+            | YieldingResumeFailure::Build
+            | YieldingResumeFailure::RootInventory => Ok(YieldingBifStep::Yielded { reductions }),
+            other => Err(other),
+        }
+    }
+
+    fn reductions(work: usize) -> u32 {
+        u32::try_from(work.div_ceil(32)).expect("one TTY write slice has bounded work")
+    }
+
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.state.is_none() {
+            let resource = match context.resource_ref(self.resource)? {
+                Some(resource) if resource.type_name() == std::any::type_name::<ShellState>() => {
+                    resource
                 }
-                Err(rustix::io::Errno::INTR) | Err(rustix::io::Errno::AGAIN) => continue,
-                Err(_) => return Ok(err_tuple(atom_enotsup())),
+                _ => {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 0 });
+                }
+            };
+            let Ok(state) = Arc::downcast::<ShellState>(resource.clone_any_arc()) else {
+                context.raise_badarg()?;
+                return Ok(YieldingBifStep::Complete { reductions: 0 });
+            };
+            self.state = Some(state);
+        }
+        let mut work = 0;
+        while self.end.is_none() && work < TTY_WRITE_SLICE_WORK {
+            if let Some(pending) = self.pending.as_mut() {
+                if pending.length.is_none() {
+                    pending.length = match context.binary_len(pending.root)? {
+                        Some(length) => Some(length),
+                        None => {
+                            self.end = Some(TtyWriteEnd::InvalidHead);
+                            break;
+                        }
+                    };
+                }
+                let length = pending.length.expect("checked above");
+                if length > TTY_WRITE_MAX_BYTES - self.byte_count {
+                    self.end = Some(TtyWriteEnd::Limit);
+                    break;
+                }
+                if pending.bytes.len() == length {
+                    context.release_root(pending.root)?;
+                    let bytes = std::mem::take(&mut pending.bytes);
+                    self.byte_count += length;
+                    self.pieces.push(bytes);
+                    self.pending = None;
+                    work += 1;
+                    continue;
+                }
+                let offset = pending.bytes.len();
+                let take = (length - offset).min(TTY_WRITE_SLICE_WORK - work);
+                pending
+                    .bytes
+                    .try_reserve(take)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                let before = pending.bytes.len();
+                match context.with_binary_window(pending.root, offset, take, |window| {
+                    pending.bytes.extend_from_slice(window);
+                }) {
+                    Ok(Some(())) => {}
+                    Ok(None) => {
+                        pending.bytes.truncate(before);
+                        return Err(YieldingResumeFailure::Projection);
+                    }
+                    Err(error) => {
+                        pending.bytes.truncate(before);
+                        return Err(error);
+                    }
+                }
+                work += take;
+                continue;
+            }
+            self.pieces
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            match context.pop_list_root(self.iovec)? {
+                YieldingListCell::Nil => self.end = Some(TtyWriteEnd::Valid),
+                YieldingListCell::Improper => self.end = Some(TtyWriteEnd::ImproperTail),
+                YieldingListCell::Cons { head } => {
+                    if self.pieces.len() == TTY_WRITE_MAX_SEGMENTS {
+                        self.end = Some(TtyWriteEnd::Limit);
+                        break;
+                    }
+                    self.pending = Some(TtyWritePending {
+                        root: head,
+                        length: None,
+                        bytes: Vec::new(),
+                    });
+                }
+            }
+            work += 1;
+        }
+        let reductions = Self::reductions(work);
+        let Some(end) = self.end else {
+            return Ok(YieldingBifStep::Yielded {
+                reductions: reductions.max(1),
+            });
+        };
+        let state = self
+            .state
+            .take()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let pieces = std::mem::take(&mut self.pieces);
+        let future = Box::pin(async move {
+            let reply = tokio::task::spawn_blocking(move || tty_write_effect(&state, &pieces, end))
+                .await
+                .unwrap_or(TtyWriteReply::HostFailure);
+            dreamvm_error::TrapCompletion::Resume(Box::new(TtyWriteResumeRecipe { reply }))
+        });
+        Ok(YieldingBifStep::Trap { future, reductions })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for TtyWriteContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(error) => Self::retry(error, 0),
+            step => step,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+enum TtyWriteReply {
+    Ok,
+    Errno(erly_symbols::Atom),
+    Badarg,
+    Limit,
+    HostFailure,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn tty_write_effect(state: &ShellState, pieces: &[Vec<u8>], end: TtyWriteEnd) -> TtyWriteReply {
+    for (group_index, group) in pieces.chunks(TTY_WRITE_MAX_IOV).enumerate() {
+        let final_group = (group_index + 1) * TTY_WRITE_MAX_IOV >= pieces.len();
+        // enif_inspect_iovec rejects a malformed group before writev. A
+        // non-list tail at exactly MAXIOV invalidates even that full group.
+        if final_group
+            && (group.len() < TTY_WRITE_MAX_IOV && !matches!(end, TtyWriteEnd::Valid)
+                || matches!(end, TtyWriteEnd::ImproperTail))
+        {
+            break;
+        }
+        let mut index = 0;
+        let mut offset = 0;
+        while index < group.len() {
+            while index < group.len() && offset == group[index].len() {
+                index += 1;
+                offset = 0;
+            }
+            if index == group.len() {
+                break;
+            }
+            let mut iov = Vec::new();
+            if iov.try_reserve_exact(group.len() - index).is_err() {
+                return TtyWriteReply::Limit;
+            }
+            iov.push(std::io::IoSlice::new(&group[index][offset..]));
+            iov.extend(
+                group[index + 1..]
+                    .iter()
+                    .map(|bytes| std::io::IoSlice::new(bytes)),
+            );
+            let mut written = match rustix::io::writev(state.fd_out(), &iov) {
+                Ok(written) => written,
+                Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
+                Err(error) => {
+                    let posix = erly_file_host_core::posix::io_error_to_posix(
+                        &std::io::Error::from_raw_os_error(error.raw_os_error()),
+                    );
+                    return TtyWriteReply::Errno(
+                        erly_symbols::Atom::from_utf8(posix.to_atom_str().as_bytes())
+                            .expect("POSIX errno is an atom"),
+                    );
+                }
+            };
+            if written == 0 {
+                return TtyWriteReply::Errno(erly_symbols::Atom::known("eio"));
+            }
+            while written > 0 {
+                let remaining = group[index].len() - offset;
+                if written < remaining {
+                    offset += written;
+                    break;
+                }
+                written -= remaining;
+                index += 1;
+                offset = 0;
+                while index < group.len() && group[index].is_empty() {
+                    index += 1;
+                }
             }
         }
-        Ok(atom_ok())
-    })
+    }
+    match end {
+        TtyWriteEnd::Valid => TtyWriteReply::Ok,
+        TtyWriteEnd::InvalidHead | TtyWriteEnd::ImproperTail => TtyWriteReply::Badarg,
+        TtyWriteEnd::Limit => TtyWriteReply::Limit,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyWriteResumeRecipe {
+    reply: TtyWriteReply,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for TtyWriteResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let reply = self.reply.clone();
+        match reply {
+            TtyWriteReply::Ok => context.return_term_or_retry(self, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                builder.select_result(ok)
+            }),
+            TtyWriteReply::Errno(errno) => {
+                context.return_term_or_retry(self, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                    let reason = builder.atom(errno)?;
+                    let result = builder.tuple(&[error, reason])?;
+                    builder.select_result(result)
+                })
+            }
+            TtyWriteReply::Badarg | TtyWriteReply::Limit | TtyWriteReply::HostFailure => {
+                let reason = if matches!(reply, TtyWriteReply::Badarg) {
+                    "badarg"
+                } else {
+                    "system_limit"
+                };
+                context.raise_term_or_retry(
+                    dreamvm_error::Class::Error,
+                    self,
+                    move |builder, roots| {
+                        debug_assert!(roots.is_empty());
+                        let reason = builder.atom(erly_symbols::Atom::known(reason))?;
+                        builder.select_result(reason)
+                    },
+                )
+            }
+        }
+    }
 }
 
 /// Flatten iodata (an arbitrarily-nested iolist or a binary) into a
 /// single `Vec<u8>`. Real iolists nest -- `prim_tty.erl`'s terminfo
 /// wrappers pass `[Char, 0]` where `Char` is itself a charlist
 /// (`tigetnum("co")` -> `tigetnum_nif([[99,111], 0])`), and queued
-/// writer iovecs may carry nested iodata. Iterative worklist instead of
+/// raw terminfo paths may carry nested iodata. Iterative worklist instead of
 /// recursion so a deeply-nested list cannot overflow the Rust stack
 /// (user-supplied data; resilience.md).
 fn flatten_iovec(term: &Term) -> Result<Vec<u8>, Exception> {
@@ -2251,6 +2582,42 @@ pub fn bif_prim_tty_tputs_nif(cap_str: Term, args: Term) -> Result<Term, Excepti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_write_keeps_otp_iovec_error_boundary() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let pieces = vec![b"x".to_vec(); TTY_WRITE_MAX_IOV];
+        let (writer, mut reader) = UnixStream::pair().expect("socket pair");
+        let state = ShellState::on_owned(writer.into());
+        assert!(matches!(
+            tty_write_effect(&state, &pieces, TtyWriteEnd::InvalidHead),
+            TtyWriteReply::Badarg
+        ));
+        let mut output = vec![0; TTY_WRITE_MAX_IOV];
+        reader
+            .read_exact(&mut output)
+            .expect("complete first group");
+        assert!(output.iter().all(|byte| *byte == b'x'));
+
+        let (writer, mut reader) = UnixStream::pair().expect("socket pair");
+        reader.set_nonblocking(true).expect("nonblocking reader");
+        let state = ShellState::on_owned(writer.into());
+        assert!(matches!(
+            tty_write_effect(&state, &pieces, TtyWriteEnd::ImproperTail),
+            TtyWriteReply::Badarg
+        ));
+        let mut one = [0];
+        assert_eq!(
+            reader
+                .read(&mut one)
+                .expect_err("invalid group writes nothing")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     fn atom(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
