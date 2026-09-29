@@ -14322,6 +14322,12 @@ enum OwnedSemanticCrossBackingStoreState {
     Ready(OwnedSemanticNestedStoreSorter),
 }
 
+pub(super) enum OwnedSemanticOverrideProgress {
+    Pending { work_charged: usize },
+    NeedCapacity { work_charged: usize, required: usize },
+    Ready { work_charged: usize },
+}
+
 /// Retains all finished Fragment schedules while building one nested Store
 /// checkpoint order. A Store key that needs a map schedule still rejects in
 /// the simple comparator; the borrowed prepared source joins that route next.
@@ -14331,6 +14337,11 @@ pub(super) struct OwnedSemanticCrossBackingSchedule {
     foreign_indices: SemanticTable<UniqueFragmentIdentity, usize>,
     fragments: Vec<OwnedSemanticMapSorter>,
     store: Option<OwnedSemanticCrossBackingStoreState>,
+    fragment_map_store_overrides:
+        SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>,
+    override_owner: usize,
+    override_map: usize,
+    overrides_complete: bool,
 }
 
 impl OwnedSemanticCrossBackingSchedule {
@@ -14353,6 +14364,95 @@ impl OwnedSemanticCrossBackingSchedule {
             store: Some(OwnedSemanticCrossBackingStoreState::Order(
                 OwnedSemanticNestedStoreOrderBuilder::new(cohort.nested)?,
             )),
+            fragment_map_store_overrides: SemanticTable::default(),
+            override_owner: 0,
+            override_map: 0,
+            overrides_complete: false,
+        })
+    }
+
+    pub(super) fn reserve_override_capacity(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        if required > self.fragment_map_store_overrides.len() {
+            let additional = required - self.fragment_map_store_overrides.len();
+            reserve_semantic_table(
+                &mut self.fragment_map_store_overrides,
+                additional,
+                "owned semantic opaque Fragment map routes",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Build only source-relative map-to-Store coordinates. The exact Store
+    /// owner remains in the completed nested census; this table never owns a
+    /// map, Fragment, or key and does not publish a partial semantic source.
+    pub(super) fn resume_overrides(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticOverrideProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic opaque map routing needs work budget",
+            });
+        }
+        let Some(OwnedSemanticCrossBackingStoreState::Ready(store_sorter)) = self.store.as_ref()
+        else {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Store order is incomplete",
+            });
+        };
+        if self.overrides_complete {
+            return Ok(OwnedSemanticOverrideProgress::Ready { work_charged: 0 });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            let Some(fragment) = self.fragments.get(self.override_owner) else {
+                self.overrides_complete = true;
+                return Ok(OwnedSemanticOverrideProgress::Ready {
+                    work_charged: charged,
+                });
+            };
+            if let Some(opaque) = fragment
+                .builder
+                .discovery
+                .opaque_maps
+                .get(self.override_map)
+            {
+                let store = store_sorter
+                    .builder
+                    .discovery
+                    .indices
+                    .get(&PersistentNestedStoreIdentity::from_store(&opaque.store))
+                    .copied()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let required = self
+                    .fragment_map_store_overrides
+                    .len()
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                if self.fragment_map_store_overrides.capacity() < required {
+                    return Ok(OwnedSemanticOverrideProgress::NeedCapacity {
+                        work_charged: charged,
+                        required,
+                    });
+                }
+                let key = (SemanticFragmentOwnerLocus(self.override_owner), opaque.locus);
+                if self.fragment_map_store_overrides.contains_key(&key) {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                self.fragment_map_store_overrides.insert(key, store);
+                self.override_map += 1;
+            } else {
+                self.override_owner += 1;
+                self.override_map = 0;
+            }
+            charged += 1;
+        }
+        Ok(OwnedSemanticOverrideProgress::Pending {
+            work_charged: charged,
         })
     }
 
@@ -14407,6 +14507,11 @@ impl OwnedSemanticCrossBackingSchedule {
                 message: "owned semantic cross-backing schedule is incomplete",
             });
         };
+        if !self.overrides_complete {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic opaque map routing is incomplete",
+            });
+        }
         let prepared_root = match root.project()? {
             PersistentRootProjection::Inline(immediate) => PreparedSemanticRoot::Inline(immediate),
             PersistentRootProjection::Fragment { resolved, .. } => {
@@ -14453,7 +14558,7 @@ impl OwnedSemanticCrossBackingSchedule {
             },
             fragment_owner_schedule_indices: PreparedFragmentScheduleIndices::Direct,
             fragment_schedules: PreparedFragmentSchedules::Borrowed(&self.fragments),
-            fragment_map_store_overrides: None,
+            fragment_map_store_overrides: Some(&self.fragment_map_store_overrides),
             nested_store_indices: &sorter.builder.discovery.indices,
             nested_orders: PreparedNestedOrders::Borrowed(&sorter.builder.orders),
             nested_entry_checkpoints: &sorter.builder.discovery.entry_checkpoints,
@@ -19493,13 +19598,30 @@ mod tests {
                 &sorter.builder.discovery.stores[0],
             )),
         );
+        loop {
+            match schedule.resume_overrides(1).unwrap() {
+                OwnedSemanticOverrideProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticOverrideProgress::NeedCapacity { required, .. } => {
+                    schedule.reserve_override_capacity(required).unwrap();
+                }
+                OwnedSemanticOverrideProgress::Ready { .. } => break,
+                _ => panic!("opaque map route exceeded its one-step budget"),
+            }
+        }
+        assert_eq!(schedule.fragment_map_store_overrides.len(), 1);
         let fragment_edge = |owner: usize| {
             schedule
                 .fragments
                 .get(owner)
                 .and_then(|sorter| sorter.builder.discovery.edge.as_ref())
         };
-        let nested_store = |store: usize| sorter.builder.discovery.stores.get(store);
+        let nested_store = |store: usize| {
+            let Some(OwnedSemanticCrossBackingStoreState::Ready(sorter)) = schedule.store.as_ref()
+            else {
+                return None;
+            };
+            sorter.builder.discovery.stores.get(store)
+        };
         let left = schedule
             .borrowed_source(&store_root, &fragment_edge, &nested_store)
             .unwrap();
