@@ -11233,28 +11233,6 @@ pub fn bif_os_cmd_2(cmd: Term, opts_term: Term) -> Result<NativeOutcome, Excepti
 /// `erlang:system_info(os_type)` which is a NIF backed by
 /// `erts/emulator/beam/erl_bif_info.c::os_type_1` using compile-time
 /// platform macros. DREAM uses `std::env::consts::OS` for the same detection.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "os", name = "type", arity = 0, cost = 1)]
-pub fn bif_os_type_0() -> Result<Term, Exception> {
-    let (family, name): (&str, &str) = match std::env::consts::OS {
-        "linux" => ("unix", "linux"),
-        "macos" => ("unix", "darwin"),
-        "freebsd" => ("unix", "freebsd"),
-        "openbsd" => ("unix", "openbsd"),
-        "netbsd" => ("unix", "netbsd"),
-        "solaris" => ("unix", "sunos"),
-        "windows" => ("win32", "nt"),
-        other => ("unix", other), // best-effort for unknown Unix variants
-    };
-    let family_atom = Term::atom(
-        erly_symbols::Atom::from_utf8(family.as_bytes()).expect("os family atom is valid ASCII"),
-    );
-    let name_atom = Term::atom(
-        erly_symbols::Atom::from_utf8(name.as_bytes()).expect("os name atom is valid ASCII"),
-    );
-    Ok(Term::tuple(vec![family_atom, name_atom]))
-}
-
 /// Selected `os:type/0` builds the host classification in the caller's
 /// destination. OTP's `os.erl` body delegates to `system_info(os_type)`; the
 /// selected runtime serves this existing BIF row directly until that general
@@ -11306,17 +11284,6 @@ pub fn bif_os_type_0_selected<'call>(
 ///
 /// OTP source: `lib/kernel/src/os.erl::version/0`;
 /// `erts/emulator/sys/unix/sys.c::os_version`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "os", name = "version", arity = 0, cost = 1)]
-pub fn bif_os_version_0() -> Result<Term, Exception> {
-    let (major, minor, release) = crate::os_info::os_version_triple();
-    Ok(Term::tuple(vec![
-        Term::int(major),
-        Term::int(minor),
-        Term::int(release),
-    ]))
-}
-
 /// Selected `os:version/0` uses the same host version source as the previous
 /// callback and installs the triple in the caller's destination.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -11367,18 +11334,6 @@ fn selected_os_result_exception<'call>(
 ///
 /// OTP source: `lib/kernel/src/os.erl:281-284` (spec + NIF stub).
 /// Same shape: `erlang:timestamp/0` in `erts/preloaded/src/erlang.erl`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "os", name = "timestamp", arity = 0, cost = 2)]
-pub fn bif_os_timestamp_0() -> Result<Term, Exception> {
-    let us = crate::time_calendar::os_system_time_us();
-    let (mega, secs, micros) = crate::time_calendar::us_to_triple(us);
-    Ok(Term::tuple(vec![
-        Term::int(mega),
-        Term::int(secs),
-        Term::int(micros),
-    ]))
-}
-
 /// Selected `os:timestamp/0` reads the same VM clock and builds OTP's
 /// `{MegaSecs, Secs, MicroSecs}` value in the caller's destination.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -11417,14 +11372,6 @@ pub fn bif_os_timestamp_0_selected<'call>(
 /// by `erts/emulator/beam/erl_bif_info.c::os_getpid_0`, which calls
 /// `getpid(2)` on Unix or `GetCurrentProcessId()` on Windows and formats the
 /// result as a decimal string.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "os", name = "getpid", arity = 0, cost = 1)]
-pub fn bif_os_getpid_0() -> Result<Term, Exception> {
-    let pid = std::process::id();
-    let pid_str = pid.to_string();
-    Ok(string_to_charlist(&pid_str))
-}
-
 /// Selected `os:getpid/0` builds the decimal process ID as a charlist. Each
 /// digit comes from the fixed-width OS PID, so no detached term or host string
 /// is needed.
@@ -15806,40 +15753,6 @@ mod phase4_iter_tests {
         let digits: Vec<i64> = "Base36IsFun".bytes().map(|b| b as i64).collect();
         let r = bif_list_to_integer_2_inner(list_of_ints(&digits), Term::int(36)).unwrap();
         assert_eq!(r, Term::int(41313437507787071i64));
-    }
-
-    // ---- os:timestamp/0 ----
-
-    #[test]
-    fn os_timestamp_0_returns_three_int_tuple() {
-        // os:timestamp/0 must return the same {MegaSecs, Secs, MicroSecs}
-        // 3-tuple shape as erlang:timestamp/0.
-        // OTP source: lib/kernel/src/os.erl:281-284 (NIF stub spec).
-        let t = bif_os_timestamp_0_inner().expect("os:timestamp/0 must not fail");
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!("os:timestamp/0 must return a tuple, got {:?}", t);
-        };
-        assert_eq!(elems.len(), 3, "os:timestamp/0 must be a 3-tuple");
-        for e in elems.iter() {
-            assert!(
-                matches!(e.view(), ReprView::Int(_)),
-                "each element of os:timestamp/0 must be an integer, got {:?}",
-                e
-            );
-        }
-    }
-
-    #[test]
-    fn os_timestamp_0_megasecs_positive() {
-        // We are well past year 2000; MegaSecs >= 1.
-        let t = bif_os_timestamp_0_inner().expect("os:timestamp/0 ok");
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!()
-        };
-        let ReprView::Int(mega) = elems[0].view() else {
-            panic!("MegaSecs not Int")
-        };
-        assert!(mega >= 1, "os:timestamp/0 MegaSecs must be >= 1 post-2000");
     }
 
     // -----------------------------------------------------------------------
