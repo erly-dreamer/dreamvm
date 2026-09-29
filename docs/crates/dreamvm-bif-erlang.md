@@ -1002,7 +1002,9 @@ stable cross-runtime value to call portable.
 ### Rustler NIF external-term decoding
 
 Selected `erlang:term_to_iovec/{1,2}` shares the bounded ETF encoder and
-installs the encoded bytes as one binary element of the returned iovec. OTP's
+builds the returned list from copied runs and scattered binary payload spans.
+Scattered elements retain the source binary lease; the copied runs are
+installed through bounded destination transactions. OTP's
 `external.c::term_to_iovec_2` passes a null `iovecp` to `parse_t2b_opts`, so
 `[iovec]` raises `badarg` despite that parser accepting the atom for another
 caller.
@@ -1017,6 +1019,10 @@ binary layout, records the final scattered segment boundary, and applies
 OTP's segmented hash rule. An unaligned retained window uses the flat hash.
 The real differential covers both cases; it runs through DREAM after the
 remaining selected BIF callbacks compile.
+OTP's copied list elements share one result binary backing. The selected
+copied runs currently use separate binary allocations, so their observable
+`binary:referenced_byte_size/1` parity remains open before retiring the
+inverse iovec callbacks.
 
 The doc-hidden `decode_nif_external_term` helper adapts `dreamvm-etf` to
 Rustler 0.37.4's two `Env` decoders. It accepts one version-prefixed portable

@@ -23,10 +23,12 @@ const LOCAL_EXT_PROBE: &str = r#"#!/usr/bin/env escript
 main(_) ->
     Port = open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]),
     Ref = make_ref(),
+    PayloadBacking = binary:copy(<<"dream-local-ext-">>, 300),
+    Payload = binary:part(PayloadBacking, 0, 4096),
     Term = {outer,
             [{pid, self()},
              #{nested => [{port, Port}, {reference, {deep, Ref}}]},
-             {compressible, binary:copy(<<"dream-local-ext-">>, 256)}]},
+             {compressible, Payload}]},
 
     Local = term_to_binary(Term, [local]),
     Decoded = binary_to_term(Local),
@@ -39,22 +41,34 @@ main(_) ->
 
     Iovec = term_to_iovec(Term),
     emit("iovec_default", iolist_to_binary(Iovec) =:= term_to_binary(Term)),
+    emit("iovec_default_sizes", [byte_size(Segment) || Segment <- Iovec]),
+    emit("iovec_default_source_backing",
+         retains_source_backing(Iovec, Payload)),
     CompressedIovec = term_to_iovec(Term, [{compressed, 6}]),
     emit("iovec_compressed",
          iolist_to_binary(CompressedIovec) =:=
              term_to_binary(Term, [{compressed, 6}])),
-    LocalIovec = iolist_to_binary(term_to_iovec(Term, [local])),
+    LocalIovecParts = term_to_iovec(Term, [local]),
+    emit("iovec_local_sizes",
+         [byte_size(Segment) || Segment <- LocalIovecParts]),
+    emit("iovec_local_source_backing",
+         retains_source_backing(LocalIovecParts, Payload)),
+    LocalIovec = iolist_to_binary(LocalIovecParts),
     emit("iovec_local_scattered_hash",
          same_local_body_different_hash(LocalIovec, Local)),
     emit("iovec_local_scattered_rejected",
          badarg(fun() -> binary_to_term(LocalIovec) end)),
-    Payload = binary:copy(<<"dream-local-ext-">>, 256),
     PayloadBits = bit_size(Payload),
     UnalignedBacking = <<0:1, Payload/binary, 0:7>>,
     <<_:1, Unaligned:PayloadBits/bits, _:7>> = UnalignedBacking,
     UnalignedTerm = {Unaligned, 1},
+    UnalignedIovec = term_to_iovec(UnalignedTerm, [local]),
+    emit("iovec_local_unaligned_sizes",
+         [byte_size(Segment) || Segment <- UnalignedIovec]),
+    emit("iovec_local_unaligned_source_backing",
+         retains_source_backing(UnalignedIovec, Unaligned)),
     emit("iovec_local_unaligned_equal",
-         iolist_to_binary(term_to_iovec(UnalignedTerm, [local])) =:=
+         iolist_to_binary(UnalignedIovec) =:=
              term_to_binary(UnalignedTerm, [local])),
     emit("iovec_bad_option",
          badarg(fun() -> term_to_iovec(Term, [bad_option]) end)),
@@ -83,6 +97,14 @@ identity_shapes({outer,
 
 is_compressed(<<131, 80, _/binary>>) -> true;
 is_compressed(_) -> false.
+
+retains_source_backing(Parts, Source) ->
+    BackingSize = binary:referenced_byte_size(Source),
+    BackingSize > byte_size(Source) andalso
+        lists:any(fun(Segment) ->
+                      byte_size(Segment) =:= byte_size(Source) andalso
+                          binary:referenced_byte_size(Segment) =:= BackingSize
+                  end, Parts).
 
 same_local_body_different_hash(
     <<131, 121, IovHash:32, Body/binary>>,
@@ -123,9 +145,15 @@ fn local_ext_semantics_match_otp() {
             "compressed_outer|true",
             "compressed_roundtrip|true",
             "iovec_default|true",
+            "iovec_default_sizes|[181,4096,1]",
+            "iovec_default_source_backing|true",
             "iovec_compressed|true",
+            "iovec_local_sizes|[6,138,4096,1]",
+            "iovec_local_source_backing|true",
             "iovec_local_scattered_hash|true",
             "iovec_local_scattered_rejected|badarg",
+            "iovec_local_unaligned_sizes|[6,4105]",
+            "iovec_local_unaligned_source_backing|false",
             "iovec_local_unaligned_equal|true",
             "iovec_bad_option|badarg",
             "iovec_iovec_option|badarg",
