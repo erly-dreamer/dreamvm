@@ -210,8 +210,32 @@ pub enum ResidentPortOpen {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum ResidentPortOpenError {
+    Badopt,
     Badarg,
     SystemLimit,
+    Errno(i32),
+    Einval,
+}
+
+impl ResidentPortOpenError {
+    /// OTP's raw `erts_internal:open_port/2` result atom for this failure.
+    /// Host errors use `erl_errno_id`, including its unknown-code spelling.
+    pub fn atom(self) -> Atom {
+        match self {
+            Self::Badopt => Atom::known("badopt"),
+            Self::Badarg => Atom::known("badarg"),
+            Self::SystemLimit => Atom::known("system_limit"),
+            Self::Einval => Atom::known("einval"),
+            Self::Errno(code) => {
+                if let Some(name) = crate::errno::errno_name(code) {
+                    Atom::from_utf8(name.as_bytes()).expect("OTP errno name is an atom")
+                } else {
+                    Atom::from_utf8(format!("errno_{code}").as_bytes())
+                        .expect("OTP unknown errno name is an atom")
+                }
+            }
+        }
+    }
 }
 
 /// Terminal selected by one lexical port operation.
@@ -753,7 +777,7 @@ fn parse_trace_ip_drv_command(command: &str) -> Option<(u16, usize, bool)> {
 pub fn decode_owned_port_open(
     name_source: OwnedTerm,
     options_source: OwnedTerm,
-) -> Result<ResidentPortOpen, ResidentPortCallError> {
+) -> Result<ResidentPortOpen, ResidentPortOpenError> {
     use crate::{Direction, PacketMode, PortConfig, SpawnIo};
 
     #[derive(Clone, Copy, Eq, PartialEq)]
@@ -763,60 +787,24 @@ pub fn decode_owned_port_open(
         FileDescriptor,
     }
 
-    let name = decode_owned_port_open_value(name_source)?;
-    let options = decode_owned_port_open_value(options_source)?;
-    let OwnedPortOpenValue::Tuple(name_fields) = &name else {
-        return Err(ResidentPortCallError::Badarg);
+    let map_decode = |error: ResidentPortCallError, invalid| match error {
+        ResidentPortCallError::SystemLimit => ResidentPortOpenError::SystemLimit,
+        ResidentPortCallError::Badarg | ResidentPortCallError::Notsup => invalid,
     };
-    let (kind, command, input, output) = match name_fields.as_slice() {
-        [OwnedPortOpenValue::Atom(tag), value]
-            if matches!(tag.as_str(), "spawn" | "spawn_executable") =>
-        {
-            (
-                if tag.as_str() == "spawn" {
-                    NameKind::Spawn
-                } else {
-                    NameKind::SpawnExecutable
-                },
-                owned_port_open_string(value)?,
-                0,
-                0,
-            )
-        }
-        [
-            OwnedPortOpenValue::Atom(tag),
-            OwnedPortOpenValue::Small(input),
-            OwnedPortOpenValue::Small(output),
-        ] if tag.as_str() == "fd" => (NameKind::FileDescriptor, String::new(), *input, *output),
-        _ => return Err(ResidentPortCallError::Badarg),
-    };
-
+    // OTP parses every setting before it inspects PortName. A malformed
+    // option therefore returns badopt even when the name is also invalid.
+    let options = decode_owned_port_open_value(options_source)
+        .map_err(|error| map_decode(error, ResidentPortOpenError::Badopt))?;
     let mut config = PortConfig::default();
-    match kind {
-        NameKind::Spawn => {
-            config.name = owned_port_open_string_copy(&command)?;
-            config.program = owned_port_open_string_copy("/bin/sh")?;
-            config
-                .args
-                .try_reserve_exact(2)
-                .map_err(|_| ResidentPortCallError::SystemLimit)?;
-            config.args.push(owned_port_open_string_copy("-c")?);
-            config.args.push(owned_port_open_string_copy(&command)?);
-        }
-        NameKind::SpawnExecutable => {
-            config.name = owned_port_open_string_copy(&command)?;
-            config.program = owned_port_open_string_copy(&command)?;
-        }
-        NameKind::FileDescriptor => {
-            config.name = owned_port_open_string_copy("fd")?;
-            config.program = owned_port_open_string_copy("fd")?;
-        }
-    }
     let mut read = false;
     let mut write = false;
     let mut line_set = false;
     let mut packet_set = false;
-    for option in owned_port_open_list(&options)? {
+    let mut saw_argv = false;
+    let mut cd_value = None;
+    for option in owned_port_open_list(&options)
+        .map_err(|error| map_decode(error, ResidentPortOpenError::Badopt))?
+    {
         match option {
             OwnedPortOpenValue::Atom(atom) => match atom.as_str() {
                 "binary" => config.binary_mode = true,
@@ -832,65 +820,148 @@ pub fn decode_owned_port_open(
                 "stderr_to_stdout" => config.stderr_to_stdout = true,
                 "use_stdio" => config.spawn_io = SpawnIo::Stdio,
                 "nouse_stdio" => config.spawn_io = SpawnIo::FileDescriptors3And4,
-                _ => return Err(ResidentPortCallError::Badarg),
+                _ => return Err(ResidentPortOpenError::Badopt),
             },
             OwnedPortOpenValue::Tuple(fields) if fields.len() == 2 => {
                 let OwnedPortOpenValue::Atom(key) = &fields[0] else {
-                    return Err(ResidentPortCallError::Badarg);
+                    return Err(ResidentPortOpenError::Badopt);
                 };
                 match key.as_str() {
-                    "args" if kind == NameKind::SpawnExecutable => {
-                        let args = owned_port_open_list(&fields[1])?;
+                    "args" => {
+                        let args = owned_port_open_list(&fields[1])
+                            .map_err(|error| map_decode(error, ResidentPortOpenError::Badopt))?;
+                        saw_argv = true;
+                        config.args.clear();
                         config
                             .args
                             .try_reserve(args.len())
-                            .map_err(|_| ResidentPortCallError::SystemLimit)?;
+                            .map_err(|_| ResidentPortOpenError::SystemLimit)?;
                         for arg in args {
-                            config.args.push(owned_port_open_string(arg)?);
+                            config
+                                .args
+                                .push(owned_port_open_string(arg).map_err(|error| {
+                                    map_decode(error, ResidentPortOpenError::Badopt)
+                                })?);
                         }
                     }
-                    "arg0" if kind == NameKind::SpawnExecutable => {
-                        config.arg0 = Some(owned_port_open_string(&fields[1])?);
+                    "arg0" => {
+                        saw_argv = true;
+                        config.arg0 =
+                            Some(owned_port_open_string(&fields[1]).map_err(|error| {
+                                map_decode(error, ResidentPortOpenError::Badopt)
+                            })?);
                     }
-                    "cd" => config.cd = Some(owned_port_open_string(&fields[1])?),
+                    "cd" => cd_value = Some(&fields[1]),
                     "packet" => {
                         let OwnedPortOpenValue::Small(value) = fields[1] else {
-                            return Err(ResidentPortCallError::Badarg);
+                            return Err(ResidentPortOpenError::Badopt);
                         };
                         config.packet = match value {
                             1 => PacketMode::N1,
                             2 => PacketMode::N2,
                             4 => PacketMode::N4,
-                            _ => return Err(ResidentPortCallError::Badarg),
+                            _ => return Err(ResidentPortOpenError::Badopt),
                         };
                         packet_set = true;
                     }
                     "line" => {
                         let OwnedPortOpenValue::Small(value) = fields[1] else {
-                            return Err(ResidentPortCallError::Badarg);
+                            return Err(ResidentPortOpenError::Badopt);
                         };
                         let value = usize::try_from(value)
                             .ok()
                             .filter(|value| *value > 0)
-                            .ok_or(ResidentPortCallError::Badarg)?;
+                            .ok_or(ResidentPortOpenError::Badopt)?;
                         config.packet = PacketMode::Line(value);
                         line_set = true;
                     }
                     "parallelism" => match &fields[1] {
                         OwnedPortOpenValue::Atom(value)
                             if matches!(value.as_str(), "true" | "false") => {}
-                        _ => return Err(ResidentPortCallError::Badarg),
+                        _ => return Err(ResidentPortOpenError::Badopt),
                     },
-                    _ => return Err(ResidentPortCallError::Badarg),
+                    _ => return Err(ResidentPortOpenError::Badopt),
                 }
             }
-            _ => return Err(ResidentPortCallError::Badarg),
+            _ => return Err(ResidentPortOpenError::Badopt),
         }
     }
     if (line_set && packet_set)
         || (config.stderr_to_stdout && matches!(config.spawn_io, SpawnIo::FileDescriptors3And4))
     {
-        return Err(ResidentPortCallError::Badarg);
+        return Err(ResidentPortOpenError::Badopt);
+    }
+    let name = decode_owned_port_open_value(name_source)
+        .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
+    let OwnedPortOpenValue::Tuple(name_fields) = &name else {
+        return Err(ResidentPortOpenError::Badarg);
+    };
+    let (kind, command, input, output) = match name_fields.as_slice() {
+        [OwnedPortOpenValue::Atom(tag), value]
+            if matches!(tag.as_str(), "spawn" | "spawn_executable") =>
+        {
+            (
+                if tag.as_str() == "spawn" {
+                    NameKind::Spawn
+                } else {
+                    NameKind::SpawnExecutable
+                },
+                owned_port_open_string(value)
+                    .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?,
+                0,
+                0,
+            )
+        }
+        [
+            OwnedPortOpenValue::Atom(tag),
+            OwnedPortOpenValue::Small(input),
+            OwnedPortOpenValue::Small(output),
+        ] if tag.as_str() == "fd" => (NameKind::FileDescriptor, String::new(), *input, *output),
+        _ => return Err(ResidentPortOpenError::Badarg),
+    };
+    if saw_argv && kind != NameKind::SpawnExecutable {
+        return Err(ResidentPortOpenError::Badarg);
+    }
+    if kind == NameKind::FileDescriptor && config.exit_status {
+        return Err(ResidentPortOpenError::Badarg);
+    }
+    if let Some(cd) = cd_value {
+        config.cd = Some(
+            owned_port_open_string(cd)
+                .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?,
+        );
+    }
+    match kind {
+        NameKind::Spawn => {
+            config.name = owned_port_open_string_copy(&command)
+                .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
+            config.program = owned_port_open_string_copy("/bin/sh")
+                .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
+            config
+                .args
+                .try_reserve_exact(2)
+                .map_err(|_| ResidentPortOpenError::SystemLimit)?;
+            config.args.push(
+                owned_port_open_string_copy("-c")
+                    .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?,
+            );
+            config.args.push(
+                owned_port_open_string_copy(&command)
+                    .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?,
+            );
+        }
+        NameKind::SpawnExecutable => {
+            config.name = owned_port_open_string_copy(&command)
+                .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
+            config.program = owned_port_open_string_copy(&command)
+                .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
+        }
+        NameKind::FileDescriptor => {
+            config.name = owned_port_open_string_copy("fd")
+                .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
+            config.program = owned_port_open_string_copy("fd")
+                .map_err(|error| map_decode(error, ResidentPortOpenError::Badarg))?;
+        }
     }
     config.direction = match (read, write) {
         (true, false) => Direction::ReadOnly,
@@ -899,7 +970,7 @@ pub fn decode_owned_port_open(
     };
     if kind == NameKind::Spawn && command.starts_with("trace_ip_drv") {
         let (listen_port, queue_size, fill_always) =
-            parse_trace_ip_drv_command(&command).ok_or(ResidentPortCallError::Badarg)?;
+            parse_trace_ip_drv_command(&command).ok_or(ResidentPortOpenError::Badarg)?;
         return Ok(ResidentPortOpen::IpTracer {
             listen_port,
             queue_size,
@@ -1201,7 +1272,10 @@ pub fn invoke_resident_port_call(
             crate::open_port_selected(target, owner, table, handle)
                 .map(ResidentPortSettlementPlan::Port)
                 .map_err(|error| match error {
-                    ResidentPortOpenError::Badarg => ResidentPortCallError::Badarg,
+                    ResidentPortOpenError::Badopt
+                    | ResidentPortOpenError::Badarg
+                    | ResidentPortOpenError::Errno(_)
+                    | ResidentPortOpenError::Einval => ResidentPortCallError::Badarg,
                     ResidentPortOpenError::SystemLimit => ResidentPortCallError::SystemLimit,
                 })
         }

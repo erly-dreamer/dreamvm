@@ -91,6 +91,8 @@
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod errno;
 pub mod ip_tracer;
 pub mod ops;
 mod port;

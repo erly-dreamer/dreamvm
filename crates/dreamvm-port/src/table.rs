@@ -734,8 +734,10 @@ impl<'table> PreparedPortOpenIdentity<'table> {
     fn map_open_io(error: std::io::Error) -> crate::ResidentPortOpenError {
         if error.kind() == std::io::ErrorKind::OutOfMemory {
             crate::ResidentPortOpenError::SystemLimit
+        } else if let Some(errno) = error.raw_os_error() {
+            crate::ResidentPortOpenError::Errno(errno)
         } else {
-            crate::ResidentPortOpenError::Badarg
+            crate::ResidentPortOpenError::Einval
         }
     }
 }
