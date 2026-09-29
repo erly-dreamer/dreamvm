@@ -2406,31 +2406,10 @@ pub fn bif_erts_internal_get_internal_state_blocked(_arg: Term) -> Result<Term, 
     Ok(atom_named("not_implemented"))
 }
 
-/// `erts_internal:crasher(Node, Mod, Fun, Args, Opts, Reason) -> no_return()`.
-///
-/// Called by the dist spawn-failure path when a remote `spawn/3`, `spawn_link/4`,
-/// or `spawn_opt/4` cannot start on `Node`.  The pure-Erlang body logs a warning
-/// and then calls `erlang:exit(Reason)`, so the spawned dummy process exits with
-/// the same reason the original spawn failed with.
-///
-/// DREAM propagates the exit directly: raises an `exit` exception with `Reason`.
-/// The warning log is omitted (DREAM has no `error_logger` wired in the BIF
-/// layer); the essential semantic -- the spawned process exits with `Reason` --
-/// is preserved.
-/// OTP source: `erts/preloaded/src/erts_internal.erl:1073`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "crasher", arity = 6, cost = 1)]
-pub fn bif_erts_internal_crasher(
-    _node: Term,
-    _mod: Term,
-    _fun: Term,
-    _args: Term,
-    _opts: Term,
-    reason: Term,
-) -> Result<Term, Exception> {
-    // Mirror OTP's `erlang:exit(Reason)` -- the process exits with `Reason`.
-    // OTP source: erts/preloaded/src/erts_internal.erl:1076,1080.
-    Err(Exception::exit(reason))
-}
+// OTP's `erts_internal:crasher/6` is an ordinary preloaded BEAM function.
+// Its two clauses log the failed remote spawn before exiting with Reason.
+// Registering a native callback suppresses that warning and changes
+// `is_builtin/3`, so the pinned BEAM body owns the whole operation.
 
 // ---------------------------------------------------------------------------
 // Code cleaner priority group
@@ -4319,37 +4298,6 @@ mod tests {
         assert_eq!(
             bif_erts_internal_get_internal_state_blocked_inner(nil()).unwrap(),
             atom_named("not_implemented")
-        );
-    }
-
-    // ---- crasher/6 (honest-error) ----
-
-    /// crasher raises exit(Reason) -- mirrors OTP's own final action.
-    ///
-    /// The BIF is the failure continuation for dist spawn.  OTP calls
-    /// erlang:exit(Reason) as the last step; DREAM raises the same exception.
-    #[test]
-    fn crasher_raises_exit_with_reason() {
-        let reason = atom_named("noconnection");
-        let result = bif_erts_internal_crasher_inner(
-            atom_named("other@host"),
-            atom_named("mymod"),
-            atom_named("myfun"),
-            nil(),
-            nil(),
-            reason.clone(),
-        );
-        assert!(result.is_err(), "crasher must raise an exception");
-        let exc = result.unwrap_err();
-        // Class must be exit, not error.
-        assert!(
-            matches!(exc.class, dreamvm_error::Class::Exit),
-            "exception class must be Exit, got {:?}",
-            exc.class
-        );
-        assert_eq!(
-            exc.value, reason,
-            "exit reason must match the Reason argument"
         );
     }
 

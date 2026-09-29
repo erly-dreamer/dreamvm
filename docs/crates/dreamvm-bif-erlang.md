@@ -689,6 +689,9 @@ OTP's file layout exactly:
   stubs are inverse-only. `erts_internal:port_call/3` has no supported driver
   callback in DREAM; its selected lexical row returns the raw `badarg` atom
   that OTP's preloaded `erlang:port_call` wrapper interprets.
+  `erts_internal:crasher/6` is owned by the pinned preloaded BEAM body: both
+  option clauses report the remote spawn failure before exiting with the
+  supplied reason. It has no native callback or built-in registration.
 - The selected `dreamvm_test` clock verbs mutate this VM's virtual clock only
   after their `ok` return is installed. `advance/1` accepts the same
   nonnegative small-integer milliseconds as the inverse veneer.
