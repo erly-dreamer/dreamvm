@@ -4404,82 +4404,11 @@ pub fn bif_erts_internal_trace_pattern_3(
 }
 
 // ---------------------------------------------------------------------------
-// erlang:trace_pattern/2,3 + erlang:trace/3 -- public API forwarders
+// erlang:trace/3 -- public API forwarder
 // ---------------------------------------------------------------------------
 //
-// In OTP, `erlang:trace_pattern/2,3` and `erlang:trace/3` are themselves BIFs;
-// the `erlang.erl` source also carries thin forwarders to the `erts_internal`
-// forms (`erlang.erl:10292/10340/6679`). DREAM implements the substrate as the
-// `erts_internal:*` BIFs above; these public wrappers let a `.beam` (or
-// `:dbg` / `:recon` / `:redbug`) call the documented `erlang:*` surface
-// directly without the OTP `erlang.beam` forwarder being loaded. Each is a
-// one-line forward to the session-less (`SESSION_DEFAULT`) body, matching the
-// arity-3 `erts_internal` form OTP forwards to.
-
-/// `erlang:trace_pattern(MFAorEvent, MatchSpec) -> integer()`.
-///
-/// Equivalent to `trace_pattern(MFAorEvent, MatchSpec, [])`.
-/// OTP source: `erlang.erl:10292` -> `erts_internal:trace_pattern(MFA, MS, [])`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "trace_pattern",
-    arity = 2,
-    cost = 4,
-    wants_process = true
-)]
-pub fn bif_erlang_trace_pattern_2(
-    caller: &DreamPid,
-    mfa: Term,
-    match_spec: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let validator = table.trace_match_spec_validator();
-    let result = apply_trace_pattern_body_with_exports(
-        &mfa,
-        &match_spec,
-        &Term::nil(),
-        SESSION_DEFAULT,
-        Some(caller),
-        table.export_lookup(),
-        validator,
-    );
-    run_trace_code_barrier(table, &result);
-    result
-}
-
-/// `erlang:trace_pattern(MFAorEvent, MatchSpec, FlagList) -> integer()`.
-///
-/// The public `:dbg:tpl` / `recon_trace` pattern surface.
-/// OTP source: `erlang.erl:10340` -> `erts_internal:trace_pattern(MFA, MS, Flags)`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "trace_pattern",
-    arity = 3,
-    cost = 4,
-    wants_process = true
-)]
-pub fn bif_erlang_trace_pattern_3(
-    caller: &DreamPid,
-    mfa: Term,
-    match_spec: Term,
-    flag_list: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let validator = table.trace_match_spec_validator();
-    let result = apply_trace_pattern_body_with_exports(
-        &mfa,
-        &match_spec,
-        &flag_list,
-        SESSION_DEFAULT,
-        Some(caller),
-        table.export_lookup(),
-        validator,
-    );
-    run_trace_code_barrier(table, &result);
-    result
-}
+// OTP's preloaded `erlang:trace/3` body forwards to `erts_internal:trace/3`.
+// The inverse runtime retains this native public entry for direct callers.
 
 /// `erlang:trace(PidPortSpec, How, FlagList) -> integer()`.
 ///

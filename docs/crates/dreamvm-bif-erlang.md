@@ -1614,9 +1614,12 @@ callback is retired. Bulk targets and future-process inheritance still need a
 complete VM-wide settlement. Selected `trace_pattern` compiles
 nonempty source through one process-owned cohort detach and the owned ETS
 compiler, then publishes it only when the program is the live rootless
-local-call subset. The source remains in the complete scheduler root inventory
-through allocation retry and collection. Generation conflicts return the
-unpublished program intact for a same-instruction retry. The resulting
+local-call subset. The selected interpreter owns public
+`erlang:trace_pattern/{2,3}` through the pinned BEAM wrappers; their old
+owning-term callbacks are retired. The source remains in the complete
+scheduler root inventory through allocation retry and collection. Generation
+conflicts return the unpublished program intact for a same-instruction
+retry. The resulting
 breakpoint applies uniformly to labelled BEAM entry, local and external fun,
 higher-order callback, dynamic apply, native BIF, process BIF, and interpreter
 intercept routes. Exact export lookup rejects a missing target before holder or

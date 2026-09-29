@@ -102,8 +102,6 @@ fn trace_match_spec_compilation_has_one_owner_and_one_publication_gate() {
     // publication gate, resolving a bare `meta` option to the calling process.
     for funnel in [
         "bif_erts_internal_trace_pattern_3",
-        "bif_erlang_trace_pattern_2",
-        "bif_erlang_trace_pattern_3",
         "bif_erts_internal_trace_pattern_4_impl",
     ] {
         let marker = format!("pub fn {funnel}(");
