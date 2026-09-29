@@ -22982,6 +22982,57 @@ impl RegionSetOwner {
             .saturating_add(existing_root_count)
             .saturating_add(plan.nodes.len());
         charge(fixed.saturating_mul(8));
+        Self::charge_term_build_source_payload(&source, &mut charge)
+    }
+
+    /// Charge the complete stopped build before admitting its root inventory.
+    ///
+    /// Source and destination physical extents and deep descriptor payloads
+    /// are charged even when later scratch or candidate allocation refuses.
+    /// The semantic plan remains borrowed and no owner is withdrawn.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an unavailable source or malformed descriptor metadata.
+    #[doc(hidden)]
+    pub fn charge_term_build_attempt(
+        &self,
+        lease: &SchedulerTermLease,
+        existing_root_count: usize,
+        plan: &PreparedTermBuildPlan,
+        mut charge: impl FnMut(usize),
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        self.root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        // Include descriptor records and compact starts, not just term words.
+        // The candidate preserves the source geometry and adds this plan's
+        // selected extents. Multiple validation/copy/publication walks share
+        // one conservative precharge rather than postcommit accounting.
+        let record_bytes = DescriptorRecordKind::ALL.iter()
+            .map(|kind| kind.layout().size().saturating_add(kind.layout().align()))
+            .max().unwrap_or(0);
+        let added = plan.direct_words.saturating_mul(16)
+            .saturating_add(plan.cold_descriptors.saturating_mul(
+                record_bytes.saturating_add(size_of::<ColdDescriptorSlot>())))
+            .saturating_add(existing_root_count.saturating_mul(8))
+            .saturating_add(plan.nodes.len().saturating_mul(8))
+            .saturating_add(plan.values.len().saturating_mul(8));
+        charge(source.allocation.size().saturating_add(added).saturating_mul(8));
+        let mut plan_children = 0_usize;
+        for node in &plan.nodes {
+            plan_children = plan_children.saturating_add(node.selected_census_child_count()?);
+        }
+        charge(plan_children.saturating_mul(8));
+        Self::charge_term_build_source_payload(&source, &mut charge)
+    }
+
+    fn charge_term_build_source_payload(
+        source: &LiveB5Source<'_>,
+        mut charge: impl FnMut(usize),
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let descriptor = source.descriptor;
         let mut payload = 0_usize;
         let mut manifest_count = 0;
         for index in 0..descriptor.cold_len {
@@ -67511,6 +67562,39 @@ mod tests {
             .terminalize_exhausted();
         assert_eq!(test_lifecycle().exhaustion_terminalizations, 1);
         assert_eq!(test_lifecycle().deallocations, 1);
+    }
+
+    #[test]
+    fn stopped_term_build_precharge_accounts_for_map_records_without_mutation() {
+        let domain = Domain::new();
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let before = owner_projection_state(&owner);
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(17)?;
+            let map = builder.ordered_atom_map(&[(Atom::known("connection_id"), value)])?;
+            let node = builder.atom(Atom::known("precharge@localhost"))?;
+            let entry = builder.tuple(&[node, map])?;
+            let nil = builder.nil()?;
+            let result = builder.cons(entry, nil)?;
+            builder.select_result(result)
+        }).unwrap();
+        let mut charged = 0_usize;
+        owner.charge_term_build_attempt(&domain.lease, 3, &plan, |work| {
+            charged = charged.saturating_add(work);
+        }).unwrap();
+        let source_bytes = owner.requested_bytes().unwrap();
+        let record_bytes = size_of::<ColdDescriptorSlot>()
+            + size_of::<ResidentFlatMapDescriptor>();
+        assert!(charged >= source_bytes.saturating_add(record_bytes));
+        assert_eq!(owner_projection_state(&owner), before);
+        let foreign = Domain::new();
+        let mut foreign_charge = 0;
+        assert!(owner.charge_term_build_attempt(&foreign.lease, 3, &plan, |work| {
+            foreign_charge += work;
+        }).is_err());
+        assert_eq!(foreign_charge, 0);
+        assert_eq!(owner_projection_state(&owner), before);
+        owner.close();
     }
 
     #[test]

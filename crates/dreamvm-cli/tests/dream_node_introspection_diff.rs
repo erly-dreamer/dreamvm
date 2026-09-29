@@ -67,7 +67,7 @@ fn dream_bin() -> PathBuf {
 const PROBE_BODY: &str = r#"
     Pr = fun(K, V) -> io:format("~s=~p~n", [K, V]) end,
     S = fun(F) -> try F() catch C:E -> {C, E} end end,
-    SF = fun(F) -> try F() catch C:E:[Top|_] -> {C, E, Top} end end,
+    SF = fun(F) -> try F() catch C:E:Stack -> {C, E, hd(Stack)} end end,
     Pr("node", node()),
     Pr("node_self", node(self())),
     Pr("node_ref", node(make_ref())),
@@ -79,6 +79,10 @@ const PROBE_BODY: &str = r#"
     Pr("nodes_this", nodes(this)),
     Pr("nodes_known", nodes(known)),
     Pr("nodes_list", nodes([visible, this])),
+    Pr("nodes_repeated_types", nodes(lists:duplicate(130, this))),
+    Pr("nodes2_repeated_types",
+       nodes(lists:duplicate(130, this), #{connection_id => true, node_type => true})
+       =:= nodes(this, #{connection_id => true, node_type => true})),
     Pr("nodes2_info", nodes(this, #{connection_id => true, node_type => true})),
     Pr("nodes2_empty", nodes(this, #{})),
     Pr("nodes_badarg", S(fun() -> nodes(bogus) end)),

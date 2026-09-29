@@ -16,6 +16,12 @@ This is a VM foundation crate, not the application authoring API. Rust
 applications use the owned-value surface from `dreamvm-native`; the process
 heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.
 
+The selected stopped term builder precharges physical owner allocation, compact
+starts, descriptor records, root scratch, and deep retained payload work before
+root admission or candidate allocation. Flat maps reserve their child boxes and
+record bytes in the same unpublished candidate as enclosing tuples and conses;
+no live owner grows before a later fallible map append.
+
 ## Public surface
 
 - `ExecutionWord`, `RegionSetOwner`, `RegionSetTermRef`, and the typed root and

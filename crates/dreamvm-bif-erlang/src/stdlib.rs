@@ -2301,93 +2301,18 @@ fn selected_node_1_exception<'call>(
 // erlang:nodes/{0,1,2} -- list of connected nodes.
 // ---------------------------------------------------------------------------
 
-/// `erlang:nodes/0` -- visible connected nodes.
-///
-/// Equivalent to `nodes(visible)`. Returns the currently-connected peers
-/// that negotiated `DFLAG_PUBLISHED`. When no distribution is active,
-/// returns `[]`.
-///
-/// OTP source: `erts/emulator/beam/dist.c` `nodes_0` -> `nodes(am_visible)`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 0, cost = 1)]
-pub fn bif_nodes_0() -> Result<Term, Exception> {
-    collect_nodes_list(&NodeSelection {
-        visible: true,
-        hidden: false,
-        this: false,
-        known: false,
-    })
-}
-
-/// `erlang:nodes/1` -- connected nodes of the given type(s).
-///
-/// Accepts `visible | connected | hidden | this | known` or a list of
-/// those atoms.
-///
-/// - `visible` -- non-hidden connected peers (negotiated `DFLAG_PUBLISHED`).
-/// - `hidden` -- hidden connected peers (did NOT negotiate `DFLAG_PUBLISHED`).
-/// - `connected` -- all connected peers: union of `visible` and `hidden`.
-/// - `this` -- the local node itself.
-/// - `known` -- all connected peers plus the local node (connected + this).
-///
-/// OTP semantics per `dist.c::nodes`:
-/// `nodes(connected) = nodes([visible, hidden])`,
-/// `nodes() = nodes(visible)`,
-/// `nodes(known) = nodes([visible, hidden, this]) ++ formerly-connected`.
-/// Note: DREAM does not track formerly-connected nodes (not-connected dist
-/// entries); `nodes(known)` returns `connected + this`.
-///
-/// List form: union of the per-atom results (deduplicated). Raises `badarg`
-/// for any non-recognised atom in the list or for non-atom / non-list inputs.
-///
-/// OTP source: `erts/emulator/beam/dist.c` `nodes_1`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 1, cost = 1)]
-pub fn bif_nodes_1(arg: Term) -> Result<Term, Exception> {
-    let sel = parse_node_type_arg(&arg)?;
-    collect_nodes_list(&sel)
-}
-
-/// Parse a `nodes/1` or `nodes/2` `Type` argument into a `NodeSelection`.
-///
-/// Accepts a single atom or a list of atoms. Raises `badarg` for any
-/// unrecognised atom or for non-atom / non-proper-list inputs.
-fn parse_node_type_arg(arg: &Term) -> Result<NodeSelection, Exception> {
-    let mut sel = NodeSelection::default();
-    match arg.view() {
-        ReprView::Atom(a) => apply_node_type_atom(a.atom().as_str(), &mut sel)?,
-        ReprView::Nil => {}
-        ReprView::Cons(_, _) => {
-            let mut cur = arg;
-            loop {
-                match cur.view() {
-                    ReprView::Nil => break,
-                    ReprView::Cons(pair_h, pair_t) => {
-                        let head_atom = match pair_h.view() {
-                            ReprView::Atom(a) => a.atom().as_str(),
-                            _ => return Err(Exception::badarg_no_interner()),
-                        };
-                        apply_node_type_atom(head_atom, &mut sel)?;
-                        cur = pair_t;
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-            }
-        }
-        _ => return Err(Exception::badarg_no_interner()),
-    }
-    Ok(sel)
-}
-
 /// Which categories of nodes to include in the result.
 ///
 /// OTP `dist.c::nodes` uses a set of `int` flags: `visible`, `hidden`,
 /// `this`, `not_connected` (for `known`). DREAM mirrors that with a struct.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Default)]
 struct NodeSelection {
     visible: bool,
     hidden: bool,
     this: bool,
     /// `known` = all categories (OTP: visible + hidden + this + not_connected).
-    /// DREAM approximates: visible + hidden + this (no not-connected tracking).
+    /// The selected producer includes retained idle and pending node entries.
     known: bool,
 }
 
@@ -2399,7 +2324,8 @@ struct NodeSelection {
 /// - `am_known`     -> `visible = hidden = not_connected = this = 1`
 /// - `am_this`      -> `this = 1`
 /// - `am_connected` -> `visible = hidden = 1`
-fn apply_node_type_atom(name: &str, sel: &mut NodeSelection) -> Result<(), Exception> {
+#[cfg(feature = "term-heap-kernel-migration")]
+fn apply_node_type_atom(name: &str, sel: &mut NodeSelection) -> bool {
     match name {
         "visible" => sel.visible = true,
         "hidden" => sel.hidden = true,
@@ -2409,231 +2335,229 @@ fn apply_node_type_atom(name: &str, sel: &mut NodeSelection) -> Result<(), Excep
         }
         "this" => sel.this = true,
         "known" => sel.known = true,
-        _ => return Err(Exception::badarg_no_interner()),
+        _ => return false,
     }
-    Ok(())
+    true
 }
 
-/// Build the `nodes/1` result list for the given selection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 0, cost = 0, charge_owner = "continuation")]
+/// List visible connected peers from the calling VM's node directory.
+pub fn bif_nodes_0_selected<'call>(
+    _call: &mut NativeCall<'call>, _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(NodesSeed {
+        has_type: false, info: None,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 1, cost = 0, charge_owner = "continuation")]
+/// Select visible, hidden, local, or retained known node names.
 ///
-/// Uses the node pool snapshot from `dreamvm_bif_erlang::lifecycle` which the
-/// daemon pushes after each `DreamNode::poll_all`. For `this` / `known`,
-/// appends the local node atom (read from `IS_ALIVE_OVERRIDE` + the live node
-/// atom seed; falls back to `nonode@nohost`).
+/// Accepts `visible`, `hidden`, `connected`, `this`, `known`, or a proper
+/// list of these atoms. List selections form a union. `known` includes names
+/// retained by external identities and pending connections after disconnect.
+/// Invalid type names and improper lists raise `badarg`.
+pub fn bif_nodes_1_selected<'call>(
+    _call: &mut NativeCall<'call>, _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(NodesSeed {
+        has_type: true, info: None,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 2, cost = 0, charge_owner = "continuation")]
+/// List selected nodes with requested connection IDs and node categories.
 ///
-/// Deduplication is not performed (matching OTP, which deduplicates only within
-/// each category by the dist-entry uniqueness invariant, not across categories).
-fn collect_nodes_list(sel: &NodeSelection) -> Result<Term, Exception> {
-    use crate::lifecycle;
-
-    let mut names: Vec<String> = Vec::new();
-
-    // `known` expands to all categories: visible + hidden + this.
-    let effective_visible = sel.visible || sel.known;
-    let effective_hidden = sel.hidden || sel.known;
-    let effective_this = sel.this || sel.known;
-
-    if effective_visible {
-        names.extend(lifecycle::read_visible_peers_bif());
+/// The options map accepts boolean `connection_id` and `node_type` keys.
+/// Each result is `{Node, InfoMap}`. Connected entries report their current
+/// connection ID and `visible` or `hidden` category. The local entry reports
+/// `this`; retained disconnected entries report `known`. Their connection ID
+/// is `undefined`. Invalid options raise `badarg`.
+pub fn bif_nodes_2_selected<'call>(
+    call: &mut NativeCall<'call>, args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_term::{LexicalBoundedMapField as Field, RegionSetBoundedMapProjection as Projection};
+    let pairs = match args.with_term_ref(1, |value| value.bounded_map_pairs(2, 0)) {
+        Ok(Ok(Projection::Pairs(pairs))) => pairs,
+        Ok(Ok(Projection::NotMap | Projection::Limit { .. })) =>
+            return selected_node_1_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) =>
+            return selected_node_1_exception(call, ExceptionSpec::SystemLimit),
+        _ => return selected_node_1_exception(call, ExceptionSpec::RustPanic),
+    };
+    let mut info = NodesInfo::default();
+    for (key, value) in pairs {
+        let (Field::Atom(key), Field::Atom(value)) = (key, value) else {
+            return selected_node_1_exception(call, ExceptionSpec::Badarg);
+        };
+        let enabled = match value.as_str() {
+            "true" => true, "false" => false,
+            _ => return selected_node_1_exception(call, ExceptionSpec::Badarg),
+        };
+        match key.as_str() {
+            "connection_id" => info.connection_id = enabled,
+            "node_type" => info.node_type = enabled,
+            _ => return selected_node_1_exception(call, ExceptionSpec::Badarg),
+        }
     }
-    if effective_hidden {
-        names.extend(lifecycle::read_hidden_peers_bif());
-    }
-    if effective_this {
-        // Use the live node atom when one has been seeded (distributed node);
-        // fall back to `nonode@nohost` (non-distributed).
-        // OTP `dist.c::nodes` always adds `erts_this_dist_entry->sysname` for
-        // `this`/`known`.
-        let local_atom = lifecycle::local_node_term();
-        // Avoid adding a duplicate if `local_atom` somehow already appears in
-        // the peer list (should never happen -- a node is not its own peer, but
-        // `known` in OTP can surface `nonode@nohost` from the not-connected
-        // dist-entry table on a non-distributed node). OTP returns it; we do
-        // too.
-        let local_name = match local_atom.view() {
-            ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(NodesSeed {
+        has_type: true, info: Some(info),
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Default)]
+struct NodesInfo { connection_id: bool, node_type: bool }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct NodesSeed { has_type: bool, info: Option<NodesInfo> }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for NodesSeed {
+    fn root_seed_count(&self) -> usize { if self.has_type { 2 } else { 1 } }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match (self.has_type, index) {
+            (true, 0) => Some(YieldingRootSeed::Argument(0)),
+            (true, 1) | (false, 0) => Some(YieldingRootSeed::Nil),
             _ => None,
-        };
-        if let Some(n) = local_name {
-            names.push(n);
         }
     }
-
-    // Build a proper Erlang list from the collected names (in the order OTP
-    // would enumerate: visible first, then hidden, then this -- matching
-    // dist.c's loop order: `this`, `visible`, `hidden`, `not_connected`).
-    // We prepend in reverse to produce the right order with a single pass.
-    let result = names.iter().rev().fold(Term::nil(), |acc, name| {
-        let atom_term = match erly_symbols::Atom::from_utf8(name.as_bytes()) {
-            Ok(a) => Term::atom(a),
-            // Node names are always valid atom bytes (they came from DREAM's
-            // own atom table); any failure would be a bug. Substitute a
-            // placeholder rather than panic.
-            Err(_) => return acc,
-        };
-        Term::cons(atom_term, acc)
-    });
-    Ok(result)
+    fn bind(self: Box<Self>, roots: &[YieldingRootId], snapshots: &[dreamvm_error::YieldingMapSnapshotId])
+        -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if roots.len() != self.root_seed_count() || !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(NodesContinuation {
+            type_cursor: self.has_type.then_some(roots[0]),
+            type_initialized: !self.has_type,
+            selection: NodeSelection { visible: !self.has_type, ..NodeSelection::default() },
+            result: *roots.last().ok_or(YieldingResumeFailure::InvalidRoot)?,
+            info: self.info, snapshot: None, local_node: None, category: 0, cursor: 0,
+        }))
+    }
 }
 
-/// `erlang:nodes/2` -- connected nodes with per-node info.
-///
-/// `nodes(Type, InfoOpts)` returns `[{Node, InfoMap}]` where `InfoOpts` is a
-/// map with optional boolean keys `connection_id` and `node_type`. Each
-/// requested key contributes one entry to the per-node info map (omitted
-/// keys are not present).
-///
-/// For peer nodes:
-/// - `connection_id => 0` -- DREAM does not yet track per-connection IDs;
-///   OTP returns a `Uint32` counter from the dist entry. Returns `0` as a
-///   placeholder (not `undefined`, which is reserved for the self-entry).
-/// - `node_type => visible | hidden` -- per OTP, the type matches how the
-///   peer is enumerated.
-///
-/// For the local node (when `this` or `known` selects it):
-/// - `connection_id => undefined` -- OTP encodes self's cid as `~((Uint32) 0)`
-///   and translates to `undefined` (`dist.c::nodes_2` lines 6357-6361).
-/// - `node_type => this` -- OTP always assigns `this` to the self-entry.
-///
-/// `InfoOpts` validity is enforced per OTP: must be a map; keys must be
-/// `connection_id` / `node_type` (any other key is badarg); values must
-/// be booleans. The map may be empty (`#{}`) -- the BIF still returns
-/// the `{Node, #{}}` shape but with no info keys.
-///
-/// OTP source: `erts/emulator/beam/dist.c::nodes_2` / `nodes()`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 2, cost = 1)]
-pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
-    // Enforce InfoOpts is a map (the OTP-faithful badarg shape).
-    let pairs_owned: Option<std::borrow::Cow<'_, [(Term, Term)]>> = match opts.view() {
-        ReprView::Map(sm) => Some(std::borrow::Cow::Borrowed(sm.as_slice())),
-        ReprView::HamtMap(hamt) => {
-            let mut v: Vec<(Term, Term)> =
-                hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-            Some(std::borrow::Cow::Owned(v))
-        }
-        _ => None,
-    };
-    let pairs = match pairs_owned {
-        Some(p) => p,
-        None => return Err(Exception::badarg_no_interner()),
-    };
-
-    // Walk InfoOpts. OTP only accepts `connection_id` and `node_type`;
-    // any other key, any non-boolean value, or duplicate keys all
-    // trip the `no_opts != map_size(options)` check at dist.c:6323.
-    let mut want_connection_id = false;
-    let mut want_node_type = false;
-    let mut consumed = 0;
-    for (k, v) in pairs.iter() {
-        let key_name = match k.view() {
-            ReprView::Atom(a) => a.atom().as_str(),
-            _ => return Err(Exception::badarg_no_interner()),
-        };
-        let value_bool = match v.view() {
-            ReprView::Atom(a) => match a.atom().as_str() {
-                "true" => true,
-                "false" => false,
-                _ => return Err(Exception::badarg_no_interner()),
-            },
-            _ => return Err(Exception::badarg_no_interner()),
-        };
-        match key_name {
-            "connection_id" => {
-                want_connection_id = value_bool;
-                consumed += 1;
-            }
-            "node_type" => {
-                want_node_type = value_bool;
-                consumed += 1;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    if consumed != pairs.len() {
-        // Duplicate keys in the map would be folded by the map constructor,
-        // but check defensively so a malformed-but-not-rejected map can't
-        // sneak through.
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // Parse type argument.
-    let sel = parse_node_type_arg(&arg)?;
-
-    // Build the result list. OTP iterates: this first, then visible, then
-    // hidden, then not-connected (for known). Each entry is `{Node, InfoMap}`.
-    use crate::lifecycle;
-    let mut entries: Vec<Term> = Vec::new();
-
-    let effective_visible = sel.visible || sel.known;
-    let effective_hidden = sel.hidden || sel.known;
-    let effective_this = sel.this || sel.known;
-
-    // `this` entry first (matches OTP dist.c loop order).
-    if effective_this {
-        let local_term = lifecycle::local_node_term();
-        let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
-        if want_connection_id {
-            // OTP: self entry's cid is ~((Uint32) 0) -> `undefined`.
-            info_pairs.push((atom_named("connection_id"), atom_undefined()));
-        }
-        if want_node_type {
-            info_pairs.push((atom_named("node_type"), atom_named("this")));
-        }
-        let info_map = Term::map_from_pairs(info_pairs);
-        entries.push(Term::tuple(vec![local_term, info_map]));
-    }
-
-    // Visible peers.
-    if effective_visible {
-        for (name, cid) in lifecycle::read_visible_peers_with_ids_bif() {
-            let node_term = match erly_symbols::Atom::from_utf8(name.as_bytes()) {
-                Ok(a) => Term::atom(a),
-                Err(_) => continue,
-            };
-            let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
-            if want_connection_id {
-                // Real connection_id from the physical connection counter.
-                // OTP returns a Uint32; DREAM uses u64 internally but clamps
-                // to i64 for Term::Int (fits; connection counts never reach 2^63).
-                info_pairs.push((atom_named("connection_id"), Term::int(cid as i64)));
-            }
-            if want_node_type {
-                info_pairs.push((atom_named("node_type"), atom_named("visible")));
-            }
-            let info_map = Term::map_from_pairs(info_pairs);
-            entries.push(Term::tuple(vec![node_term, info_map]));
-        }
-    }
-
-    // Hidden peers.
-    if effective_hidden {
-        for (name, cid) in lifecycle::read_hidden_peers_with_ids_bif() {
-            let node_term = match erly_symbols::Atom::from_utf8(name.as_bytes()) {
-                Ok(a) => Term::atom(a),
-                Err(_) => continue,
-            };
-            let mut info_pairs: Vec<(Term, Term)> = Vec::with_capacity(2);
-            if want_connection_id {
-                info_pairs.push((atom_named("connection_id"), Term::int(cid as i64)));
-            }
-            if want_node_type {
-                info_pairs.push((atom_named("node_type"), atom_named("hidden")));
-            }
-            let info_map = Term::map_from_pairs(info_pairs);
-            entries.push(Term::tuple(vec![node_term, info_map]));
-        }
-    }
-
-    // Build the proper list from the entries vec.
-    let result = entries
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |acc, entry| Term::cons(entry, acc));
-    Ok(result)
+#[cfg(feature = "term-heap-kernel-migration")]
+struct NodesContinuation {
+    type_cursor: Option<YieldingRootId>, type_initialized: bool,
+    selection: NodeSelection, result: YieldingRootId, info: Option<NodesInfo>,
+    snapshot: Option<Vec<dreamvm_term::VmNodeEntrySnapshot>>,
+    local_node: Option<erly_symbols::Atom>,
+    category: u8, cursor: usize,
 }
 
-// ---------------------------------------------------------------------------
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for NodesContinuation {
+    fn resume(&mut self, context: &mut YieldingResumeContext<'_>) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0_usize;
+        if let Some(cursor) = self.type_cursor {
+            if !self.type_initialized {
+                self.type_initialized = true;
+                if let Some(atom) = context.atom_identity(cursor)? {
+                    if !apply_node_type_atom(atom.as_str(), &mut self.selection) {
+                        context.raise_badarg()?;
+                        return Ok(YieldingBifStep::Complete { reductions: 1 });
+                    }
+                    self.type_cursor = None;
+                }
+            }
+            if self.type_cursor.is_some() {
+                for _ in 0..64 {
+                    work += 1;
+                    match context.pop_list_root(cursor)? {
+                        YieldingListCell::Cons { head } => {
+                            let atom = context.atom_identity(head)?;
+                            context.release_root(head)?;
+                            if atom.as_ref().is_none_or(|atom| !apply_node_type_atom(atom.as_str(), &mut self.selection)) {
+                                context.raise_badarg()?;
+                                return Ok(YieldingBifStep::Complete { reductions: work.div_ceil(32) as u32 });
+                            }
+                        }
+                        YieldingListCell::Nil => { self.type_cursor = None; break; }
+                        YieldingListCell::Improper => {
+                            context.raise_badarg()?;
+                            return Ok(YieldingBifStep::Complete { reductions: work.div_ceil(32) as u32 });
+                        }
+                    }
+                }
+                if self.type_cursor.is_some() {
+                    return Ok(YieldingBifStep::Yielded { reductions: work.div_ceil(32) as u32 });
+                }
+            }
+        }
+        let domain = context.etf_identity_domain()?;
+        if self.snapshot.is_none() {
+            match domain.snapshot_node_entries(|extent| work = work.saturating_add(extent)) {
+                Ok(snapshot) => {
+                    self.local_node = Some(domain.wire_identity().atom().clone());
+                    self.snapshot = Some(snapshot);
+                }
+                Err(_) => {
+                    context.raise_system_limit()?;
+                    return Ok(YieldingBifStep::Complete { reductions: u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX) });
+                }
+            }
+        }
+        let snapshot = self.snapshot.as_ref().expect("nodes snapshot initialized");
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(16).map_err(|_| YieldingResumeFailure::Allocation)?;
+        let mut category = self.category;
+        let mut cursor = self.cursor;
+        let mut scanned = 0;
+        while entries.len() < 16 && scanned < 64 && category < 4 {
+            if category == 0 {
+                category = 1;
+                if self.selection.this || self.selection.known {
+                    entries.push((self.local_node.as_ref().expect("nodes local identity captured").clone(), "this", None));
+                }
+                continue;
+            }
+            if cursor == snapshot.len() { category += 1; cursor = 0; continue; }
+            let entry = &snapshot[cursor];
+            cursor += 1; scanned += 1;
+            let selected = match (category, entry.connected) {
+                (1, Some(metadata)) if (self.selection.visible || self.selection.known) && metadata.visibility == dreamvm_term::VmNodeVisibility::Visible => Some(("visible", Some(metadata.connection_id))),
+                (2, Some(metadata)) if (self.selection.hidden || self.selection.known) && metadata.visibility == dreamvm_term::VmNodeVisibility::Hidden => Some(("hidden", Some(metadata.connection_id))),
+                (3, None) if self.selection.known && Some(&entry.node) != self.local_node.as_ref() => Some(("known", None)),
+                _ => None,
+            };
+            if let Some((kind, cid)) = selected { entries.push((entry.node.clone(), kind, cid)); }
+        }
+        work = work.saturating_add(scanned).saturating_add(entries.len());
+        if !entries.is_empty() {
+            let info = self.info;
+            context.replace_root(self.result, &[self.result], move |builder, roots| {
+                let mut result = builder.existing(roots.get(0).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+                for (node, kind, cid) in entries {
+                    let mut head = builder.atom(node)?;
+                    if let Some(info) = info {
+                        let mut pairs = Vec::new();
+                        pairs.try_reserve_exact(2).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        if info.connection_id {
+                            let value = match cid { Some(cid) => builder.unsigned_integer(u64::from(cid))?, None => builder.atom(erly_symbols::Atom::known("undefined"))? };
+                            pairs.push((erly_symbols::Atom::known("connection_id"), value));
+                        }
+                        if info.node_type { pairs.push((erly_symbols::Atom::known("node_type"), builder.atom(erly_symbols::Atom::known(kind))?)); }
+                        let map = builder.ordered_atom_map(&pairs)?;
+                        head = builder.tuple(&[head, map])?;
+                    }
+                    result = builder.cons(head, result)?;
+                }
+                builder.select_result(result)
+            })?;
+        }
+        self.category = category; self.cursor = cursor;
+        let reductions = u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX);
+        if category == 4 {
+            context.return_root(self.result)?;
+            Ok(YieldingBifStep::Complete { reductions })
+        } else { Ok(YieldingBifStep::Yielded { reductions }) }
+    }
+}
+
 // erlang:monitor_node/{2,3} -- per-process node-down monitoring.
 //
 // Both arities are `wants_process = true` so they can deliver `{nodedown,
@@ -12334,346 +12258,12 @@ mod phase4_iter_tests {
         }
     }
 
-    // ---- nodes/2 InfoMap ----
-
     fn list_of(items: &[Term]) -> Term {
         items
             .iter()
             .rev()
             .cloned()
             .fold(Term::nil(), |acc, t| Term::cons(t, acc))
-    }
-    fn map_of(pairs: &[(Term, Term)]) -> Term {
-        Term::map_from_pairs(pairs.to_vec())
-    }
-
-    #[test]
-    fn nodes_2_visible_with_keys_returns_empty_list() {
-        // Requires the pool lock because the test asserts that the visible list
-        // is empty -- a concurrent test seeding the pool would cause a false failure.
-        with_pool(vec![], vec![], || {
-            let opts = map_of(&[(atom("connection_id"), atom("true"))]);
-            let r = bif_nodes_2_inner(atom("visible"), opts).unwrap();
-            assert!(matches!(r.view(), ReprView::Nil));
-        });
-    }
-
-    #[test]
-    fn nodes_2_this_with_both_keys_populates_self_entry() {
-        let opts = map_of(&[
-            (atom("connection_id"), atom("true")),
-            (atom("node_type"), atom("true")),
-        ]);
-        let r = bif_nodes_2_inner(atom("this"), opts).unwrap();
-        let r_dbg = format!("{r:?}");
-        let cell = match r.into_repr_owned() {
-            ReprOwned::Cons(c_h, c_t) => (c_h, c_t),
-            _ => panic!("expected non-empty list, got {r_dbg}"),
-        };
-        let (head, tail) = cell;
-        assert!(matches!(tail.view(), ReprView::Nil));
-        let tup = match head.into_repr_owned() {
-            ReprOwned::Tuple(t) => t,
-            _ => panic!("expected tuple entry"),
-        };
-        assert_eq!(tup.len(), 2);
-        assert_eq!(tup[0], atom("nonode@nohost"));
-        let info = match tup[1].view() {
-            ReprView::Map(pairs) => pairs.clone(),
-            _ => panic!("expected info map"),
-        };
-        let lookup = |key: &str| {
-            info.iter()
-                .find(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == key))
-                .map(|(_, v)| v.clone())
-        };
-        assert_eq!(lookup("connection_id"), Some(atom("undefined")));
-        assert_eq!(lookup("node_type"), Some(atom("this")));
-    }
-
-    #[test]
-    fn nodes_2_this_with_node_type_only_omits_connection_id() {
-        let opts = map_of(&[(atom("node_type"), atom("true"))]);
-        let r = bif_nodes_2_inner(atom("this"), opts).unwrap();
-        let cell = match r.into_repr_owned() {
-            ReprOwned::Cons(c_h, c_t) => (c_h, c_t),
-            _ => panic!(),
-        };
-        let tup = match cell.0.into_repr_owned() {
-            ReprOwned::Tuple(t) => t,
-            _ => panic!(),
-        };
-        let info = match tup[1].view() {
-            ReprView::Map(pairs) => pairs.clone(),
-            _ => panic!(),
-        };
-        assert_eq!(info.len(), 1);
-        assert_eq!(info[0].0, atom("node_type"));
-    }
-
-    #[test]
-    fn nodes_2_this_with_false_keys_yields_empty_info_map() {
-        let opts = map_of(&[
-            (atom("connection_id"), atom("false")),
-            (atom("node_type"), atom("false")),
-        ]);
-        let r = bif_nodes_2_inner(atom("this"), opts).unwrap();
-        let cell = match r.into_repr_owned() {
-            ReprOwned::Cons(c_h, c_t) => (c_h, c_t),
-            _ => panic!(),
-        };
-        let tup = match cell.0.into_repr_owned() {
-            ReprOwned::Tuple(t) => t,
-            _ => panic!(),
-        };
-        match tup[1].view() {
-            ReprView::Map(pairs) => assert!(pairs.is_empty()),
-            _ => panic!(),
-        }
-    }
-
-    #[test]
-    fn nodes_2_rejects_unknown_key() {
-        let opts = map_of(&[(atom("nodedown_reason"), atom("true"))]);
-        let r = bif_nodes_2_inner(atom("this"), opts);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn nodes_2_rejects_non_boolean_value() {
-        let opts = map_of(&[(atom("connection_id"), Term::int(1))]);
-        let r = bif_nodes_2_inner(atom("this"), opts);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn nodes_2_rejects_non_map_opts() {
-        let r = bif_nodes_2_inner(atom("this"), Term::nil());
-        assert!(r.is_err());
-    }
-
-    // ---- nodes/0 and nodes/1 with pool store ----
-    //
-    // The node pool now lives on a per-VM `VmRegistries`. Each test installs a
-    // fresh VM via `set_current_vm` so the pool reads/writes route through
-    // `current_or_fallback` to a test-private `Arc<VmRegistries>`; parallel
-    // test threads see distinct Arcs, so no serialisation is needed.
-
-    fn with_pool<F: FnOnce()>(visible: Vec<String>, hidden: Vec<String>, f: F) {
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let vm = std::sync::Arc::new(
-            crate::vm_registries::VmRegistries::with_spawn_defaults_environment_and_identity(
-                std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
-                std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
-                domain.clone(),
-            ),
-        );
-        crate::vm_registries::set_current_vm(vm);
-        let mut connections = Vec::new();
-        for (names, visibility, creation) in [
-            (visible, dreamvm_term::VmNodeVisibility::Visible, 11),
-            (hidden, dreamvm_term::VmNodeVisibility::Hidden, 12),
-        ] {
-            for name in names {
-                connections.push(
-                    domain
-                        .prepare_node_entry(name.parse().unwrap())
-                        .unwrap()
-                        .commit_pending()
-                        .publish_connection(creation, visibility)
-                        .unwrap(),
-                );
-            }
-        }
-        f();
-        drop(connections);
-        crate::vm_registries::clear_current_vm();
-    }
-
-    #[test]
-    fn nodes_0_returns_visible_peers_from_pool() {
-        with_pool(vec!["visnode@host".to_owned()], vec![], || {
-            let r = bif_nodes_0_inner().unwrap();
-            let names = collect_atom_list(&r);
-            assert!(names.contains(&"visnode@host".to_string()));
-        });
-    }
-
-    #[test]
-    fn nodes_1_hidden_returns_hidden_peers_from_pool() {
-        with_pool(vec![], vec!["hidnode@host".to_owned()], || {
-            let r = bif_nodes_1_inner(atom("hidden")).unwrap();
-            let names = collect_atom_list(&r);
-            assert!(names.contains(&"hidnode@host".to_string()));
-        });
-    }
-
-    #[test]
-    fn nodes_1_connected_returns_both_visible_and_hidden() {
-        with_pool(
-            vec!["cv_connected@h".to_owned()],
-            vec!["ch_connected@h".to_owned()],
-            || {
-                let r = bif_nodes_1_inner(atom("connected")).unwrap();
-                let names = collect_atom_list(&r);
-                assert!(names.contains(&"cv_connected@h".to_string()));
-                assert!(names.contains(&"ch_connected@h".to_string()));
-            },
-        );
-    }
-
-    #[test]
-    fn nodes_1_visible_excludes_hidden_peers() {
-        with_pool(
-            vec!["vis_excl@h".to_owned()],
-            vec!["hid_excl@h".to_owned()],
-            || {
-                let r = bif_nodes_1_inner(atom("visible")).unwrap();
-                let names = collect_atom_list(&r);
-                assert!(names.contains(&"vis_excl@h".to_string()));
-                assert!(!names.contains(&"hid_excl@h".to_string()));
-            },
-        );
-    }
-
-    #[test]
-    fn nodes_1_this_returns_local_node() {
-        // No pool modification needed: `this` only touches the live-node atom.
-        let r = bif_nodes_1_inner(atom("this")).unwrap();
-        let names = collect_atom_list(&r);
-        // In tests LIVE_NODE_ATOM is not set; local node is nonode@nohost.
-        assert!(names.contains(&"nonode@nohost".to_string()));
-    }
-
-    #[test]
-    fn nodes_1_known_includes_peers_and_local_node() {
-        with_pool(
-            vec!["kvis_known@h".to_owned()],
-            vec!["khid_known@h".to_owned()],
-            || {
-                let r = bif_nodes_1_inner(atom("known")).unwrap();
-                let names = collect_atom_list(&r);
-                assert!(names.contains(&"kvis_known@h".to_string()));
-                assert!(names.contains(&"khid_known@h".to_string()));
-                assert!(names.contains(&"nonode@nohost".to_string()));
-            },
-        );
-    }
-
-    #[test]
-    fn nodes_1_rejects_all_atom() {
-        // OTP does NOT support `all` as a nodes/1 argument.
-        let r = bif_nodes_1_inner(atom("all"));
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn nodes_1_list_form_union_of_types() {
-        with_pool(vec!["lv_list@h".to_owned()], vec![], || {
-            // [visible, this] should return the peer + local node.
-            let type_list = Term::cons(atom("visible"), Term::cons(atom("this"), Term::nil()));
-            let r = bif_nodes_1_inner(type_list).unwrap();
-            let names = collect_atom_list(&r);
-            assert!(names.contains(&"lv_list@h".to_string()));
-            assert!(names.contains(&"nonode@nohost".to_string()));
-        });
-    }
-
-    #[test]
-    fn nodes_2_connected_with_node_type_shows_visible_and_hidden() {
-        with_pool(
-            vec!["cv_n2@h".to_owned()],
-            vec!["ch_n2@h".to_owned()],
-            || {
-                let opts = map_of(&[(atom("node_type"), atom("true"))]);
-                let r = bif_nodes_2_inner(atom("connected"), opts).unwrap();
-                // Collect node_type values: should include visible and hidden.
-                let mut node_types: Vec<String> = Vec::new();
-                let mut cur = r;
-                loop {
-                    match cur.into_repr_owned() {
-                        ReprOwned::Nil => break,
-                        ReprOwned::Cons(cell_h, cell_t) => {
-                            let (head, tail) = (cell_h, cell_t);
-                            if let ReprOwned::Tuple(t) = head.into_repr_owned()
-                                && let ReprView::Map(m) = t[1].view()
-                            {
-                                for (k, v) in m.iter() {
-                                    if let (ReprView::Atom(ka), ReprView::Atom(va)) =
-                                        (k.view(), v.view())
-                                        && ka.atom().as_str() == "node_type"
-                                    {
-                                        node_types.push(va.atom().as_str().to_owned());
-                                    }
-                                }
-                            }
-                            cur = tail;
-                        }
-                        _ => break,
-                    }
-                }
-                assert!(node_types.contains(&"visible".to_string()));
-                assert!(node_types.contains(&"hidden".to_string()));
-            },
-        );
-    }
-
-    #[test]
-    fn nodes_2_visible_with_connection_id_returns_real_id() {
-        // Real controller IDs use OTP's 24-bit mask, which admits zero.
-        with_pool(vec!["cid_peer@host".to_owned()], vec![], || {
-            let opts = map_of(&[(atom("connection_id"), atom("true"))]);
-            let r = bif_nodes_2_inner(atom("visible"), opts).unwrap();
-            let mut cur = r;
-            let mut found_cid: Option<i64> = None;
-            loop {
-                match cur.into_repr_owned() {
-                    ReprOwned::Nil => break,
-                    ReprOwned::Cons(cell_h, cell_t) => {
-                        let (head, tail) = (cell_h, cell_t);
-                        if let ReprOwned::Tuple(t) = head.into_repr_owned()
-                            && let ReprView::Map(m) = t[1].view()
-                        {
-                            for (k, v) in m.iter() {
-                                if let (ReprView::Atom(ka), ReprView::Int(cid)) =
-                                    (k.view(), v.view())
-                                    && ka.atom().as_str() == "connection_id"
-                                {
-                                    found_cid = Some(cid);
-                                }
-                            }
-                        }
-                        cur = tail;
-                    }
-                    _ => break,
-                }
-            }
-            let cid = found_cid.expect("connection_id should be present in info map");
-            assert!(
-                (0..=0x00ff_ffff).contains(&cid),
-                "connection_id must fit the OTP mask; got {cid}"
-            );
-        });
-    }
-
-    /// Collect an Erlang proper list of atoms into a Vec<String>.
-    fn collect_atom_list(list: &Term) -> Vec<String> {
-        let mut names = Vec::new();
-        let mut cur = list.clone();
-        loop {
-            match cur.into_repr_owned() {
-                ReprOwned::Nil => break,
-                ReprOwned::Cons(cell_h, cell_t) => {
-                    let (head, tail) = (cell_h, cell_t);
-                    if let ReprView::Atom(a) = head.view() {
-                        names.push(a.atom().as_str().to_owned());
-                    }
-                    cur = tail;
-                }
-                _ => break,
-            }
-        }
-        names
     }
 
     // ref_to_list / pid_to_list / port_to_list moved to process.rs and

@@ -35270,6 +35270,33 @@ impl RunningYieldingResumeDestination<'_, '_> {
             x_extent,
             y_extent,
         );
+        let slab_extent = self.task.interp.resident_yielding_root_storage_extent()?;
+        let process = self.resident.process();
+        let process_walk_extent = process
+            .inbox
+            .entry_count()
+            .saturating_add(process.inbox.pending_signal_len())
+            .saturating_add(
+                process
+                    .rare_opt()
+                    .map_or(0, |rare| rare.deferred_message_builders.len()),
+            );
+        let inventory_work = x_extent
+            .saturating_add(y_extent)
+            .saturating_add(root_plan.capacity())
+            .saturating_add(slab_extent)
+            .saturating_add(process_walk_extent.saturating_mul(2));
+        self.task.interp.charge_resident_yielding_reductions(
+            u32::try_from(inventory_work.saturating_mul(2).div_ceil(32)).unwrap_or(u32::MAX),
+        );
+        let lease = self.resident.context.state.term_domain_lease();
+        self.heap_scope
+            .charge_term_build_attempt(lease, root_plan.capacity(), &plan, |work| {
+                self.task.interp.charge_resident_yielding_reductions(
+                    u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                );
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
         let root_map = root_plan
             .yielding_bif_term_build_root_map(ordinals)
             .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;

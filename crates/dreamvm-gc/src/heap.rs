@@ -3886,6 +3886,22 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Charge the physical work of a stopped selected build before admission.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an unavailable owner or malformed retained descriptor metadata.
+    #[doc(hidden)]
+    pub fn charge_term_build_attempt(
+        &self,
+        lease: &SchedulerTermLease,
+        complete_root_count: usize,
+        plan: &PreparedTermBuildPlan,
+        charge: impl FnMut(usize),
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        self.heap.region_set.charge_term_build_attempt(lease, complete_root_count, plan, charge)
+    }
+
     /// Try a bounded rooted-cons plan before enumerating complete roots.
     ///
     /// Sources stay in the caller's selected slab. Transient pins validate the

@@ -14,6 +14,12 @@ root contract, and GC accounting. Collection is
 synchronous for one process; it does not stop sibling processes or scheduler
 threads. The crate performs no I/O and has no async runtime dependency.
 
+Selected yielding builders reuse the complete-root term-build transaction for
+bounded chunks containing tuples and flat maps. Its borrowed precharge covers
+physical source and destination extents before root admission, including a
+refused candidate. The existing cons-only append transaction remains the
+nonmoving path for rooted list chunks.
+
 ## Ownership and roots
 
 Each process owns one `ProcessHeap`. Only its scheduler owner may mutate or

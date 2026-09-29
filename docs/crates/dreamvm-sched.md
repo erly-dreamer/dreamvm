@@ -1355,6 +1355,12 @@ An orderly hosted-service exit is two-phase: the scheduler marks the process
 the same FIFO lane as callback effects performs removal and publishes links and
 monitors. Kill and contained-panic paths remain immediate.
 
+Yielding term plans containing tuples or flat maps join the complete running
+root inventory and the existing stopped destination candidate. Before
+admission, the scheduler charges the physical holder walks and the heap's
+conservative source, destination, record, and payload extent. A bounded chunk
+limits one producer step without limiting the complete result graph.
+
 ## Composition
 
 The BEAM runtime is composed from three ownership layers:

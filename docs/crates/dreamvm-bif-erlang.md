@@ -14,6 +14,16 @@ The crate owns BIF behavior and registration. It does not own bytecode
 dispatch, process scheduling, distribution driving, or the higher-level OTP
 services that call these BIFs.
 
+The selected `nodes/{0,1,2}` providers parse type lists through retained lexical
+roots and read one scalar snapshot from the calling VM's canonical node-entry
+directory. `known` includes retained idle and pending names; connected entries
+carry their real connection ID and negotiated visibility. Self and idle entries
+report `undefined` for a requested connection ID. The producer yields while
+parsing and enumerating, and builds bounded chunks directly into its retained
+result root. Tuple and flat-map chunks reuse the complete destination term
+builder, with no owning-Term callback or second node inventory. OTP
+`erts/emulator/beam/dist.c::nodes` owns the selection and option semantics.
+
 ## Dispatch model
 
 There are three execution shapes:
