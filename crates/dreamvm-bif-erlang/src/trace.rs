@@ -5394,51 +5394,11 @@ pub fn bif_erlang_trace_info(
 
 /// `erlang:trace_delivered(Tracee) -> Ref`.
 ///
-/// The legacy heap profile mints a Ref and immediately enqueues
-/// `{trace_delivered, Tracee, Ref}` to the caller. This does not wait for trace
-/// events routed to a sibling tracer or deferred to the module-tracer or
-/// IP-tracer post-slot drains, so the marker can overtake earlier trace work.
-/// It remains the residual implementation for legacy module/IP tracing. The
-/// selected profile uses the scheduler barrier below for its current call/send
-/// producers. Pinned OTP sends the marker only after its scheduler delivery
-/// barrier has completed.
+/// The scheduler barrier waits for current call/send trace producers before
+/// delivering the marker. Pinned OTP sends the marker only after its scheduler
+/// delivery barrier has completed.
 ///
 /// OTP source: `erlang.erl::trace_delivered/1` (NIF in OTP 27+).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "trace_delivered",
-    arity = 1,
-    cost = 2,
-    wants_process = true
-)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_trace_delivered(
-    caller: &DreamPid,
-    tracee: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    use dreamvm_term::{next_ref_counter, ref_counter_words};
-
-    let counter = next_ref_counter();
-    let ids = ref_counter_words(counter);
-    let reference = table
-        .identity_domain()
-        .mint_ref(ids)
-        .map_err(|_| Exception::badarg_no_interner())?;
-    let ref_term = Term::reference(reference);
-
-    let msg = Term::tuple(vec![
-        atom_named("trace_delivered"),
-        tracee,
-        ref_term.clone(),
-    ]);
-
-    table.send(caller, msg);
-
-    Ok(ref_term)
-}
-
 /// Selected `erlang:trace_delivered(Tracee) -> Ref`.
 ///
 /// `Tracee` is exactly `all` or a current or former PID from this VM. The body
