@@ -750,6 +750,13 @@ OTP's file layout exactly:
   options are checked once clearing is selected. `erlang:system_monitor/1`'s
   tuple clause does not require a pid either, so `{undefined, Options}` clears.
   The one guard that runs first is `Options` being a list or `[]`.
+  The selected `erts_internal:system_monitor/1,3` resolves the default
+  session or an exact live custom handle before reading or updating its
+  monitor snapshot. A custom PID tracer applies only named option changes
+  and returns `ok`; an undefined tracer replaces the settings and returns
+  the prior snapshot. Each terminal installs its result before publishing
+  the new per-session settings. Port and module tracers reject this monitor
+  form, as the pinned OTP BIF does.
   `erts_debug:{get,set}_internal_state` model DREAM as a VM whose internal
   state is permanently available, which is what the
   `available_internal_state` key itself reports. OTP raises `undef` only while

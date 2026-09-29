@@ -389,6 +389,49 @@ enum SelectedSessionArgument {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedMonitorSessionSpecifier {
+    Legacy,
+    Custom(SelectedSessionArgument),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_monitor_session_specifier(
+    term: TermRef<'_>,
+) -> Result<Option<SelectedMonitorSessionSpecifier>, dreamvm_term::RegionSetTermProjectionRejection>
+{
+    if let Some(atom) = term.as_atom()? {
+        return Ok((atom.as_str() == "legacy").then_some(SelectedMonitorSessionSpecifier::Legacy));
+    }
+    Ok(selected_session_argument(term)?.map(SelectedMonitorSessionSpecifier::Custom))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_live_monitor_session(
+    sessions: &SessionMap,
+    specifier: SelectedMonitorSessionSpecifier,
+) -> Option<(u64, Option<Arc<SelectedTraceSessionHandle>>)> {
+    match specifier {
+        SelectedMonitorSessionSpecifier::Legacy => Some((SESSION_DEFAULT, None)),
+        SelectedMonitorSessionSpecifier::Custom(SelectedSessionArgument::Strong {
+            id,
+            name,
+            weak_id,
+        }) => {
+            let handle = sessions.selected_session_handle(id)?;
+            (handle.identity().name() == &name && handle.identity().weak_id() == weak_id)
+                .then_some((id, Some(handle)))
+        }
+        SelectedMonitorSessionSpecifier::Custom(SelectedSessionArgument::Weak {
+            name,
+            weak_id,
+        }) => {
+            let id = sessions.selected_weak_session_id(&name, weak_id)?;
+            Some((id, Some(sessions.selected_session_handle(id)?)))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_session_weak_parts(
     term: TermRef<'_>,
 ) -> Result<Option<(Atom, u64)>, dreamvm_term::RegionSetTermProjectionRejection> {
@@ -5094,6 +5137,54 @@ fn yielding_monitor_bool(
     )
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Default)]
+struct SelectedMonitorTouched {
+    busy_port: bool,
+    busy_dist_port: bool,
+    long_gc: bool,
+    long_schedule: bool,
+    large_heap: bool,
+    long_msgq: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedMonitorTouched {
+    fn apply(&self, parsed: &SystemMonitorSnapshot, current: &mut SystemMonitorSnapshot) {
+        if self.busy_port {
+            current.busy_port = parsed.busy_port;
+        }
+        if self.busy_dist_port {
+            current.busy_dist_port = parsed.busy_dist_port;
+        }
+        if self.long_gc {
+            current.long_gc_ms = parsed.long_gc_ms;
+        }
+        if self.long_schedule {
+            current.long_schedule_ms = parsed.long_schedule_ms;
+        }
+        if self.large_heap {
+            current.large_heap = parsed.large_heap;
+        }
+        if self.long_msgq {
+            current.long_msgq_on = parsed.long_msgq_on;
+            current.long_msgq_off = parsed.long_msgq_off;
+        }
+    }
+
+    fn mark(&mut self, name: &str) {
+        match name {
+            "busy_port" => self.busy_port = true,
+            "busy_dist_port" => self.busy_dist_port = true,
+            "long_gc" => self.long_gc = true,
+            "long_schedule" => self.long_schedule = true,
+            "large_heap" => self.large_heap = true,
+            "long_message_queue" => self.long_msgq = true,
+            _ => {}
+        }
+    }
+}
+
 /// Apply one completely projected option to a private copy. `false` means an
 /// OTP badarg, while a typed failure leaves the pending option root available
 /// for a later slice.
@@ -5103,6 +5194,7 @@ fn yielding_monitor_apply_option(
     name: &str,
     value: Option<YieldingRootId>,
     want: &mut SystemMonitorSnapshot,
+    touched: &mut SelectedMonitorTouched,
 ) -> Result<bool, YieldingResumeFailure> {
     match name {
         "busy_port" | "busy_dist_port" => {
@@ -5178,6 +5270,7 @@ fn yielding_monitor_apply_option(
         }
         _ => return Ok(false),
     }
+    touched.mark(name);
     Ok(true)
 }
 
@@ -5186,9 +5279,10 @@ fn yielding_monitor_option(
     context: &mut YieldingResumeContext<'_>,
     root: YieldingRootId,
     want: &mut SystemMonitorSnapshot,
+    touched: &mut SelectedMonitorTouched,
 ) -> Result<bool, YieldingResumeFailure> {
     if let Some(name) = context.atom_identity(root)? {
-        return yielding_monitor_apply_option(context, name.as_str(), None, want);
+        return yielding_monitor_apply_option(context, name.as_str(), None, want, touched);
     }
     if context.tuple_arity(root)? != Some(2) {
         return Ok(false);
@@ -5205,7 +5299,7 @@ fn yielding_monitor_option(
         let Some(name) = context.atom_identity(key)? else {
             return Ok(false);
         };
-        yielding_monitor_apply_option(context, name.as_str(), Some(value), want)
+        yielding_monitor_apply_option(context, name.as_str(), Some(value), want, touched)
     })();
     context.release_root(value)?;
     context.release_root(key)?;
@@ -5218,8 +5312,38 @@ const SYSTEM_MONITOR_OPTIONS_PER_SLICE: usize = 64;
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedLegacySystemMonitorSeed {
     vm: Arc<crate::vm_registries::VmRegistries>,
+    mode: SelectedMonitorMode,
     next: SystemMonitorSnapshot,
     clear: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedMonitorMode {
+    Replace {
+        session_id: u64,
+        handle: Option<Arc<SelectedTraceSessionHandle>>,
+    },
+    Diff {
+        session_id: u64,
+        handle: Arc<SelectedTraceSessionHandle>,
+        tracer: DreamPid,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedMonitorMode {
+    fn session_id(&self) -> u64 {
+        match self {
+            Self::Replace { session_id, .. } | Self::Diff { session_id, .. } => *session_id,
+        }
+    }
+
+    fn handle(&self) -> Option<&Arc<SelectedTraceSessionHandle>> {
+        match self {
+            Self::Replace { handle, .. } => handle.as_ref(),
+            Self::Diff { handle, .. } => Some(handle),
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5249,7 +5373,9 @@ impl YieldingBifSeed for SelectedLegacySystemMonitorSeed {
         }
         Ok(Box::new(SelectedLegacySystemMonitorContinuation {
             vm: self.vm,
+            mode: self.mode,
             next: self.next,
+            touched: SelectedMonitorTouched::default(),
             options: *options,
             pending_head: None,
             phase: SelectedMonitorPhase::Options,
@@ -5268,7 +5394,9 @@ enum SelectedMonitorPhase {
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedLegacySystemMonitorContinuation {
     vm: Arc<crate::vm_registries::VmRegistries>,
+    mode: SelectedMonitorMode,
     next: SystemMonitorSnapshot,
+    touched: SelectedMonitorTouched,
     options: YieldingRootId,
     pending_head: Option<YieldingRootId>,
     phase: SelectedMonitorPhase,
@@ -5291,35 +5419,60 @@ impl SelectedLegacySystemMonitorContinuation {
                 reductions: reductions.max(1),
             });
         }
-        if let Some(receiver) = self.next.pid.as_ref() {
-            match self.vm.system_monitor_receiver_is_alive(receiver) {
-                Some(true) => {}
-                Some(false) => {
-                    drop(sessions);
-                    self.phase = SelectedMonitorPhase::Badarg;
-                    return self.resume(context);
+        let session_id = self.mode.session_id();
+        if let Some(expected) = self.mode.handle() {
+            let current = sessions.selected_session_handle(session_id);
+            if !current.is_some_and(|current| Arc::ptr_eq(&current, expected)) {
+                drop(sessions);
+                self.phase = SelectedMonitorPhase::Badarg;
+                return self.resume(context);
+            }
+        }
+        if let SelectedMonitorMode::Replace { .. } = &self.mode {
+            if let Some(receiver) = self.next.pid.as_ref() {
+                match self.vm.system_monitor_receiver_is_alive(receiver) {
+                    Some(true) => {}
+                    Some(false) => {
+                        drop(sessions);
+                        self.phase = SelectedMonitorPhase::Badarg;
+                        return self.resume(context);
+                    }
+                    None => return Err(YieldingResumeFailure::BackendInvariant),
                 }
-                None => return Err(YieldingResumeFailure::BackendInvariant),
             }
         }
         let previous = sessions
-            .get(SESSION_DEFAULT)
+            .get(session_id)
             .map(|session| session.system_monitor.clone())
             .unwrap_or_default();
-        let mut next = self.next.clone();
+        let mut next = match &self.mode {
+            SelectedMonitorMode::Replace { .. } => self.next.clone(),
+            SelectedMonitorMode::Diff { tracer, .. } => {
+                let mut next = previous.clone();
+                self.touched.apply(&self.next, &mut next);
+                next.pid = Some(tracer.clone());
+                next
+            }
+        };
         next.long_msgq_epoch = previous.long_msgq_epoch;
         if (next.long_msgq_on, next.long_msgq_off)
             != (previous.long_msgq_on, previous.long_msgq_off)
+            || next.pid != previous.pid
         {
             next.long_msgq_epoch = next
                 .long_msgq_epoch
                 .checked_add(1)
                 .ok_or(YieldingResumeFailure::Build)?;
         }
+        let return_ok = matches!(&self.mode, SelectedMonitorMode::Diff { .. });
         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
             debug_assert!(roots.is_empty());
-            let previous = selected_build_monitor_snapshot(builder, &previous)?;
-            builder.select_result(previous)
+            let result = if return_ok {
+                builder.atom(Atom::known("ok"))?
+            } else {
+                selected_build_monitor_snapshot(builder, &previous)?
+            };
+            builder.select_result(result)
         });
         let plan = match plan {
             Ok(plan) => plan,
@@ -5343,7 +5496,7 @@ impl SelectedLegacySystemMonitorContinuation {
             }
             Err(error) => return Err(error),
         }
-        sessions.get_or_default_mut(SESSION_DEFAULT).system_monitor = next;
+        sessions.get_or_default_mut(session_id).system_monitor = next;
         let feature_mask = sessions.0.values().fold(0, |mask, session| {
             mask | system_monitor_snapshot_mask(&session.system_monitor)
         });
@@ -5405,13 +5558,15 @@ impl YieldingBifContinuation for SelectedLegacySystemMonitorContinuation {
                         .pending_head
                         .ok_or(YieldingResumeFailure::InvalidRoot)?;
                     let mut candidate = self.next.clone();
-                    match yielding_monitor_option(context, head, &mut candidate) {
+                    let mut touched = self.touched.clone();
+                    match yielding_monitor_option(context, head, &mut candidate, &mut touched) {
                         Ok(valid) => {
                             context.release_root(head)?;
                             self.pending_head = None;
                             work += 1;
                             if valid {
                                 self.next = candidate;
+                                self.touched = touched;
                             } else {
                                 self.phase = SelectedMonitorPhase::Badarg;
                             }
@@ -5485,23 +5640,24 @@ pub fn bif_erts_internal_system_monitor_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let session_is_legacy = match args.with_term_ref(0, |value| value.as_atom()) {
-        Ok(Ok(Some(atom))) => atom.as_str() == "legacy",
-        Ok(Ok(None)) => false,
+    let specifier = match args.with_term_ref(0, selected_monitor_session_specifier) {
+        Ok(Ok(Some(specifier))) => specifier,
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
         Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
         Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
     };
-    if !session_is_legacy {
-        return selected_monitor_raise(call, ExceptionSpec::Badarg);
-    }
     let vm = trace_vm();
-    let snapshot = vm
-        .trace
-        .read()
-        .unwrap()
-        .get(SESSION_DEFAULT)
-        .map(|session| session.system_monitor.clone())
-        .unwrap_or_default();
+    let snapshot = {
+        let sessions = vm.trace.read().unwrap();
+        let Some((id, _handle)) = selected_live_monitor_session(&sessions, specifier) else {
+            drop(sessions);
+            return selected_monitor_raise(call, ExceptionSpec::Badarg);
+        };
+        sessions
+            .get(id)
+            .map(|session| session.system_monitor.clone())
+            .unwrap_or_default()
+    };
     match call.return_built(args, &[], move |builder| {
         let value = selected_build_monitor_snapshot(builder, &snapshot)?;
         builder.select(value)
@@ -5523,15 +5679,21 @@ pub fn bif_erts_internal_system_monitor_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let session_is_legacy = match args.with_term_ref(0, |value| value.as_atom()) {
-        Ok(Ok(Some(atom))) => atom.as_str() == "legacy",
-        Ok(Ok(None)) => false,
+    let specifier = match args.with_term_ref(0, selected_monitor_session_specifier) {
+        Ok(Ok(Some(specifier))) => specifier,
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
         Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
         Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
     };
-    if !session_is_legacy {
-        return selected_monitor_raise(call, ExceptionSpec::Badarg);
-    }
+    let vm = trace_vm();
+    let (session_id, handle) = {
+        let sessions = vm.trace.read().unwrap();
+        let Some(resolved) = selected_live_monitor_session(&sessions, specifier) else {
+            drop(sessions);
+            return selected_monitor_raise(call, ExceptionSpec::Badarg);
+        };
+        resolved
+    };
     let options_nil = match args.with_term_ref(2, |value| {
         let class = value.class()?;
         Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(match class {
@@ -5545,33 +5707,73 @@ pub fn bif_erts_internal_system_monitor_3_selected<'call>(
         Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
         Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
     };
-    let receiver = if options_nil {
-        None
-    } else {
-        match args.with_term_ref(1, |value| {
-            if value
-                .as_atom()?
-                .is_some_and(|atom| atom.as_str() == "undefined")
-            {
-                return Ok(Some(None));
+    let mode = match handle {
+        Some(handle) => match handle.tracer() {
+            SelectedSessionTracer::Pid(tracer) => {
+                let marker = match args.with_term_ref(1, |value| value.as_atom()) {
+                    Ok(Ok(Some(atom))) => atom.as_str() == "session",
+                    Ok(Ok(None)) => false,
+                    Ok(Err(error)) => {
+                        return selected_monitor_raise(call, selected_monitor_projection(error));
+                    }
+                    Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+                };
+                if !marker {
+                    return selected_monitor_raise(call, ExceptionSpec::Badarg);
+                }
+                SelectedMonitorMode::Diff {
+                    session_id,
+                    handle: Arc::clone(&handle),
+                    tracer: tracer.clone(),
+                }
             }
-            value.with_pid(Clone::clone).map(|pid| pid.map(Some))
-        }) {
-            Ok(Ok(Some(receiver))) => receiver,
-            Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
-            Ok(Err(error)) => {
-                return selected_monitor_raise(call, selected_monitor_projection(error));
+            SelectedSessionTracer::Undefined => SelectedMonitorMode::Replace {
+                session_id,
+                handle: Some(handle),
+            },
+            SelectedSessionTracer::Port(_) | SelectedSessionTracer::Module { .. } => {
+                return selected_monitor_raise(call, ExceptionSpec::Badarg);
             }
-            Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
-        }
+        },
+        None => SelectedMonitorMode::Replace {
+            session_id,
+            handle: None,
+        },
     };
-    let clear = receiver.is_none();
-    let next = SystemMonitorSnapshot {
-        pid: receiver,
-        ..Default::default()
+    let (next, clear) = if matches!(&mode, SelectedMonitorMode::Diff { .. }) {
+        (SystemMonitorSnapshot::default(), false)
+    } else {
+        let receiver = if options_nil {
+            None
+        } else {
+            match args.with_term_ref(1, |value| {
+                if value
+                    .as_atom()?
+                    .is_some_and(|atom| atom.as_str() == "undefined")
+                {
+                    return Ok(Some(None));
+                }
+                value.with_pid(Clone::clone).map(|pid| pid.map(Some))
+            }) {
+                Ok(Ok(Some(receiver))) => receiver,
+                Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+                Ok(Err(error)) => {
+                    return selected_monitor_raise(call, selected_monitor_projection(error));
+                }
+                Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+            }
+        };
+        (
+            SystemMonitorSnapshot {
+                pid: receiver.clone(),
+                ..Default::default()
+            },
+            receiver.is_none(),
+        )
     };
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedLegacySystemMonitorSeed {
-        vm: trace_vm(),
+        vm,
+        mode,
         next,
         clear,
     }))
