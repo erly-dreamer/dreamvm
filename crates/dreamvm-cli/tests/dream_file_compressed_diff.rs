@@ -303,3 +303,30 @@ fn deflate_reset_fresh_stream_matches_otp() {
 "#,
     );
 }
+
+/// Ending a deflate stream with queued input raises OTP's data_error while
+/// leaving the resource closable. The selected NIF retains this result across
+/// a refused exception terminal.
+#[test]
+fn deflate_end_with_queued_input_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: deflate_end_with_queued_input_matches_otp requires mise OTP 29.0.5");
+        return;
+    };
+    let dir = tempdir();
+    assert_escript_matches(
+        &otp_root,
+        &dir,
+        "deflate_end_queued.escript",
+        r#"main(_) ->
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z),
+    _ = zlib:deflate(Z, <<"unfinished input">>, none),
+    End = try zlib:deflateEnd(Z) of
+        Value -> Value
+    catch error:Reason -> Reason end,
+    ok = zlib:close(Z),
+    io:format("~p~n", [End]).
+"#,
+    );
+}

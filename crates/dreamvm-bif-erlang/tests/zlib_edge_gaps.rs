@@ -397,76 +397,6 @@ fn inflate_end_on_complete_stream_returns_ok() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. deflateEnd with buffered (unfinished) input raises data_error
-// ---------------------------------------------------------------------------
-
-/// `zlib:deflateEnd/1` when there is buffered input that was never flushed with
-/// `finish` raises `error:data_error`. OTP NIF source:
-///
-/// ```c
-/// if(res == Z_OK && enif_ioq_size(d->input_queue) > 0) {
-///     res = Z_DATA_ERROR;
-/// }
-/// ```
-/// (`erts/emulator/nifs/common/zlib_nif.c:706-708`)
-///
-/// The data is "buffered" in OTP's input queue when `deflate(Z, Data, none)` is
-/// called (flush=none does not consume from the input queue). Calling
-/// `deflateEnd` in this state leaves the pending data permanently unflushed.
-#[test]
-fn deflate_end_with_buffered_input_raises_data_error() {
-    let bif = BifTable::new();
-    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
-    let deflate_init_ref = bif
-        .lookup("zlib", "deflateInit", 1)
-        .expect("zlib:deflateInit/1");
-    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
-    let deflate_end_ref = bif
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
-    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
-
-    let z = ok_term(bif.dispatch(open_ref, &[]));
-    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
-
-    // deflate with flush=none: buffers input, does not produce output.
-    let none_atom = atom_term("none");
-    ok_term(bif.dispatch(
-        deflate_ref,
-        &[
-            z.clone(),
-            Term::binary(b"buffered data".to_vec()),
-            none_atom,
-        ],
-    ));
-
-    // deflateEnd while data is buffered (no finish flush): data_error.
-    match bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)) {
-        NativeOutcome::Except(exc) => {
-            assert_eq!(
-                exc.class.as_str(),
-                "error",
-                "deflateEnd with buffered input: wrong exception class"
-            );
-            match exc.value.view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
-                    "data_error",
-                    "deflateEnd with buffered input must raise data_error, got {:?}",
-                    a.atom().as_str()
-                ),
-                other => panic!("deflateEnd with buffered input: non-atom reason: {other:?}"),
-            }
-        }
-        br => {
-            panic!("deflateEnd with buffered input must raise data_error but returned {br:?}")
-        }
-    }
-
-    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
-}
-
-// ---------------------------------------------------------------------------
 // 7. Dictionary round-trip via inflate/2
 // ---------------------------------------------------------------------------
 
@@ -502,9 +432,6 @@ fn dictionary_inflate2_roundtrip() {
         .lookup("zlib", "deflateSetDictionary", 2)
         .expect("zlib:deflateSetDictionary/2");
     let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
-    let deflate_end_ref = bif
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
     let inflate_init_ref = bif
         .lookup("zlib", "inflateInit", 1)
         .expect("zlib:inflateInit/1");
@@ -533,7 +460,6 @@ fn dictionary_inflate2_roundtrip() {
         deflate_ref,
         &[z.clone(), Term::binary(input.clone()), atom_term("finish")],
     )));
-    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
     assert!(!compressed.is_empty(), "compressed must be non-empty");
 
@@ -605,9 +531,6 @@ fn dictionary_safe_inflate_roundtrip() {
         .lookup("zlib", "deflateSetDictionary", 2)
         .expect("zlib:deflateSetDictionary/2");
     let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
-    let deflate_end_ref = bif
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
     let inflate_init_ref = bif
         .lookup("zlib", "inflateInit", 1)
         .expect("zlib:inflateInit/1");
@@ -635,7 +558,6 @@ fn dictionary_safe_inflate_roundtrip() {
         deflate_ref,
         &[z.clone(), Term::binary(input.clone()), atom_term("finish")],
     )));
-    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
 
     // safeInflate side.
@@ -712,9 +634,6 @@ fn multi_chunk_deflate_inflate_roundtrip() {
         .lookup("zlib", "deflateInit", 2)
         .expect("zlib:deflateInit/2");
     let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
-    let deflate_end_ref = bif
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
     let inflate_init_ref = bif
         .lookup("zlib", "inflateInit", 1)
         .expect("zlib:inflateInit/1");
@@ -751,7 +670,6 @@ fn multi_chunk_deflate_inflate_roundtrip() {
             atom_term("finish"),
         ],
     )));
-    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
 
     // Concatenate all chunks into one stream.
@@ -794,9 +712,6 @@ fn windowbits_raw_deflate_inflate_roundtrip() {
         .lookup("zlib", "deflateInit", 6)
         .expect("zlib:deflateInit/6");
     let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
-    let deflate_end_ref = bif
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
     let inflate_init_2_ref = bif
         .lookup("zlib", "inflateInit", 2)
         .expect("zlib:inflateInit/2");
@@ -823,7 +738,6 @@ fn windowbits_raw_deflate_inflate_roundtrip() {
         deflate_ref,
         &[z.clone(), Term::binary(input.to_vec()), atom_term("finish")],
     )));
-    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
 
     // Raw deflate stream must NOT start with the zlib magic (0x78) or gzip (0x1F).
@@ -869,9 +783,6 @@ fn windowbits_gzip_streaming_roundtrip() {
         .lookup("zlib", "deflateInit", 6)
         .expect("zlib:deflateInit/6");
     let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
-    let deflate_end_ref = bif
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
     let inflate_init_2_ref = bif
         .lookup("zlib", "inflateInit", 2)
         .expect("zlib:inflateInit/2");
@@ -898,7 +809,6 @@ fn windowbits_gzip_streaming_roundtrip() {
         deflate_ref,
         &[z.clone(), Term::binary(input.to_vec()), atom_term("finish")],
     )));
-    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
 
     // Gzip magic bytes: 0x1F 0x8B.
@@ -998,47 +908,6 @@ fn collect_iolist(term: &Term, out: &mut Vec<u8>) {
             _ => break,
         }
     }
-}
-
-/// `zlib:deflateEnd/1` returns `ok` after `deflate/3` finishes the stream.
-#[test]
-fn deflate_end_after_finish_returns_ok() {
-    let bif = BifTable::new();
-    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
-    let deflate_init_ref = bif
-        .lookup("zlib", "deflateInit", 1)
-        .expect("zlib:deflateInit/1");
-    let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
-    let deflate_end_ref = bif
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
-    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
-
-    let z = ok_term(bif.dispatch(open_ref, &[]));
-    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z)));
-
-    // deflate with flush=finish: completes the stream.
-    let finish_atom = atom_term("finish");
-    ok_term(bif.dispatch(
-        deflate_ref,
-        &[
-            z.clone(),
-            Term::binary(b"finished data".to_vec()),
-            finish_atom,
-        ],
-    ));
-
-    // deflateEnd after finish: ok.
-    let end_result = bif.dispatch(deflate_end_ref, std::slice::from_ref(&z));
-    match end_result {
-        NativeOutcome::Return(t) => assert!(
-            matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-            "deflateEnd after finish must return ok, got {t:?}"
-        ),
-        other => panic!("deflateEnd after finish: unexpected return {other:?}"),
-    }
-
-    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
 }
 
 // ---------------------------------------------------------------------------

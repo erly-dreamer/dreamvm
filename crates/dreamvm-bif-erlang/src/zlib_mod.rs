@@ -3134,49 +3134,6 @@ pub fn bif_zlib_deflate_3(z: Term, data: Term, flush: Term) -> Result<Term, Exce
     })
 }
 
-/// `zlib:deflateEnd(Z) -> ok`
-///
-/// Finalise and release deflate resources. The stream is marked as uninit.
-///
-/// Raises `error:data_error` when there is still buffered (unfinished) input in
-/// the stream's pending buffer, matching OTP's NIF contract:
-///
-/// ```c
-/// if(res == Z_OK && enif_ioq_size(d->input_queue) > 0) {
-///     res = Z_DATA_ERROR;
-/// }
-/// ```
-/// (`erts/emulator/nifs/common/zlib_nif.c:706-708`)
-///
-/// This is triggered when `deflate(Z, Data, none)` was called (buffering input
-/// without emitting output) and `deflateEnd` is called before a `finish` flush
-/// drains the pending buffer. The stream is reset regardless so the caller can
-/// `close` the handle.
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `deflateEnd/1`.
-#[dreamvm_bif_macro::bif(module = "zlib", name = "deflateEnd", arity = 1, cost = 5)]
-pub fn bif_zlib_deflate_end(z: Term) -> Result<Term, Exception> {
-    with_stream(&z, |stream| {
-        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
-        match &*guard {
-            StreamState::Deflate(ds) => {
-                // OTP raises data_error when there is still buffered input in the
-                // stream's input queue (data was fed with flush=none but never
-                // flushed with finish).
-                let has_pending = !ds.pending.is_empty();
-                *guard = StreamState::Uninit;
-                if has_pending {
-                    Err(data_error())
-                } else {
-                    Ok(atom_ok())
-                }
-            }
-            StreamState::Uninit => Err(not_initialized()),
-            _ => Err(badarg()),
-        }
-    })
-}
-
 /// `zlib:inflateInit(Z) -> ok`
 ///
 /// Initialize Z for inflate (zlib format).
@@ -3970,7 +3927,6 @@ mod tests {
             atom_term("finish"),
         )
         .unwrap();
-        bif_zlib_deflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
         let got = iolist_bytes(&out)
             .iter()
@@ -3998,8 +3954,9 @@ mod tests {
         let compressed =
             bif_zlib_deflate_3_inner(z.clone(), Term::binary(input.to_vec()), finish_atom).unwrap();
 
-        // deflateEnd.
-        bif_zlib_deflate_end_inner(z.clone()).unwrap();
+        // Use a fresh resource for the decoder.
+        bif_zlib_close_inner(z).unwrap();
+        let z = bif_zlib_open_inner().unwrap();
 
         // inflateInit.
         bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
@@ -4043,7 +4000,6 @@ mod tests {
             Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
         let compressed =
             bif_zlib_deflate_3_inner(z.clone(), Term::binary(input.to_vec()), finish_atom).unwrap();
-        bif_zlib_deflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
 
         // Decompress: inflate/2 on zlib-format data with a dict requires
@@ -4331,7 +4287,6 @@ mod tests {
             atom_of(b"finish"),
         )
         .unwrap();
-        bif_zlib_deflate_end_inner(enc.clone()).unwrap();
         bif_zlib_close_inner(enc).unwrap();
 
         // Default: the need_dictionary signal is raised.
@@ -4867,7 +4822,6 @@ mod tests {
         let tail =
             bif_zlib_deflate_3_inner(z.clone(), Term::binary(Vec::new()), finish_atom).unwrap();
         compressed.extend_from_slice(&iolist_bytes(&tail));
-        bif_zlib_deflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
 
         // Inflate back and assert byte-for-byte against the OTP-verified input.

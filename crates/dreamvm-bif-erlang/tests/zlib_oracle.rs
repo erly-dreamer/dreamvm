@@ -63,7 +63,7 @@ fn unwrap_bif_return(r: NativeOutcome) -> Term {
 /// Streaming deflate/inflate round-trip for the default zlib format.
 ///
 /// This exercises the streaming BIFs (`open`, `deflateInit`, `deflate` with
-/// `finish`, `deflateEnd`, `inflateInit`, `inflate`, `inflateEnd`, `close`)
+/// `finish`, `inflateInit`, `inflate`, `inflateEnd`, `close`)
 /// on the same data path as a round-trip. Not OTP-byte-committed because the
 /// streaming output is compressed data; the property under test is correctness,
 /// not exact byte identity.
@@ -79,9 +79,6 @@ fn zlib_streaming_deflate_inflate_roundtrip() {
     let deflate_ref = bif_table
         .lookup("zlib", "deflate", 3)
         .expect("zlib:deflate/3");
-    let deflate_end_ref = bif_table
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
     let inflate_init_ref = bif_table
         .lookup("zlib", "inflateInit", 1)
         .expect("zlib:inflateInit/1");
@@ -108,7 +105,8 @@ fn zlib_streaming_deflate_inflate_roundtrip() {
         ],
     ));
 
-    unwrap_bif_return(bif_table.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
+    unwrap_bif_return(bif_table.dispatch(close_ref, &[z]));
+    let z = unwrap_bif_return(bif_table.dispatch(open_ref, &[]));
 
     unwrap_bif_return(bif_table.dispatch(inflate_init_ref, std::slice::from_ref(&z)));
 
@@ -139,9 +137,6 @@ fn zlib_streaming_gzip_roundtrip() {
     let deflate_ref = bif_table
         .lookup("zlib", "deflate", 3)
         .expect("zlib:deflate/3");
-    let deflate_end_ref = bif_table
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
     let inflate_init_2_ref = bif_table
         .lookup("zlib", "inflateInit", 2)
         .expect("zlib:inflateInit/2");
@@ -180,7 +175,8 @@ fn zlib_streaming_gzip_roundtrip() {
         ],
     ));
 
-    unwrap_bif_return(bif_table.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
+    unwrap_bif_return(bif_table.dispatch(close_ref, &[z]));
+    let z = unwrap_bif_return(bif_table.dispatch(open_ref, &[]));
 
     // inflateInit(Z, 31) -- auto-detect gzip.
     unwrap_bif_return(bif_table.dispatch(inflate_init_2_ref, &[z.clone(), Term::int(31)]));

@@ -302,9 +302,6 @@ fn deflate_init_6_mem_level_is_byte_identical_to_otp() {
         .lookup("zlib", "deflateInit", 6)
         .expect("zlib:deflateInit/6");
     let deflate_ref = bif.lookup("zlib", "deflate", 3).expect("zlib:deflate/3");
-    let deflate_end_ref = bif
-        .lookup("zlib", "deflateEnd", 1)
-        .expect("zlib:deflateEnd/1");
     let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
 
     let input = memlevel_input();
@@ -329,7 +326,6 @@ fn deflate_init_6_mem_level_is_byte_identical_to_otp() {
             deflate_ref,
             &[z.clone(), Term::binary(input.clone()), atom_term("finish")],
         )));
-        ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)));
         ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
 
         assert_eq!(
