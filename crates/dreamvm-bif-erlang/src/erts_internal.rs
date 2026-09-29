@@ -2183,26 +2183,10 @@ pub fn bif_erts_internal_request_dirty_io_dispatcher() -> Result<Term, Exception
     Ok(ok())
 }
 
-// ---------------------------------------------------------------------------
-// erts_internal:spawn_init/1
-// ---------------------------------------------------------------------------
-
-/// `erts_internal:spawn_init({M, F, A}) -> ok`.
-///
-/// First function of a spawned process in OTP's `spawn_request` protocol
-/// (OTP 25+). The real Erlang body does `apply(M, F, A)`. DREAM does not use
-/// the `spawn_request` protocol internally -- DREAM's spawn path directly
-/// invokes the MFA -- so this BIF is only reachable if preloaded Erlang code
-/// calls it explicitly. This compatibility stub returns `ok` without applying
-/// the MFA. It must not be used as a substitute for OTP's `spawn_request`
-/// protocol.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:1011` (`spawn_init/1`
-/// does `apply(M, F, A)`).
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "spawn_init", arity = 1, cost = 1)]
-pub fn bif_erts_internal_spawn_init(_mfa: Term) -> Result<Term, Exception> {
-    Ok(ok())
-}
+// `erts_internal:spawn_init/1` is ordinary OTP BEAM code. Its preloaded body
+// destructures `{M,F,A}` and applies that MFA. Registering a native `ok`
+// callback here suppresses the source's apply, including child exceptions and
+// module autoload. Leave the complete producer to pinned `erts_internal.beam`.
 
 // ---------------------------------------------------------------------------
 // Scheduler wall-time group
@@ -4164,26 +4148,6 @@ mod tests {
             atom_named("ok"),
             "request_dirty_io_dispatcher must return ok"
         );
-    }
-
-    // ---- erts_internal:spawn_init/1 ----
-
-    /// spawn_init returns ok for any argument.
-    ///
-    /// DREAM's spawn path does not use the spawn_request protocol, so
-    /// spawn_init/1 is a stub that returns ok.
-    #[test]
-    fn spawn_init_returns_ok() {
-        let mfa = Term::tuple(vec![atom_named("my_mod"), atom_named("my_fun"), nil()]);
-        let r = bif_erts_internal_spawn_init_inner(mfa).unwrap();
-        assert_eq!(r, atom_named("ok"), "spawn_init must return ok");
-    }
-
-    /// spawn_init accepts non-tuple arguments without panicking.
-    #[test]
-    fn spawn_init_accepts_any_arg() {
-        let r = bif_erts_internal_spawn_init_inner(int(0)).unwrap();
-        assert_eq!(r, atom_named("ok"));
     }
 
     // ---- gather_io_bytes/2 ----

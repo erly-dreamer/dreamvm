@@ -426,3 +426,35 @@ fn dream_erl_eval_error_3_stacktrace_matches_otp() {
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(dream_lines, otp_lines, "DREAM error/3 top frame diverged");
 }
+
+/// OTP's preloaded `erts_internal.beam` owns `spawn_init/1`: it applies a
+/// valid MFA and raises `function_clause` for a malformed argument. A native
+/// callback that always returns `ok` would suppress both observable outcomes.
+#[test]
+fn dream_erts_internal_spawn_init_beam_body_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = write_escript(
+        "#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->\n\
+         \x20   io:format(\"valid|~0tp~n\", [erts_internal:spawn_init({erlang, abs, [-7]})]),\n\
+         \x20   Invalid = try erts_internal:spawn_init(bad) of\n\
+         \x20       Value -> {ok, Value}\n\
+         \x20   catch Class:Reason -> {Class, Reason}\n\
+         \x20   end,\n\
+         \x20   io:format(\"invalid|~0tp~n\", [Invalid]),\n\
+         \x20   halt(0).\n",
+        "spawn-init-beam",
+    );
+    let expected = vec![
+        "valid|7".to_owned(),
+        "invalid|{error,function_clause}".to_owned(),
+    ];
+    let otp_lines = run_battery(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    assert_eq!(otp_lines, expected, "pinned OTP 29.0.5 spawn_init drifted");
+    let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
+    assert_eq!(
+        dream_lines, otp_lines,
+        "DREAM spawn_init BEAM body diverged"
+    );
+}
