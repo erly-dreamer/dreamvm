@@ -66554,10 +66554,79 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     new_owner: selected_port_arg_pid(args, 1)?,
                 },
                 ("port_info", 1 | 2) => {
+                    // OTP's private port_info NIFs return sentinel atoms for a
+                    // non-port target. The public erlang.erl wrappers map them
+                    // to exceptions; they must not become a dispatch failure.
+                    // The target check precedes Item validation in both OTP
+                    // arities (`erl_bif_port.c::erts_internal_port_info_1/2`).
+                    let mut target = match resolve_target(0) {
+                        Ok(target) => target,
+                        Err(ResidentStatelessBifFailure::Dispatch) => {
+                            let reason = if arity == 1 { "badarg" } else { "badtype" };
+                            return Ok(ResidentPortCallRecipe::Immediate(
+                                dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known(reason)),
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if let ResidentPortTarget::Registered(name) = &target {
+                        let name = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+                        target = match ctx.services.whereis_name(&name) {
+                            Some(dreamvm_process::RegName::Port(port)) => {
+                                ResidentPortTarget::Port(port)
+                            }
+                            _ => {
+                                return Ok(ResidentPortCallRecipe::Immediate(
+                                    dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known(
+                                        "undefined",
+                                    )),
+                                ));
+                            }
+                        };
+                    }
+                    let ResidentPortTarget::Port(port) = &target else {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    };
+                    match ctx
+                        .port_table
+                        .as_ref()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                        .is_port_open(port)
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Ok(ResidentPortCallRecipe::Immediate(
+                                dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known(
+                                    "undefined",
+                                )),
+                            ));
+                        }
+                        Err(dreamvm_port::PortIdentityError::NonLocalPort) => {
+                            let reason = if arity == 1 { "badarg" } else { "badtype" };
+                            return Ok(ResidentPortCallRecipe::Immediate(
+                                dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known(reason)),
+                            ));
+                        }
+                        Err(dreamvm_port::PortIdentityError::Storage) => {
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                        Err(_) => return Err(ResidentStatelessBifFailure::Dispatch),
+                    }
                     let item = if arity == 1 {
                         None
                     } else {
-                        Some(match selected_port_arg_atom(args, 1)?.as_str() {
+                        let item_atom = match selected_port_arg_atom(args, 1) {
+                            Ok(atom) => atom,
+                            Err(ResidentStatelessBifFailure::Dispatch) => {
+                                return Ok(ResidentPortCallRecipe::Immediate(
+                                    dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known(
+                                        "badarg",
+                                    )),
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        Some(match item_atom.as_str() {
                             "connected" => dreamvm_port::ResidentPortInfoItem::Connected,
                             "id" => dreamvm_port::ResidentPortInfoItem::Id,
                             "name" => dreamvm_port::ResidentPortInfoItem::Name,
@@ -66572,13 +66641,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             "queue_size" => dreamvm_port::ResidentPortInfoItem::QueueSize,
                             "parallelism" => dreamvm_port::ResidentPortInfoItem::Parallelism,
                             "locking" => dreamvm_port::ResidentPortInfoItem::Locking,
-                            _ => return Err(ResidentStatelessBifFailure::Dispatch),
+                            _ => {
+                                return Ok(ResidentPortCallRecipe::Immediate(
+                                    dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known(
+                                        "badarg",
+                                    )),
+                                ));
+                            }
                         })
                     };
-                    ResidentPortCallRecipe::Info {
-                        target: resolve_target(0)?,
-                        item,
-                    }
+                    ResidentPortCallRecipe::Info { target, item }
                 }
                 ("port_get_data", 1) => ResidentPortCallRecipe::GetData {
                     target: resolve_target(0)?,

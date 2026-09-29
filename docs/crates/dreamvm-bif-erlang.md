@@ -823,8 +823,11 @@ OTP's file layout exactly:
   `dist_get_stat/1` raise `badarg`. This runtime creates no valid controller
   handle.
 - The selected interpreter owns `erts_internal` port lifecycle, info, command,
-  and control calls through its scheduler port service. The remaining off-slot
-  raw port stubs are inverse-only. The selected lexical
+  and control calls through its scheduler port service. Selected
+  `erts_internal:port_info/{1,2}` returns OTP's raw sentinel atoms off slot;
+  the interpreter resolves live ports and returns `undefined` for missing
+  targets before validating an info item. The remaining off-slot raw port
+  stubs are inverse-only. The selected lexical
   `erts_internal:port_control/3` fallback returns the raw `badarg` atom for
   ports without a control callback; `erts_internal:port_call/3` has no
   supported driver callback in DREAM and returns the same sentinel. The pinned

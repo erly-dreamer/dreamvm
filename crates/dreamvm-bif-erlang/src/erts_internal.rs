@@ -37,11 +37,13 @@
 //! - `new_connection/1`, `abort_pending_connection/2`, and
 //!   `create_dist_channel/3` return compatibility placeholders; actual
 //!   connection driving is owned by the runtime's distribution layer.
-//! - Off-scheduler port fallbacks raise `badarg`. The interpreter owns the
-//!   scheduler-aware port path, including the IP trace driver's control
-//!   callback. The flat `port_control/3` fallback and `port_call/3` return
-//!   OTP's `badarg` sentinel; the public `erlang` wrappers turn it into an
-//!   exception.
+//! - Off-scheduler port lifecycle fallbacks raise `badarg`. The interpreter
+//!   owns the scheduler-aware port path, including the IP trace driver's
+//!   control callback. `port_info/{1,2}` returns OTP's `undefined`, `badarg`,
+//!   or `badtype` sentinel from its lexical off-slot fallback. The flat
+//!   `port_control/3` and `port_call/3` fallbacks return OTP's `badarg`
+//!   sentinel; the public `erlang` wrappers turn error sentinels into
+//!   exceptions.
 //!
 //! Function documentation below states each fallback's exact behavior. OTP's
 //! pinned `erts_internal.erl` and ERTS implementation remain the authority for
@@ -50,9 +52,9 @@
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::any::Any;
 #[cfg(feature = "term-heap-kernel-migration")]
-use std::sync::atomic::AtomicI64;
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::Arc;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::atomic::AtomicI64;
 
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -67,7 +69,7 @@ use dreamvm_error::{
     YieldingRootSeed,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{ErasedResource, ResourceRef};
+use dreamvm_term::{ErasedResource, LexicalTermClass, ResourceRef};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -1844,7 +1846,8 @@ pub fn bif_erts_internal_open_port(
 /// (no back-pressure plumbing) but validates that the argument is a proper
 /// list before delegating.
 ///
-/// This off-slot stub returns `badarg` when there is no scheduler context.
+/// This inverse off-slot stub raises `badarg` when there is no scheduler
+/// context.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:186` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:11949,12008` (calling wrappers).
@@ -1865,7 +1868,7 @@ pub fn bif_erts_internal_port_command(
 /// port ownership to `Pid`.  DREAM routes it to
 /// `dreamvm_port::ops::port_connect` via `try_intercept_port`.
 ///
-/// This off-slot stub returns `badarg` when there is no scheduler context.
+/// This off-slot stub raises `badarg` when there is no scheduler context.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:195` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12065` (calling wrapper).
@@ -1913,15 +1916,18 @@ pub fn bif_erts_internal_port_close(_port: Term) -> Result<Term, Exception> {
 /// closed.  DREAM routes it to `dreamvm_port::ops::port_info_1` via
 /// `try_intercept_port` in `dreamvm-interp`.
 ///
-/// This off-slot stub returns `badarg` when there is no scheduler context.
+/// The selected off-slot fallback returns OTP's `undefined` for an absent
+/// local port or registered name, and the raw `badarg` atom for a non-port.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:234` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12261` (calling wrapper).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 1, cost = 2)]
-pub fn bif_erts_internal_port_info_1(_port: Term) -> Result<Term, Exception> {
-    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
-    Err(Exception::badarg_no_interner())
+pub fn bif_erts_internal_port_info_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_port_info_off_slot(call, args, "badarg")
 }
 
 /// `erts_internal:port_info(Port, Item) -> {Item, Value} | undefined | Ref | badarg`.
@@ -1930,15 +1936,75 @@ pub fn bif_erts_internal_port_info_1(_port: Term) -> Result<Term, Exception> {
 /// `dreamvm_port::ops::port_info_2` via `try_intercept_port` in
 /// `dreamvm-interp`.
 ///
-/// This off-slot stub returns `badarg` when there is no scheduler context.
+/// The selected off-slot fallback returns OTP's `undefined` for an absent
+/// local port or registered name, and `badtype` for a non-port. Both are raw
+/// result atoms consumed by the pinned `erlang:port_info/2` wrapper.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:271` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12315` (calling wrapper).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 2, cost = 2)]
-pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, Exception> {
-    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
-    Err(Exception::badarg_no_interner())
+pub fn bif_erts_internal_port_info_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_port_info_off_slot(call, args, "badtype")
+}
+
+/// Lexical fallback used only when no process-owned port table can be reached.
+/// The selected interpreter handles every in-VM call, including live ports and
+/// signal-order replies. OTP's native code tests the port argument before the
+/// info item, so an absent atom or closed local port returns `undefined` even
+/// when the second argument is malformed.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_port_info_off_slot<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    wrong_type_reason: &'static str,
+) -> NativeOutcome<'call> {
+    let source = args.with_term_ref(0, |value| {
+        let class = value.class()?;
+        let port = if class == LexicalTermClass::Port {
+            value.as_port()?
+        } else {
+            None
+        };
+        Ok((class, port))
+    });
+    let (class, port) = match source {
+        Ok(Ok(source)) => source,
+        Ok(Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("a port info projection rejection leaves its terminal available");
+        }
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("a port info access rejection leaves its terminal available");
+        }
+    };
+    let result = match class {
+        LexicalTermClass::Atom => "undefined",
+        LexicalTermClass::Port => {
+            let Some(port) = port else {
+                return call
+                    .raise(ExceptionSpec::RustPanic)
+                    .expect("a missing port descriptor leaves its terminal available");
+            };
+            let vm = crate::vm_registries::current_or_fallback();
+            if vm.accepts_selected_trace_port(&port) {
+                "undefined"
+            } else {
+                wrong_type_reason
+            }
+        }
+        _ => wrong_type_reason,
+    };
+    match call.return_atom(args, Atom::known(result)) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2740,9 +2806,9 @@ mod tests {
 
     // ---- port lifecycle BIF stubs (interp-layer-delegated) ----
     //
-    // These BIFs delegate to try_intercept_port in dreamvm-interp when a
-    // scheduler context is present.  Without one, the off-slot stubs return
-    // badarg.  The tests below verify:
+    // These remaining lifecycle BIFs delegate to try_intercept_port in
+    // dreamvm-interp when a scheduler context is present. Without one, their
+    // off-slot stubs return badarg. The tests below verify:
     //   1. The stubs are registered (BIF table resolves the MFA).
     //   2. Off-slot calls return badarg (not a panic or undef).
     //   3. The honest-error BIFs (port_control/3, port_call/3) return badarg.
@@ -2801,42 +2867,6 @@ mod tests {
         assert!(
             result.is_err(),
             "erts_internal:port_command/3 off-slot must return badarg"
-        );
-    }
-
-    /// erts_internal:port_info/2 off-slot stub returns badarg.
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl:271`.
-    #[test]
-    fn port_info_2_off_slot_stub_returns_badarg() {
-        let fake_erl_port = erly_symbols::Port::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            1,
-            0,
-        );
-        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
-        let result = bif_erts_internal_port_info_2_inner(port_term, atom_named("id"));
-        assert!(
-            result.is_err(),
-            "erts_internal:port_info/2 off-slot must return badarg"
-        );
-    }
-
-    /// erts_internal:port_info/1 off-slot stub returns badarg.
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl:234`.
-    #[test]
-    fn port_info_1_off_slot_stub_returns_badarg() {
-        let fake_erl_port = erly_symbols::Port::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            1,
-            0,
-        );
-        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
-        let result = bif_erts_internal_port_info_1_inner(port_term);
-        assert!(
-            result.is_err(),
-            "erts_internal:port_info/1 off-slot must return badarg"
         );
     }
 

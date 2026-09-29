@@ -212,6 +212,41 @@ fn port_info_registered_name_is_bare_nil_like_otp() {
     );
 }
 
+/// The private port-info NIF returns sentinel atoms for a wrong target or
+/// item, and `undefined` for an absent name or closed port before item checks.
+/// The preloaded public wrappers translate error sentinels to `error:badarg`.
+#[test]
+fn port_info_private_sentinels_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: port_info_private_sentinels_match_otp requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "port-info-wrong-target",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20Catch = fun(F) -> try F() of V -> {ok, V} catch C:R -> {C, R} end end,\n\
+         \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio]),\n\
+         \x20\x20\x20\x20Live = [erts_internal:port_info(P, 0),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_info(P, dream_unknown_info_item),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Catch(fun() -> erlang:port_info(P, 0) end)],\n\
+         \x20\x20\x20\x20port_close(P),\n\
+         \x20\x20\x20\x20Closed = erts_internal:port_info(P, 0),\n\
+         \x20\x20\x20\x20Raw = [erts_internal:port_info(0),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_info(0, id),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_info(0, 0),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_info(dream_port_info_absent_9b3e),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_info(dream_port_info_absent_9b3e, 0)],\n\
+         \x20\x20\x20\x20Public = [Catch(fun() -> erlang:port_info(0) end),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Catch(fun() -> erlang:port_info(0, id) end),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Catch(fun() -> erlang:port_info(dream_port_info_absent_9b3e, 0) end)],\n\
+         \x20\x20\x20\x20io:format(\"port_info_sentinels=~p~n\", [{Raw, Live, Closed, Public}]),\n\
+         \x20\x20\x20\x20halt(0).\n",
+    );
+}
+
 /// Registered port names work across the public and raw command surfaces, and
 /// option errors keep OTP's public-versus-internal result contract.
 #[test]
