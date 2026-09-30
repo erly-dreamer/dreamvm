@@ -33,6 +33,9 @@ Flattened metadata follows `logger_formatter`: printable Latin-1 list values
 are emitted as text, while non-printable lists and other terms retain their
 structural rendering.
 
+The lexical logging bridge is the ordinary crate surface. Composition roots
+do not select a separate term ownership ABI.
+
 An uncaught error-class exception enters the same OTP logger chain through an
 emulator event. Before terminal cleanup retires the resident, the scheduler
 captures only its pid, group leader, and raw `system_logger` destination.

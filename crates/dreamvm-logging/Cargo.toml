@@ -6,11 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "Erlang logger, error_logger, and SASL integration for Rust tracing"
 
-[features]
-default = []
-term-heap-kernel-migration = [
-]
-
 [dependencies]
 arc-swap = { workspace = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
