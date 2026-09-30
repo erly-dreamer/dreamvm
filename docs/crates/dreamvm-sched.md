@@ -638,6 +638,13 @@ relationship becomes visible. Demonitor resolves the exact stored target and
 prepares its cross-home or remote teardown before removing the observer half.
 Capacity refusal restores the same cutoff and blocks the next fiber poll;
 success installs one `FiberDeliver` and republishes the trap for a later pass.
+
+The selected ordered target consumer reserves its link seat before removing a
+queued link signal. It also prepares the exact local or sibling unlink
+acknowledgement route and carrier before removing an unlink signal or its
+target relationship half. A refusal retains the queued operation for retry.
+Remote acknowledgements remain owned by the distribution connection, which
+publishes them before admitting the inbound unlink event.
 The selected path therefore never enters the legacy immediate fiber
 relationship helpers.
 

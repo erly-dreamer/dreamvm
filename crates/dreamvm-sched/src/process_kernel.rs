@@ -2955,7 +2955,18 @@ fn prepare_selected_introspect_plan(
                         "group_leader" => builder.pid(
                             process.group_leader.clone().unwrap_or_else(|| process.pid.clone()),
                         )?,
-                        "suspending" | "binary" | "magic_ref" => builder.nil()?,
+                        "suspending" => {
+                            let mut values = Vec::new();
+                            values.try_reserve_exact(process.suspending.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                            for (pid, active, pending) in &process.suspending {
+                                let pid = builder.pid(pid.clone())?;
+                                let active = builder.unsigned_integer(u64::from(*active))?;
+                                let pending = builder.unsigned_integer(u64::from(*pending))?;
+                                values.push(builder.tuple(&[pid, active, pending])?);
+                            }
+                            selected_introspect_list(builder, &values)?
+                        }
+                        "binary" | "magic_ref" => builder.nil()?,
                         "sequential_trace_token" => match &seq_trace {
                             Some(token) => {
                                 let flags = builder.signed_integer(token.flags)?;
@@ -3429,8 +3440,6 @@ impl ResidentCallbackContext<'_, '_> {
                 flush_down: Self::flush_down,
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 deliver_immediate_named_down: Self::deliver_immediate_named_down,
-                suspend_target: Self::suspend_target,
-                resume_target: Self::resume_target,
                 record_dist_spawn_reply_state: Self::record_dist_spawn_reply_state,
                 take_dist_spawn_reply_state: Self::take_dist_spawn_reply_state,
                 queue_dist_spawn_request: Self::queue_dist_spawn_request,
@@ -57249,6 +57258,49 @@ impl ProcessKernel {
                     break;
                 }
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if self
+                .with_resident(pid, |process| {
+                    process.inbox.next_signal_selected_link_source()
+                })
+                .flatten()
+                .is_some()
+                && self
+                    .with_resident_mut(pid, |process| {
+                        process.try_reserve_selected_process_link()
+                    })
+                    .is_none_or(|reservation| reservation.is_err())
+            {
+                break;
+            }
+            // Keep the unlink front and its correlation intact until its
+            // exact local acknowledgement carrier has been admitted. Remote
+            // acknowledgements belong to the distribution connection, which
+            // emits them before admitting the inbound unlink event.
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let prepared_unlink_ack = if let Some((from, id)) = self
+                .with_resident(pid, |process| {
+                    process.inbox.next_signal_selected_unlink_source()
+                })
+                .flatten()
+            {
+                if from.local_parts(self.state().identity_domain()).is_some() {
+                    match self.state_mut().prepare_resident_delivery_route(&from) {
+                        Ok(Some(route)) => {
+                            match route.prepare_dist_unlink_ack(resident_pid.clone(), id) {
+                                Ok(delivery) => Some(delivery),
+                                Err(_) => break,
+                            }
+                        }
+                        Ok(None) => None,
+                        Err(()) => break,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let signal = self
                 .with_resident_mut(pid, dreamvm_process::Process::next_signal)
                 .flatten();
@@ -57472,35 +57524,45 @@ impl ProcessKernel {
                         .unwrap_or(false);
                     if !unlinking_back {
                         self.with_resident_mut(pid, |process| {
-                            let rare = process.rare_mut();
-                            rare.links.remove(&from);
-                            rare.priority_links.remove(&from);
+                            if let Some(rare) = process.rare_opt_mut() {
+                                rare.links.remove(&from);
+                                rare.priority_links.remove(&from);
+                            }
                         });
                     }
 
-                    let ack = dreamvm_resources::cross_sched::CrossSchedSignal::UnlinkAck {
-                        target: from.clone(),
-                        from: resident_pid.clone(),
-                        id,
-                    };
-                    if !self.home_is_local(&from) && self.try_route_cross_sched(ack) {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let _ = id;
+                        if let Some(delivery) = prepared_unlink_ack {
+                            let publication = self.with_resident_owner(|owner| {
+                                dreamvm_process::commit_prepared_resident_signal_delivery(
+                                    owner, delivery,
+                                )
+                            });
+                            if let Err(incident) = publication {
+                                self.exit_process_with_contained_incident(
+                                    &resident_pid,
+                                    ExitReason::SystemLimit,
+                                    incident,
+                                );
+                                break;
+                            }
+                        }
                         continue;
                     }
-                    let from_key = from.clone();
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    let _ = self
-                        .with_rescheduled_resident_mut(&from_key, |process| {
-                            process.push_signal(Signal::UnlinkAck {
-                                from: resident_pid.clone(),
-                                id,
-                            });
-                            if process.status == ProcessStatus::Waiting {
-                                process.status = ProcessStatus::Runnable;
-                            }
-                        })
-                        .is_some();
+
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     {
+                        let ack = dreamvm_resources::cross_sched::CrossSchedSignal::UnlinkAck {
+                            target: from.clone(),
+                            from: resident_pid.clone(),
+                            id,
+                        };
+                        if !self.home_is_local(&from) && self.try_route_cross_sched(ack) {
+                            continue;
+                        }
+                        let from_key = from.clone();
                         let should_wake = self
                             .with_resident_mut(&from_key, |process| {
                                 process.push_signal(Signal::UnlinkAck {
@@ -57671,6 +57733,7 @@ impl ProcessKernel {
                     let result = fence.result();
                     self.with_resident_mut(pid, |process| match (result, control) {
                         (Result::Badarg | Result::DeadUnlessSuspending, _) => process.retire_selected_suspend_origin(&target),
+                        (Result::True, Control::Suspend { .. }) => process.activate_selected_suspend_origin(&target),
                         (Result::True, Control::Resume)
                         | (Result::SystemLimit, Control::Suspend { increment: true, .. }) => process.release_selected_suspend_origin(&target),
                         _ => {}
@@ -66521,7 +66584,7 @@ mod tests {
             monitor_refs,
             prepare,
             tags,
-            |_, _, _| {},
+            |_, _, _, _| {},
             script,
             &NoProbe,
             Removal::None,
@@ -66542,7 +66605,7 @@ mod tests {
             monitor_refs,
             prepare,
             |_, _| Vec::new(),
-            |_, _, _| {},
+            |_, _, _, _| {},
             script,
             probe,
             Removal::None,
@@ -66564,7 +66627,7 @@ mod tests {
         monitor_refs: usize,
         prepare: impl Fn(usize, &mut dreamvm_process::Process),
         tags: impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
-        seed: impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef]),
+        seed: impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef], &[DreamPid]),
         script: impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
         probe: &impl OwnerProbe,
         removal: Removal,
@@ -66600,7 +66663,7 @@ mod tests {
         monitor_refs: usize,
         prepare: &impl Fn(usize, &mut dreamvm_process::Process),
         tags: &impl Fn(usize, &[DreamRef]) -> Vec<(DreamRef, Term)>,
-        seed: &impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef]),
+        seed: &impl Fn(usize, &mut dreamvm_process::Process, &[DreamRef], &[DreamPid]),
         script: &impl Fn(&mut ResidentOps<'_>, &[DreamPid], &[DreamRef]) -> Vec<String>,
         probe: &impl OwnerProbe,
         removal: Removal,
@@ -66629,6 +66692,7 @@ mod tests {
                 at,
                 table.get_mut(pid).expect("the fixture resident is seated"),
                 &table_refs,
+                &table_pids,
             );
         }
         let current_key = table
@@ -66709,7 +66773,7 @@ mod tests {
                 .lease_pid(pid)
                 .expect("the store observes its own resident")
                 .expect("the fixture resident is seated");
-            seed(at, lease.process_mut(), &store_refs);
+            seed(at, lease.process_mut(), &store_refs, &store_pids);
             lease.finish_parked();
         }
         let observed_exited_before_drop = Arc::new(AtomicBool::new(false));
@@ -66958,115 +67022,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn backends_agree_on_suspend_and_resume_of_a_waiting_target() {
-        assert_backends_agree(
-            2,
-            0,
-            |at, process| {
-                // A waiting target must still be parked by a suspend: the
-                // waiting-suspend law.
-                if at == 1 {
-                    process.status = ProcessStatus::Waiting;
-                }
-            },
-            |ops, pids, _refs| {
-                let mut out = Vec::new();
-                out.push(format!("s1={}", ops.suspend_target(&pids[0], &pids[1])));
-                out.push(format!("s2={}", ops.suspend_target(&pids[0], &pids[1])));
-                out.push(format!("send={}", ops.send(&pids[1], Term::from(1_i64))));
-                out.push(format!("wakes={}", observe_pending_wakeup_count(ops)));
-                out.push(format!("r1={:?}", ops.resume_target(&pids[0], &pids[1])));
-                out.push(format!("r2={:?}", ops.resume_target(&pids[0], &pids[1])));
-                out.push(format!("wakes={}", observe_pending_wakeup_count(ops)));
-                out
-            },
-        );
-    }
+
 
     /// The interpreter consumes Store wake nominations into its slot-local
     /// signal buffer before the current lease settles. The membership write
     /// therefore has to queue an active BEAM peer at the resume transition;
     /// leaving it parked and relying only on the nomination strands a
     /// `Runnable` process when the slot-local drain observes no status change.
-    #[test]
-    fn current_resume_queues_the_active_beam_peer_before_wake_collection() {
-        let atoms = Arc::new(AtomTable::default());
-        let mut state = dreamvm_process::ProcessState::new_with_runtime_limits(
-            atoms,
-            Arc::new(SpawnDefaultsStore::new()),
-            Arc::new(PendingWorkDefaultsStore::new()),
-            ProcessLimit::new(64).expect("the fixture process limit is valid"),
-        );
-        let mut store = crate::resident_store::ResidentStore::new(
-            state.identity_domain().clone(),
-            state.pid_directory_handle(),
-            0,
-        );
-        store
-            .claim_current_thread()
-            .expect("the fixture starts on its final owner thread");
-        let current = seat_beam_runtime_resident(&mut state, &mut store);
-        let target = seat_beam_runtime_resident(&mut state, &mut store);
-        let mut target_lease = store
-            .lease_pid(&target)
-            .expect("the store observes its peer")
-            .expect("the active BEAM peer is seated");
-        target_lease.process_mut().status = ProcessStatus::Waiting;
-        target_lease.finish_parked();
 
-        let current_key =
-            dreamvm_process::LocalPidKey::validated(state.identity_domain(), &current)
-                .expect("the current pid belongs to the fixture VM");
-        let mut current_lease = store
-            .lease_pid(&current)
-            .expect("the store observes its current resident")
-            .expect("the active BEAM current resident is seated");
-        let nominations = current_lease
-            .with_active_beam(|scope| {
-                let (_task, _roots, residents) = scope.into_parts();
-                let mut context = ResidentCallbackContext {
-                    state: &mut state,
-                    residents: ResidentAccess::Current(residents),
-                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
-                };
-                ResidentOps::with_callbacks(
-                    &mut context,
-                    &ResidentCallbackContext::CALLBACKS,
-                    Some(dreamvm_process::CurrentResident::new(
-                        &current,
-                        &current_key,
-                    )),
-                    |ops| {
-                        assert_eq!(ops.suspend_target(&current, &target), 1);
-                        assert_eq!(ops.resume_target(&current, &target), Some(0));
-                        ops.take_pending_wakeups()
-                    },
-                )
-            })
-            .expect("the current fixture owns active BEAM execution");
-        assert_eq!(
-            nominations,
-            vec![target.clone()],
-            "the interpreter collects the exact resume nomination"
-        );
-        current_lease.finish_parked();
-
-        let target_lease = store
-            .dequeue()
-            .expect("resume retains coherent lane membership")
-            .expect("the resumed active BEAM peer owns a lane token");
-        assert_eq!(target_lease.process().pid, target);
-        assert_eq!(target_lease.process().status, ProcessStatus::Runnable);
-        target_lease.finish_parked();
-        assert!(
-            store
-                .dequeue()
-                .expect("the fixture queue remains coherent")
-                .is_none(),
-            "resume publishes exactly one peer lane token"
-        );
-    }
 
     #[test]
     fn backends_agree_on_links_monitors_and_flags() {
@@ -67996,7 +67959,7 @@ mod tests {
                     Vec::new()
                 }
             },
-            |_, _, _| {},
+            |_, _, _, _| {},
             |ops, pids, refs| {
                 let monitor = ops
                     .monitor(&pids[0], &pids[0], refs[0].clone())
@@ -68026,22 +67989,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn backends_agree_on_a_suspend_neither_endpoint_owns() {
-        assert_backends_agree(
-            3,
-            0,
-            |_, _| {},
-            |ops, pids, _refs| {
-                let mut out = Vec::new();
-                out.push(format!("s={}", ops.suspend_target(&pids[1], &pids[2])));
-                out.push(format!("wakes={}", observe_pending_wakeup_count(ops)));
-                out.push(format!("r={:?}", ops.resume_target(&pids[1], &pids[2])));
-                out.push(format!("wakes={}", observe_pending_wakeup_count(ops)));
-                out
-            },
-        );
-    }
+
 
     #[test]
     fn backends_agree_on_sends_and_name_registration() {
@@ -68092,13 +68040,34 @@ mod tests {
             "m_out={}",
             ops.monitor(&pids[0], &pids[4], refs[1].clone()).is_some()
         ));
-        out.push(format!("s_of={}", ops.suspend_target(&pids[5], &pids[0])));
-        out.push(format!("s_by={}", ops.suspend_target(&pids[0], &pids[6])));
         out.push(format!(
             "reg={:?}",
             ops.register_name(name.clone(), pids[0].clone())
         ));
         out
+    }
+
+    fn exit_suspension_seed(
+        at: usize,
+        process: &mut dreamvm_process::Process,
+        _refs: &[DreamRef],
+        pids: &[DreamPid],
+    ) {
+        let origin_target = match at { 0 => Some(6), 5 => Some(0), _ => None };
+        if let Some(target) = origin_target {
+            let receipt = process.prepare_selected_suspend_origin(pids[target].clone(), false, false)
+                .expect("the fixture admits its origin count")
+                .expect("the fixture starts without a hold");
+            process.commit_selected_suspend_origin(receipt);
+            process.activate_selected_suspend_origin(&pids[target]);
+        }
+        let suspender = match at { 0 => Some(5), 6 => Some(0), _ => None };
+        if let Some(suspender) = suspender {
+            let receipt = process.prepare_selected_suspend_hold(pids[suspender].clone())
+                .expect("the fixture admits its target hold");
+            process.commit_selected_suspend_hold(receipt);
+            process.status = ProcessStatus::Suspended;
+        }
     }
 
     fn exit_relationship_prepare(at: usize, process: &mut dreamvm_process::Process) {
@@ -68128,7 +68097,7 @@ mod tests {
             2,
             exit_relationship_prepare,
             |_, _| Vec::new(),
-            |_, _, _| {},
+            exit_suspension_seed,
             exit_relationship_script,
             &NoProbe,
             Removal::Exit,
@@ -68149,7 +68118,7 @@ mod tests {
             2,
             exit_relationship_prepare,
             |_, _| Vec::new(),
-            |_, _, _| {},
+            exit_suspension_seed,
             exit_relationship_script,
             &NoProbe,
             Removal::Halted,
@@ -68180,7 +68149,7 @@ mod tests {
                     Vec::new()
                 }
             },
-            |at, process, refs| {
+            |at, process, refs, _pids| {
                 // 2 watches by name with EEP-76 priority, so its DOWN inserts
                 // ahead of the ordinary message the script sends it.
                 if at == 2 {

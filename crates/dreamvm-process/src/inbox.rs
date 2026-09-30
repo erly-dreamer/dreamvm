@@ -225,6 +225,10 @@ pub enum InboxMessageTokenPurpose {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSeqTraceMetadata {
+    pub(crate) fn generation_stamp(&self) -> Option<crate::seq_trace_generation::SeqTraceGenerationStamp> {
+        self.generation.clone()
+    }
+
     pub(crate) fn is_current(&self) -> bool {
         self.generation.as_ref().is_none_or(|stamp| stamp.is_current())
     }

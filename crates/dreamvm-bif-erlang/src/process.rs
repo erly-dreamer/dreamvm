@@ -219,32 +219,6 @@ pub const READ_TIMER_COST: u32 = 1;
 // List helpers
 // ---------------------------------------------------------------------------
 
-/// Returns `true` if `t` is `nil` or the head of a cons cell.
-/// Whether `t` is a PROPER list (or nil) -- the whole spine walked, not just
-/// the first cell.
-///
-/// This gates every spawn's argument list, and inspecting only the head cell
-/// was wrong in a way that produced a live process rather than an error.
-/// `spawn(erlang, nodes, [a|b])` passed the check, `collect_list` then
-/// truncated the improper tail to `[a]`, and DREAM spawned `erlang:nodes(a)` --
-/// arity 1, from a list the caller never wrote -- which died later with its own
-/// `badarg`. OTP raises `badarg` from the spawn call itself
-/// (`erts_internal:spawn_request/*`'s argument check), so the caller sees the
-/// error at the call site and no process is ever created.
-///
-/// O(len) rather than O(1). Spawn already copies the argument list, so the
-/// walk is not new work on that path.
-fn is_list_or_nil(t: &Term) -> bool {
-    let mut current = t.clone();
-    loop {
-        match current.view() {
-            ReprView::Nil => return true,
-            ReprView::Cons(_, tail) => current = tail.clone(),
-            _ => return false,
-        }
-    }
-}
-
 /// Walk a proper list `Term` and collect its elements into a `Vec<Term>`.
 fn collect_list(t: &Term) -> Vec<Term> {
     let mut result = Vec::new();
@@ -5313,49 +5287,35 @@ fn bif_registered_selected<'call>(
 // erlang:processes/0
 // ---------------------------------------------------------------------------
 
-/// `erlang:processes/0` -- return a list of every alive pid in the local node.
+/// Return every live PID in the calling VM, including sibling-owned processes.
 ///
-/// OTP's `init:kill_all_pids/0` (the shutdown path) walks this list to send
-/// exit signals to every non-system process. Phase 2 survey carried the
-/// shutdown-path callers under P2; the Phase 3 design pass adds it to the BIF
-/// surface so debug instruments and any later boot-path code that calls it
-/// resolve a real list rather than `undef`.
-///
-/// Order is unspecified per OTP -- the node-wide live-set snapshot order is
-/// the implementation choice.
-///
-/// The answer is node-wide, not scheduler-wide. OTP has one process table for
-/// the whole node; DREAM gives each scheduler its own resident records and
-/// shares one `LiveSet` between them, so `vm_live_pids` is the only source
-/// that sees a process homed on a sibling. Asking the caller's own scheduler
-/// instead returns a plausible non-empty list that silently omits every
-/// process the caller does not share a scheduler with -- and since
-/// `is_process_alive/1` already answers from the shared set, the two BIFs
-/// would disagree about the same pid.
-///
-/// OTP source: `erts/emulator/beam/bif.c::processes_0` -- `erts_ptab_list`
-/// over the global `erts_proc` table.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "processes",
-    arity = 0,
-    // Linear in the number of processes; OTP charges per process for the
-    // walk (the `processes` BIF is implemented as a YCF yielding BIF). Use
-    // a small base cost; the per-process cost is implicit in the walk.
-    cost = 4,
-    wants_process = true
-)]
-fn bif_processes(
+/// One fallible snapshot of the canonical VM live set supplies the destination
+/// list. Ordering is unspecified; no scheduler-local list substitutes for it.
+/// OTP source: `erts/emulator/beam/bif.c::processes_0` / `erts_ptab_list`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "processes", arity = 0, cost = 4, wants_process = true)]
+fn bif_processes_selected<'call>(
     _caller: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let pids = table
-        .vm_live_pids()
-        .into_iter()
-        .map(Term::pid)
-        .collect::<Vec<_>>();
-    Ok(terms_to_list(pids))
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let pids = match process.try_vm_live_pids() {
+        Ok(pids) => pids,
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::SystemLimit),
+    };
+    call.charge_extra_reductions(pids.len());
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for pid in pids.into_iter().rev() {
+            let pid = builder.pid(pid)?;
+            list = builder.cons(pid, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_process_observation_install_failure(call, failure),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11290,42 +11250,6 @@ mod tests {
     // erlang:register/2, erlang:whereis/1, erlang:unregister/1,
     // erlang:registered/0  (B.4)
     // -----------------------------------------------------------------------
-
-    /// processes/0 returns a list containing every alive pid.
-    #[test]
-    fn processes_0_lists_alive_pids() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let p1 = pt.spawn(SpawnOpts::default());
-        let p2 = pt.spawn(SpawnOpts::default());
-
-        let result = bif_processes_inner(
-            &caller,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        // Walk the list and collect pids.
-        let mut pids: Vec<Pid> = Vec::new();
-        let mut cur = &result;
-        loop {
-            match cur.view() {
-                ReprView::Nil => break,
-                ReprView::Cons(cell_h, cell_t) => {
-                    if let ReprView::Pid(p) = cell_h.view() {
-                        pids.push((*p).clone());
-                    }
-                    cur = cell_t;
-                }
-                _ => break,
-            }
-        }
-        // Order is unspecified; check membership.
-        let inner_p1 = p1.clone();
-        let inner_p2 = p2.clone();
-        assert!(pids.iter().any(|p| p == &inner_p1));
-        assert!(pids.iter().any(|p| p == &inner_p2));
-    }
 
     // Registered-name providers use only the selected process inventory.
     #[cfg(feature = "term-heap-kernel-migration")]

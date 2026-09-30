@@ -30,6 +30,12 @@ result root. Tuple and flat-map chunks reuse the complete destination term
 builder, with no owning-Term callback or second node inventory. OTP
 `erts/emulator/beam/dist.c::nodes` owns the selection and option semantics.
 
+The selected `processes/0` producer reads a fallible identity-only snapshot from
+its exact VM's canonical live set and builds the result directly in the caller
+heap. The list includes sibling-owned processes and has unspecified order.
+The owning-Term callback is absent. OTP `bif.c::processes_0` delegates to the
+node-wide process table under the same contract.
+
 ## Dispatch model
 
 There are three execution shapes:

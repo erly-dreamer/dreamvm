@@ -75,6 +75,9 @@ main(_) ->
     io:format("process_iterator_initial|~p~n", [erlang:processes_iterator()]),
 
     Target1 = spawn(fun() -> receive stop -> ok end end),
+    LivePids = processes(),
+    io:format("processes_live_membership|~p~n", [{lists:member(self(), LivePids),
+        lists:member(Target1, LivePids), length(LivePids) =:= length(lists:usort(LivePids))}]),
     Ref1 = monitor(process, Target1, [{tag, custom_down}]),
     exit(Target1, kill),
     queued = wait_monitor_message(Ref1, 2000),
@@ -573,6 +576,7 @@ fn process_edge_semantics_match_otp() {
         otp,
         vec![
             "process_iterator_initial|{0,[]}",
+            "processes_live_membership|{true,true,true}",
             "custom_tag_flush|flushed",
             "demonitor_reference_kinds|{{true,false},badarg,{true,false},{true,false}}",
             "demonitor_user_tuple_flush|{first_only,flushed}",

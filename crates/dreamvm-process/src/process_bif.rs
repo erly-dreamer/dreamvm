@@ -742,6 +742,7 @@ trait SelectedProcessBifResidents {
     fn selected_registered_atoms(
         &self,
     ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection>;
+    fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError>;
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool;
     fn abandon_dist_spawn_request(
         &mut self,
@@ -825,6 +826,10 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         &self,
     ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection> {
         ResidentOps::selected_registered_atoms(self)
+    }
+
+    fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        ResidentOps::try_vm_live_pids(self)
     }
 
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool {
@@ -1054,6 +1059,16 @@ impl<'resident> ProcessBifContext<'resident> {
         &self,
     ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection> {
         self.residents.selected_registered_atoms()
+    }
+
+    /// Snapshot the exact VM's canonical live identities for `processes/0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns scratch admission failure before the destination list is built.
+    #[doc(hidden)]
+    pub fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        self.residents.try_vm_live_pids()
     }
 
     /// Return the current VM's wire-visible node atom.
@@ -1976,6 +1991,10 @@ mod selected_atom_intern_tests {
             &self,
         ) -> Result<Vec<erly_symbols::Atom>, crate::name_registry::SelectedNameRegistryRejection>
         {
+            Ok(Vec::new())
+        }
+
+        fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
             Ok(Vec::new())
         }
 

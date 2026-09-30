@@ -1303,6 +1303,7 @@ pub struct SelectedProcessInfoSnapshot {
     pub links: Vec<Pid>,
     pub monitors: Vec<OutgoingMonitorTarget>,
     pub port_monitors: Vec<PortMonitorOut>,
+    pub suspending: Vec<(Pid, u32, u32)>,
     pub priority: ProcessPriority,
     pub trap_exit: bool,
     pub status: SelectedProcessInfoStatus,
@@ -4019,6 +4020,9 @@ pub struct ProcessRareState {
     pub(crate) seq_trace_clock: i64,
     /// Serial observed at the most recent token-carrying receive.
     pub(crate) seq_trace_lastcnt: i64,
+    /// Exact VM generation that produced the retained sequential counters.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) seq_trace_counter_generation: Option<crate::seq_trace_generation::SeqTraceGenerationStamp>,
     /// The process's explicit pending-work constraints.
     ///
     /// VM defaults stay in the shared table store. Keeping only an actual
@@ -4194,6 +4198,10 @@ pub struct ProcessRareState {
     /// suspends without an O(N) table walk.
     pub suspending: PidRegistryMap<u32>,
 
+    /// Caller-owned activation bit for each counted suspension relationship.
+    /// A pending first request has no active marker until its ordered reply.
+    pub active_suspends: PidRegistrySet,
+
     /// Cross-scheduler origin half of `suspending` (#138): targets on a
     /// sibling scheduler this process is suspending. An over-approximation
     /// drained as idempotent `CrossSchedSignal::ReleaseSuspend` on exit.
@@ -4302,6 +4310,8 @@ impl ProcessRareState {
         let Self {
             seq_trace_clock,
             seq_trace_lastcnt,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            seq_trace_counter_generation,
             pending_work_limits,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_send_detach_generation,
@@ -4341,6 +4351,7 @@ impl ProcessRareState {
             links_unlinking,
             suspenders,
             suspending,
+            active_suspends,
             suspending_remote,
             dist_busy_ports,
             io_opts,
@@ -4363,6 +4374,8 @@ impl ProcessRareState {
 
         let _: &i64 = seq_trace_clock;
         let _: &i64 = seq_trace_lastcnt;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<crate::seq_trace_generation::SeqTraceGenerationStamp> = seq_trace_counter_generation;
         let _: &Option<PendingWorkLimits> = pending_work_limits;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &u64 = resident_send_detach_generation;
@@ -4411,6 +4424,7 @@ impl ProcessRareState {
         let _: &PidRegistryMap<u64> = links_unlinking;
         let _: &PidRegistryMap<u32> = suspenders;
         let _: &PidRegistryMap<u32> = suspending;
+        let _: &PidRegistrySet = active_suspends;
         let _: &PidRegistrySet = suspending_remote;
         let _: &PortRegistrySet = dist_busy_ports;
 
@@ -4475,6 +4489,8 @@ impl ProcessRareState {
         Self {
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            seq_trace_counter_generation: None,
             pending_work_limits: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_send_detach_generation: 0,
@@ -4514,6 +4530,7 @@ impl ProcessRareState {
             links_unlinking: PidRegistryMap::new(identity_domain.clone()),
             suspenders: PidRegistryMap::new(identity_domain.clone()),
             suspending: PidRegistryMap::new(identity_domain.clone()),
+            active_suspends: PidRegistrySet::new(identity_domain.clone()),
             suspending_remote: PidRegistrySet::new(identity_domain.clone()),
             dist_busy_ports: PortRegistrySet::new(identity_domain.clone()),
             io_opts: HashMap::new(),
@@ -5271,6 +5288,13 @@ impl Process {
             port_monitors: rare
                 .map(|rare| rare.port_monitors_out.values().cloned().collect())
                 .unwrap_or_default(),
+            suspending: rare.map(|rare| rare.suspending.iter().map(|(pid, count)| {
+                if rare.active_suspends.contains(pid) {
+                    (pid.clone(), *count, 0)
+                } else {
+                    (pid.clone(), 0, *count)
+                }
+            }).collect()).unwrap_or_default(),
             priority: self.flags.priority,
             trap_exit: self.flags.trap_exit,
             status,
@@ -5810,6 +5834,7 @@ impl Process {
         let clock = prior_clock.saturating_add(1);
         let prepared = token.prepared_for_send(sender, clock, lastcnt);
         let output = use_token(Some(&prepared))?;
+        self.rare_mut().seq_trace_counter_generation = prepared.fanout_parts().1.generation_stamp();
         self.rare_mut().seq_trace_clock = clock;
         self.flags.seq_trace_token = Some(prepared);
         Ok(output)
@@ -5843,6 +5868,7 @@ impl Process {
             return;
         }
 
+        self.rare_mut().seq_trace_counter_generation = prepared.token.fanout_parts().1.generation_stamp();
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
     }
@@ -6580,6 +6606,7 @@ impl Process {
             return;
         }
 
+        self.rare_mut().seq_trace_counter_generation = prepared.token.fanout_parts().1.generation_stamp();
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
     }
@@ -6720,8 +6747,15 @@ impl Process {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn retire_stale_seq_trace_state(&mut self) {
-        if self.flags.seq_trace_token.as_ref().is_none_or(|token| !token.is_current()) {
-            self.reset_seq_trace_state();
+        if self.flags.seq_trace_token.as_ref().is_some_and(|token| !token.is_current()) {
+            self.flags.seq_trace_token = None;
+        }
+        if let Some(rare) = self.rare.as_deref_mut() {
+            if rare.seq_trace_counter_generation.as_ref().is_some_and(|stamp| !stamp.is_current()) {
+                rare.seq_trace_clock = 0;
+                rare.seq_trace_lastcnt = 0;
+                rare.seq_trace_counter_generation = None;
+            }
         }
         self.inbox.clear_stale_seq_trace_tokens();
     }
@@ -6735,6 +6769,8 @@ impl Process {
         if let Some(rare) = self.rare.as_deref_mut() {
             rare.seq_trace_clock = 0;
             rare.seq_trace_lastcnt = 0;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            { rare.seq_trace_counter_generation = None; }
         }
     }
 
@@ -8925,6 +8961,7 @@ impl Process {
             .as_deref_mut()
             .expect("admitted origin retains its cold state");
         if previous == 0 {
+            rare.active_suspends.try_reserve(1).map_err(|_| SelectedSuspendRejection::SystemLimit)?;
             rare.suspending
                 .try_reserve(1)
                 .map_err(|_| SelectedSuspendRejection::SystemLimit)?;
@@ -8957,6 +8994,15 @@ impl Process {
         rare.suspending.insert(origin.target, origin.next);
     }
 
+    /// Mark a first hold active only after its exact owner reply reaches this caller.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn activate_selected_suspend_origin(&mut self, target: &Pid) {
+        if self.selected_suspend_origin_count(target) != 0 {
+            self.rare_mut().active_suspends.insert(target.clone());
+        }
+    }
+
     /// Release one caller count after resume or a refused target increment.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -8971,6 +9017,7 @@ impl Process {
         *count -= 1;
         if *count == 0 {
             rare.suspending.remove(target);
+            rare.active_suspends.remove(target);
             rare.suspending_remote.remove(target);
         }
     }
@@ -8981,6 +9028,7 @@ impl Process {
     pub fn retire_selected_suspend_origin(&mut self, target: &Pid) {
         if let Some(rare) = self.rare_opt_mut() {
             rare.suspending.remove(target);
+            rare.active_suspends.remove(target);
             rare.suspending_remote.remove(target);
         }
     }
@@ -9430,6 +9478,27 @@ mod migration_tests {
         let admission = Process::new_in_term_domain(domain, pid, SpawnOpts::default(), &lease)
             .expect("the matching scheduler lease admits one process");
         (admission, lease, term_owner, runtime_owner)
+    }
+
+    #[test]
+    fn selected_plain_relink_cancels_unlink_and_priority_without_accepting_stale_ack() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let peer = process.identity_domain.mint_pid(2, 0).unwrap();
+        process
+            .try_reserve_selected_process_link_options(true)
+            .unwrap();
+        process.commit_selected_process_link_options(peer.clone(), true);
+        process.try_reserve_selected_process_unlink().unwrap();
+        process.commit_selected_process_unlink(peer.clone(), 7);
+        process
+            .try_reserve_selected_process_link_options(false)
+            .unwrap();
+        process.commit_selected_process_link_options(peer.clone(), false);
+        assert_eq!(process.selected_process_link_state(&peer), (true, false));
+        assert!(!process.rare_opt().unwrap().priority_links.contains(&peer));
+        assert!(!process.take_selected_process_unlink(&peer, 7));
+        assert_eq!(process.selected_process_link_state(&peer), (true, false));
     }
 
     #[test]
@@ -10220,6 +10289,28 @@ mod migration_tests {
                 ProcessExecutionRootKind::InboxSignalAliasSeqTraceLabel,
             ]
         );
+    }
+
+    #[test]
+    fn stale_counter_retirement_preserves_fresh_counters_after_token_clear() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let generation = crate::SeqTraceResetGeneration::new();
+        {
+            let rare = process.rare_mut();
+            rare.seq_trace_clock = 20;
+            rare.seq_trace_lastcnt = 5;
+            rare.seq_trace_counter_generation = Some(generation.stamp());
+        }
+        process.flags.seq_trace_token = None;
+        process.retire_stale_seq_trace_state();
+        assert_eq!(process.rare_opt().unwrap().seq_trace_clock, 20);
+        assert_eq!(process.rare_opt().unwrap().seq_trace_lastcnt, 5);
+        generation.advance().expect("one checked VM reset");
+        process.retire_stale_seq_trace_state();
+        assert_eq!(process.rare_opt().unwrap().seq_trace_clock, 0);
+        assert_eq!(process.rare_opt().unwrap().seq_trace_lastcnt, 0);
+        assert!(process.rare_opt().unwrap().seq_trace_counter_generation.is_none());
     }
 
     #[test]

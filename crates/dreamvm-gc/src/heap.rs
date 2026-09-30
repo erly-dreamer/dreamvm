@@ -2975,6 +2975,26 @@ impl ProcessTermScope<'_> {
         Ok(())
     }
 
+    /// Split a newly built pair into opaque publication handles.
+    ///
+    /// Both children remain bound to this process owner. A rejected shape
+    /// leaves no caller publication slot changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed source, shape, arity, or projection rejection.
+    pub fn split_built_pair(
+        &mut self,
+        built: ProcessBuiltTerm,
+    ) -> Result<[ProcessBuiltTerm; 2], ProcessBuiltTupleProjectionRejection> {
+        let mut words = [self.nil(); 2];
+        self.unpack_built_tuple_into(built, &mut words)?;
+        Ok(words.map(|word| ProcessBuiltTerm {
+            word,
+            _thread_bound: core::marker::PhantomData,
+        }))
+    }
+
     /// Unpack one newly built tuple into a dynamic unpublished root suffix.
     ///
     /// The caller must keep the output suffix private until this method

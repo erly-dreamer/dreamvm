@@ -7109,7 +7109,8 @@ fn retire_unpublished_selected_signal_entry(
 ) {
     let entry = match entry.retire_selected_process_suspension_request() {
         Ok((tag, reply)) => {
-            if let Some(tag) = tag {
+            if let Some(mut tag) = tag {
+                tag.select_suspension_tag_status(Atom::known("badarg"));
                 retain_first_selected_incident(commit_prepared_resident_signal_delivery(owner, tag).map(|_| ()), first);
             }
             retain_first_selected_incident(commit_prepared_resident_signal_delivery(owner, reply).map(|_| ()), first);

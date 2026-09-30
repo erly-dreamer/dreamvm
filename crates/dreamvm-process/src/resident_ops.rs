@@ -4209,6 +4209,7 @@ fn commit_prepared_resident_receive_payload_from(
                     .take()
                     .expect("a live receive token preallocates missing rare state")
             });
+            rare.seq_trace_counter_generation = metadata.generation_stamp();
             rare.seq_trace_lastcnt = arriving_serial;
             if arriving_serial > rare.seq_trace_clock {
                 rare.seq_trace_clock = arriving_serial;
@@ -4252,11 +4253,13 @@ fn commit_selected_mailbox_await_token(
             }
 
             assert!(live_token);
-            let arriving_serial = ResidentSeqTraceMetadata::snapshot(&token).arriving_serial();
+            let metadata = ResidentSeqTraceMetadata::snapshot(&token);
+            let arriving_serial = metadata.arriving_serial();
             let rare = process
                 .rare
                 .as_deref_mut()
                 .expect("one selected mailbox await retains its cold state");
+            rare.seq_trace_counter_generation = metadata.generation_stamp();
             rare.seq_trace_lastcnt = arriving_serial;
             if arriving_serial > rare.seq_trace_clock {
                 rare.seq_trace_clock = arriving_serial;
@@ -5840,7 +5843,8 @@ fn take_native_mailbox_message_owned_from(
                         .rare
                         .as_deref_mut()
                         .expect("one native-mailbox slot preallocates receiver cold state");
-                    rare.seq_trace_lastcnt = arriving_serial;
+                    rare.seq_trace_counter_generation = metadata.generation_stamp();
+            rare.seq_trace_lastcnt = arriving_serial;
                     if arriving_serial > rare.seq_trace_clock {
                         rare.seq_trace_clock = arriving_serial;
                     }
@@ -7499,6 +7503,16 @@ impl<'a> ResidentOps<'a> {
     #[must_use]
     pub fn vm_live_pids(&self) -> Vec<Pid> {
         self.backend.live_set_handle().snapshot()
+    }
+
+    /// Fallibly snapshot every live process identity in this exact VM.
+    ///
+    /// # Errors
+    ///
+    /// Returns scratch admission failure without publishing a partial list.
+    #[doc(hidden)]
+    pub fn try_vm_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
+        self.backend.live_set_handle().try_snapshot()
     }
 
     /// Return the number of VM-wide live processes.
