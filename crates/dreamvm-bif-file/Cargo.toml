@@ -12,7 +12,7 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet", features = ["term-heap-kernel-migration"] }
 dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-process = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
+dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 chrono = { workspace = true }

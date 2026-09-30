@@ -174,7 +174,7 @@ mod signals;
 mod table;
 
 pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAliasRegistry};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use alias_registry::{
     SelectedChannelAliasReservation, SelectedEvalCompletion, SelectedProcessAliasReservation,
@@ -190,7 +190,6 @@ pub use dist_spawn_cleanup_limit::{
 // edge on every consumer.
 pub use dreamvm_bif_traits::KernelMask;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::{
     ArrivalIngress, ArrivalOwnerClaim, ArrivalWakeClaim, ArrivalWakeNotice,
@@ -203,13 +202,13 @@ pub use inbox::{
 pub use inbox::{Inbox, StagedEntry, StagedSignal};
 #[doc(hidden)]
 pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use inbox::{
     InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection,
     InboxMessageTokenPurpose, InboxSeqTraceTokenMetadata,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use inbox::{
     OwnedSeqTraceToken, PreparedResidentInboxPublication, PreparedResidentPortExitReason,
@@ -231,7 +230,6 @@ pub use inbox::{
     SchedulerResidentInboxPostcommitPublication, SelectedInboundDistExitReasonKind,
 };
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::{
     PrevalidatedResidentStagedPublication, ResidentInboxPublicationRetry,
@@ -264,12 +262,15 @@ pub use pid_directory::{PidLifecycleObservation, PidMigrationObservation};
 pub use pid_gen::{PidAllocationError, PidGenerator};
 #[doc(hidden)]
 pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use process::PendingInternalSystemCodeCheck;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
-pub use process::{PreparedPortMonitorOrigin, PreparedSelectedSuspendHold, PreparedSelectedSuspendOrigin, SelectedSuspendRejection};
+pub use process::{
+    PreparedPortMonitorOrigin, PreparedSelectedSuspendHold, PreparedSelectedSuspendOrigin,
+    SelectedSuspendRejection,
+};
 
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
@@ -277,14 +278,13 @@ pub use process::{
     PendingIntrospect, PendingPurgeCompletion, PendingPurgePurpose, PendingPurgeScan,
     PendingSystemCodeCheck, PendingSystemGc, PortMonitorOut, Process, ProcessFlags,
     ProcessPriority, ProcessStatus, PurgeReturnShape, ResidentMessageAdmission, SpawnDefaults,
-    SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
-    set_time_warp_mode, time_warp_mode_atom_name,
+    SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture, set_time_warp_mode,
+    time_warp_mode_atom_name,
 };
 
 #[doc(hidden)]
 pub use process::{IntrospectReplyCell, IoReplyCell};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use process::{
     ProcessAdmission, ProcessExecutionRootCounts, ProcessExecutionRootKind,
@@ -297,49 +297,47 @@ pub use process::{
 };
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use process::{
-    PreparedResidentSeqTraceSend, ResidentIoReply, SelectedPendingReceiveTrace, SelectedPendingSystemTask,
-    SelectedProcessInfoSeqTraceSnapshot, SelectedTasklessIntrospectSourcePartition,
+    PreparedResidentSeqTraceSend, ResidentIoReply, SelectedPendingReceiveTrace,
+    SelectedPendingSystemTask, SelectedProcessInfoSeqTraceSnapshot,
+    SelectedTasklessIntrospectSourcePartition,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use process_bif::{
-    SelectedProcessSuspensionOperation,
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedDistSpawnAdmission,
     SelectedDistSpawnOwnedRoles, SelectedDistSpawnPublication, SelectedDistSpawnReady,
     SelectedDistSpawnTicket, SelectedDistSpawnTicketOutcome, SelectedDistSpawnTicketProducer,
     SelectedIntrospectRequest, SelectedLoaderFileSource, SelectedLocalSpawnAliasMode,
     SelectedLocalSpawnLink, SelectedLocalSpawnMonitor, SelectedLocalSpawnRequest,
     SelectedProcessBifEffect, SelectedProcessBifFn, SelectedProcessBifRegistration,
-    SelectedProcessFlag, SelectedSpawnTagPath, SelectedTraceDeliveredRequest,
-    SelectedTraceDeliveredTarget,
+    SelectedProcessFlag, SelectedProcessSuspensionOperation, SelectedSpawnTagPath,
+    SelectedTraceDeliveredRequest, SelectedTraceDeliveredTarget,
 };
 
 /// Emit one selected process-BIF item when the resident boundary is active.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __dreamvm_selected_process_bif {
     ($($item:tt)*) => { $($item)* };
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::{RetiredSelectedIntrospectRequest, SelectedIntrospectSourceRetirement};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use process_services::ProcessServices;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use resident_ops::ProcessTermContext;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::ResidentWritableAppendFailure;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use resident_ops::SelectedInternalSystemTaskAdmission;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use resident_ops::SelectedIntrospectSignalAdmission;
 
@@ -355,7 +353,6 @@ pub use resident_ops::{
     VisitProcessMut as ResidentVisitProcessMut,
 };
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::{
     PreparedResidentFiberReceiveRemoval, PreparedResidentReceiveRemoval,
@@ -368,23 +365,23 @@ pub use resident_ops::{
     ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
     ResidentSendSourcePreparationFailure, ResidentSendSources,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use resident_ops::{
     PreparedResidentInetControlForward, ResidentInetControlMailboxPreparation,
     ResidentInetControlMailboxPreparationFailure, ResidentNativeMailboxDetachRequest,
     ResidentNativeMailboxDetachSession,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3ArgumentShape};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use resident_ops::{ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope};
 #[doc(hidden)]
 pub use resident_owner::ResidentOwner;
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use signal_queue::{ResidentSignalExitOrigin, ResidentSignalRoot};
 
@@ -429,12 +426,11 @@ pub use table::{
     ReservedProcess, ResidentRetirement, ResidentStateClose, RuntimeAdmissionMismatch,
     RuntimePidPublication, RuntimeResidentCandidate, RuntimeResidentPhase,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use table::{
-    SelectedOwnerExitRoutePrepareError, PendingOwnedDistSend, PreparedDistNameMonitorBindFailure, PreparedDistRelationshipNoproc,
-    PendingDistGroupLeader,
-    PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
+    PendingDistGroupLeader, PendingOwnedDistSend, PreparedDistNameMonitorBindFailure,
+    PreparedDistRelationshipNoproc, PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
     PreparedResidentCallTraceFailure, PreparedResidentDeliveryRoute,
     PreparedResidentExitTraceFailure, PreparedResidentPortExit, PreparedResidentPortExitCommit,
     PreparedResidentPortExitDelivery, PreparedResidentPostleaseReconcile,
@@ -444,12 +440,12 @@ pub use table::{
     PreparedSelectedDistDemonitorAdmission, PreparedSelectedDistLinkAdmission,
     PreparedSelectedDistMonitorAdmission, PreparedSelectedDistSpawnLateReply,
     PreparedSelectedDistSpawnReply, PreparedSelectedDistUnlinkAdmission, PreparedSelectedOwnerExit,
-    SelectedPreparedExitTrace,
     ResidentPostleaseReconcileCause, SelectedDistSpawnReplyAdmission, SelectedExitTraceRequest,
     SelectedFiberEvalFreshRootAuthority, SelectedFiberResolverFreshRootAuthority,
     SelectedInboundAliasExitTarget, SelectedMonitoredChannelAliasAdmissionFailure,
     SelectedOwnerExitDetachRequest, SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
-    SelectedOwnerExitReasonReplacementFailure, SelectedOwnerExitSupplementalRoles,
+    SelectedOwnerExitReasonReplacementFailure, SelectedOwnerExitRoutePrepareError,
+    SelectedOwnerExitSupplementalRoles, SelectedPreparedExitTrace,
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
     commit_prepared_resident_port_exit, commit_prepared_resident_signal_delivery,
     commit_prepared_selected_owner_exit_lifecycle, commit_selected_owner_exit,
@@ -460,8 +456,9 @@ pub use table::{
 pub use signal_queue::ProcessBooleanQuery;
 
 mod scheduler_bindings;
-pub use scheduler_bindings::{SchedulerBindings, PreparedSchedulerBinding, SchedulerBindingFailure};
+pub use scheduler_bindings::{
+    PreparedSchedulerBinding, SchedulerBindingFailure, SchedulerBindings,
+};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::RetiredSelectedSystemTaskRequest;

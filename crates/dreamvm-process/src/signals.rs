@@ -42,7 +42,6 @@
 //! stays `kill`; the trap-exit bypass and the kill-to-killed rewrite are both
 //! guarded by `op == EXIT`. See `deliver_exit_signal` for the full table.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::signal_queue::ResidentSignalRoot;
 
 use dreamvm_term::{AtomIndex, Ref};
@@ -73,13 +72,12 @@ pub enum ExitReason {
     /// This scalar carries no resident root. The selected exit authority
     /// materializes the canonical `system_limit` atom only when a receiving
     /// process needs the reason as a BEAM term.
-    #[cfg(feature = "term-heap-kernel-migration")]
     SystemLimit,
 
     /// Abnormal exit with an arbitrary reason term.
     ///
     /// Propagates to linked processes; bypassed by `trap_exit`.
-    Abnormal(#[cfg(feature = "term-heap-kernel-migration")] ResidentSignalRoot),
+    Abnormal(ResidentSignalRoot),
 
     /// The `kill` signal.
     ///
@@ -96,13 +94,13 @@ pub enum ExitReason {
 
     /// The fatal terminal for a nontrapping linked `kill` exit. Its reason
     /// remains `kill`; only a direct `exit/2` kill becomes `killed`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     LinkedKill,
 
     /// The scalar `killed` reason propagated after a direct `kill` terminal.
     /// It is an ordinary, trappable linked exit on the receiving process.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     Killed,
 }
@@ -113,7 +111,7 @@ impl ExitReason {
     /// The opaque build and its owner scope are produced by the same stopped
     /// child transaction. Only the resulting reason can escape this method;
     /// the resident word remains private to the process signal authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn from_selected_process_build(
         scope: &dreamvm_gc::ProcessTermScope<'_>,
@@ -125,7 +123,7 @@ impl ExitReason {
     }
 
     /// Visit the resident root retained by one arbitrary selected reason.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn selected_root_mut(&mut self) -> Option<&mut dreamvm_term::ExecutionWord> {
         match self {
             Self::Abnormal(reason) => Some(reason.word_mut()),
@@ -138,7 +136,7 @@ impl ExitReason {
     /// The owner exit walk carries this identity until a recipient needs a
     /// BEAM term. Arbitrary abnormal reasons remain resident roots and return
     /// `None`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_scalar_atom(&self) -> Option<erly_symbols::Atom> {
         match self {
@@ -156,10 +154,9 @@ impl ExitReason {
     pub(crate) fn assert_gc_field_contract(&self) {
         match self {
             Self::Normal | Self::Kill => {}
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::SystemLimit | Self::LinkedKill | Self::Killed => {}
             Self::Abnormal(reason) => {
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentSignalRoot = reason;
             }
         }

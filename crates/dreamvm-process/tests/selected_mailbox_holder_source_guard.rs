@@ -70,11 +70,6 @@ fn selected_signal_holder_remains_resident_and_recipe_driven() {
         visitor
             .contains("mut visit: impl FnMut(SignalExecutionRootKind, &'roots mut ExecutionWord)")
     );
-    assert!(rust_source::has_immediate_prefix(
-        &signals,
-        visitor_marker,
-        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    "
-    ));
 }
 
 #[test]

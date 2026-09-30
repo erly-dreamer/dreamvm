@@ -208,7 +208,6 @@ impl PidDirectory {
 
     /// Prevalidate one exact already-live row for joined scheduler adoption.
     #[doc(hidden)]
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn prepare_initial_route(
         &self,
@@ -236,7 +235,6 @@ impl PidDirectory {
     /// generation, lifecycle phase, producer, or empty-route precondition does
     /// not match.
     #[doc(hidden)]
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn seed_initial_route(
         &self,
@@ -701,17 +699,15 @@ impl ResolvedPidRoute {
     }
 
     /// Lazily install or retrieve the selected ingress for this still-current route.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn open_arrival_ingress(&self) -> Result<Arc<crate::ArrivalIngress>, PidMigrationError> {
         self.route.open_arrival_ingress().map_err(Into::into)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn same_arrival_ingress(&self, ingress: &Arc<crate::ArrivalIngress>) -> bool {
         self.route.same_arrival_ingress(ingress)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn same_arrival_cell(&self, other: &Self) -> bool {
         self.route.same_cell(&other.route)
     }
@@ -763,7 +759,6 @@ pub enum PidMigrationError {
     /// The route epoch reached its terminal value and cannot advance.
     RouteEpochExhausted,
     /// Selected movement is excluded once a cross-owner ingress exists.
-    #[cfg(feature = "term-heap-kernel-migration")]
     ArrivalIngressInstalled,
     /// The packed route state failed total validation.
     CorruptState,
@@ -784,7 +779,7 @@ impl From<RouteMigrationError> for PidMigrationError {
             RouteMigrationError::SameDestination => Self::SameDestination,
             RouteMigrationError::HomeOutOfRange => Self::HomeOutOfRange,
             RouteMigrationError::RouteEpochExhausted => Self::RouteEpochExhausted,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             RouteMigrationError::ArrivalIngressInstalled => Self::ArrivalIngressInstalled,
             RouteMigrationError::CorruptState => Self::CorruptState,
         }
@@ -806,7 +801,7 @@ impl std::fmt::Display for PidMigrationError {
             Self::SameDestination => "source and destination homes are identical",
             Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
             Self::RouteEpochExhausted => "the route epoch is exhausted",
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::ArrivalIngressInstalled => "selected arrival ingress prevents route movement",
             Self::CorruptState => "the packed route state is invalid",
         };
@@ -1460,7 +1455,7 @@ impl PendingSpawnActivation<'_> {
     /// The token already holds the exact PID shard for publication. Reading
     /// that shard again would deadlock the owner thread during child heap
     /// import, so the Store checks this pinned cell directly instead.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn validates_pending_route(
         &self,
@@ -1613,7 +1608,6 @@ mod tests {
         PidDirectory::new(domain, Arc::new(PidGenerator::new()), limit)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn publish_routed(
         directory: &Arc<PidDirectory>,
         home: usize,
@@ -2147,71 +2141,6 @@ mod tests {
         assert!(!counters.is_inconclusive());
         assert_eq!(counters.begun_outcomes_conserve(), Some(true));
         assert_eq!(counters.conservation_holds(), Some(true));
-    }
-
-    #[cfg(all(
-        feature = "test-observability",
-        not(feature = "term-heap-kernel-migration")
-    ))]
-    #[test]
-    fn retained_transfer_reservation_blocks_reuse_and_cannot_release_the_later_generation() {
-        let directory = directory(1);
-        let routes = directory.enable_inbox_routes();
-        let (pid, old_generation, _) = publish_routed(&directory, 0, PublicationPhase::Active);
-        let old_route = directory.resolve_route(&pid).unwrap();
-        let old_migration = directory.begin_migration(old_route, 1).unwrap();
-
-        assert!(directory.remove(&pid), "exit terminalizes the moving cell");
-        assert_eq!(
-            directory.reserve_existing(pid.clone()).unwrap_err(),
-            PidReserveError::Publication,
-            "the retained transfer reservation prevents generation reuse"
-        );
-        drop(old_migration);
-        assert!(!directory.live_set.directory_entry_exists(&pid));
-
-        let mut replacement = directory.reserve_existing(pid.clone()).unwrap();
-        let replacement_producer = crate::inbox::Inbox::new().producer();
-        let replacement_generation = replacement
-            .prepare_publication(
-                Some((7, Arc::clone(&replacement_producer))),
-                PublicationPhase::Active,
-            )
-            .unwrap();
-        assert_ne!(replacement_generation, old_generation);
-        replacement.publish();
-
-        let replacement_route = directory.resolve_route(&pid).unwrap();
-        assert_eq!(
-            replacement_route.key().directory_generation(),
-            replacement_generation
-        );
-        assert_eq!(replacement_route.key().route_epoch(), RouteEpoch::INITIAL);
-        assert_eq!(
-            replacement_route.state(),
-            ResolvedPidRouteState::Active { home: 7 }
-        );
-        let (_, found) = routes.get(&pid).expect("replacement route survives");
-        assert!(Arc::ptr_eq(&found, &replacement_producer));
-        assert_eq!(
-            directory.reserve_fresh().unwrap_err(),
-            PidReserveError::ProcessLimit,
-            "the old token does not release the replacement's +P slot"
-        );
-
-        let counters = directory.migration_observation();
-        assert_eq!(counters.begins(), 1);
-        assert_eq!(counters.destination_activations(), 0);
-        assert_eq!(counters.source_restorations(), 0);
-        assert_eq!(counters.abandonments(), 1);
-        assert_eq!(counters.abandonment_source_restorations(), 0);
-        assert_eq!(counters.abandonment_already_settled(), 1);
-        assert_eq!(counters.abandonment_inconclusive(), 0);
-        assert_eq!(counters.begun_outcomes_conserve(), Some(true));
-        assert_eq!(counters.conservation_holds(), Some(true));
-
-        assert!(directory.remove(&pid));
-        assert!(directory.reserve_fresh().is_ok());
     }
 
     #[cfg(feature = "test-observability")]

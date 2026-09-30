@@ -9,7 +9,6 @@ description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF impleme
 [features]
 default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
-    "dreamvm-process/term-heap-kernel-migration",
 ]
 
 # Compile exact-site native-boundary phase observations for focused maintainer

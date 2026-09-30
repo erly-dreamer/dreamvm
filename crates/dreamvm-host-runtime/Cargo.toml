@@ -56,7 +56,7 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 # - dreamvm-term (already a dep): the RustProcess::handle_message term surface.
 dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-process = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
+dreamvm-process = { path = "../dreamvm-process" }
 # The Node handle's typed surface. The codec encodes eval arguments, process
 # handles, and messages, then decodes replies into Rust values. `dreamvm-sched`
 # already depends on it, so the layer-8 -> codec edge is downward and acyclic.

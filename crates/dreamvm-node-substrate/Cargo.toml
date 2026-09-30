@@ -10,7 +10,7 @@ description = "Typed host-operation bridge between erly node services and DREAM'
 dreamvm-term       = { path = "../dreamvm-term" }
 dreamvm-resources  = { path = "../dreamvm-resources" }
 dreamvm-etf        = { path = "../dreamvm-etf" }
-dreamvm-process    = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
+dreamvm-process    = { path = "../dreamvm-process" }
 # Authoritative process-summary and memory queries share the value types used
 # by the scheduler-side Env surface.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }

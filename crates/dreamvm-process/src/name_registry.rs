@@ -70,7 +70,7 @@ pub fn new_shared() -> SharedNameRegistry {
 }
 
 /// One selected name operation, carrying only canonical identity metadata.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub enum SelectedNameRegistryOperation {
     Register {
@@ -83,7 +83,7 @@ pub enum SelectedNameRegistryOperation {
 }
 
 /// A selected registration adjudication before any visible mutation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedNameRegistryRejection {
@@ -125,7 +125,7 @@ impl NameRegistry {
     /// callback receives no registry borrow and cannot retain the guard. Both
     /// map allocations precede the callback; refusal or unwind leaves the
     /// visible registration unchanged.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_register(
         &mut self,
@@ -169,7 +169,7 @@ impl NameRegistry {
     }
 
     /// Remove exactly the owner adjudicated under the sole write lock.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_unregister(
         &mut self,
@@ -191,7 +191,7 @@ impl NameRegistry {
     }
 
     /// Snapshot canonical atoms without exposing registry storage.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_atoms(&self) -> Result<Vec<erly_symbols::Atom>, SelectedNameRegistryRejection> {
         let mut names = Vec::new();
@@ -306,7 +306,7 @@ impl NameRegistry {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests {
     use super::*;
     use dreamvm_bif_traits::RegisterCause;

@@ -16,7 +16,7 @@ dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-boot-image = { path = "../dreamvm-boot-image" }
-dreamvm-process = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
+dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-etf = { workspace = true }

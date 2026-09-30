@@ -225,8 +225,6 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         | CrossSchedSignal::Exit { target, .. }
         | CrossSchedSignal::GroupLeader { target, .. }
         | CrossSchedSignal::IntrospectReply { target, .. }
-
-
         | CrossSchedSignal::ReleaseSuspend { target, .. }
         | CrossSchedSignal::SetTraceFlags { target, .. } => Some(target),
 

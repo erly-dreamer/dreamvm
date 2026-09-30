@@ -9,7 +9,6 @@ description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 [features]
 default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
-    "dreamvm-process/term-heap-kernel-migration",
 ]
 
 [dependencies]

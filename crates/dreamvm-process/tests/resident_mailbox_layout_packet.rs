@@ -1,6 +1,6 @@
 //! Inactive safe-Rust layout tournament for the C1 resident mailbox value.
 
-#![cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#![cfg(target_pointer_width = "64")]
 #![allow(
     dead_code,
     reason = "the candidate vocabulary is intentionally layout-only"

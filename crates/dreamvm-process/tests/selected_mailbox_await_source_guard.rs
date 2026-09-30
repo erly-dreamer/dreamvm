@@ -1,7 +1,5 @@
 //! Source guards for the selected native mailbox-await foundation.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use std::fs;
 use std::path::Path;
 

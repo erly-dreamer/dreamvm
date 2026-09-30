@@ -5,9 +5,7 @@ fn resident_ops_cannot_escape_or_recover_raw_storage() {
     let tests = trybuild::TestCases::new();
     tests.compile_fail("tests/ui/resident_ops/callback_scope_cannot_escape.rs");
     tests.compile_fail("tests/ui/resident_ops/no_deref.rs");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    tests.compile_fail("tests/ui/resident_ops/no_raw_accessors.rs");
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     tests.compile_fail("tests/ui/resident_ops/no_raw_accessors_selected.rs");
 }
 

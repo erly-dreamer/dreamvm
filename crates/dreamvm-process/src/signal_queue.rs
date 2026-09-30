@@ -35,7 +35,7 @@ pub enum ProcessBooleanQuery {
 }
 
 /// Rootless suspension operation served by the target's sole owner.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum ProcessSuspensionControl {
@@ -341,7 +341,6 @@ pub enum Signal {
         /// The PID of the process requesting the link.
         from: Pid,
         /// Session-scoped trace changes applied immediately before this link.
-        #[cfg(feature = "term-heap-kernel-migration")]
         trace_inheritance: Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
     },
 
@@ -390,7 +389,7 @@ pub enum Signal {
         /// The new group leader pid.
         new_leader: Pid,
     },
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     /// Change the leader under the target owner and publish its prepared reply.
     GroupLeaderRequest {
         /// Canonical leader identity retained through ordered signal delivery.
@@ -398,7 +397,6 @@ pub enum Signal {
         /// Preadmitted reference-correlated result, initially `badarg`.
         reply: crate::PreparedResidentSignalDelivery,
     },
-
 
     /// A cross-process system task request from `erts_internal:request_system_task/3,4`.
     ///
@@ -442,27 +440,23 @@ pub enum Signal {
     },
 
     /// Reset the owner's sequential token and every already queued token.
-    #[cfg(feature = "term-heap-kernel-migration")]
     ResetSeqTrace {
         /// Preadmitted caller completion, also settled when the target exits.
         reply: crate::PreparedResidentSignalDelivery,
     },
 
     /// Observe native metadata at this exact owner after earlier signals fold.
-    #[cfg(feature = "term-heap-kernel-migration")]
     NativeInfoRequest {
         /// Preadmitted default-undefined caller reply.
         reply: crate::PreparedResidentSignalDelivery,
     },
     /// Release a native snapshot after its caller's ordered ingress folds.
-    #[cfg(feature = "term-heap-kernel-migration")]
     NativeInfoReply {
         /// Closed scalar snapshot and existing completion channel.
         fence: crate::process_bif::SelectedNativeInfoReplyFence,
     },
 
     /// Ordered suspension control carrying only preadmitted caller replies.
-    #[cfg(feature = "term-heap-kernel-migration")]
     ProcessSuspensionRequest {
         requester: Pid,
         control: ProcessSuspensionControl,
@@ -471,11 +465,9 @@ pub enum Signal {
     },
 
     /// Retire the caller-owned count after the canonical target exits.
-    #[cfg(feature = "term-heap-kernel-migration")]
     SuspendTargetGone { target: Pid },
 
     /// Caller-ingress settlement of one exact origin count change.
-    #[cfg(feature = "term-heap-kernel-migration")]
     ProcessSuspensionReply {
         target: Pid,
         control: ProcessSuspensionControl,
@@ -613,20 +605,23 @@ impl Signal {
     pub fn link(from: Pid) -> Self {
         Self::Link {
             from,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_inheritance: None,
         }
     }
 
     /// Retain exact admitted session changes in the ordered link carrier.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
     #[doc(hidden)]
     pub fn link_with_trace(
         from: Pid,
         trace_inheritance: dreamvm_trace::registry::SelectedLinkTraceInheritance,
     ) -> Self {
-        Self::Link { from, trace_inheritance: Some(trace_inheritance) }
+        Self::Link {
+            from,
+            trace_inheritance: Some(trace_inheritance),
+        }
     }
     /// Compile-time ownership contract for every signal field retained by an
     /// inbox. Term-bearing arms retain opaque resident roots visited through
@@ -679,9 +674,13 @@ impl Signal {
             Self::Demonitor { ref_id } => {
                 let _: &Ref = ref_id;
             }
-            Self::Link { from, trace_inheritance } => {
+            Self::Link {
+                from,
+                trace_inheritance,
+            } => {
                 let _: &Pid = from;
-                let _: &Option<dreamvm_trace::registry::SelectedLinkTraceInheritance> = trace_inheritance;
+                let _: &Option<dreamvm_trace::registry::SelectedLinkTraceInheritance> =
+                    trace_inheritance;
             }
             Self::Unlink { from, id } | Self::UnlinkAck { from, id } => {
                 let _: &Pid = from;
@@ -703,7 +702,10 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            Self::GroupLeaderRequest { reply, .. } | Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } | Self::NativeInfoRequest { reply } => {
+            Self::GroupLeaderRequest { reply, .. }
+            | Self::ProcessBooleanQuery { reply, query: _ }
+            | Self::ResetSeqTrace { reply }
+            | Self::NativeInfoRequest { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
             Self::ProcessSuspensionRequest {
@@ -717,7 +719,9 @@ impl Signal {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
                 let _: &Option<crate::PreparedResidentSignalDelivery> = tag_reply;
             }
-            Self::SuspendTargetGone { target } => { let _: &Pid = target; }
+            Self::SuspendTargetGone { target } => {
+                let _: &Pid = target;
+            }
             Self::ProcessSuspensionReply {
                 target,
                 control,
@@ -1098,11 +1102,14 @@ pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
 /// A link-propagated kill (`link_exit = true`) is a trappable abnormal exit
 /// and follows the normal FIFO path.
 pub(crate) fn is_high_priority(signal: &Signal) -> bool {
-    #[cfg(feature = "term-heap-kernel-migration")]
-    if matches!(signal, Signal::Exit {
-        origin: ResidentSignalExitOrigin::LocalAlias(_)
-            | ResidentSignalExitOrigin::ValidatedInboundAlias(_), ..
-    }) {
+    if matches!(
+        signal,
+        Signal::Exit {
+            origin: ResidentSignalExitOrigin::LocalAlias(_)
+                | ResidentSignalExitOrigin::ValidatedInboundAlias(_),
+            ..
+        }
+    ) {
         // Alias lifetime must be qualified at its ordered receiver fold.
         return false;
     }

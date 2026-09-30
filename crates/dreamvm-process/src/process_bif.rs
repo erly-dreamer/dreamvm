@@ -17,7 +17,6 @@ use std::{
     rc::Rc,
 };
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -65,7 +64,10 @@ pub enum ProcessBifLiveness {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedProcessSuspensionOperation {
-    Suspend { unless_suspending: bool, asynchronous: bool },
+    Suspend {
+        unless_suspending: bool,
+        asynchronous: bool,
+    },
     Resume,
 }
 
@@ -483,9 +485,21 @@ pub struct SelectedAllocatorRequest {
 /// Allocator names accepted by the pinned ERTS request validator.
 #[doc(hidden)]
 pub const SELECTED_ALLOCATOR_NAMES: [&str; 15] = [
-    "temp_alloc", "sl_alloc", "std_alloc", "ll_alloc", "eheap_alloc",
-    "ets_alloc", "fix_alloc", "literal_alloc", "binary_alloc", "driver_alloc",
-    "test_alloc", "sys_alloc", "mseg_alloc", "erts_mmap", "alloc_util",
+    "temp_alloc",
+    "sl_alloc",
+    "std_alloc",
+    "ll_alloc",
+    "eheap_alloc",
+    "ets_alloc",
+    "fix_alloc",
+    "literal_alloc",
+    "binary_alloc",
+    "driver_alloc",
+    "test_alloc",
+    "sys_alloc",
+    "mseg_alloc",
+    "erts_mmap",
+    "alloc_util",
 ];
 
 /// A system-information observation settled by the running owner.
@@ -523,8 +537,10 @@ pub struct SelectedNativeInfoReplyFence {
 
 impl std::fmt::Debug for SelectedNativeInfoReplyFence {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("SelectedNativeInfoReplyFence")
-            .field("completion", &self.fence).finish_non_exhaustive()
+        formatter
+            .debug_struct("SelectedNativeInfoReplyFence")
+            .field("completion", &self.fence)
+            .finish_non_exhaustive()
     }
 }
 
@@ -540,28 +556,45 @@ impl SelectedNativeInfoReplyFence {
     pub fn channel() -> (Self, SelectedNativeInfoWait) {
         let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
         let snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        (Self { snapshot: snapshot.clone(), fence: ack.into_reply_fence() },
-         SelectedNativeInfoWait { snapshot, wait })
+        (
+            Self {
+                snapshot: snapshot.clone(),
+                fence: ack.into_reply_fence(),
+            },
+            SelectedNativeInfoWait { snapshot, wait },
+        )
     }
 
     /// Select metadata privately, before the admitted caller reply publishes.
     pub(crate) fn select(&mut self, value: Option<crate::NativeResidentSnapshot>) {
-        *self.snapshot.lock().expect("native diagnostic reply lock poisoned") = value;
+        *self
+            .snapshot
+            .lock()
+            .expect("native diagnostic reply lock poisoned") = value;
         self.fence.mark_alive();
     }
 
     /// Release the result only after its exact caller ingress has folded.
-    pub fn complete(self) { self.fence.complete(); }
+    pub fn complete(self) {
+        self.fence.complete();
+    }
 }
 
 impl std::future::Future for SelectedNativeInfoWait {
     type Output = Option<crate::NativeResidentSnapshot>;
-    fn poll(self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
         let this = self.get_mut();
         match std::future::Future::poll(std::pin::Pin::new(&mut this.wait), context) {
             std::task::Poll::Pending => std::task::Poll::Pending,
             std::task::Poll::Ready(delivered) => {
-                let value = this.snapshot.lock().expect("native diagnostic reply lock poisoned").take();
+                let value = this
+                    .snapshot
+                    .lock()
+                    .expect("native diagnostic reply lock poisoned")
+                    .take();
                 std::task::Poll::Ready(if delivered { value } else { None })
             }
         }
@@ -577,7 +610,10 @@ pub struct SelectedNativeInfoSnapshot {
 
 impl SelectedNativeInfoSnapshot {
     /// Seal already admitted scalar rows in canonical PID order.
-    pub fn new(domain: dreamvm_term::VmIdentityDomain, mut rows: Vec<(Pid, erly_symbols::Atom)>) -> Self {
+    pub fn new(
+        domain: dreamvm_term::VmIdentityDomain,
+        mut rows: Vec<(Pid, erly_symbols::Atom)>,
+    ) -> Self {
         rows.sort_unstable_by(|a, b| a.0.to_erly().cmp(&b.0.to_erly()));
         Self { domain, rows }
     }
@@ -588,7 +624,9 @@ impl SelectedNativeInfoSnapshot {
     }
 
     /// Borrow immutable rows while the typed resource remains open.
-    pub fn rows(&self) -> &[(Pid, erly_symbols::Atom)] { &self.rows }
+    pub fn rows(&self) -> &[(Pid, erly_symbols::Atom)] {
+        &self.rows
+    }
 }
 
 /// Closed diagnostic request, independent of generated native execution.
@@ -1322,7 +1360,7 @@ fn selected_intern_atom_name(
 
 /// Rootless code-path state transferred from a selected loader call into its
 /// yielding file continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone)]
 pub struct SelectedLoaderFileSource {
     paths: Arc<[PathBuf]>,
@@ -1330,7 +1368,6 @@ pub struct SelectedLoaderFileSource {
     list_virtual: Arc<dyn Fn(&Path) -> Option<Option<Vec<String>>> + Send + Sync>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedLoaderFileSource {
     /// Freeze the ordered loader paths and virtual archive reader for one call.
     #[must_use]
@@ -1397,7 +1434,10 @@ pub enum SelectedCodeVisibilitySnapshot {
 /// Read-only observation of the exact VM's selected ETS directory.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
-pub enum SelectedEtsSystemInfoQuery { Count, Limit }
+pub enum SelectedEtsSystemInfoQuery {
+    Count,
+    Limit,
+}
 
 /// Heapless semantic process capability for one selected BIF body.
 ///
@@ -1407,20 +1447,29 @@ pub enum SelectedEtsSystemInfoQuery { Count, Limit }
 /// word, raw heap, or owning term carrier. Later root-bearing effects join this
 /// boundary through closed staged recipes.
 pub struct ProcessBifContext<'resident> {
-    ets_system_info: Option<&'resident dyn Fn(SelectedEtsSystemInfoQuery)
-        -> Result<u64, dreamvm_bif_traits::ExceptionSpec>>,
+    ets_system_info: Option<
+        &'resident dyn Fn(
+            SelectedEtsSystemInfoQuery,
+        ) -> Result<u64, dreamvm_bif_traits::ExceptionSpec>,
+    >,
     residents: &'resident mut dyn SelectedProcessBifResidents,
     local_fun_name_lookup: Option<
         &'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>,
     >,
     coverage_module_loaded: Option<&'resident dyn Fn(&erly_symbols::Atom) -> Option<bool>>,
-    code_visibility: Option<&'resident dyn Fn(SelectedCodeVisibilityQuery)
-        -> Result<SelectedCodeVisibilitySnapshot, dreamvm_bif_traits::ExceptionSpec>>,
+    code_visibility: Option<
+        &'resident dyn Fn(
+            SelectedCodeVisibilityQuery,
+        ) -> Result<
+            SelectedCodeVisibilitySnapshot,
+            dreamvm_bif_traits::ExceptionSpec,
+        >,
+    >,
     trace_info_port_liveness: Option<&'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>>,
     trace_info_state: Option<&'resident std::sync::RwLock<dreamvm_trace::registry::SessionMap>>,
     text_ref_scheduler_count: Option<u16>,
     effect: Option<SelectedProcessBifEffect>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     loader_file_source: Option<SelectedLoaderFileSource>,
 }
 
@@ -1459,13 +1508,13 @@ impl<'resident> ProcessBifContext<'resident> {
             trace_info_state: None,
             trace_info_port_liveness: None,
             effect: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             loader_file_source: None,
         }
     }
 
     /// Bind the interpreter's rootless loader state to this exact lexical call.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
     pub fn with_loader_file_source(mut self, source: SelectedLoaderFileSource) -> Self {
         self.loader_file_source = Some(source);
@@ -1473,7 +1522,7 @@ impl<'resident> ProcessBifContext<'resident> {
     }
 
     /// Transfer the frozen loader state to its yielding BIF continuation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn take_loader_file_source(&mut self) -> Option<SelectedLoaderFileSource> {
         self.loader_file_source.take()
     }
@@ -1491,17 +1540,27 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Borrow the exact interpreter code visibility observer for this lexical call.
     #[doc(hidden)]
-    pub fn with_code_visibility(mut self, observe: &'resident dyn Fn(SelectedCodeVisibilityQuery)
-        -> Result<SelectedCodeVisibilitySnapshot, dreamvm_bif_traits::ExceptionSpec>) -> Self {
+    pub fn with_code_visibility(
+        mut self,
+        observe: &'resident dyn Fn(
+            SelectedCodeVisibilityQuery,
+        ) -> Result<
+            SelectedCodeVisibilitySnapshot,
+            dreamvm_bif_traits::ExceptionSpec,
+        >,
+    ) -> Self {
         self.code_visibility = Some(observe);
         self
     }
 
     /// Snapshot visibility without loading code or lending a module generation.
     #[doc(hidden)]
-    pub fn code_visibility(&self, query: SelectedCodeVisibilityQuery)
-        -> Result<SelectedCodeVisibilitySnapshot, dreamvm_bif_traits::ExceptionSpec> {
-        self.code_visibility.ok_or(dreamvm_bif_traits::ExceptionSpec::SystemLimit)?(query)
+    pub fn code_visibility(
+        &self,
+        query: SelectedCodeVisibilityQuery,
+    ) -> Result<SelectedCodeVisibilitySnapshot, dreamvm_bif_traits::ExceptionSpec> {
+        self.code_visibility
+            .ok_or(dreamvm_bif_traits::ExceptionSpec::SystemLimit)?(query)
     }
 
     /// Observe current code without loading a module or exposing its owner.
@@ -1605,7 +1664,9 @@ impl<'resident> ProcessBifContext<'resident> {
     /// Accept only an ordinary reference from this exact VM for a group-leader reply.
     #[doc(hidden)]
     pub fn accepts_group_leader_reference(&self, reference: &dreamvm_term::Ref) -> bool {
-        reference.local_parts(self.residents.identity_domain()).is_some()
+        reference
+            .local_parts(self.residents.identity_domain())
+            .is_some()
     }
 
     /// Whether one ordinary reference is accepted by OTP's demonitor BIF.
@@ -1775,7 +1836,11 @@ impl<'resident> ProcessBifContext<'resident> {
         }
         let (ack, wait) = dreamvm_resources::ProcessSuspensionAck::channel();
         self.effect = Some(SelectedProcessBifEffect::ProcessSuspension {
-            target, requester, operation, tag_option_index, ack,
+            target,
+            requester,
+            operation,
+            tag_option_index,
+            ack,
         });
         Ok(wait)
     }
@@ -1853,8 +1918,13 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Retain a validated group-leader operation until terminal settlement.
     #[doc(hidden)]
-    pub fn select_group_leader(&mut self, operation: SelectedGroupLeaderOperation) -> Result<(), ()> {
-        if self.effect.is_some() { return Err(()); }
+    pub fn select_group_leader(
+        &mut self,
+        operation: SelectedGroupLeaderOperation,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
         self.effect = Some(SelectedProcessBifEffect::GroupLeader(operation));
         Ok(())
     }
@@ -1911,7 +1981,9 @@ impl<'resident> ProcessBifContext<'resident> {
     /// Stage one validated allocator batch after the return terminal prepares.
     #[doc(hidden)]
     pub fn select_allocator(&mut self, request: SelectedAllocatorRequest) -> Result<(), ()> {
-        if self.effect.is_some() { return Err(()); }
+        if self.effect.is_some() {
+            return Err(());
+        }
         self.effect = Some(SelectedProcessBifEffect::Allocator(request));
         Ok(())
     }
@@ -1928,17 +2000,24 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Borrow an exact-context ETS observation without retaining its registry.
     #[doc(hidden)]
-    pub fn with_ets_system_info(mut self, observe: &'resident dyn Fn(SelectedEtsSystemInfoQuery)
-        -> Result<u64, dreamvm_bif_traits::ExceptionSpec>) -> Self {
+    pub fn with_ets_system_info(
+        mut self,
+        observe: &'resident dyn Fn(
+            SelectedEtsSystemInfoQuery,
+        ) -> Result<u64, dreamvm_bif_traits::ExceptionSpec>,
+    ) -> Self {
         self.ets_system_info = Some(observe);
         self
     }
 
     /// Read a scalar from the same-VM selected ETS authority.
     #[doc(hidden)]
-    pub fn ets_system_info(&self, query: SelectedEtsSystemInfoQuery)
-        -> Result<u64, dreamvm_bif_traits::ExceptionSpec> {
-        self.ets_system_info.ok_or(dreamvm_bif_traits::ExceptionSpec::SystemLimit)?(query)
+    pub fn ets_system_info(
+        &self,
+        query: SelectedEtsSystemInfoQuery,
+    ) -> Result<u64, dreamvm_bif_traits::ExceptionSpec> {
+        self.ets_system_info
+            .ok_or(dreamvm_bif_traits::ExceptionSpec::SystemLimit)?(query)
     }
 
     /// Stage one static build capability observation.
@@ -1954,7 +2033,9 @@ impl<'resident> ProcessBifContext<'resident> {
     /// Stage one closed native diagnostic after the lexical terminal validates.
     #[doc(hidden)]
     pub fn select_native_info(&mut self, query: SelectedNativeInfoQuery) -> Result<(), ()> {
-        if self.effect.is_some() { return Err(()); }
+        if self.effect.is_some() {
+            return Err(());
+        }
         self.effect = Some(SelectedProcessBifEffect::NativeInfo(query));
         Ok(())
     }
@@ -1962,7 +2043,9 @@ impl<'resident> ProcessBifContext<'resident> {
     /// Select a linked callback after its internal control terminal is admitted.
     #[doc(hidden)]
     pub fn select_rustler_call(&mut self, call: SelectedRustlerCall) -> Result<(), ()> {
-        if self.effect.is_some() { return Err(()); }
+        if self.effect.is_some() {
+            return Err(());
+        }
         self.effect = Some(SelectedProcessBifEffect::RustlerCall(call));
         Ok(())
     }
@@ -2091,7 +2174,11 @@ impl<'resident> ProcessBifContext<'resident> {
         if self.effect.is_some() || self.residents.current_pid().is_none() {
             return Err(());
         }
-        self.effect = Some(SelectedProcessBifEffect::ExitSignal { target, exit2, priority });
+        self.effect = Some(SelectedProcessBifEffect::ExitSignal {
+            target,
+            exit2,
+            priority,
+        });
         Ok(())
     }
 
@@ -2120,7 +2207,11 @@ impl<'resident> ProcessBifContext<'resident> {
         if self.effect.is_some() || self.residents.current_pid().is_none() {
             return Err(());
         }
-        self.effect = Some(SelectedProcessBifEffect::Monitor { reference, target, options });
+        self.effect = Some(SelectedProcessBifEffect::Monitor {
+            reference,
+            target,
+            options,
+        });
         Ok(())
     }
 
@@ -2666,7 +2757,7 @@ mod selected_atom_intern_tests {
             trace_info_state: None,
             trace_info_port_liveness: None,
             effect: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             loader_file_source: None,
         };
 

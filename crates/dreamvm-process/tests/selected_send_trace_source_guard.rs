@@ -1,7 +1,5 @@
 //! Structural guard for selected BEAM-send source and trace ownership.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 const INBOX: &str = include_str!("../src/inbox.rs");
 const PROCESS: &str = include_str!("../src/process.rs");
 const RESIDENT_OPS: &str = include_str!("../src/resident_ops.rs");

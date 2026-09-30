@@ -49,7 +49,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 
@@ -64,7 +64,7 @@ use dreamvm_bif_traits::{ExportLookup, LocalPidDomain, TraceCodeBarrier};
 
 use dreamvm_resources::cross_sched::Sender as CrossSchedSenderT;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, CrossSchedulerActivity};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch};
 
 /// A cross-scheduler inbox sender carrying [`CrossSchedSignal`] (multi-scheduler R2).
@@ -72,18 +72,17 @@ type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
 
 /// A delivery-wake sender carrying one exact route observation.
 type RoutedCrossSchedSender = CrossSchedSenderT<crate::RoutedPidSignal>;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 type ArrivalCrossSchedSender = CrossSchedSenderT<crate::ArrivalWakeNotice>;
 
 /// Exact process-alias destination admitted for one selected inbound exit.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedInboundAliasExitTarget {
     owner: Pid,
     priority: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedInboundAliasExitTarget {
     /// Consume the snapshot into its resident route and priority decision.
     #[doc(hidden)]
@@ -95,13 +94,12 @@ impl SelectedInboundAliasExitTarget {
 /// Resolve the static scheduler chosen for a process at initial placement.
 type PlacementHomeResolver = Box<dyn Fn(&Pid) -> Option<usize> + Send + Sync>;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_gc::OwnedTermFanout;
 use dreamvm_term::{
     AtomIndex, LocalPidIdentityKey, LocalRefIdentityKey, Pid, Port as DreamPort, Ref as DreamRef,
     VmIdentityDomain,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{
     ExecutionWord, OwnedTerm, OwnedTermCohort, SchedulerTermLease, TermDomainOwner,
     VmIdentityRuntimeOwner, VmWireIdentity,
@@ -109,7 +107,6 @@ use dreamvm_term::{
 use dreamvm_timer::{TimerRootAuthority, TimerWheel};
 use erly_symbols::{Atom, NodeName};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::PortMonitorOut;
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
@@ -130,14 +127,13 @@ use crate::process::{
     SpawnIntent, SpawnOpts, TrapFuture, process_status_atom_name,
 };
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 thread_local! {
     static FAIL_NEXT_SELECTED_OWNER_EXIT_MONITOR_TAG_RESERVATION: Cell<bool> = const {
         Cell::new(false)
     };
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::process::{
     PendingInternalSystemCodeCheck, PreparedResidentSeqTraceExit, ProcessAdmission,
 };
@@ -555,7 +551,7 @@ pub enum SendError {
 /// The scheduler queues this only after ordinary and sequential SEND trace
 /// events commit. The node driver later consumes the message and optional
 /// token directly into ETF without reconstructing a resident or legacy term.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "an owned distribution send must route or retire"]
@@ -567,7 +563,7 @@ pub struct PendingOwnedDistSend {
 }
 
 /// Why one selected monitored channel alias could not become visible.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub enum SelectedMonitoredChannelAliasAdmissionFailure {
     /// Registry storage rejected before mutation.
@@ -576,14 +572,12 @@ pub enum SelectedMonitoredChannelAliasAdmissionFailure {
     NoProc(CompletionSender),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 enum PendingOwnedDistSendPurpose {
     FiberGenCall { reply_ref: DreamRef },
     OffVmCall { reply_ref: DreamRef },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PendingOwnedDistSend {
     /// Borrow the rootless route for connection prewarming.
     #[doc(hidden)]
@@ -614,7 +608,7 @@ impl PendingOwnedDistSend {
 }
 
 /// Allocation-complete queue admission for one selected distribution send.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Debug)]
 #[must_use = "a selected distribution admission must commit or retire"]
@@ -628,7 +622,7 @@ pub struct PreparedOwnedDistSendAdmission {
 ///
 /// The canonical identities travel unchanged to the peer encoder. Admission
 /// reserves the current outbox slot before the issuing call returns `true`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct PendingDistGroupLeader {
@@ -644,10 +638,15 @@ pub struct PendingDistGroupLeader {
     pub completion: dreamvm_resources::group_leader::GroupLeaderAdmissionAck,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PendingDistGroupLeader {
     fn assert_gc_field_contract(&self) {
-        let Self { target_node, leader, target, requester, completion } = self;
+        let Self {
+            target_node,
+            leader,
+            target,
+            requester,
+            completion,
+        } = self;
         let _: &NodeName = target_node;
         let _: &Pid = leader;
         let _: &Pid = target;
@@ -657,7 +656,7 @@ impl PendingDistGroupLeader {
 }
 
 /// Allocation-complete queue admission for one selected remote `exit/2`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected distribution exit admission must commit or retire"]
 pub struct PreparedOwnedDistExitAdmission {
@@ -779,25 +778,25 @@ pub struct PendingDistMonitor {
 }
 
 /// Allocation-complete selected admission for one remote process monitor.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected monitor admission must commit or retire"]
 pub struct PreparedSelectedDistMonitorAdmission(PendingDistMonitor);
 
 /// Allocation-complete selected admission for one remote process demonitor.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected demonitor admission must commit or retire"]
 pub struct PreparedSelectedDistDemonitorAdmission(PreparedOwnedBatch<PendingDistDemonitor>);
 
 /// Allocation-complete selected admission for one remote process link.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected link admission must commit or retire"]
 pub struct PreparedSelectedDistLinkAdmission(PendingDistLink);
 
 /// Allocation-complete selected admission for one remote process unlink.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected unlink admission must commit or retire"]
 pub struct PreparedSelectedDistUnlinkAdmission(PendingDistUnlink);
@@ -839,15 +838,14 @@ impl OffVmRemoteChannelTarget {
 }
 
 /// Work performed after an off-VM remote monitor is established.
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Debug, Clone))]
-#[cfg_attr(feature = "term-heap-kernel-migration", derive(Debug))]
+
+#[derive(Debug)]
 pub enum OffVmRemoteAction {
     /// Wait only; the eventual monitor exit is the completion.
     MonitorOnly,
 
     /// Publish one selected canonical request through the prepared send FIFO
     /// only after monitor establishment.
-    #[cfg(feature = "term-heap-kernel-migration")]
     Call {
         /// Canonical request payload retained across monitor transport retry.
         payload: crate::ResidentOwnedSendPayload,
@@ -861,7 +859,6 @@ impl OffVmRemoteAction {
         match self {
             Self::MonitorOnly => {}
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::Call { payload, admission } => {
                 let _: &crate::ResidentOwnedSendPayload = payload;
                 let _: &PreparedOwnedDistSendAdmission = admission;
@@ -874,8 +871,8 @@ impl OffVmRemoteAction {
 ///
 /// The same `ref_` is the distribution monitor ref and, for a call action, the
 /// `[alias | Ref]` reply tag carried inside its request envelope.
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Debug, Clone))]
-#[cfg_attr(feature = "term-heap-kernel-migration", derive(Debug))]
+
+#[derive(Debug)]
 pub struct PendingOffVmRemoteChannelMonitor {
     /// Shared monitor and reply-alias reference.
     pub ref_: DreamRef,
@@ -1093,7 +1090,7 @@ impl DistExitTarget {
 ///
 /// OTP: `exit_2` -> `erts_dsig_send_exit2`.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
+
 pub struct PendingDistExit {
     /// The remote node's name. Resolved at drain time against the peer pool.
     pub target_node: NodeName,
@@ -1103,10 +1100,8 @@ pub struct PendingDistExit {
     pub to: DistExitTarget,
 
     /// Move-only selected reason consumed by the destination connection.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub reason: dreamvm_term::OwnedTerm,
     /// Sender token propagated on the remote exit signal.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub trace_token: Option<crate::OwnedSeqTraceToken>,
     /// EEP-76 `[priority]` flag, carried verbatim onto the wire for an ALIAS
     /// target: `DreamNode::send_exit2_alias` sets `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
@@ -1129,7 +1124,7 @@ impl PendingDistExit {
             from,
             to,
             reason,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_token,
             priority,
         } = self;
@@ -1137,9 +1132,8 @@ impl PendingDistExit {
         let _: &Pid = from;
         let _: &DistExitTarget = to;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &dreamvm_term::OwnedTerm = reason;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _: &Option<crate::OwnedSeqTraceToken> = trace_token;
         let _: &bool = priority;
         let _: fn(&DistExitTarget) = DistExitTarget::assert_detached_root_contract;
@@ -1176,17 +1170,15 @@ impl PendingDistExit {
 /// table is the authoritative set of remote linkers, so the daemon resolves the
 /// fan-out from `pid` + `reason` at drain time, mirroring `notify_local_exit`.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
+
 pub struct PendingDistLinkExit {
     /// The dying local process whose death must back-propagate to remote linkers.
     pub pid: Pid,
 
     /// Move-only selected reason consumed by the destination connection.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub reason: dreamvm_term::OwnedTerm,
 
     /// Move-only selected token consumed beside the reason at the connection.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub trace_token: Option<crate::OwnedSeqTraceToken>,
 }
 
@@ -1199,12 +1191,10 @@ pub struct PendingDistLinkExit {
 #[doc(hidden)]
 #[must_use = "a claimed reverse link-exit drain must be consumed or restored"]
 pub struct PendingDistLinkExitDrain {
-    #[cfg(feature = "term-heap-kernel-migration")]
     entries: OwnedBatchDrain<PendingDistLinkExit>,
 }
 
 impl PendingDistLinkExitDrain {
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn from_owned(entries: OwnedBatchDrain<PendingDistLinkExit>) -> Self {
         Self { entries }
     }
@@ -1218,10 +1208,7 @@ impl PendingDistLinkExitDrain {
     /// Returns `entry` unchanged if an earlier restored entry already occupies
     /// the selected drain's front slot.
     pub fn restore_front(&mut self, entry: PendingDistLinkExit) -> Result<(), PendingDistLinkExit> {
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            self.entries.restore_front(entry)
-        }
+        { self.entries.restore_front(entry) }
     }
 
     /// Number of unconsumed entries retained by this claim.
@@ -1241,10 +1228,7 @@ impl Iterator for PendingDistLinkExitDrain {
     type Item = PendingDistLinkExit;
 
     fn next(&mut self) -> Option<Self::Item> {
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            self.entries.next()
-        }
+        { self.entries.next() }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1268,10 +1252,8 @@ impl PendingDistLinkExit {
         } = self;
         let _: &Pid = pid;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &dreamvm_term::OwnedTerm = reason;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<crate::OwnedSeqTraceToken> = trace_token;
     }
 }
@@ -1409,7 +1391,6 @@ pub struct PendingDistSpawnReply {
 
     /// Canonical selected failure atom. Success carries `undefined` only as a
     /// scalar placeholder which never reaches the wire result arm.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub error_reason: erly_symbols::Atom,
     /// Whether a link was established between the requester and the new process.
     pub link_setup: bool,
@@ -1440,7 +1421,6 @@ impl PendingDistSpawnReply {
         let _: &DreamRef = request_id;
         let _: &Option<Pid> = result;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &erly_symbols::Atom = error_reason;
         let _: &bool = link_setup;
         let _: &bool = monitor_setup;
@@ -1452,18 +1432,17 @@ impl PendingDistSpawnReply {
 /// Preparation occurs before any child or relationship becomes visible. The
 /// seat remains private until [`ProcessState::commit_selected_dist_spawn_reply`]
 /// joins it to the node-facing FIFO without allocating.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected spawn-reply seat must be filled or explicitly dropped"]
 pub struct SelectedDistSpawnReplyAdmission(PreparedOwnedBatch<PendingDistSpawnReply>);
 
 /// One filled selected spawn reply ready for allocation-free FIFO commit.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared selected spawn reply must be committed or explicitly dropped"]
 pub struct PreparedSelectedDistSpawnReply(PreparedOwnedBatch<PendingDistSpawnReply>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSpawnReplyAdmission {
     /// Fill the exact preallocated seat without touching the destination FIFO.
     #[doc(hidden)]
@@ -1489,7 +1468,7 @@ impl SelectedDistSpawnReplyAdmission {
 /// OTP: `erts_dsig_send_spawn_request` and
 /// `erts_internal:dist_spawn_request/4`.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
+
 pub struct PendingDistSpawnRequest {
     /// The target node name (e.g. `"node@host"`). Resolved at drain time.
     pub target_node: NodeName,
@@ -1508,7 +1487,6 @@ pub struct PendingDistSpawnRequest {
     pub arity: u32,
 
     /// Move-only selected argument list consumed by the destination connection.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub args: dreamvm_term::OwnedTerm,
     /// The correlation reference. The calling process receives
     /// `{spawn_reply, Ref, ok, Pid}` once the remote side replies. This ref
@@ -1516,7 +1494,6 @@ pub struct PendingDistSpawnRequest {
     pub request_ref: DreamRef,
 
     /// Move-only selected wire option list consumed beside the arguments.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub options: dreamvm_term::OwnedTerm,
 }
 
@@ -1544,11 +1521,9 @@ impl PendingDistSpawnRequest {
         let _: &erly_symbols::Atom = function;
         let _: &u32 = arity;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &dreamvm_term::OwnedTerm = args;
         let _: &DreamRef = request_ref;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &dreamvm_term::OwnedTerm = options;
     }
 }
@@ -1559,7 +1534,7 @@ impl PendingDistSpawnRequest {
 /// An abandoned link request instead sends the newly-created child a link exit
 /// with reason `abandoned`, matching OTP's delayed abandoned-link cleanup.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
+
 pub struct PendingDistSpawnLink {
     /// Remote peer that owns the spawned child.
     pub peer_node: NodeName,
@@ -1618,7 +1593,7 @@ impl PendingDistSpawnMonitor {
 
 /// Connection action for a successful distributed-spawn link reply.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
+
 pub enum DistSpawnLinkOutcome {
     /// Retain the confirmed initiator-side link.
     Bind,
@@ -1628,7 +1603,7 @@ pub enum DistSpawnLinkOutcome {
     /// The daemon can claim this record after the requester's process heap has
     /// collected or disappeared. The reason therefore owns an independent
     /// graph rather than borrowing the heap that produced it.
-    Exit(#[cfg(feature = "term-heap-kernel-migration")] dreamvm_term::OwnedTerm),
+    Exit(dreamvm_term::OwnedTerm),
 }
 
 impl DistSpawnLinkOutcome {
@@ -1636,7 +1611,6 @@ impl DistSpawnLinkOutcome {
         match self {
             Self::Bind => {}
             Self::Exit(reason) => {
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &dreamvm_term::OwnedTerm = reason;
             }
         }
@@ -1645,7 +1619,7 @@ impl DistSpawnLinkOutcome {
 
 /// Connection work produced by an initiator-side distributed-spawn reply.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
+
 pub enum DistSpawnReplyAction {
     /// Tear down a monitor confirmed after its requester abandoned or exited.
     Demonitor(PendingDistDemonitor),
@@ -1711,7 +1685,7 @@ impl PendingDistSpawnLink {
 /// Cleanup retained after a spawn requester abandons or exits while its wire
 /// request can still produce a successful linked/monitored child.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
+
 pub struct DistSpawnCleanupState {
     /// Peer that owns the possible child and pending relationship.
     pub peer_node: NodeName,
@@ -1723,7 +1697,6 @@ pub struct DistSpawnCleanupState {
     pub abandoned: bool,
 
     /// Move-only selected requester-exit reason retained for a late child.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub exit_reason: Option<dreamvm_term::OwnedTerm>,
 }
 
@@ -1741,7 +1714,6 @@ impl DistSpawnCleanupState {
         let _: &bool = monitor;
         let _: &bool = abandoned;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<dreamvm_term::OwnedTerm> = exit_reason;
     }
 }
@@ -1751,7 +1723,7 @@ impl DistSpawnCleanupState {
 /// The VM-shared cleanup entry is removed only after every required scheduler
 /// queue has admitted its exact action. Dropping the claim before commit owns
 /// and retires the cleanup sources without recreating the registry entry.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a claimed late spawn reply must publish or retire"]
 pub struct PreparedSelectedDistSpawnLateReply {
@@ -1760,13 +1732,12 @@ pub struct PreparedSelectedDistSpawnLateReply {
 }
 
 /// Capacity held across selected owner-exit mutation for late-spawn cleanup.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct PreparedSelectedDistSpawnCleanupReservation {
     registry: Arc<DistSpawnCleanupRegistry>,
     remaining: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for PreparedSelectedDistSpawnCleanupReservation {
     fn drop(&mut self) {
         if self.remaining == 0 {
@@ -1784,7 +1755,6 @@ impl Drop for PreparedSelectedDistSpawnCleanupReservation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedDistSpawnLateReply {
     /// Split the claimed cleanup and its allocation-complete demonitor action.
     #[doc(hidden)]
@@ -1808,7 +1778,7 @@ struct DistSpawnCleanupRegistryState {
     scheduler_shards: usize,
     quarantined_peers: HashMap<NodeName, HashSet<usize>>,
     pending_quarantines: HashSet<NodeName>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     selected_reserved_entries: usize,
 }
 
@@ -1819,7 +1789,7 @@ impl DistSpawnCleanupRegistryState {
             scheduler_shards,
             quarantined_peers,
             pending_quarantines,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_reserved_entries,
         } = self;
         let _: &HashMap<(LocalPidIdentityKey, LocalRefIdentityKey), DistSpawnCleanupState> =
@@ -1827,7 +1797,7 @@ impl DistSpawnCleanupRegistryState {
         let _: &usize = scheduler_shards;
         let _: &HashMap<NodeName, HashSet<usize>> = quarantined_peers;
         let _: &HashSet<NodeName> = pending_quarantines;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _: &usize = selected_reserved_entries;
         let _: fn(&DistSpawnCleanupState) = DistSpawnCleanupState::assert_detached_root_contract;
     }
@@ -1840,7 +1810,7 @@ impl Default for DistSpawnCleanupRegistryState {
             scheduler_shards: 1,
             quarantined_peers: HashMap::new(),
             pending_quarantines: HashSet::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_reserved_entries: 0,
         }
     }
@@ -1937,13 +1907,12 @@ impl Default for DistSpawnCleanupRegistry {
 /// initiating process's collectable arena. Off-heap terms are GC-independent and
 /// therefore need no rootset entry.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
+
 pub struct DistSpawnReplyState {
     /// Peer node the request was sent to; retained for exit/disconnect cleanup.
     pub peer_node: NodeName,
 
     /// Move-only selected reply tag retained by the exact requester.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub reply_tag: dreamvm_term::OwnedTerm,
     /// `SPAWN_NO_SMSG`: suppress the SUCCESS reply (`{reply, error_only}` /
     /// `{reply, no}`).
@@ -1959,7 +1928,6 @@ pub struct DistSpawnReplyState {
     pub monitor: bool,
 
     /// Move-only selected DOWN tag installed only on a confirming reply.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub monitor_tag: Option<dreamvm_term::OwnedTerm>,
 }
 
@@ -1976,14 +1944,12 @@ impl DistSpawnReplyState {
         } = self;
         let _: &NodeName = peer_node;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &dreamvm_term::OwnedTerm = reply_tag;
         let _: &bool = no_smsg;
         let _: &bool = no_emsg;
         let _: &bool = link;
         let _: &bool = monitor;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<dreamvm_term::OwnedTerm> = monitor_tag;
     }
 }
@@ -2149,7 +2115,6 @@ struct LocalPidMap {
     observation: crate::authority_observation::ResidentLookupCounters,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 type StoredProcess = ProcessAdmission;
 
 impl LocalPidMap {
@@ -2257,7 +2222,6 @@ impl LocalPidMap {
         })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn heap_observation(&self, pid: &Pid) -> Option<crate::process::ProcessHeapObservation> {
         self.inner
             .get(&Self::key(pid.id(), pid.serial()))
@@ -2265,17 +2229,14 @@ impl LocalPidMap {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn stored_process(stored: &StoredProcess) -> &Process {
     stored.process()
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn stored_process_mut(stored: &mut StoredProcess) -> &mut Process {
     stored.process_mut()
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn stored_heap_observation(stored: &StoredProcess) -> crate::process::ProcessHeapObservation {
     stored.heap_observation()
 }
@@ -2300,7 +2261,6 @@ impl PendingPidIndex {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_publish(&mut self, pid: &Pid) -> Result<bool, std::collections::TryReserveError> {
         let key = LocalPidMap::key(pid.id(), pid.serial());
         if self.seen.contains(&key) {
@@ -2311,7 +2271,6 @@ impl PendingPidIndex {
         Ok(true)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared(&mut self, pid: &Pid, insert: bool) {
         if !insert {
             return;
@@ -2506,7 +2465,6 @@ pub struct ProcessState {
     dist_port_suspends: PortRegistryMap<PidRegistrySet>,
 
     /// Selected outbound sends awaiting the node driver's owned ETF terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pending_owned_dist_sends: Vec<PendingOwnedDistSend>,
 
     /// Pending outbound `DOP_MONITOR_P` requests accumulated by
@@ -2546,7 +2504,6 @@ pub struct ProcessState {
     /// retire the same binding without sharing process records.
     inbound_dist_name_monitors: SharedInboundDistNameMonitors,
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub pending_dist_demonitors: OwnedBatchQueue<PendingDistDemonitor>,
 
     /// Pending outbound `DOP_LINK` requests accumulated by `erlang:link/1,2`
@@ -2562,13 +2519,10 @@ pub struct ProcessState {
     /// [`ProcessTable::take_pending_dist_exits`].
     pub pending_dist_exits: Vec<PendingDistExit>,
     /// Identity-only group-leader controls awaiting the node driver.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pending_dist_group_leaders: Vec<PendingDistGroupLeader>,
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub pending_dist_link_exits: OwnedBatchQueue<PendingDistLinkExit>,
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub pending_dist_relationship_noprocs: OwnedBatchQueue<PendingDistRelationshipNoproc>,
 
     /// Pending outbound `DOP_UNLINK_ID` requests accumulated by
@@ -2593,7 +2547,6 @@ pub struct ProcessState {
     /// VM-shared post-requester cleanup for late distributed-spawn replies.
     dist_spawn_cleanup: Arc<DistSpawnCleanupRegistry>,
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub pending_dist_spawn_req_replies: OwnedBatchQueue<PendingDistSpawnReply>,
 
     /// Node-global process alias table (K-A chunk 5e).
@@ -2734,19 +2687,15 @@ pub struct ProcessState {
     message_observation: MessageCounters,
 
     /// Non-cloneable lifetime of this scheduler's complete process heaps.
-    #[cfg(feature = "term-heap-kernel-migration")]
     term_domain_lease: SchedulerTermLease,
 
     /// Owner retained only by standalone process-state compositions.
-    #[cfg(feature = "term-heap-kernel-migration")]
     _standalone_term_domain_owner: Option<TermDomainOwner>,
 
     /// Identity runtime owner retained only by standalone compositions.
-    #[cfg(feature = "term-heap-kernel-migration")]
     _standalone_identity_runtime_owner: Option<VmIdentityRuntimeOwner>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectedOwnerExitReasonKind {
     Normal,
@@ -2756,7 +2705,6 @@ enum SelectedOwnerExitReasonKind {
     Abnormal,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedOwnerExitReasonKind {
     fn portable(self) -> Option<OwnedTerm> {
         let atom = match self {
@@ -2777,7 +2725,7 @@ impl SelectedOwnerExitReasonKind {
 }
 
 /// Exact selected source roles for one owner-exit detach transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedOwnerExitDetachRequest {
     roots: Vec<ExecutionWord>,
@@ -2785,7 +2733,6 @@ pub struct SelectedOwnerExitDetachRequest {
     system_task_roots: Vec<ExecutionWord>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedOwnerExitDetachRequest {
     /// Split reason roles and ordered system-task identifiers.
     #[doc(hidden)]
@@ -2795,14 +2742,13 @@ impl SelectedOwnerExitDetachRequest {
 }
 
 /// Immutable results of one selected owner-exit detach transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedOwnerExitDetachedTerms {
     reason_fanout: Option<OwnedTermFanout>,
     system_task_ids: Option<OwnedTermCohort>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedOwnerExitDetachedTerms {
     /// Join independently detached reason and system-task cohorts.
     #[doc(hidden)]
@@ -2822,7 +2768,7 @@ impl SelectedOwnerExitDetachedTerms {
 }
 
 /// Supplemental move-only reason roles selected by scheduler-owned holders.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct SelectedOwnerExitSupplementalRoles {
@@ -2831,7 +2777,6 @@ pub struct SelectedOwnerExitSupplementalRoles {
     rust_host_attachment: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedOwnerExitSupplementalRoles {
     /// Describe the exact holder-side consumers of the source reason.
     #[doc(hidden)]
@@ -2856,11 +2801,9 @@ impl SelectedOwnerExitSupplementalRoles {
 
 macro_rules! selected_owned_reason_role {
     ($name:ident) => {
-        #[cfg(feature = "term-heap-kernel-migration")]
         #[doc(hidden)]
         pub struct $name(OwnedTerm);
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         impl $name {
             /// Seal one already-detached source as this exact reason role.
             #[doc(hidden)]
@@ -2881,7 +2824,6 @@ selected_owned_reason_role!(SelectedStartupCloseReason);
 selected_owned_reason_role!(SelectedRustHostCallbackReason);
 selected_owned_reason_role!(SelectedRustHostAttachmentReason);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitDestination {
     External,
     Trace,
@@ -2899,7 +2841,6 @@ enum SelectedOwnerExitDestination {
     OffVm,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitPublication {
     FixedRecipe(
         Option<PreparedResidentDeliveryRoute>,
@@ -2915,14 +2856,13 @@ enum SelectedOwnerExitPublication {
     ),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitPublicationRoute {
     producer: Arc<crate::ArrivalIngress>,
     wake: SelectedOwnerExitWake,
 }
 
 /// Allocation-complete stable destination and wake for one selected delivery.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 enum PreparedResidentDeliveryTarget {
     Routed(SelectedOwnerExitPublicationRoute),
@@ -2930,7 +2870,7 @@ enum PreparedResidentDeliveryTarget {
 }
 
 /// Allocation-complete stable destination for one selected delivery.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget);
 
@@ -2940,7 +2880,7 @@ pub struct PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget);
 /// the scheduler builds the canonical reason owner. Dropping an unpublished
 /// preparation restores the completion route without changing relationship
 /// bookkeeping.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared channel monitor exit must commit or restore"]
 pub struct PreparedSelectedChannelMonitorDown {
@@ -2950,13 +2890,13 @@ pub struct PreparedSelectedChannelMonitorDown {
 
 /// Allocation-complete selected response for one inbound relationship that
 /// cannot reach a live local process.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared relationship response must publish or retire"]
 pub struct PreparedDistRelationshipNoproc(PreparedOwnedBatch<PendingDistRelationshipNoproc>);
 
 /// Allocation-complete selected binding for one inbound registered-name monitor.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "an unpublished name-monitor binding must commit or roll back"]
 pub struct PreparedDistNameMonitorBind {
@@ -2967,7 +2907,7 @@ pub struct PreparedDistNameMonitorBind {
 }
 
 /// Exact selected name-monitor binding preparation failure.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreparedDistNameMonitorBindFailure {
@@ -2977,7 +2917,6 @@ pub enum PreparedDistNameMonitorBindFailure {
     Occupied,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for PreparedDistNameMonitorBind {
     fn drop(&mut self) {
         let Some(key) = self.key.take() else {
@@ -2997,7 +2936,7 @@ impl Drop for PreparedDistNameMonitorBind {
 }
 
 /// Selected port-exit preparation outcome which never consumes its source.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a port-exit reason must publish or retire under containment"]
 pub enum PreparedResidentPortExit {
@@ -3010,7 +2949,7 @@ pub enum PreparedResidentPortExit {
 }
 
 /// Allocation-complete selected port exit and its lexical self-drain duty.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port exit must commit or retire"]
 pub struct PreparedResidentPortExitDelivery {
@@ -3019,7 +2958,7 @@ pub struct PreparedResidentPortExitDelivery {
 }
 
 /// Result of one selected port-exit publication.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct PreparedResidentPortExitCommit {
@@ -3027,7 +2966,6 @@ pub struct PreparedResidentPortExitCommit {
     drain_self: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentPortExitCommit {
     /// Whether the exact target producer accepted the signal.
     #[must_use]
@@ -3044,20 +2982,18 @@ impl PreparedResidentPortExitCommit {
 }
 
 /// Heap-independent selected exit-trace destination sampled before retry.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedExitTraceRequest {
     destination: SelectedExitTraceDestination,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedExitTraceDestination {
     Process(Pid),
     Port(DreamPort),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedPreparedExitRoute {
     Process(
         PreparedResidentDeliveryRoute,
@@ -3067,7 +3003,7 @@ enum SelectedPreparedExitRoute {
 }
 
 /// One ordered selected process-exit route with its own detached reason.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared exit trace must publish or retire"]
 pub enum SelectedPreparedExitTrace {
@@ -3078,7 +3014,6 @@ pub enum SelectedPreparedExitTrace {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedPreparedExitTrace {
     fn replace_reason(&mut self, reason: OwnedTerm) {
         match self {
@@ -3097,7 +3032,6 @@ impl SelectedPreparedExitTrace {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedExitTraceRequest {
     /// Retain one exact process tracer and pre-close timestamp observation.
     #[doc(hidden)]
@@ -3138,7 +3072,6 @@ impl SelectedExitTraceRequest {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedResidentDeliveryBatch {
     Message(crate::inbox::PreparedResidentMessageBatch),
     Signal(crate::inbox::PreparedResidentSignalBatch),
@@ -3150,7 +3083,6 @@ enum PreparedResidentDeliveryBatch {
     SeqTraceReceive(crate::inbox::PreparedResidentSeqTraceReceiveBatch),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentDeliveryBatch {
     fn into_owner_local(self) -> crate::PreparedOwnerLocalArrivalBatch {
         let (batch, messages, signals, high_priority_signals, system_task_requests) = match self {
@@ -3242,7 +3174,7 @@ impl PreparedResidentDeliveryBatch {
 }
 
 /// One selected arrival publication with its allocation-complete destination.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared resident delivery must commit or retire"]
 pub struct PreparedResidentSignalDelivery {
@@ -3250,7 +3182,6 @@ pub struct PreparedResidentSignalDelivery {
     batch: PreparedResidentDeliveryBatch,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSignalDelivery {
     /// Select the live result on one prepared liveness reply.
     #[doc(hidden)]
@@ -3331,7 +3262,6 @@ impl PreparedResidentSignalDelivery {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for PreparedResidentSignalDelivery {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -3341,13 +3271,12 @@ impl std::fmt::Debug for PreparedResidentSignalDelivery {
 }
 
 /// Failure to seal one destination-neutral system-task reply batch.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct PreparedResidentSystemTaskReplyFailure(
     crate::inbox::ResidentSystemTaskReplyRecipeFailure,
 );
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSystemTaskReplyFailure {
     /// Recover the exact request identifier.
     #[doc(hidden)]
@@ -3357,11 +3286,10 @@ impl PreparedResidentSystemTaskReplyFailure {
 }
 
 /// Failure to seal one destination-neutral selected call-trace batch.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct PreparedResidentCallTraceFailure(crate::inbox::ResidentCallTraceRecipeFailure);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentCallTraceFailure {
     /// Recover the exact unconsumed event recipe.
     #[doc(hidden)]
@@ -3371,11 +3299,10 @@ impl PreparedResidentCallTraceFailure {
 }
 
 /// Failure to seal one destination-neutral selected send-trace batch.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct PreparedResidentSendTraceFailure(crate::inbox::ResidentSendTraceRecipeFailure);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSendTraceFailure {
     /// Recover the exact unconsumed event recipe.
     #[doc(hidden)]
@@ -3385,11 +3312,10 @@ impl PreparedResidentSendTraceFailure {
 }
 
 /// Failure to seal one destination-neutral selected seq SEND batch.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct PreparedResidentSeqTraceSendFailure(crate::inbox::ResidentSeqTraceSendRecipeFailure);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSeqTraceSendFailure {
     /// Recover the exact unconsumed event recipe.
     #[doc(hidden)]
@@ -3399,11 +3325,10 @@ impl PreparedResidentSeqTraceSendFailure {
 }
 
 /// Failure to seal one destination-neutral selected exit-trace batch.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct PreparedResidentExitTraceFailure(crate::inbox::ResidentExitTraceRecipeFailure);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentExitTraceFailure {
     /// Recover the exact unconsumed trace reason.
     #[doc(hidden)]
@@ -3413,13 +3338,12 @@ impl PreparedResidentExitTraceFailure {
 }
 
 /// Failure to seal one destination-neutral receive-trace batch.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct PreparedResidentSeqTraceReceiveFailure(
     crate::inbox::ResidentSeqTraceReceiveRecipeFailure,
 );
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSeqTraceReceiveFailure {
     /// Recover the exact unconsumed event recipe.
     #[doc(hidden)]
@@ -3428,7 +3352,6 @@ impl PreparedResidentSeqTraceReceiveFailure {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentDeliveryRoute {
     /// Bind one root-free untrappable hard-purge kill to this stable route.
     ///
@@ -3482,11 +3405,12 @@ impl PreparedResidentDeliveryRoute {
         self,
         from: Pid,
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
-        let batch =
-            match crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::link(from)) {
-                Ok(batch) => batch,
-                Err(_) => return Err(self),
-            };
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::link(from),
+        ) {
+            Ok(batch) => batch,
+            Err(_) => return Err(self),
+        };
         Ok(PreparedResidentSignalDelivery {
             route: self.0,
             batch: PreparedResidentDeliveryBatch::Signal(batch),
@@ -3494,7 +3418,7 @@ impl PreparedResidentDeliveryRoute {
     }
 
     /// Bind one allocation-complete link with its canonical session snapshot.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_traced_link(
         self,
@@ -3708,16 +3632,34 @@ impl PreparedResidentDeliveryRoute {
 
     /// Bind one default-undefined native snapshot to the stable caller route.
     #[doc(hidden)]
-    pub fn prepare_native_info_reply(self, fence: crate::process_bif::SelectedNativeInfoReplyFence) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::NativeInfoReply { fence }).map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
+    pub fn prepare_native_info_reply(
+        self,
+        fence: crate::process_bif::SelectedNativeInfoReplyFence,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::NativeInfoReply { fence },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
     }
 
     /// Admit one source-free native diagnostic request at the target owner.
     #[doc(hidden)]
-    pub fn prepare_native_info_request(self, reply: PreparedResidentSignalDelivery) -> Result<PreparedResidentSignalDelivery, ()> {
-        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::NativeInfoRequest { reply }).map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
+    pub fn prepare_native_info_request(
+        self,
+        reply: PreparedResidentSignalDelivery,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::NativeInfoRequest { reply },
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
     }
 
     /// Bind one default-false liveness reply to this stable caller route.
@@ -3843,8 +3785,12 @@ impl PreparedResidentDeliveryRoute {
     ) -> Result<PreparedResidentSignalDelivery, ()> {
         let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
             crate::Signal::GroupLeaderRequest { new_leader, reply },
-        ).map_err(|_| ())?;
-        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
+        )
+        .map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
     }
 
     /// Bind a scalar owner query to its stable ordered reply route.
@@ -4082,7 +4028,6 @@ impl PreparedResidentDeliveryRoute {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitSuspendRelease {
     OriginGone(PreparedResidentSignalDelivery),
     Local {
@@ -4096,7 +4041,7 @@ enum SelectedOwnerExitSuspendRelease {
 }
 
 /// Why an exact selected publication route could not be admitted.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub enum SelectedOwnerExitRoutePrepareError {
     /// The prepublication route batch could not reserve its storage.
@@ -4105,7 +4050,6 @@ pub enum SelectedOwnerExitRoutePrepareError {
     Unavailable,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitWake {
     Local {
         route: ResolvedPidRoute,
@@ -4127,7 +4071,7 @@ enum SelectedOwnerExitWake {
 /// revalidate it before committing the request to its pre-reserved resident
 /// action index. This carrier owns no process root and is intentionally
 /// move-only.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared resident reconciliation must be committed or dropped"]
 pub struct PreparedResidentPostleaseReconcile {
@@ -4136,7 +4080,7 @@ pub struct PreparedResidentPostleaseReconcile {
 }
 
 /// Identity-only semantic work carried into one exact resident transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub enum ResidentPostleaseReconcileCause {
     /// Remove one exact exiting resident's suspend hold.
@@ -4147,7 +4091,6 @@ pub enum ResidentPostleaseReconcileCause {
     AutoloadReady,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentPostleaseReconcile {
     pub fn release_suspend(route: ResolvedPidRoute, suspender: Pid) -> Self {
         Self {
@@ -4189,7 +4132,6 @@ impl PreparedResidentPostleaseReconcile {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitSnapshot {
     links: Vec<Pid>,
     monitors_in: Vec<(DreamRef, Pid, crate::MonitorObject)>,
@@ -4218,7 +4160,6 @@ struct SelectedOwnerExitSnapshot {
     mailbox_await_cleanup: Option<crate::SelectedMailboxAwaitCleanupSnapshot>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 struct SelectedOwnerExitDistSpawnReplySnapshot {
     request_ref: DreamRef,
@@ -4228,21 +4169,18 @@ struct SelectedOwnerExitDistSpawnReplySnapshot {
     unsent: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitDistSpawnReply {
     snapshot: SelectedOwnerExitDistSpawnReplySnapshot,
     cleanup: Option<DistSpawnCleanupState>,
     state: Option<DistSpawnReplyState>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitSystemTask {
     request_id: ExecutionWord,
     requester: Pid,
     kind: crate::SystemTaskKind,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitDetached {
     external_reason: OwnedTerm,
     startup_close_reason: Option<SelectedStartupCloseReason>,
@@ -4264,7 +4202,6 @@ struct SelectedOwnerExitDetached {
     exit_traces: Vec<SelectedPreparedExitTrace>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitPrepareCause<DetachError> {
     Storage,
     Detach(DetachError),
@@ -4272,7 +4209,7 @@ enum SelectedOwnerExitPrepareCause<DetachError> {
 }
 
 /// Typed selected owner-exit preparation failure before lifecycle mutation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum SelectedOwnerExitPrepareError<DetachError> {
@@ -4290,7 +4227,6 @@ pub enum SelectedOwnerExitPrepareError<DetachError> {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<DetachError> SelectedOwnerExitPrepareError<DetachError> {
     /// Recover the optional lower detach rejection.
     ///
@@ -4315,7 +4251,6 @@ impl<DetachError> SelectedOwnerExitPrepareError<DetachError> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[allow(clippy::too_many_arguments)]
 fn replace_selected_owner_exit_reason_owners(
     replacement: OwnedTerm,
@@ -4472,7 +4407,7 @@ fn replace_selected_owner_exit_reason_owners(
 }
 
 /// Move-only selected owner-exit effects after one successful source fanout.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct PreparedSelectedOwnerExit {
     pid: Pid,
@@ -4507,7 +4442,6 @@ pub struct PreparedSelectedOwnerExit {
     lifecycle: Option<PreparedSelectedOwnerExitLifecycle>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PreparedSelectedOwnerExitLifecycle {
     status_reason: ExitStatusReason,
     trace: Option<PreparedResidentSeqTraceExit>,
@@ -4527,7 +4461,7 @@ struct PreparedSelectedOwnerExitLifecycle {
 }
 
 /// Recoverable failure before a deferred terminal adopts a new reason.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub enum SelectedOwnerExitReasonReplacementFailure {
     /// Exact one-role destination census storage was unavailable.
@@ -4536,7 +4470,6 @@ pub enum SelectedOwnerExitReasonReplacementFailure {
     Fanout(dreamvm_gc::ReplacementOwnerExitFanoutFailure),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedOwnerExitReasonReplacementFailure {
     /// Whether retrying after bounded storage becomes available is lawful.
     #[doc(hidden)]
@@ -4560,7 +4493,6 @@ impl SelectedOwnerExitReasonReplacementFailure {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedOwnerExit {
     /// Whether this prepared exit retains the exact resident close authority.
     ///
@@ -4735,14 +4667,14 @@ impl ResidentStateClose {
     }
 
     /// Number of exact selected completion reasons the close must own.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn off_vm_caller_count(&self) -> usize {
         self.off_vm_callers.len()
     }
 
     /// Notify every selected off-VM caller with its move-only reason owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn notify_off_vm_callers_owned(
         &mut self,
@@ -4767,7 +4699,6 @@ impl ResidentStateClose {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn one_owned_role(cohort: OwnedTermCohort) -> OwnedTerm {
     assert_eq!(cohort.len(), 1, "one owner-exit role retains one term");
     cohort
@@ -4776,7 +4707,6 @@ fn one_owned_role(cohort: OwnedTermCohort) -> OwnedTerm {
         .expect("a one-role cohort is nonempty")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_link_exit_recipe(
     kind: SelectedOwnerExitReasonKind,
     from: Pid,
@@ -4819,7 +4749,7 @@ fn selected_link_exit_recipe(
 /// The caller supplies the source-heap fanout authority. Any typed rejection
 /// returns while the process status, sequence clock, directory, aliases,
 /// registered name, and every relationship half remain unchanged.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn prepare_selected_owner_exit<DetachError>(
     owner: &mut impl ResidentOwner,
@@ -5161,14 +5091,22 @@ pub fn prepare_selected_owner_exit<DetachError>(
         }
     }
     for suspender in &snapshot.suspended_by {
-        if let Some(route) = owner.state().prepare_resident_delivery_route(suspender)
+        if let Some(route) = owner
+            .state()
+            .prepare_resident_delivery_route(suspender)
             .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
         {
             let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
-                crate::Signal::SuspendTargetGone { target: exact_pid.clone() },
-            ).map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+                crate::Signal::SuspendTargetGone {
+                    target: exact_pid.clone(),
+                },
+            )
+            .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
             suspend_releases.push(SelectedOwnerExitSuspendRelease::OriginGone(
-                PreparedResidentSignalDelivery { route: route.0, batch: PreparedResidentDeliveryBatch::Signal(batch) },
+                PreparedResidentSignalDelivery {
+                    route: route.0,
+                    batch: PreparedResidentDeliveryBatch::Signal(batch),
+                },
             ));
         }
     }
@@ -5929,7 +5867,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
 /// before this mutation begins. The scheduler must retain that close in an
 /// unwind guard while calling this function, so a relationship or status
 /// invariant can only redirect the already-owned transaction to containment.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn commit_prepared_selected_owner_exit_lifecycle(
     owner: &mut impl ResidentOwner,
@@ -6084,7 +6022,7 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
 /// borrowing [`PreparedSelectedOwnerExit::external_reason`]. This terminal
 /// then retires process-owned relationship halves, stages every destination
 /// recipe through its exact arrival route, and consumes the close authority.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 fn retire_caught_incident_contained(payload: Box<dyn std::any::Any + Send>) {
     if let Err(replacement) =
@@ -6094,7 +6032,6 @@ fn retire_caught_incident_contained(payload: Box<dyn std::any::Any + Send>) {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retain_first_selected_incident<T>(
     result: std::thread::Result<T>,
     first: &mut Option<Box<dyn std::any::Any + Send>>,
@@ -6108,7 +6045,6 @@ fn retain_first_selected_incident<T>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn commit_selected_owner_exit(
     owner: &mut impl ResidentOwner,
@@ -6310,7 +6246,7 @@ pub fn commit_selected_owner_exit(
 /// Both the ordinary and structurally contained terminals must release these
 /// global and peer-local halves. Both ordinary and contained closes then stage
 /// the complete prepared relationship retirement so peer halves cannot leak.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn cleanup_prepared_selected_owner_exit_metadata(
     owner: &mut impl ResidentOwner,
     pid: &Pid,
@@ -6426,7 +6362,7 @@ fn cleanup_prepared_selected_owner_exit_metadata(
 /// and monitor halves, while scheduler-only supplemental policy remains
 /// suppressed. The same physical close authority then makes the resident
 /// `Dead` exactly once.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn contain_prepared_selected_owner_exit(
     owner: &mut impl ResidentOwner,
@@ -6439,7 +6375,6 @@ pub fn contain_prepared_selected_owner_exit(
     commit_selected_owner_exit(owner, prepared)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessState {
     /// Fail the next selected owner-exit monitor-tag reservation on this
     /// thread before the resident close becomes visible.
@@ -6458,7 +6393,7 @@ impl ProcessState {
     }
 
     /// Resolve one live selected destination and prebuild its exact wake.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_resident_delivery_route(
         &self,
@@ -6490,7 +6425,7 @@ impl ProcessState {
     }
 
     /// Prepare a print event route while retaining storage and route-contract failures.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_seq_trace_print_route(
         &self,
@@ -6527,7 +6462,7 @@ impl ProcessState {
     /// response can therefore cross inside its request without retaining the
     /// preparation owner's local-commit assumption. A routes-disabled
     /// single-owner runtime keeps the direct owner-local holder.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_transferable_resident_delivery_route(
         &self,
@@ -6674,7 +6609,7 @@ impl ProcessState {
     /// The shared registry stays read-locked through the exact reservation and
     /// fill, so node-down can prepare its complete ref-keyed cleanup before the
     /// first relationship effect.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn snapshot_selected_inbound_name_monitors_for_peer(
         &self,
@@ -6698,7 +6633,7 @@ impl ProcessState {
     }
 
     /// Retire one exact pending spawn-monitor backstop after its DOWN commits.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_nodedown_spawn_monitor(
         &mut self,
@@ -6717,7 +6652,7 @@ impl ProcessState {
     }
 
     /// Retire one exact pending ordinary monitor after its DOWN commits.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_nodedown_pending_monitor(
         &mut self,
@@ -6741,7 +6676,7 @@ impl ProcessState {
     /// reason in the borrowed port-close source, without a compatibility
     /// `Term` bridge. The retained self-drain bit records only scheduling duty;
     /// it owns no body, argument, or process root.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_resident_port_exit(
         &self,
@@ -6879,7 +6814,7 @@ impl ProcessState {
 /// authority or the routes-disabled owner-local authority selected at
 /// preflight. A destination which became unavailable retires the uncommitted
 /// carrier without replaying owner-exit preparation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn commit_prepared_selected_owner_exit_publication(
     owner: &mut impl ResidentOwner,
     route: Option<PreparedResidentDeliveryRoute>,
@@ -6902,7 +6837,7 @@ fn commit_prepared_selected_owner_exit_publication(
 }
 
 /// Commit one stable selected delivery and its wake as one admission unit.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn commit_prepared_resident_signal_delivery(
     owner: &mut impl ResidentOwner,
@@ -6953,7 +6888,6 @@ pub fn commit_prepared_resident_signal_delivery(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn contain_selected_routed_wake_incident(
     owner: &mut impl ResidentOwner,
     incident: Option<Box<dyn std::any::Any + Send>>,
@@ -6963,7 +6897,6 @@ fn contain_selected_routed_wake_incident(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_resident_message(
     owner: &mut impl ResidentOwner,
     route: SelectedOwnerExitPublicationRoute,
@@ -7001,7 +6934,6 @@ fn commit_selected_resident_message(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_local_publication<O, C>(
     owner: &mut O,
     route: ResolvedPidRoute,
@@ -7022,7 +6954,6 @@ where
     Ok(true)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_routed_publication<O, C>(
     owner: &mut O,
     home: usize,
@@ -7091,7 +7022,7 @@ where
 /// The caller must arm the current resident's self-signal drain when the
 /// returned commit says so. Keeping that owner-local action outside this
 /// stable-route terminal avoids giving the process table scheduler authority.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn commit_prepared_resident_port_exit(
     owner: &mut impl ResidentOwner,
@@ -7109,7 +7040,6 @@ pub fn commit_prepared_resident_port_exit(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_owner_exit_publication(
     owner: &mut impl ResidentOwner,
     route: Option<SelectedOwnerExitPublicationRoute>,
@@ -7226,7 +7156,6 @@ fn commit_selected_owner_exit_publication(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_unpublished_selected_signal_entry(
     owner: &mut impl ResidentOwner,
     entry: crate::StagedEntry,
@@ -7236,9 +7165,15 @@ fn retire_unpublished_selected_signal_entry(
         Ok((tag, reply)) => {
             if let Some(mut tag) = tag {
                 tag.select_suspension_tag_status(Atom::known("badarg"));
-                retain_first_selected_incident(commit_prepared_resident_signal_delivery(owner, tag).map(|_| ()), first);
+                retain_first_selected_incident(
+                    commit_prepared_resident_signal_delivery(owner, tag).map(|_| ()),
+                    first,
+                );
             }
-            retain_first_selected_incident(commit_prepared_resident_signal_delivery(owner, reply).map(|_| ()), first);
+            retain_first_selected_incident(
+                commit_prepared_resident_signal_delivery(owner, reply).map(|_| ()),
+                first,
+            );
             return;
         }
         Err(entry) => entry,
@@ -7280,7 +7215,6 @@ fn retire_unpublished_selected_signal_entry(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_system_task_reply(
     owner: &mut impl ResidentOwner,
     route: SelectedOwnerExitPublicationRoute,
@@ -7315,7 +7249,6 @@ fn commit_selected_system_task_reply(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_exit_trace(
     owner: &mut impl ResidentOwner,
     route: SelectedOwnerExitPublicationRoute,
@@ -7350,7 +7283,6 @@ fn commit_selected_exit_trace(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_call_trace(
     owner: &mut impl ResidentOwner,
     route: SelectedOwnerExitPublicationRoute,
@@ -7385,7 +7317,6 @@ fn commit_selected_call_trace(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_send_trace(
     owner: &mut impl ResidentOwner,
     route: SelectedOwnerExitPublicationRoute,
@@ -7420,7 +7351,6 @@ fn commit_selected_send_trace(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_seq_trace_send(
     owner: &mut impl ResidentOwner,
     route: SelectedOwnerExitPublicationRoute,
@@ -7455,7 +7385,6 @@ fn commit_selected_seq_trace_send(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_seq_trace_receive(
     owner: &mut impl ResidentOwner,
     route: SelectedOwnerExitPublicationRoute,
@@ -7490,14 +7419,15 @@ fn commit_selected_seq_trace_receive(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_owner_exit_suspend_release(
     owner: &mut impl ResidentOwner,
     suspender: &Pid,
     release: SelectedOwnerExitSuspendRelease,
 ) -> std::thread::Result<bool> {
     match release {
-        SelectedOwnerExitSuspendRelease::OriginGone(delivery) => commit_prepared_resident_signal_delivery(owner, delivery),
+        SelectedOwnerExitSuspendRelease::OriginGone(delivery) => {
+            commit_prepared_resident_signal_delivery(owner, delivery)
+        }
         SelectedOwnerExitSuspendRelease::Local { target, wake } => {
             let Ok(prepared) = owner.prepare_postlease_reconcile(wake) else {
                 return Ok(false);
@@ -7603,7 +7533,7 @@ impl ProcessState {
     /// first owned reason leaves the shared registry. The returned slots can
     /// therefore retire one source per scheduler pass without replaying the
     /// node-down front.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn take_selected_dist_spawn_cleanups_for_node(
         &self,
@@ -7656,7 +7586,7 @@ impl ProcessState {
     /// rejection returns before directory, alias, or name mutation. Once the
     /// closure succeeds, the scheduler's previously validated exact directory
     /// generation makes the close claim an invariant, not a recoverable miss.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_resident_close<Prepared, PrepareError>(
         &mut self,
@@ -7726,7 +7656,7 @@ impl ProcessState {
         let identity_domain = VmIdentityDomain::new();
         let pid_directory =
             PidDirectory::new(identity_domain.clone(), pid_gen, process_limit.get());
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let identity_runtime_owner = VmIdentityRuntimeOwner::new(identity_domain.clone());
             let (term_domain_owner, term_domain_lease) = identity_runtime_owner
@@ -7746,7 +7676,7 @@ impl ProcessState {
     }
 
     /// Construct scheduler state inside one already-owned VM and term domain.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn new_with_runtime_limits_in_term_domain(
         atom_table: Arc<AtomTable>,
@@ -7777,7 +7707,7 @@ impl ProcessState {
     #[doc(hidden)]
 
     /// Construct sibling scheduler state under one exact term-domain lease.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn with_pid_directory_and_defaults_in_domain(
         pid_directory: Arc<PidDirectory>,
@@ -7805,19 +7735,14 @@ impl ProcessState {
         spawn_defaults: Arc<SpawnDefaultsStore>,
         pending_work_defaults: Arc<PendingWorkDefaultsStore>,
         identity_domain: VmIdentityDomain,
-        #[cfg(feature = "term-heap-kernel-migration")] term_domain_lease: SchedulerTermLease,
-        #[cfg(feature = "term-heap-kernel-migration")] standalone_term_domain_owner: Option<
-            TermDomainOwner,
-        >,
-        #[cfg(feature = "term-heap-kernel-migration")] standalone_identity_runtime_owner: Option<
-            VmIdentityRuntimeOwner,
-        >,
+        term_domain_lease: SchedulerTermLease,
+        standalone_term_domain_owner: Option<TermDomainOwner>,
+        standalone_identity_runtime_owner: Option<VmIdentityRuntimeOwner>,
     ) -> Self {
         assert!(
             pid_directory.belongs_to_vm(&identity_domain),
             "process state and its PID directory must share one VM identity"
         );
-        #[cfg(feature = "term-heap-kernel-migration")]
         assert!(
             term_domain_lease.belongs_to_vm(&identity_domain),
             "process state and its scheduler term lease must share one VM identity"
@@ -7836,7 +7761,6 @@ impl ProcessState {
             )),
             dist_port_suspends,
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             pending_owned_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
             pending_off_vm_remote_channel_monitors: Vec::new(),
@@ -7845,17 +7769,14 @@ impl ProcessState {
             pending_dist_name_monitor_binds: Vec::new(),
             inbound_dist_name_monitors: Arc::new(RwLock::new(HashMap::new())),
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             pending_dist_demonitors: OwnedBatchQueue::new(),
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_dist_group_leaders: Vec::new(),
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             pending_dist_link_exits: OwnedBatchQueue::new(),
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             pending_dist_relationship_noprocs: OwnedBatchQueue::new(),
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
@@ -7863,7 +7784,6 @@ impl ProcessState {
             pending_dist_spawn_monitors: Vec::new(),
             dist_spawn_cleanup: Arc::new(DistSpawnCleanupRegistry::default()),
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             pending_dist_spawn_req_replies: OwnedBatchQueue::new(),
             alias_table: crate::alias_registry::new_shared(identity_domain),
             name_registry: crate::name_registry::new_shared(),
@@ -7876,18 +7796,18 @@ impl ProcessState {
             inbox_directory: None,
             #[cfg(feature = "test-observability")]
             message_observation: MessageCounters::default(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             term_domain_lease,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             _standalone_term_domain_owner: standalone_term_domain_owner,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             _standalone_identity_runtime_owner: standalone_identity_runtime_owner,
         }
     }
 
     /// Borrow the exact scheduler term-domain lease for process construction
     /// and stopped heap operations.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn term_domain_lease(&self) -> &SchedulerTermLease {
         &self.term_domain_lease
@@ -8067,7 +7987,7 @@ impl ProcessState {
             *existing = state;
             return true;
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let selected_reserved_entries = registry.selected_reserved_entries;
 
         if registry.quarantined_peers.contains_key(&state.peer_node)
@@ -8096,7 +8016,7 @@ impl ProcessState {
     }
 
     /// Retain one selected cleanup record without erasing its owned reason.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     fn commit_selected_dist_spawn_cleanup(
         &self,
@@ -8146,7 +8066,7 @@ impl ProcessState {
     }
 
     /// Reserve late-reply cleanup storage before selected owner-exit mutation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     fn try_reserve_selected_dist_spawn_cleanup(
         &self,
@@ -8319,7 +8239,7 @@ impl ProcessState {
     #[doc(hidden)]
 
     /// Bind one migration admission seat to a fresh runtime reservation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn bind_fresh_runtime_process(
         &mut self,
@@ -8348,12 +8268,12 @@ impl ProcessState {
             return Err(SpawnLimitError);
         }
 
-        stored_process_mut(&mut process).inbox.bind_seq_trace_generation(self.seq_trace_generation());
+        stored_process_mut(&mut process)
+            .inbox
+            .bind_seq_trace_generation(self.seq_trace_generation());
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let route = self.inbox_directory.as_ref().map(|_| resident_home);
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let routed_home = route;
 
         let route_epoch = route.as_ref().map(|_| RouteEpoch::INITIAL);
@@ -8395,7 +8315,6 @@ impl ProcessState {
         let pid = reservation.pid().clone();
         let defaults = self.spawn_defaults.get();
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let mut process = Process::new_with_defaults_in_term_domain(
             self.identity_domain.clone(),
             pid,
@@ -8404,14 +8323,14 @@ impl ProcessState {
             &self.term_domain_lease,
         )
         .map_err(|_| SpawnLimitError)?;
-        stored_process_mut(&mut process).inbox.bind_seq_trace_generation(self.seq_trace_generation());
+        stored_process_mut(&mut process)
+            .inbox
+            .bind_seq_trace_generation(self.seq_trace_generation());
         debug_assert_eq!(stored_process(&process).status, ProcessStatus::Created);
         debug_assert!(stored_process(&process).spawn_intent.is_none());
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let route = self.inbox_directory.as_ref().map(|_| resident_home);
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let routed_home = route;
 
         let route_epoch = route.as_ref().map(|_| RouteEpoch::INITIAL);
@@ -8437,7 +8356,7 @@ impl ProcessState {
     #[doc(hidden)]
 
     /// Reserve one selected distribution queue slot before trace publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_owned_dist_send(
         &mut self,
@@ -8456,7 +8375,7 @@ impl ProcessState {
 
     /// Reserve one selected remote gen-call send with exact cancellation
     /// identity before its monitor or payload becomes visible.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_owned_dist_gen_call_send(
         &mut self,
@@ -8476,7 +8395,7 @@ impl ProcessState {
 
     /// Reserve one selected off-VM remote call send before its channel alias
     /// or distribution monitor becomes visible.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_owned_dist_off_vm_call_send(
         &mut self,
@@ -8495,7 +8414,7 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected distribution send.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_owned_dist_send(
         &mut self,
@@ -8516,32 +8435,44 @@ impl ProcessState {
     }
 
     /// Reserve a rootless group-leader control before its scalar terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_dist_group_leader(
-        &mut self, target_node: NodeName, leader: Pid, target: Pid, requester: Pid,
+        &mut self,
+        target_node: NodeName,
+        leader: Pid,
+        target: Pid,
+        requester: Pid,
         completion: dreamvm_resources::group_leader::GroupLeaderAdmissionAck,
     ) -> Result<PendingDistGroupLeader, ()> {
-        self.pending_dist_group_leaders.try_reserve(1).map_err(|_| ())?;
-        Ok(PendingDistGroupLeader { target_node, leader, target, requester, completion })
+        self.pending_dist_group_leaders
+            .try_reserve(1)
+            .map_err(|_| ())?;
+        Ok(PendingDistGroupLeader {
+            target_node,
+            leader,
+            target,
+            requester,
+            completion,
+        })
     }
 
     /// Publish one admitted identity-only control without allocation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_dist_group_leader(&mut self, operation: PendingDistGroupLeader) {
         self.pending_dist_group_leaders.push(operation);
     }
 
     /// Claim the pending group-leader controls in their original order.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn take_pending_dist_group_leaders(&mut self) -> Vec<PendingDistGroupLeader> {
         std::mem::take(&mut self.pending_dist_group_leaders)
     }
 
     /// Reserve one exact selected remote-exit queue slot before source build.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_owned_dist_exit(
         &mut self,
@@ -8560,7 +8491,7 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote exit.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_owned_dist_exit(
         &mut self,
@@ -8586,7 +8517,7 @@ impl ProcessState {
 
     /// Reserve one selected remote-monitor queue slot before publishing the
     /// observer-side monitor origin.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_dist_monitor(
         &mut self,
@@ -8599,7 +8530,7 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote monitor.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_dist_monitor(
         &mut self,
@@ -8610,7 +8541,7 @@ impl ProcessState {
 
     /// Prepare one selected remote demonitor before removing the observer's
     /// exact outgoing-monitor record.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_dist_demonitor(
         &mut self,
@@ -8627,7 +8558,7 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote demonitor.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_dist_demonitor(
         &mut self,
@@ -8638,7 +8569,7 @@ impl ProcessState {
 
     /// Reserve one selected remote-link queue slot before publishing the
     /// process-owned link half.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_dist_link(
         &mut self,
@@ -8651,7 +8582,7 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote link.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_dist_link(&mut self, admission: PreparedSelectedDistLinkAdmission) {
         self.pending_dist_links.push(admission.0);
@@ -8659,7 +8590,7 @@ impl ProcessState {
 
     /// Reserve one selected remote-unlink queue slot before publishing its
     /// process-owned correlation identifier.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_dist_unlink(
         &mut self,
@@ -8672,7 +8603,7 @@ impl ProcessState {
     }
 
     /// Publish one allocation-complete selected remote unlink.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_dist_unlink(&mut self, admission: PreparedSelectedDistUnlinkAdmission) {
         self.pending_dist_unlinks.push(admission.0);
@@ -8696,7 +8627,7 @@ impl ProcessState {
     }
 
     /// Withdraw one exact selected spawn request after its peer disconnects.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn take_selected_pending_dist_spawn_request(
         &mut self,
@@ -8743,7 +8674,7 @@ impl ProcessState {
     }
 
     /// Commit one allocation-complete owner-exit demonitor batch.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn commit_selected_owner_exit_dist_demonitors(
         &mut self,
         pending: PreparedOwnedBatch<PendingDistDemonitor>,
@@ -8752,7 +8683,7 @@ impl ProcessState {
     }
 
     /// Commit one allocation-complete owner-exit link-retirement batch.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn commit_selected_owner_exit_dist_link_exits(
         &mut self,
         pending: PreparedOwnedBatch<PendingDistLinkExit>,
@@ -8761,7 +8692,7 @@ impl ProcessState {
     }
 
     /// Commit one allocation-complete queued relationship response batch.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn commit_selected_owner_exit_dist_relationship_noprocs(
         &mut self,
         pending: PreparedOwnedBatch<PendingDistRelationshipNoproc>,
@@ -8786,7 +8717,7 @@ impl ProcessState {
     }
 
     /// Reserve the complete private storage for one selected spawn reply.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_dist_spawn_reply(&self) -> Result<SelectedDistSpawnReplyAdmission, ()> {
         PreparedOwnedBatch::try_with_capacity(1)
@@ -8795,7 +8726,7 @@ impl ProcessState {
     }
 
     /// Commit one filled selected reply to the durable node-facing FIFO.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_dist_spawn_reply(&mut self, prepared: PreparedSelectedDistSpawnReply) {
         self.pending_dist_spawn_req_replies
@@ -8837,7 +8768,7 @@ impl ProcessState {
     #[doc(hidden)]
 
     /// Observe selected distribution routes without borrowing their roots.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn pending_owned_dist_sends(&self) -> &[PendingOwnedDistSend] {
         &self.pending_owned_dist_sends
@@ -8874,7 +8805,7 @@ impl ProcessState {
     #[doc(hidden)]
 
     /// Drain selected owned sends awaiting distribution transport.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn take_pending_owned_dist_sends(&mut self) -> Vec<PendingOwnedDistSend> {
         std::mem::take(&mut self.pending_owned_dist_sends)
@@ -8889,7 +8820,6 @@ impl ProcessState {
     /// Drain demonitor requests awaiting distribution transport.
     #[doc(hidden)]
     pub fn take_pending_dist_demonitors(&mut self) -> Vec<PendingDistDemonitor> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         let pending = self.pending_dist_demonitors.drain().collect();
         pending
     }
@@ -9001,7 +8931,6 @@ impl ProcessState {
     /// the entries. The local link half was already torn down by
     /// [`ProcessTable::exit_process`].
     pub fn take_pending_dist_link_exits(&mut self) -> PendingDistLinkExitDrain {
-        #[cfg(feature = "term-heap-kernel-migration")]
         let pending = PendingDistLinkExitDrain::from_owned(self.pending_dist_link_exits.drain());
         pending
     }
@@ -9016,7 +8945,6 @@ impl ProcessState {
         &mut self,
         mut pending: PendingDistLinkExitDrain,
     ) -> Result<(), PendingDistLinkExitDrain> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             match self.pending_dist_link_exits.restore_front(pending.entries) {
                 Ok(()) => Ok(()),
@@ -9031,7 +8959,6 @@ impl ProcessState {
     /// Drain queued inbound distribution relationships that must receive an
     /// exact `noproc` response before the ordinary local-exit fanout.
     pub fn take_pending_dist_relationship_noprocs(&mut self) -> Vec<PendingDistRelationshipNoproc> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         let pending = self.pending_dist_relationship_noprocs.drain().collect();
         pending
     }
@@ -9059,7 +8986,7 @@ impl ProcessState {
     }
 
     /// Claim the selected spawn-reply FIFO as an allocation-free owned drain.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn take_pending_dist_spawn_req_replies(
         &mut self,
     ) -> OwnedBatchDrain<PendingDistSpawnReply> {
@@ -9177,7 +9104,7 @@ impl ProcessState {
     /// request envelope. Both exact queue positions are found before either
     /// is removed. Once the monitor has left this scheduler, the caller must
     /// retain the request and publish the pre-reserved demonitor instead.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn cancel_pending_owned_dist_gen_call(
         &mut self,
@@ -9235,7 +9162,7 @@ impl ProcessState {
     /// `dreamvm_native:get_state` deliberately uses separate references for
     /// the process monitor and the reply alias. Both queue positions are found
     /// before either is removed, so refusal leaves the exact pair intact.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn cancel_pending_owned_mailbox_await(
         &mut self,
@@ -9271,7 +9198,7 @@ impl ProcessState {
     /// The channel reference is the request's rootless cancellation identity.
     /// Removing the alias therefore retires the exact request owner before the
     /// node driver can detach it into a connection FIFO.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn cancel_pending_owned_dist_off_vm_call(
         &mut self,
@@ -9425,7 +9352,7 @@ impl ProcessState {
 
     /// Fallibly install one selected channel alias without allocating after
     /// mutation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn try_insert_channel_alias(
         &mut self,
@@ -9467,7 +9394,7 @@ impl ProcessState {
 
     /// Fallibly install one selected monitored channel alias while target
     /// liveness remains serialized by the node-global alias lock.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn try_insert_monitored_channel_alias(
         &mut self,
@@ -9540,7 +9467,7 @@ impl ProcessState {
     ///
     /// The returned owner is only a destination candidate. The scheduler must
     /// still reserve its exact resident route before building the exit reason.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn resolve_selected_inbound_alias_exit(
         &self,
@@ -9561,7 +9488,7 @@ impl ProcessState {
     /// `Ok(None)` distinguishes an absent alias or a process alias. A
     /// temporary `Err(())` means another selected send currently owns the
     /// channel reservation, so later replies cannot overtake it.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn reserve_selected_channel_alias(
         &self,
@@ -9571,7 +9498,7 @@ impl ProcessState {
     }
 
     /// Reserve one fresh process alias without making it visible to sends.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn reserve_selected_process_alias(
         &self,
@@ -9585,7 +9512,7 @@ impl ProcessState {
     }
 
     /// Retire a reply alias only after the first ordered alias message installs.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn consume_selected_reply_alias(&self, alias: &DreamRef, owner: &Pid) {
         self.alias_table
@@ -9599,7 +9526,7 @@ impl ProcessState {
     /// `Ok(None)` means cancellation, a previous completion, or a process
     /// alias already owns the reference. `Err(())` preserves FIFO ordering when
     /// another selected publication owns the channel reservation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_channel_monitor_down(
         &self,
@@ -9620,7 +9547,7 @@ impl ProcessState {
     /// and established local bookkeeping without emitting `DOP_DEMONITOR_P`.
     /// It performs no allocation and returns the one-shot callback for
     /// post-state invocation by the scheduler.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_channel_monitor_down(
         &mut self,
@@ -9664,7 +9591,7 @@ impl ProcessState {
             .take_channel(alias);
         if sender.is_some() {
             self.cancel_pending_off_vm_remote_channel_monitor(alias);
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             drop(self.cancel_pending_owned_dist_off_vm_call(alias));
             if let Some(established) = alias
                 .exact_local_identity_key()
@@ -9679,7 +9606,7 @@ impl ProcessState {
 
     /// Complete one selected monitored channel with an owned server-down
     /// reason, consuming any unpublished request with the same reference.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn complete_channel_alias_server_down_owned(
         &mut self,
@@ -9737,7 +9664,7 @@ impl ProcessState {
     }
 
     /// Queue one off-VM remote channel monitor for distribution transport.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_off_vm_remote_channel_monitor(&mut self) -> Result<(), ()> {
         self.pending_off_vm_remote_channel_monitors
@@ -9836,17 +9763,14 @@ impl ProcessState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         drop(self.pending_dist_demonitors.drain());
         self.pending_dist_links.clear();
         self.pending_dist_exits.clear();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.pending_dist_group_leaders.clear();
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         drop(self.pending_dist_link_exits.drain());
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         drop(self.pending_dist_relationship_noprocs.drain());
         self.pending_dist_unlinks.clear();
         self.pending_dist_spawn_requests.clear();
@@ -10062,7 +9986,7 @@ impl ProcessState {
             home,
             senders,
             routed_senders: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             arrival_senders: None,
             placement_home: None,
             home_of,
@@ -10106,7 +10030,6 @@ impl ProcessState {
         outbox.placement_home = Some(placement_home);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn install_arrival_cross_sched_outbox(&mut self, senders: Vec<ArrivalCrossSchedSender>) {
         let outbox = self
@@ -10226,21 +10149,21 @@ impl ProcessState {
     }
 
     /// Mint one selected timer reference before its payload build begins.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn reserve_selected_timer_ref(&self) -> DreamRef {
         self.timers.reserve_selected_ref()
     }
 
     /// Reserve the exact host storage for one selected timer insertion.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn reserve_selected_timer_insertion(&mut self) -> Result<(), ()> {
         self.timers.reserve_selected_insertion()
     }
 
     /// Commit one fully built selected timer without further allocation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_timer(
         &mut self,
@@ -10262,7 +10185,7 @@ impl ProcessState {
 
     /// Remove the exact next due selected timer without overtaking a later
     /// deadline or equal-deadline insertion.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn take_next_expired_timer(&mut self, now: u64) -> Option<dreamvm_timer::FiredTimer> {
         self.timers.take_next_expired(now)
@@ -10297,7 +10220,6 @@ impl ProcessState {
             "a resident deadline carries no payload and delivers no message"
         );
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             self.timers
                 .start_selected_resident_deadline(deadline, resident.clone(), kind)
@@ -10467,7 +10389,7 @@ impl ProcessState {
     /// `Ok(None)` means another terminal already consumed the cleanup. `Err`
     /// leaves the registry entry unchanged so the exact distribution FIFO
     /// event can retry without losing a confirmed relationship teardown.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_dist_spawn_late_reply(
         &mut self,
@@ -10560,7 +10482,7 @@ impl ProcessState {
     /// preparation: no sender is observably parked until
     /// [`Self::commit_selected_dist_port_park`] inserts its exact pid. The
     /// event therefore remains retryable if either reservation fails.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn try_reserve_selected_dist_port_park(
         &mut self,
         dist_port: &DreamPort,
@@ -10576,7 +10498,7 @@ impl ProcessState {
     }
 
     /// Commit one sender to a pre-reserved busy-dist reverse index.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn commit_selected_dist_port_park(&mut self, sender: Pid, dist_port: &DreamPort) {
         self.dist_port_suspends
             .get_mut(dist_port)
@@ -10585,7 +10507,7 @@ impl ProcessState {
     }
 
     /// Snapshot one scheduler shard's parked senders before resume effects.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn try_snapshot_selected_dist_port_parked(
         &self,
         dist_port: &DreamPort,
@@ -10601,7 +10523,7 @@ impl ProcessState {
 
     /// Retire one sender from a busy-dist reverse index after its forward hold
     /// has been removed.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn commit_selected_dist_port_resume(&mut self, sender: &Pid, dist_port: &DreamPort) {
         let empty = self
@@ -10645,7 +10567,6 @@ pub struct ProcessTable {
     /// Exact scheduler-local seating authority for private admissions.
     table_seat_authority: Arc<ProcessTableSeatAuthority>,
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pending_fiber_apply_cancels: OwnedBatchQueue<Pid>,
 
     /// PIDs that may have scheduler-side pending work.
@@ -10727,7 +10648,6 @@ impl std::ops::DerefMut for ProcessTable {
 /// safe to move onto this seam a method at a time: the body changes owner,
 /// the behaviour does not.
 impl crate::ResidentOwner for ProcessTable {
-    #[cfg(feature = "term-heap-kernel-migration")]
     type PreparedPostleaseReconcile = PreparedResidentPostleaseReconcile;
 
     fn state(&self) -> &ProcessState {
@@ -10762,12 +10682,10 @@ impl crate::ResidentOwner for ProcessTable {
         self.pending_fiber_apply_cancels.push(runner);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>) {
         self.pending_fiber_apply_cancels.commit_prepared(runners);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_postlease_reconcile(
         &mut self,
         request: PreparedResidentPostleaseReconcile,
@@ -10782,7 +10700,6 @@ impl crate::ResidentOwner for ProcessTable {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_postlease_reconcile(&mut self, prepared: Self::PreparedPostleaseReconcile) {
         let (route, cause) = prepared.into_parts();
         let target = route.key().pid().clone();
@@ -10815,7 +10732,6 @@ impl crate::ResidentOwner for ProcessTable {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_arrival_owner_claim(&mut self, claim: crate::RoutedArrivalOwnerClaim) {
         let target = claim.route().key().pid().clone();
         assert_eq!(claim.action().route(), claim.route());
@@ -10829,7 +10745,6 @@ impl crate::ResidentOwner for ProcessTable {
         assert!(process.install_arrival_owner_claim(claim));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_owner_local_arrival(
         &mut self,
         target: &Pid,
@@ -11060,7 +10975,7 @@ impl RuntimeResidentCandidate {
 
     /// Configure one inbound distributed-spawn child while its PID remains
     /// private to the admission transaction.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_dist_spawn_child(
         &mut self,
@@ -11089,7 +11004,7 @@ impl RuntimeResidentCandidate {
     /// Only child-owned storage changes here. The caller backlink and return
     /// terminal remain unpublished until the scheduler has a prepared resident
     /// seat and an exact caller destination.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_local_spawn_child(
         &mut self,
@@ -11142,7 +11057,7 @@ impl RuntimeResidentCandidate {
     #[doc(hidden)]
 
     /// Consume the physical process seat only when paired with its publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn into_process_parts(
         self,
@@ -11194,7 +11109,6 @@ impl RuntimePidPublication {
         directory: &Arc<PidDirectory>,
         home: usize,
     ) -> bool {
-        #[cfg(feature = "term-heap-kernel-migration")]
         let route_shape_matches = match (self.routed_home, self.route_epoch) {
             (None, None) => true,
             (Some(routed), Some(_)) => routed == self.resident_home,
@@ -11239,13 +11153,12 @@ pub struct RuntimeAdmissionMismatch;
 /// its complete process root census is empty. It admits that exact empty
 /// inventory during the one argument-import transaction and exposes no word
 /// or heap authority of its own.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedFiberEvalFreshRootAuthority {
     _private: (),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedFiberEvalFreshRootAuthority {
     /// Admit the proven-empty process inventory for one guarded import.
     #[doc(hidden)]
@@ -11263,13 +11176,12 @@ impl SelectedFiberEvalFreshRootAuthority {
 /// its complete process root census is empty. It admits that exact empty
 /// inventory during the one entry-argument import transaction and exposes no
 /// word or heap authority of its own.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedDirectEntryFreshRootAuthority {
     _private: (),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDirectEntryFreshRootAuthority {
     /// Admit the proven-empty process inventory for one guarded import.
     #[doc(hidden)]
@@ -11286,13 +11198,12 @@ impl SelectedDirectEntryFreshRootAuthority {
 /// The token exists only inside the exact process-table HRTB scope while the
 /// candidate remains `Created`. It admits the empty inventory for the sole
 /// `whereis_name/1` argument import and exposes no heap authority itself.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedFiberResolverFreshRootAuthority {
     _private: (),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedFiberResolverFreshRootAuthority {
     /// Admit the proven-empty process inventory for one guarded import.
     #[doc(hidden)]
@@ -11344,7 +11255,7 @@ impl ReservedProcess {
     /// escaping the still-private admission. This is the construction seam
     /// used to initialize resident execution holders before the process and
     /// task publish together.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn with_initial_term_scope<R>(
         &mut self,
@@ -11359,7 +11270,7 @@ impl ReservedProcess {
     /// higher-ranked callback may install the immediate one-shot token into
     /// the task it returns, but no heap scope or raw resident word can escape
     /// independently of that execution owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn with_selected_fiber_bootstrap_term_scope<R>(
         &mut self,
@@ -11378,7 +11289,7 @@ impl ReservedProcess {
     /// This purpose terminal refuses any process whose resident status or root
     /// census changed before argument installation. The higher-ranked callback
     /// keeps the heap scope and empty-root proof inside private admission.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn with_selected_fiber_eval_term_scope<R>(
         &mut self,
@@ -11402,7 +11313,7 @@ impl ReservedProcess {
     /// This purpose terminal refuses any process whose resident status or root
     /// census changed before argument installation. The higher-ranked callback
     /// keeps the heap scope and empty-root proof inside private admission.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn with_selected_direct_entry_term_scope<R>(
         &mut self,
@@ -11425,7 +11336,7 @@ impl ReservedProcess {
     }
 
     /// Run one selected Fiber resolver import under an exact empty inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn with_selected_fiber_resolver_term_scope<R>(
         &mut self,
@@ -11671,7 +11582,6 @@ pub struct CrossSchedOutbox {
     routed_senders: Option<Vec<RoutedCrossSchedSender>>,
     /// Selected delivery notices. Payload-bearing delivery never enters the
     /// generic routed-signal lane.
-    #[cfg(feature = "term-heap-kernel-migration")]
     arrival_senders: Option<Vec<ArrivalCrossSchedSender>>,
     /// Static initial-placement override consulted after physical resident
     /// absence while the exact route directory remains authoritative.
@@ -11717,7 +11627,7 @@ impl CrossSchedOutbox {
             home,
             senders,
             routed_senders,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             arrival_senders,
             placement_home,
             home_of,
@@ -11729,7 +11639,7 @@ impl CrossSchedOutbox {
         let _: &usize = home;
         let _: &Vec<CrossSchedSender> = senders;
         let _: &Option<Vec<RoutedCrossSchedSender>> = routed_senders;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _: &Option<Vec<ArrivalCrossSchedSender>> = arrival_senders;
         let _: &Option<PlacementHomeResolver> = placement_home;
         let _: *const Box<dyn Fn(&Pid) -> usize + Send + Sync> = home_of;
@@ -11747,7 +11657,6 @@ impl CrossSchedOutbox {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn arrival_sender(&self, home: usize) -> Option<ArrivalCrossSchedSender> {
         self.arrival_senders
             .as_ref()
@@ -11777,7 +11686,6 @@ impl CrossSchedOutbox {
         true
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn begin_prepared_routed_wake_commit(
         &self,
         home: usize,
@@ -11796,7 +11704,6 @@ impl CrossSchedOutbox {
         sender.begin_prepared_commit(batch)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_prepared_routed_wake(&self, home: usize) -> Option<Box<dyn std::any::Any + Send>> {
         self.record_activity();
         self.record_delivery_stage();
@@ -11808,7 +11715,6 @@ impl CrossSchedOutbox {
         None
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn begin_prepared_arrival_notice_commit(
         &self,
         home: usize,
@@ -11827,7 +11733,6 @@ impl CrossSchedOutbox {
         sender.begin_prepared_commit(batch)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_prepared_arrival_notice(&self, home: usize) -> Option<Box<dyn std::any::Any + Send>> {
         if let Some(wake) = &self.wake_home {
             return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake(home))).err();
@@ -11846,7 +11751,6 @@ impl CrossSchedOutbox {
             })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepared_signal_home(&self, route: &ResolvedPidRoute) -> Option<usize> {
         if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
             return None;
@@ -11914,7 +11818,7 @@ impl ProcessState {
                 | PidMigrationError::RouteEpochExhausted
                 | PidMigrationError::CorruptState,
             ) => None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Err(PidMigrationError::ArrivalIngressInstalled) => None,
         }
     }
@@ -11932,7 +11836,7 @@ impl ProcessState {
     /// posts the matching arrival notice. It returns the exact parent PID only
     /// after the sibling half is irrevocably admitted.
     #[doc(hidden)]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn stage_exact_ready_link(
         &self,
         child: &Pid,
@@ -11963,8 +11867,9 @@ impl ProcessState {
         let wake_home = outbox
             .staged_wake_home(&current_parent)
             .expect("an exact Active ready-link route has a wake home");
-        let signal = crate::inbox::PreparedResidentSignalBatch::try_identity(Signal::link(child.clone()))
-        .ok()?;
+        let signal =
+            crate::inbox::PreparedResidentSignalBatch::try_identity(Signal::link(child.clone()))
+                .ok()?;
         let batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
         let action = crate::PreparedArrivalOwnerAction::new(current_parent.clone());
         let mut notice_commit = outbox
@@ -12008,7 +11913,6 @@ impl ProcessState {
             os_signal_inbox,
             dist_port_suspends,
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             pending_owned_dist_sends,
             pending_dist_monitors,
             pending_off_vm_remote_channel_monitors,
@@ -12019,7 +11923,7 @@ impl ProcessState {
             pending_dist_demonitors,
             pending_dist_links,
             pending_dist_exits,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_dist_group_leaders,
             pending_dist_link_exits,
             pending_dist_relationship_noprocs,
@@ -12040,11 +11944,11 @@ impl ProcessState {
             inbox_directory,
             #[cfg(feature = "test-observability")]
             message_observation,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             term_domain_lease,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             _standalone_term_domain_owner,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             _standalone_identity_runtime_owner,
         } = self;
 
@@ -12057,7 +11961,6 @@ impl ProcessState {
         let _: &Arc<dreamvm_resources::os_signal_inbox::OsSignalInbox> = os_signal_inbox;
         let _: &PortRegistryMap<PidRegistrySet> = dist_port_suspends;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Vec<PendingOwnedDistSend> = pending_owned_dist_sends;
         let _: &Vec<PendingDistMonitor> = pending_dist_monitors;
         let _: &Vec<PendingOffVmRemoteChannelMonitor> = pending_off_vm_remote_channel_monitors;
@@ -12067,19 +11970,16 @@ impl ProcessState {
         let _: &Vec<PendingDistNameMonitorBind> = pending_dist_name_monitor_binds;
         let _: &SharedInboundDistNameMonitors = inbound_dist_name_monitors;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &OwnedBatchQueue<PendingDistDemonitor> = pending_dist_demonitors;
         let _: &Vec<PendingDistLink> = pending_dist_links;
         let _: &Vec<PendingDistExit> = pending_dist_exits;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _: &Vec<PendingDistGroupLeader> = pending_dist_group_leaders;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _: fn(&PendingDistGroupLeader) = PendingDistGroupLeader::assert_gc_field_contract;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &OwnedBatchQueue<PendingDistLinkExit> = pending_dist_link_exits;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &OwnedBatchQueue<PendingDistRelationshipNoproc> = pending_dist_relationship_noprocs;
         let _: &Vec<PendingDistUnlink> = pending_dist_unlinks;
         let _: &Vec<PendingDistSpawnRequest> = pending_dist_spawn_requests;
@@ -12087,7 +11987,6 @@ impl ProcessState {
         let _: &Vec<PendingDistSpawnMonitor> = pending_dist_spawn_monitors;
         let _: &Arc<DistSpawnCleanupRegistry> = dist_spawn_cleanup;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &OwnedBatchQueue<PendingDistSpawnReply> = pending_dist_spawn_req_replies;
         let _: &SharedAliasRegistry = alias_table;
         let _: &SharedNameRegistry = name_registry;
@@ -12100,11 +11999,11 @@ impl ProcessState {
         let _: &Option<Arc<InboxDirectory>> = inbox_directory;
         #[cfg(feature = "test-observability")]
         let _: &MessageCounters = message_observation;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _: &SchedulerTermLease = term_domain_lease;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _: &Option<TermDomainOwner> = _standalone_term_domain_owner;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _: &Option<VmIdentityRuntimeOwner> = _standalone_identity_runtime_owner;
 
         let _: fn(&PendingDistDemonitor) = PendingDistDemonitor::assert_detached_root_contract;
@@ -12391,7 +12290,6 @@ impl ProcessTable {
             "a process table and PID directory must share one VM identity"
         );
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let state = {
             let identity_runtime_owner = VmIdentityRuntimeOwner::new(identity_domain.clone());
             let (term_domain_owner, term_domain_lease) = identity_runtime_owner
@@ -12413,7 +12311,6 @@ impl ProcessTable {
             pending_work_limited_processes: HashSet::new(),
             table_seat_authority: Arc::new(ProcessTableSeatAuthority),
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_apply_cancels: OwnedBatchQueue::new(),
             pending_work: PendingWorkIndex::default(),
             pending_self_gc: false,
@@ -12549,7 +12446,6 @@ impl ProcessTable {
 
     /// Drain transient apply runners abandoned by fibers that exited.
     pub fn take_pending_fiber_apply_cancels(&mut self) -> Vec<Pid> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         let pending = self.pending_fiber_apply_cancels.drain().collect();
         pending
     }
@@ -12638,17 +12534,14 @@ impl ProcessTable {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         drop(self.pending_dist_demonitors.drain());
         self.pending_dist_links.clear();
         self.pending_dist_exits.clear();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.pending_dist_group_leaders.clear();
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         drop(self.pending_dist_link_exits.drain());
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         drop(self.pending_dist_relationship_noprocs.drain());
         self.pending_dist_unlinks.clear();
         self.pending_dist_spawn_requests.clear();
@@ -12681,7 +12574,6 @@ impl ProcessTable {
         let _: &HashSet<PackedLocalPidKey> = pending_work_limited_processes;
         let _: &Arc<ProcessTableSeatAuthority> = table_seat_authority;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &OwnedBatchQueue<Pid> = pending_fiber_apply_cancels;
         let _: &PendingWorkIndex = pending_work;
         let _: &bool = pending_self_gc;
@@ -13221,7 +13113,6 @@ impl ProcessTable {
         outbox.placement_home = Some(placement_home);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn install_arrival_cross_sched_outbox(&mut self, senders: Vec<ArrivalCrossSchedSender>) {
         let outbox = self
@@ -13383,7 +13274,7 @@ impl ProcessTable {
 
     /// Install one migration process seat at an existing pid.
     #[doc(hidden)]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn try_install_process(
         &mut self,
         process: ProcessAdmission,
@@ -13406,7 +13297,7 @@ impl ProcessTable {
 
     /// Install one migration process seat under an existing reservation.
     #[doc(hidden)]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn install_reserved_process(
         &mut self,
         process: ProcessAdmission,
@@ -13431,7 +13322,6 @@ impl ProcessTable {
         assert!(reservation.belongs_to(&self.pid_directory));
         assert_eq!(reservation.pid(), &pid);
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let route = self.inbox_directory.as_ref().map(|_| {
             self.cross_sched_home()
                 .expect("an installed inbox directory requires a scheduler home")
@@ -13697,8 +13587,6 @@ impl ProcessTable {
     // resume_process/1)
     // -----------------------------------------------------------------------
 
-
-
     /// Release every suspend held by `suspender` (called when it exits).
     ///
     /// For each `target` the dying `suspender` was suspending, drops the
@@ -13729,7 +13617,6 @@ impl ProcessTable {
     ///
     /// OTP: `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
     pub fn release_suspend_of(&mut self, suspender: &Pid, target: &Pid) {
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _ = release_suspend_of_without_wake(self, suspender, target);
     }
 
@@ -13956,7 +13843,7 @@ impl ProcessTable {
     }
 
     /// Prepare and consume the exact next selected introspection signal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn admit_next_selected_introspect(
         &mut self,
@@ -14580,7 +14467,7 @@ impl ProcessTable {
 
     /// Fallibly install one selected channel alias without allocating after
     /// mutation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn try_insert_channel_alias(
         &mut self,
@@ -14634,7 +14521,7 @@ impl ProcessTable {
 
     /// Fallibly install one selected monitored channel alias while target
     /// liveness remains serialized by the node-global alias lock.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn try_insert_monitored_channel_alias(
         &mut self,
@@ -14825,7 +14712,6 @@ impl ProcessTable {
             // v0.6; the snapshot always runs from the same thread that owns
             // the heap).
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             let stack_heap_words = self
                 .processes
                 .heap_observation(&proc.pid)
@@ -14863,7 +14749,7 @@ impl ProcessTable {
     /// state; Rust-side heap is NOT included (`dreamvm:native_info` owns that).
     pub(crate) fn process_summary(&self, pid: &Pid) -> Option<dreamvm_bif_traits::ProcessSummary> {
         let proc = self.get(pid)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let heap = self
             .processes
             .heap_observation(pid)
@@ -14885,7 +14771,6 @@ impl ProcessTable {
                 .pending_signals()
                 .map(PendingWorkLimit::get),
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             heap_words: heap.live_words,
             reductions: proc.reductions,
             initial_call: proc
@@ -14902,10 +14787,8 @@ impl ProcessTable {
     ) -> Option<crate::process::ProcessHeapObservation> {
         let key = self.packed_local_pid_key(pid)?;
         let stored = self.processes.inner.get(&key.0)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            Some(stored.heap_observation())
-        }
+
+        { Some(stored.heap_observation()) }
     }
 
     pub(crate) fn set_process_fullsweep_after(&mut self, pid: &Pid, value: u32) -> Option<u32> {
@@ -14914,7 +14797,7 @@ impl ProcessTable {
         let process = stored_process_mut(stored);
         let prior = process.flags.fullsweep_after.unwrap_or(u16::MAX as u32);
         process.flags.fullsweep_after = Some(value);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         stored
             .heap
             .set_max_minor_gcs(value.min(u16::MAX as u32) as u16);
@@ -14931,7 +14814,7 @@ impl ProcessTable {
         let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
         let key = self.packed_local_pid_key(pid)?;
         let stored = self.processes.inner.get_mut(&key.0)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let prior = stored.heap.set_min_bin_vheap_size(rounded);
 
         Some(prior)
@@ -14947,7 +14830,6 @@ impl ProcessTable {
         let mut total_heap_words = 0usize;
         let mut total_message_queue_len = 0usize;
         for (_pid, proc) in self.processes.iter() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             {
                 total_heap_words += self
                     .processes
@@ -15181,7 +15063,6 @@ pub fn remove_process_halted(
     let exact_pid = owner.resident_pid(pid)?;
     queue_fiber_apply_cancel(owner, pid);
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     owner.with_resident_mut(pid, |process| {
         drop(process.drain_pending_introspect());
         if let Some(rare) = process.rare_opt_mut() {
@@ -15405,7 +15286,7 @@ pub(crate) fn release_dist_parks_of(owner: &mut impl ResidentOwner, sender: &Pid
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests {
     use super::*;
     use crate::{ArrivalIngress, ResidentRootlessStagedFrontPreparation};
@@ -15930,7 +15811,6 @@ mod selected_tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_spawn_reply_admission_publishes_one_fifo_entry() {
         let mut state = process_state();
@@ -16172,7 +16052,6 @@ mod selected_tests {
         assert_eq!(unlinks[0].remote, links[0].remote);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_remote_gen_call_cancellation_removes_exact_unsent_pair() {
         let mut state = process_state();
@@ -16241,7 +16120,6 @@ mod selected_tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_mailbox_await_cancellation_uses_distinct_monitor_and_alias_refs() {
         let mut state = process_state();
@@ -16408,7 +16286,6 @@ mod selected_tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_off_vm_call_cancellation_retires_exact_uninstalled_request() {
         let mut state = process_state();

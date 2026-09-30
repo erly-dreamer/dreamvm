@@ -8,10 +8,11 @@ later select and introduce a heap-or-attached schema after its independent
 tracing, quiescence, cleanup, retirement, reuse, and density gates. A valid
 BEAM graph cannot be rejected at a migrated or durable process boundary.
 
-The process layer now retains resident words and owned transfer recipes for
+The ordinary process layer retains resident words and owned transfer recipes for
 mailbox, signal, and lifecycle publication. The old owning-term Inbox producer,
 collector hook, monitor-tag map, and callback receive-trace surface have been
-removed. Upper scheduler publication still has to join the same exact process
+removed. There is no term ownership selector. Upper scheduler publication
+still has to join the same exact process
 term scope and complete root inventory before the C1 cut is accepted.
 
 ## Purpose
@@ -199,7 +200,7 @@ visible half starts:
   ingress under one producer lock acquisition, returning the staged batch that
   won admission plus an allocation-complete `PreparedExitSignals`. Filling it
   afterwards cannot allocate, so exit cannot fail after ingress is sealed.
-- Under `term-heap-kernel-migration`, `ProcessAdmission` owns the still-private
+- `ProcessAdmission` owns the still-private
   nonheap `Process` and its exact `ProcessHeap` together. Only the standalone
   table or scheduler resident transaction may consume the pair for one seat.
   Active execution later borrows disjoint lifecycle and heap capabilities; a
@@ -745,7 +746,7 @@ arguments or error payload, but the child consumes them after the parent may
 have collected. The purpose-specific `OwnedTerm` and `OwnedTermCohort`
 variants admitted by `SpawnIntent` retain those values until child publication.
 
-### Selected term-boundary migration
+### Canonical term boundary
 
 The selected `Inbox` stores one `ExecutionWord` payload for each resident
 message. A live sequential-trace token stores its label as a second

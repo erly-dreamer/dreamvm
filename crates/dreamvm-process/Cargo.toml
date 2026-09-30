@@ -7,7 +7,6 @@ license.workspace = true
 description = "BEAM process lifecycle, links, monitors, signals, and process tables for DREAM"
 
 [features]
-default = ["term-heap-kernel-migration"]
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
 # to `dreamvm-resources` and is off by default.
 fault-inject = ["dreamvm-resources/fault-inject"]
@@ -17,11 +16,6 @@ test-observability = ["dreamvm-resources/test-observability"]
 # Legacy arena selectors still forwarded by unconverted process consumers.
 # The GC arena collector has been retired in favor of the selected ProcessHeap.
 unsafe-arena = [
-]
-# Temporary non-owning term-kernel vertical. The process layer forwards the
-# selection to its safe ProcessHeap owner; no process chooses a representation
-# at runtime.
-term-heap-kernel-migration = [
 ]
 
 [dependencies]

@@ -14,7 +14,6 @@ term-heap-kernel-migration = [
     "dreamvm-test-harness/term-heap-kernel-migration",
     "dreamvm-node/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
-    "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-bif-erlang/term-heap-kernel-migration",
 ]
 [dependencies]

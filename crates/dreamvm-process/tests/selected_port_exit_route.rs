@@ -1,7 +1,5 @@
 //! Selected stable port-exit route and lexical self-drain evidence.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

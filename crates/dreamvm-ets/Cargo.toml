@@ -9,7 +9,6 @@ description = "Erlang Term Storage tables, match specifications, and ownership l
 [features]
 default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
-    "dreamvm-process/term-heap-kernel-migration",
 ]
 
 [dependencies]
