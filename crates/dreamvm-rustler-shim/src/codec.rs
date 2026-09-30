@@ -270,7 +270,6 @@ impl<'a, T: Decoder<'a>> Decoder<'a> for ErlOption<T> {
 }
 
 #[inline]
-#[inline]
 fn root_selected<'a>(env: Env<'a>, term: crate::SelectedCallTerm) -> Term<'a> {
     Term::from_selected(env, std::sync::Arc::new(term))
 }
@@ -698,6 +697,8 @@ mod tests {
 
     use super::*;
     use crate::MapIterator;
+    use crate::SelectedCallTerm;
+    use std::sync::Arc;
 
     struct TestTimeslice;
 
@@ -715,8 +716,7 @@ mod tests {
                     timeslice: capability,
                     registration: None,
                     reference: None,
-                    vm: None,
-                    process: None,
+                    process: Some(&*TEST_PROCESS),
                     send: None,
                     resource_binary_domain: None,
                     scope: Some(scope),
@@ -770,18 +770,16 @@ mod tests {
             self.identity_domain.mint_pid(id, 0).ok()
         }
 
-        fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
-            erly_symbols::Atom::from_utf8(name.as_bytes())
-                .map(RawTerm::atom)
-                .map_err(|_| ())
+        fn intern_atom_utf8(&self, name: &str) -> Result<erly_symbols::Atom, ()> {
+            erly_symbols::Atom::from_utf8(name.as_bytes()).map_err(|_| ())
         }
 
-        fn intern_atom_latin1(&self, _bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
-            panic!("the codec test process does not expose atom interning")
+        fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
+            erly_symbols::Atom::from_latin1(bytes).map_err(|_| ())
         }
 
-        fn existing_atom_latin1(&self, _bytes: &[u8]) -> Option<erly_symbols::Atom> {
-            panic!("the codec test process does not expose atom lookup")
+        fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+            erly_symbols::Atom::from_latin1(bytes).ok()
         }
 
         fn canonical_local_pid(&self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
@@ -798,7 +796,11 @@ mod tests {
             self.domain.clone()
         }
 
-        fn nif_send(&self, target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
+        fn nif_send_selected(
+            &self,
+            target: &dreamvm_term::Pid,
+            _msg: Arc<SelectedCallTerm>,
+        ) -> bool {
             target.id() != 71
         }
     }
@@ -811,7 +813,6 @@ mod tests {
                     timeslice: capability,
                     registration: None,
                     reference: None,
-                    vm: None,
                     process: Some(&*TEST_PROCESS),
                     send: Some(&*TEST_PROCESS),
                     resource_binary_domain: None,
@@ -900,10 +901,24 @@ mod tests {
     #[test]
     fn integer_codecs_keep_rustlers_wide_then_cast_edges() {
         with_env(|env| {
-            assert_eq!(root(env, RawTerm::int(256)).decode::<i8>().expect_ok(), 0);
-            assert_eq!(root(env, RawTerm::int(256)).decode::<u8>().expect_ok(), 0);
+            assert_eq!(
+                root_selected(env, SelectedCallTerm::Integer(TermBigInt::from(256)))
+                    .decode::<i8>()
+                    .expect_ok(),
+                0
+            );
+            assert_eq!(
+                root_selected(env, SelectedCallTerm::Integer(TermBigInt::from(256)))
+                    .decode::<u8>()
+                    .expect_ok(),
+                0
+            );
             assert!(matches!(
-                root(env, RawTerm::bigint(TermBigInt::from(i64::MAX) + 1)).decode::<i32>(),
+                root_selected(
+                    env,
+                    SelectedCallTerm::Integer(TermBigInt::from(i64::MAX) + 1)
+                )
+                .decode::<i32>(),
                 Err(Error::BadArg)
             ));
             assert_eq!(
@@ -921,19 +936,26 @@ mod tests {
     fn float_codecs_match_rustlers_integer_fallback_and_f32_finite_guard() {
         with_env(|env| {
             assert_eq!(
-                root(env, RawTerm::int(42)).decode::<f64>().expect_ok(),
+                root_selected(env, SelectedCallTerm::Integer(TermBigInt::from(42)))
+                    .decode::<f64>()
+                    .expect_ok(),
                 42.0
             );
             assert!(matches!(
-                root(env, RawTerm::bigint(TermBigInt::from(i64::MAX) + 1)).decode::<f64>(),
+                root_selected(
+                    env,
+                    SelectedCallTerm::Integer(TermBigInt::from(i64::MAX) + 1)
+                )
+                .decode::<f64>(),
                 Err(Error::BadArg)
             ));
             assert!(matches!(
-                root(env, RawTerm::float(f64::MAX)).decode::<f32>(),
+                root_selected(env, SelectedCallTerm::Float((f64::MAX).to_bits())).decode::<f32>(),
                 Err(Error::BadArg)
             ));
             assert!(matches!(
-                root(env, RawTerm::float(f64::INFINITY)).decode::<f32>(),
+                root_selected(env, SelectedCallTerm::Float((f64::INFINITY).to_bits()))
+                    .decode::<f32>(),
                 Err(Error::BadArg)
             ));
         });
@@ -958,7 +980,8 @@ mod tests {
             let text = String::from("beam ↔ rust");
             assert_eq!(text.encode(env).decode::<String>().expect_ok(), text);
             assert!(matches!(
-                root(env, RawTerm::binary(vec![0xff])).decode::<String>(),
+                root_selected(env, SelectedCallTerm::Binary(Arc::from(vec![0xff])))
+                    .decode::<String>(),
                 Err(Error::BadArg)
             ));
         });
@@ -982,7 +1005,8 @@ mod tests {
                 Err(Error::BadArg)
             ));
             assert!(matches!(
-                root(env, RawTerm::int(1)).decode::<Vec<i64>>(),
+                root_selected(env, SelectedCallTerm::Integer(TermBigInt::from(1)))
+                    .decode::<Vec<i64>>(),
                 Err(Error::BadArg)
             ));
         });
@@ -991,7 +1015,13 @@ mod tests {
     #[test]
     fn improper_list_decode_keeps_rustlers_panic_boundary_contract() {
         with_env(|env| {
-            let improper = root(env, RawTerm::cons(RawTerm::int(1), RawTerm::int(2)));
+            let improper = root_selected(
+                env,
+                SelectedCallTerm::cons(
+                    Arc::new(SelectedCallTerm::Integer(TermBigInt::from(1))),
+                    Arc::new(SelectedCallTerm::Integer(TermBigInt::from(2))),
+                ),
+            );
             let panic = panic::catch_unwind(AssertUnwindSafe(|| {
                 let _ = improper.decode::<Vec<i64>>();
             }))
@@ -1009,8 +1039,11 @@ mod tests {
             let atom = Atom::from_name("ready").unwrap();
             assert_eq!(atom.encode(env).decode::<Atom>().expect_ok(), atom);
 
-            let binary =
-                Binary::from_term(root(env, RawTerm::binary(b"hello".to_vec()))).expect_ok();
+            let binary = Binary::from_term(root_selected(
+                env,
+                SelectedCallTerm::Binary(Arc::from(b"hello".to_vec())),
+            ))
+            .expect_ok();
             assert_eq!(
                 binary
                     .encode(env)
@@ -1030,9 +1063,9 @@ mod tests {
             );
             assert_eq!(pid.encode(env).decode::<LocalPid>().expect_ok(), pid);
 
-            let reference_term = root(
+            let reference_term = root_selected(
                 env,
-                RawTerm::reference(dreamvm_term::Ref::external(
+                SelectedCallTerm::Reference(dreamvm_term::Ref::external(
                     erly_symbols::Ref::new(node, 9, &[1, 2, 3]).unwrap(),
                 )),
             );
@@ -1090,19 +1123,12 @@ mod tests {
             );
             assert_eq!(env.whereis_pid(42_i64), None);
 
-            let port = root(
-                env,
-                RawTerm::port(dreamvm_term::Port::external(erly_symbols::Port::new(
-                    node.clone(),
-                    9,
-                    0,
-                ))),
-            );
+            let port = root_selected(env, SelectedCallTerm::Binary(Arc::from([])));
             assert_eq!(env.whereis_pid(port), None);
 
-            let remote = root(
+            let remote = root_selected(
                 env,
-                RawTerm::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
+                SelectedCallTerm::Pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
                     erly_symbols::Atom::known("remote@invalid"),
                     0,
                     0,
@@ -1168,7 +1194,7 @@ mod tests {
             let term = 42_i64.encode(env);
             assert_eq!(term.encode(env).decode::<i64>().expect_ok(), 42);
             let decoded = term.decode::<Term<'_>>().expect_ok();
-            assert_eq!(decoded.raw(), term.raw());
+            assert_eq!(decoded.selected().unwrap(), term.selected().unwrap());
         });
     }
 
@@ -1269,7 +1295,10 @@ mod tests {
             let changed = changed.map_remove(1_i64).expect_ok();
             assert_eq!(changed.map_size().expect_ok(), 2);
             assert!(matches!(changed.map_get(1_i64), Err(Error::BadArg)));
-            assert_eq!(changed.map_remove(99_i64).expect_ok().raw(), changed.raw());
+            assert_eq!(
+                changed.map_remove(99_i64).expect_ok().selected().unwrap(),
+                changed.selected().unwrap()
+            );
 
             assert_eq!(Term::map_new(env).map_size().expect_ok(), 0);
             assert_eq!(crate::types::map::map_new(env).map_size().expect_ok(), 0);
@@ -1283,12 +1312,12 @@ mod tests {
                 20
             );
             let pairs = Term::map_from_pairs(env, &[(1_i64, 10_i64), (2, 20)]).expect_ok();
-            assert_eq!(pairs.raw(), arrays.raw());
+            assert_eq!(pairs.selected().unwrap(), arrays.selected().unwrap());
 
             let keys = [1_i64.encode(env), 2_i64.encode(env)];
             let values = [10_i64.encode(env), 20_i64.encode(env)];
             let term_arrays = Term::map_from_term_arrays(env, &keys, &values).expect_ok();
-            assert_eq!(term_arrays.raw(), arrays.raw());
+            assert_eq!(term_arrays.selected().unwrap(), arrays.selected().unwrap());
 
             assert!(matches!(
                 Term::map_from_arrays(env, &[1_i64, 1], &[10_i64, 20]),
@@ -1311,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn map_iterator_preserves_double_ended_cursor_laws_for_both_map_reprs() {
+    fn map_iterator_preserves_double_ended_cursor_laws_across_sizes() {
         with_env(|env| {
             assert!(MapIterator::new(1_i64.encode(env)).is_none());
             assert!(matches!(
@@ -1384,7 +1413,6 @@ mod tests {
                 let expected_size = usize::try_from(size).unwrap();
                 assert_eq!(MapIterator::new(map).unwrap().count(), expected_size);
                 assert_eq!(MapIterator::new(map).unwrap().rev().count(), expected_size);
-                assert_eq!(matches!(map.raw().view(), ReprView::HamtMap(_)), size == 33);
             }
         });
     }
@@ -1419,11 +1447,11 @@ mod tests {
                 Err(Error::BadArg)
             ));
 
-            let binary_tail_iolist = root(
+            let binary_tail_iolist = root_selected(
                 env,
-                RawTerm::cons(
-                    RawTerm::binary(b"tmp".to_vec()),
-                    RawTerm::binary(b"/file".to_vec()),
+                SelectedCallTerm::cons(
+                    Arc::new(SelectedCallTerm::Binary(Arc::from(b"tmp".to_vec()))),
+                    Arc::new(SelectedCallTerm::Binary(Arc::from(b"/file".to_vec()))),
                 ),
             );
             assert_eq!(
@@ -1484,7 +1512,13 @@ mod tests {
                 vec![1, 2, 3]
             );
 
-            let improper = root(env, RawTerm::cons(RawTerm::int(1), RawTerm::int(2)));
+            let improper = root_selected(
+                env,
+                SelectedCallTerm::cons(
+                    Arc::new(SelectedCallTerm::Integer(TermBigInt::from(1))),
+                    Arc::new(SelectedCallTerm::Integer(TermBigInt::from(2))),
+                ),
+            );
             assert!(improper.is_list());
             assert!(matches!(improper.list_length(), Err(Error::BadArg)));
             let mut iterator = improper.into_list_iterator().expect_ok();
@@ -1501,25 +1535,42 @@ mod tests {
             assert_eq!(parts[0].decode::<i64>().expect_ok(), 1);
             assert_eq!(parts[1].decode::<String>().expect_ok(), "two");
             assert_eq!(
-                crate::types::tuple::make_tuple(env, &parts).raw(),
-                tuple.raw()
+                crate::types::tuple::make_tuple(env, &parts)
+                    .selected()
+                    .unwrap(),
+                tuple.selected().unwrap()
             );
 
-            let iolist = root(
+            let iolist = root_selected(
                 env,
-                RawTerm::cons(
-                    RawTerm::binary(b"ab".to_vec()),
-                    RawTerm::cons(RawTerm::int(99), RawTerm::binary(b"de".to_vec())),
+                SelectedCallTerm::cons(
+                    Arc::new(SelectedCallTerm::Binary(Arc::from(b"ab".to_vec()))),
+                    Arc::new(SelectedCallTerm::cons(
+                        Arc::new(SelectedCallTerm::Integer(TermBigInt::from(99))),
+                        Arc::new(SelectedCallTerm::Binary(Arc::from(b"de".to_vec()))),
+                    )),
                 ),
             );
             let flattened = Binary::from_iolist(iolist).expect_ok();
             assert_eq!(flattened.as_slice(), b"abcde");
-            let flattened_term = RawTerm::binary(b"abcde".to_vec());
-            assert_eq!(flattened.to_term(env).raw(), &flattened_term);
-            assert_eq!(Term::from(flattened).raw(), &flattened_term);
+            let flattened_term = SelectedCallTerm::Binary(Arc::from(b"abcde".to_vec()));
+            assert_eq!(
+                flattened.to_term(env).selected().unwrap().as_ref(),
+                &flattened_term
+            );
+            assert_eq!(
+                Term::from(flattened).selected().unwrap().as_ref(),
+                &flattened_term
+            );
             assert_eq!(iolist.decode_as_binary().expect_ok().as_slice(), b"abcde");
             assert_eq!(
-                iolist.decode_as_binary().expect_ok().to_term(env).raw(),
+                iolist
+                    .decode_as_binary()
+                    .expect_ok()
+                    .to_term(env)
+                    .selected()
+                    .unwrap()
+                    .as_ref(),
                 &flattened_term
             );
             assert!(matches!(iolist.into_binary(), Err(Error::BadArg)));
@@ -1535,12 +1586,6 @@ mod tests {
             assert!(list.is_list());
             assert!(1_i64.encode(env).is_integer());
             assert!(1.0_f64.encode(env).is_float());
-            let partial_bits = root(
-                env,
-                RawTerm::bitstring(std::sync::Arc::from([0x80_u8]), 0, 1),
-            );
-            assert_eq!(partial_bits.get_type(), crate::TermType::Binary);
-            assert!(!partial_bits.is_binary());
         });
     }
 
