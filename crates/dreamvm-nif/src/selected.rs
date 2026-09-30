@@ -335,15 +335,20 @@ enum NifCallBuildSource<'a> {
 }
 
 impl<'a> NifCallBuildSource<'a> {
-    fn normalize(self) -> Self {
-        match self {
-            Self::Call(dreamvm_bif_traits::NifCallTermDocument::FlatList(list))
-                if list.remaining_heads().is_empty() =>
-            {
-                Self::Call(list.final_tail())
+    fn normalize(mut self) -> Self {
+        loop {
+            match self {
+                Self::Call(dreamvm_bif_traits::NifCallTermDocument::Bounded { document, node }) => {
+                    return Self::Bounded(document, *node);
+                }
+                Self::Call(dreamvm_bif_traits::NifCallTermDocument::FlatList(list))
+                    if list.remaining_heads().is_empty() =>
+                {
+                    self = Self::Call(list.final_tail());
+                }
+                Self::FlatList([], tail) => self = Self::Call(tail),
+                _ => return self,
             }
-            Self::FlatList([], tail) => Self::Call(tail),
-            _ => self,
         }
     }
 

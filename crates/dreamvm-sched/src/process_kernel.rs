@@ -34576,6 +34576,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             {
                                 return Err(ResidentStatelessBifFailure::Dispatch);
                             }
+                            let is_rustler = entry.cost_metadata.authoring_surface
+                                == dreamvm_bif_traits::NativeAuthoringSurface::Rustler;
                             let is_crypto_nif = matches!(
                                 spec,
                                 dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
@@ -34713,7 +34715,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     };
                                     let module = builder.atom(module.clone())?;
                                     let function = builder.atom(function.clone())?;
-                                    let roles = if is_exit || is_crypto_nif || is_socket_invalid {
+                                    let roles = if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
                                         builder.tuple(&[built_reason, module, function, args])?
                                     } else {
                                         let error_module = builder
@@ -34760,7 +34762,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let owner_nil = heap_scope.nil();
                             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                             let mut roles = [owner_nil; 5];
-                            let role_count = if is_exit || is_crypto_nif || is_socket_invalid {
+                            let role_count = if is_exit || is_crypto_nif || is_socket_invalid || is_rustler {
                                 4
                             } else {
                                 5
@@ -34778,6 +34780,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             installed[..role_count].copy_from_slice(&roles[..role_count]);
                             let metadata = if is_exit {
                                 ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
+                            } else if is_rustler {
+                                ResidentExceptionInstallMetadata::private_nif_error(
+                                    reason.1,
+                                    call.site() == dreamvm_interp::ResidentStatelessBifSite::NifStartBifIntercept,
+                                )
                             } else if is_crypto_nif {
                                 ResidentExceptionInstallMetadata::crypto_private_nif_error(false)
                             } else if is_nif_error {

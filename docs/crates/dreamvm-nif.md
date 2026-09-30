@@ -49,7 +49,9 @@ Preparation failure returns the source and all roles already formed.
 term scope. Neither public path exposes an execution word, root identifier, or
 resident borrow. The Rustler call-document encoder installs constructed lists
 and maps through the same destination-owned cons and canonical-map builder as
-bounded decoded documents. A constructed magic reference transfers its
+bounded decoded documents. Bounded document wrappers normalize to the same
+node visitor before scalar or container dispatch, including original callback
+arguments retained in exception recipes. A constructed magic reference transfers its
 retained payload through the destination's magic-reference builder.
 
 `OwnedDecodeSession<T>` owns its source, visit cursor, and generated decoder

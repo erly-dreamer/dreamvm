@@ -419,7 +419,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
-/// Source-free result of the once-only Rustler worker body.
+/// Detached result of the once-only Rustler worker body.
+/// The invocation retains original argument owners alongside their semantic
+/// documents until the caller installs its terminal or retires the receipt.
 #[doc(hidden)]
 pub struct ResidentRustlerCallCompletion {
     pub invocation: ResidentRustlerCallInvocation,
