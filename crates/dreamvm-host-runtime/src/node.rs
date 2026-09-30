@@ -5349,9 +5349,19 @@ mod detached_reply_tests {
         VmIdentityDomain,
         ReplyScope,
         DreamPid,
+        OwnedFixture,
     ) {
         let node_name = Atom::known("reply_test@localhost");
         let domain = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(domain.clone());
+        let (owner, lease) = runtime
+            .claim_term_domain_owner()
+            .expect("sole fixture domain claim");
+        let runtime = OwnedFixture {
+            lease,
+            _owner: owner,
+            _runtime: runtime,
+        };
         let incarnation = domain.begin_distribution_incarnation().unwrap();
         let mut reservation = NodeIdentityReservation::select(
             erly_symbols::NodeName::parse(node_name.as_str()).expect("valid node name"),
@@ -5408,7 +5418,7 @@ mod detached_reply_tests {
             ThreadTierPool::new(1),
             tokio::runtime::Handle::try_current().ok(),
         );
-        (node, ingress, ingress_rx, domain, scope, target)
+        (node, ingress, ingress_rx, domain, scope, target, runtime)
     }
 
     use core::convert::Infallible;
@@ -5421,23 +5431,19 @@ mod detached_reply_tests {
     };
 
     struct OwnedFixture {
-        _runtime: VmIdentityRuntimeOwner,
+        lease: SchedulerTermLease,
         _owner: TermDomainOwner,
-        _lease: SchedulerTermLease,
+        _runtime: VmIdentityRuntimeOwner,
     }
 
-    fn materialize(
-        domain: VmIdentityDomain,
-        plan: PreparedTermBuildPlan,
-    ) -> (OwnedTerm, OwnedFixture) {
-        let runtime = VmIdentityRuntimeOwner::new(domain);
-        let (owner, lease) = runtime.claim_term_domain_owner().unwrap();
-        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    fn materialize(runtime: &OwnedFixture, plan: PreparedTermBuildPlan) -> OwnedTerm {
+        let lease = &runtime.lease;
+        let mut heap = ProcessHeap::new_in_term_domain(lease).unwrap();
         let commit = heap
             .with_term_scope(|mut scope| {
                 scope
                     .prepare_term_build(
-                        &lease,
+                        lease,
                         plan,
                         TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
                             .unwrap(),
@@ -5451,17 +5457,10 @@ mod detached_reply_tests {
         let mut output = heap.with_term_scope(|scope| scope.nil());
         commit.into_parts().0.publish_into(&mut output);
         let owned = heap
-            .with_term_scope(|mut scope| scope.detach_owned_term(&lease, output))
+            .with_term_scope(|mut scope| scope.detach_owned_term(lease, output))
             .unwrap();
         drop(heap);
-        (
-            owned,
-            OwnedFixture {
-                _runtime: runtime,
-                _owner: owner,
-                _lease: lease,
-            },
-        )
+        owned
     }
 
     fn drive<T: Decode>(mut session: SelectedDeliverySession<T>) -> Delivery<T> {
@@ -5503,6 +5502,7 @@ mod detached_reply_tests {
     fn reply_to(
         scope: Option<&ReplyScope>,
         identity_domain: &VmIdentityDomain,
+        runtime: &OwnedFixture,
         target: &DreamPid,
         tag: u32,
     ) -> ReplyTo {
@@ -5523,7 +5523,7 @@ mod detached_reply_tests {
             }
         })
         .expect("canonical call plan");
-        let (envelope, _fixture) = materialize(identity_domain.clone(), plan);
+        let envelope = materialize(runtime, plan);
         let delivery = drive(match scope {
             Some(scope) => classify_scoped::<i64>(envelope, KernelMask::EMPTY, scope),
             None => dreamvm_messaging::classify::<i64>(envelope, KernelMask::EMPTY),
@@ -5558,9 +5558,12 @@ mod detached_reply_tests {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test]
     async fn async_reply_waits_for_ingress_capacity() {
-        let (node, ingress, mut ingress_rx, domain, scope, target) = fixture();
+        let (node, ingress, mut ingress_rx, domain, scope, target, runtime) = fixture();
         fill_ingress(&ingress);
-        let mut reply = Box::pin(node.reply(reply_to(Some(&scope), &domain, &target, 1), 42_i64));
+        let mut reply = Box::pin(node.reply(
+            reply_to(Some(&scope), &domain, &runtime, &target, 1),
+            42_i64,
+        ));
 
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut reply)
@@ -5583,9 +5586,12 @@ mod detached_reply_tests {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test]
     async fn cancelling_reply_before_ingress_acceptance_does_not_queue_it() {
-        let (node, ingress, mut ingress_rx, domain, scope, target) = fixture();
+        let (node, ingress, mut ingress_rx, domain, scope, target, runtime) = fixture();
         fill_ingress(&ingress);
-        let mut reply = Box::pin(node.reply(reply_to(Some(&scope), &domain, &target, 2), 42_i64));
+        let mut reply = Box::pin(node.reply(
+            reply_to(Some(&scope), &domain, &runtime, &target, 2),
+            42_i64,
+        ));
 
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut reply)
@@ -5607,21 +5613,25 @@ mod detached_reply_tests {
 
     #[tokio::test]
     async fn reply_scope_and_stopped_vm_failures_remain_typed() {
-        let (node, _ingress, ingress_rx, domain, scope, target) = fixture();
+        let (node, _ingress, ingress_rx, domain, scope, target, runtime) = fixture();
         let foreign = ReplyScope::from_domain(dreamvm_term::VmIdentityDomain::new());
         assert!(matches!(
-            node.reply(reply_to(Some(&foreign), &domain, &target, 3), 1_i64,)
-                .await,
+            node.reply(
+                reply_to(Some(&foreign), &domain, &runtime, &target, 3),
+                1_i64,
+            )
+            .await,
             Err(DetachedReplyError::Scope(ReplyScopeError::ForeignVm))
         ));
         assert!(matches!(
-            node.reply(reply_to(None, &domain, &target, 4), 1_i64).await,
+            node.reply(reply_to(None, &domain, &runtime, &target, 4), 1_i64)
+                .await,
             Err(DetachedReplyError::Scope(ReplyScopeError::Unbound))
         ));
 
         drop(ingress_rx);
         assert!(matches!(
-            node.reply(reply_to(Some(&scope), &domain, &target, 5), 1_i64,)
+            node.reply(reply_to(Some(&scope), &domain, &runtime, &target, 5), 1_i64,)
                 .await,
             Err(DetachedReplyError::VmStopped)
         ));
@@ -5630,12 +5640,12 @@ mod detached_reply_tests {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn blocking_reply_waits_for_capacity_and_uses_the_same_route() {
-        let (node, ingress, mut ingress_rx, domain, scope, target) = fixture();
+        let (node, ingress, mut ingress_rx, domain, scope, target, runtime) = fixture();
         fill_ingress(&ingress);
         let (result_tx, result_rx) = std::sync::mpsc::channel();
-        let expected = target.clone();
+        let reply = reply_to(Some(&scope), &domain, &runtime, &target, 6);
         std::thread::spawn(move || {
-            let result = node.reply_blocking(reply_to(Some(&scope), &domain, &expected, 6), 42_i64);
+            let result = node.reply_blocking(reply, 42_i64);
             result_tx.send(result).expect("report blocking result");
         });
 
@@ -5663,21 +5673,27 @@ mod detached_reply_tests {
 
     #[test]
     fn blocking_reply_rejects_current_thread_runtime_and_fiber_context() {
-        let (node, _ingress, _ingress_rx, domain, scope, target) = fixture();
+        let (node, _ingress, _ingress_rx, domain, scope, target, identity_runtime) = fixture();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("current-thread runtime");
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.block_on(async {
-                node.reply_blocking(reply_to(Some(&scope), &domain, &target, 7), 1_i64)
+                node.reply_blocking(
+                    reply_to(Some(&scope), &domain, &identity_runtime, &target, 7),
+                    1_i64,
+                )
             })
         }));
         assert!(outcome.is_err(), "current-thread Tokio must not block");
 
         dreamvm_fiber::channel::install_scoped(dreamvm_fiber::Resume::Start, scope.clone());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            node.reply_blocking(reply_to(Some(&scope), &domain, &target, 8), 1_i64)
+            node.reply_blocking(
+                reply_to(Some(&scope), &domain, &identity_runtime, &target, 8),
+                1_i64,
+            )
         }));
         dreamvm_fiber::channel::take_down();
         assert!(

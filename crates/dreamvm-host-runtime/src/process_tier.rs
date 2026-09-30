@@ -931,6 +931,7 @@ mod async_effect_cancellation_tests {
                 ref_,
                 ack: Some(ack),
             } => {
+                assert_eq!(queued_from, from);
                 assert_eq!(&ref_, monitor.as_ref());
                 ack.complete(Ok(ProcessEffectOutcome::Demonitored(true)));
             }
