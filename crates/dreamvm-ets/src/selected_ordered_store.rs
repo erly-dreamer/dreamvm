@@ -588,6 +588,20 @@ pub struct ResidentEtsOrderedTableSnapshot {
 }
 
 impl ResidentEtsOrderedTableSnapshot {
+    /// Retain an unpublished successor from this exact table generation.
+    /// Successive preparations preserve the original generation for one atomic
+    /// list publication; no intermediate version becomes visible.
+    pub fn stage_mutation(
+        &mut self,
+        mutation: &ResidentEtsOrderedTableMutation,
+    ) -> Result<(), ResidentEtsOrderedRejection> {
+        if mutation.table != self.table || mutation.base_generation != self.generation {
+            return Err(ResidentEtsOrderedRejection::Invariant);
+        }
+        self.version = mutation.prepared.version.clone();
+        Ok(())
+    }
+
     /// Exact publication generation.
     #[must_use]
     pub const fn generation(&self) -> u64 {

@@ -335,6 +335,20 @@ pub struct ResidentEtsHashTableSnapshot {
 }
 
 impl ResidentEtsHashTableSnapshot {
+    /// Retain an unpublished successor from this exact table generation.
+    /// Successive preparations preserve the original generation for one atomic
+    /// list publication; no intermediate version becomes visible.
+    pub fn stage_mutation(
+        &mut self,
+        mutation: &ResidentEtsHashPreparedTableMutation,
+    ) -> Result<(), ResidentEtsSetCommitRejection> {
+        if mutation.table != self.table || mutation.base_generation != self.generation {
+            return Err(ResidentEtsSetCommitRejection::Invariant);
+        }
+        self.version = mutation.replacement.clone();
+        Ok(())
+    }
+
     /// Exact table identity carried by this snapshot.
     #[must_use]
     pub const fn table(&self) -> TableId {

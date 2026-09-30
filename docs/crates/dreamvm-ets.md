@@ -52,6 +52,18 @@ a stale receipt requeries the same object without recounting committed work.
 The process retains source, semantic, import and result roots through allocation
 retry and retires its exact semantic continuation on cancellation.
 
+Selected `insert/2` and `insert_new/2` accept one object or a proper list of
+objects. The process holder validates every tuple and configured key position
+before preparing a mutation, and retains each object and key in its complete
+root inventory. List insertion advances the existing hash or ordered point
+routes against an unpublished immutable successor. Only the final receipt
+publishes, so an invalid member or tail cannot expose a prefix. `insert_new`
+first checks the original snapshot for every source key, then inserts in source
+order; duplicate keys within the input do not make that check fail. A stale
+final receipt restarts against a fresh snapshot without exposing intermediate
+rows. Source and prepared versions remain owned across resource refusal and
+retire together on cancellation.
+
 `ResidentEtsTable::begin_binary_info` freezes one immutable table version and
 walks table-owned binary roots with a bounded cursor. `snapshot_all` freezes
 public handles for `ets:all/0`; its creation-order result is a deterministic

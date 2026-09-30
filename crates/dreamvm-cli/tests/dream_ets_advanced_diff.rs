@@ -108,6 +108,16 @@ failure_and_contents(F, T) ->
 
 %% ---- new/2 validation + heir shorthand ----
 table_creation() ->
+    p("insert_list_atomicity", fun() ->
+        T = ets:new(t, [set]),
+        true = ets:insert(T, {existing, original}),
+        Invalid = failure_and_contents(fun() -> ets:insert(T, [{new, 1}, not_tuple]) end, T),
+        Improper = failure_and_contents(fun() -> ets:insert(T, [{new, 1} | invalid_tail]) end, T),
+        Exists = ets:insert_new(T, [{new, 1}, {existing, replaced}]),
+        Unchanged = lists:sort(ets:tab2list(T)),
+        Added = ets:insert_new(T, [{duplicate, first}, {duplicate, last}]),
+        {Invalid, Improper, Exists, Unchanged, Added, ets:lookup(T, duplicate)}
+    end),
     p("new_non_atom_name_badarg", fun() ->
         ets:new({not_an_atom, value}, [])
     end),

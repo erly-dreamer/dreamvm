@@ -253,6 +253,8 @@ mod selected_call_trace;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_ets_delete;
 #[cfg(feature = "term-heap-kernel-migration")]
+mod selected_ets_insert;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod selected_config_fd;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -4917,6 +4919,7 @@ struct ResidentEtsHolder {
     match_evaluation: Option<dreamvm_ets::SelectedEtsPatternMatchWorkspace>,
     match_candidate: Option<dreamvm_term::OwnedTerm>,
     match_results: Vec<dreamvm_term::OwnedTerm>,
+    insert_batch: Option<selected_ets_insert::Batch>,
     select_delete_table: Option<Arc<ResidentEtsTable>>,
     select_delete: Option<selected_ets_delete::Publication>,
     tail_call: bool,
@@ -4927,6 +4930,8 @@ struct ResidentEtsHolder {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum ResidentEtsAction {
+    /// Resume point routing after one bounded insert-batch transition.
+    AdvanceInsertBatch,
     /// Freeze one exact directory generation and seed its nil tail.
     BeginAll,
     /// Build one public table handle onto the retained list tail.
@@ -23037,6 +23042,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             match_evaluation: None,
             match_candidate: None,
             match_results: Vec::new(),
+            insert_batch: None,
             select_delete_table: None,
             select_delete: None,
             tail_call: false,
@@ -23930,7 +23936,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn ets_insert_key_projection(
         &self,
         request: &ResidentEtsRequest,
-    ) -> Result<(ProcessWord, usize), ResidentEtsFailure> {
+    ) -> Result<(ProcessWord, usize, bool), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
         let ResidentEtsStage::ProjectInsertKey { table } = &holder.stage else {
@@ -23940,7 +23946,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .keypos()
             .checked_sub(1)
             .ok_or(ResidentEtsFailure::Table)?;
-        Ok((self.x_regs[1], key_index))
+        let source = holder
+            .insert_batch
+            .as_ref()
+            .and_then(|batch| batch.cursor)
+            .unwrap_or(self.x_regs[1]);
+        Ok((
+            source,
+            key_index,
+            holder
+                .insert_batch
+                .as_ref()
+                .is_some_and(|batch| batch.list_tail),
+        ))
     }
 
     /// Publish one allocation-free tuple-key projection into the holder.
@@ -23949,29 +23967,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn finish_ets_insert_key_projection(
         &mut self,
         request: &ResidentEtsRequest,
-        key: Option<ProcessWord>,
+        projection: Option<(ProcessWord, ProcessWord)>,
+        tail: Option<ProcessWord>,
     ) -> Result<(), ResidentEtsFailure> {
-        self.validate_ets_request(request)?;
-        let holder = self.resident_ets.as_mut().expect("validated holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
-        let ResidentEtsStage::ProjectInsertKey { table } = old else {
-            return Err(ResidentEtsFailure::StaleRequest);
-        };
-        let Some(key) = key else {
-            return Ok(());
-        };
-        holder.key_root = Some(key);
-        holder.stage = if table.ordered().is_some() {
-            let step = table
-                .ordered()
-                .expect("ordered table kind is stable")
-                .snapshot()
-                .query();
-            ResidentEtsStage::OrderedCandidates { table, step }
-        } else {
-            ResidentEtsStage::Hash { table }
-        };
-        Ok(())
+        self.finish_ets_insert_member(request, projection, tail)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -24333,8 +24332,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<ResidentEtsAction, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
-        let operation = request.operation;
         let holder = self.resident_ets.as_mut().expect("validated holder");
+        if selected_ets_insert::advance_validation(holder)? {
+            return Ok(ResidentEtsAction::AdvanceInsertBatch);
+        }
+        let operation = if holder.insert_batch.as_ref().is_some_and(|batch| batch.inserting)
+            && request.operation == ResidentEtsOperation::InsertNew {
+            ResidentEtsOperation::Insert
+        } else { request.operation };
         match &holder.stage {
             ResidentEtsStage::AllStart => Ok(ResidentEtsAction::BeginAll),
             ResidentEtsStage::AllBuild { next: 0, .. } => Ok(ResidentEtsAction::FinishAll),
@@ -24763,6 +24768,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::Missing { .. } if operation == ResidentEtsOperation::DeleteKey => {
                 Ok(ResidentEtsAction::Boolean(true))
             }
+            ResidentEtsStage::InsertNoop if holder.insert_batch.as_ref().is_some_and(|batch| batch.next < batch.roots.len()) => {
+                selected_ets_insert::advance_noop(holder)?;
+                Ok(ResidentEtsAction::AdvanceInsertBatch)
+            }
+            ResidentEtsStage::InsertNoop if holder.insert_batch.as_ref().is_some_and(|batch| batch.has_pending_mutation()) => Ok(ResidentEtsAction::CommitInsert),
             ResidentEtsStage::InsertNoop => Ok(ResidentEtsAction::Boolean(true)),
             ResidentEtsStage::SelectedHash { .. } | ResidentEtsStage::SelectedOrdered { .. }
                 if operation == ResidentEtsOperation::InsertNew =>
@@ -25707,7 +25717,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if object.is_some() {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
-            Ok(self.x_regs[1])
+            Ok(holder.insert_batch.as_ref().and_then(|batch| batch.roots.get(batch.next))
+                .map_or(self.x_regs[1], |roots| roots[0]))
         }
     }
 
@@ -25748,61 +25759,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentEtsRequest,
     ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
-        let holder = self.resident_ets.as_mut().expect("validated holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
-        let ResidentEtsStage::InsertSources {
-            route: Some(route),
-            key: Some(_),
-            object: Some(_),
-        } = old
-        else {
-            return Err(ResidentEtsFailure::StaleRequest);
-        };
-        let stale_table = match route {
-            ResidentEtsInsertRoute::HashPrepared { table, mutation } => {
-                let hash = table.hash().ok_or(ResidentEtsFailure::Table)?;
-                match hash.commit(mutation) {
-                    Ok(_) => return Ok(true),
-                    Err(failure) => {
-                        let (_mutation, rejection) = failure.into_parts();
-                        if rejection != dreamvm_ets::ResidentEtsSetCommitRejection::StalePublication
-                        {
-                            return Err(ResidentEtsFailure::Table);
-                        }
-                        table
-                    }
-                }
-            }
-            ResidentEtsInsertRoute::OrderedPrepared { table, mutation } => {
-                let ordered = table.ordered().ok_or(ResidentEtsFailure::Table)?;
-                match ordered.commit(mutation) {
-                    Ok(_) => return Ok(true),
-                    Err(failure) => {
-                        let (_mutation, rejection) = failure.into_parts();
-                        if rejection != dreamvm_ets::ResidentEtsOrderedRejection::StalePublication {
-                            return Err(ResidentEtsFailure::Table);
-                        }
-                        table
-                    }
-                }
-            }
-            _ => return Err(ResidentEtsFailure::StaleRequest),
-        };
-        holder.candidate_root = None;
-        holder.stage = if stale_table.ordered().is_some() {
-            let step = stale_table
-                .ordered()
-                .expect("ordered table kind is stable")
-                .snapshot()
-                .query();
-            ResidentEtsStage::OrderedCandidates {
-                table: stale_table,
-                step,
-            }
-        } else {
-            ResidentEtsStage::Hash { table: stale_table }
-        };
-        Err(ResidentEtsFailure::Retry)
+        selected_ets_insert::commit(self.resident_ets.as_mut().expect("validated holder"))
     }
 
     /// Publish one allocation-complete exact-key bucket removal.
@@ -27519,7 +27476,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ))
     }
 
-    /// Install the exact selected `load_nif/2` result for same-IP replay.
+    /// Retain the selected `load_nif/2` result and transfer its exact build request.
+    /// The caller settles this request before opcode replay, so initialization
+    /// and library lifecycle admission are not repeated.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn install_resident_nif_init_result(
@@ -46993,6 +46952,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .iter_mut()
                     .chain(self.parked_resident_ets_folds.iter_mut())
                 {
+                    if let Some(batch) = holder.insert_batch.as_mut() {
+                        batch.visit_roots_mut(|root| visit(InterpreterExecutionRootRole::ResidentEts, root));
+                    }
                     if let Some(key) = holder.key_root.as_mut() {
                         visit(InterpreterExecutionRootRole::ResidentEts, key);
                     }
@@ -47374,7 +47336,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .iter()
                         .chain(self.parked_resident_ets_folds.iter())
                         .map(|holder| {
-                            usize::from(holder.key_root.is_some())
+                            holder.insert_batch.as_ref().map_or(0, selected_ets_insert::Batch::root_count)
+                                + usize::from(holder.key_root.is_some())
                                 + usize::from(holder.candidate_root.is_some())
                                 + usize::from(holder.default_root.is_some())
                                 + usize::from(holder.result_root.is_some())
@@ -65781,6 +65744,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .expect("an ETS holder was admitted")
                             .stage = ResidentEtsStage::FoldStart { table };
                     } else if inserting {
+                        self.process.resident_ets.as_mut().expect("ETS holder")
+                            .insert_batch = Some(selected_ets_insert::Batch::new(
+                                &table, self.process.x_regs[1], operation));
                         self.process
                             .resident_ets
                             .as_mut()
@@ -65830,7 +65796,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ResidentEtsFailure::Table,
                         )));
                     };
-                    let route = match hash_table.snapshot().query(hash) {
+                    let route = match self.process.resident_ets.as_ref()
+                        .and_then(|holder| holder.insert_batch.as_ref())
+                        .map_or_else(|| hash_table.snapshot().query(hash), |batch| batch.hash_query(hash)) {
                         Ok(route) => route,
                         Err(_) => {
                             return Some(Err(InterpError::EtsSettlementFailed(
@@ -66092,7 +66060,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let mut fcalls = self.process.fcalls;
                     let result = self.selected_semantic_pair_with_resident_operands(
                         &Operand::Register(Register::X(1)),
-                        None,
+                        self.process.resident_ets.as_ref().and_then(|holder| holder.insert_batch.as_ref())
+                            .and_then(|batch| batch.roots.get(batch.next)).map(|pair| pair[0]),
                         &Operand::Register(Register::X(1)),
                         Some(candidate_root),
                         ip,
@@ -66311,6 +66280,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::SelectDeleteCount
                     | ResidentEtsStage::SelectedOrdered { .. }
                     | ResidentEtsStage::Missing { .. }
+                    | ResidentEtsStage::InsertNoop
                     | ResidentEtsStage::ProjectInsertKey { .. }
                     | ResidentEtsStage::MissingHashInsert { .. }
                     | ResidentEtsStage::MissingOrderedInsert { .. }
@@ -66335,8 +66305,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }));
                 }
                 Some(
-                    ResidentEtsStage::InsertNoop
-                    | ResidentEtsStage::Ready
+                    ResidentEtsStage::Ready
                     | ResidentEtsStage::Badarg
                     | ResidentEtsStage::SystemLimit,
                 ) => continue,

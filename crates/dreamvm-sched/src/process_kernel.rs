@@ -27649,20 +27649,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(failure) => abort(task, request, failure),
             },
             Action::ProjectInsertKey => {
-                let (tuple, index) = match task.interp.ets_insert_key_projection(&request) {
+                match task.interp.reserve_ets_insert_member(&request) {
+                    Ok(()) => {}
+                    Err(Failure::Allocation) => return RunningResidentMaterialization::Retry(request),
+                    Err(failure) => return abort(task, request, failure),
+                }
+                let (source, index, list_tail) = match task.interp.ets_insert_key_projection(&request) {
                     Ok(projection) => projection,
                     Err(failure) => return abort(task, request, failure),
                 };
+                let mut object = source;
                 let mut key = heap_scope.nil();
-                let projected = match heap_scope.project_tuple_element_into(tuple, index, &mut key)
-                {
-                    Ok(projected) => projected,
+                let tuple = if list_tail { Ok(false) } else { heap_scope.project_tuple_element_into(source, index, &mut key) };
+                let (projection, tail) = match tuple {
+                    Ok(true) => (Some((object, key)), None),
+                    Ok(false) => {
+                        let mut cursor = source;
+                        match heap_scope.project_list_cell_into(&mut cursor, &mut object) {
+                            Ok(dreamvm_term::RegionSetResidentListCell::Cons) => {
+                                match heap_scope.project_tuple_element_into(object, index, &mut key) {
+                                    Ok(true) => (Some((object, key)), Some(cursor)),
+                                    Ok(false) => (None, Some(cursor)),
+                                    Err(_) => return abort(task, request, Failure::Projection),
+                                }
+                            }
+                            Ok(dreamvm_term::RegionSetResidentListCell::Nil) => (None, None),
+                            Ok(dreamvm_term::RegionSetResidentListCell::Improper) => (None, Some(cursor)),
+                            Err(_) => return abort(task, request, Failure::Projection),
+                        }
+                    }
                     Err(_) => return abort(task, request, Failure::Projection),
                 };
-                match task
-                    .interp
-                    .finish_ets_insert_key_projection(&request, projected.then_some(key))
-                {
+                match task.interp.finish_ets_insert_key_projection(&request, projection, tail) {
                     Ok(()) => RunningResidentMaterialization::Installed,
                     Err(failure) => abort(task, request, failure),
                 }
@@ -27705,7 +27723,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Ok(()) => RunningResidentMaterialization::Installed,
                         Err(failure) => abort(task, request, failure),
                     },
-                    Ok(false) => abort(task, request, Failure::Table),
+                    Ok(false) => RunningResidentMaterialization::Installed,
                     Err(Failure::Retry | Failure::Allocation | Failure::RootInventory) => {
                         RunningResidentMaterialization::Retry(request)
                     }
@@ -27741,6 +27759,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(failure) => abort(task, request, failure),
             },
+            Action::AdvanceInsertBatch => RunningResidentMaterialization::Installed,
             Action::AdvanceLookup => match task.interp.advance_ets_lookup(&request) {
                 Ok(_) => RunningResidentMaterialization::Installed,
                 Err(Failure::Allocation | Failure::RootInventory) => {
