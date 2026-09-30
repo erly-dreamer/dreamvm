@@ -5,7 +5,7 @@ use sdk::process::ServiceContext as SvcCtx;
 use sdk::process::raw::Context as Ctx;
 
 use sdk::prelude::*;
-use sdk::bif::{CancelToken, Exception, ReprView, Term, bif};
+use sdk::bif::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermIntegerSignMagnitude, CancelToken, Exception, ReprView, Term, bif};
 use sdk::env::EnvOps;
 use sdk::codec::{
     BeamException, ConvError, ConvErrorPathSegment, Inspect, IoData, TermBuilder, TermRef,
@@ -34,11 +34,9 @@ use sdk::process::{
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
     Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
     SupervisorStartError, ThreadCtx, TryRecvError, WaitError, atom,
-    register_native_typed_gen_server,
 };
 use sdk::process::raw::{
-    Call, CallReply, CastReply, EffectError, EtfTerm, GenServer, InfoReply, NativeFiber,
-    register_native_fiber, register_native_gen_server,
+    Call, CallReply, CastReply, EffectError, EtfTerm, GenServer, InfoReply,
 };
 use sdk::resources::{
     NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
@@ -234,8 +232,9 @@ pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
     arity = 1,
     cost = 1
 )]
-fn echo(value: Term) -> Result<Term, Exception> {
-    Ok(value)
+fn echo<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+    call.return_argument(args, 0)
+        .expect("echo publishes its exact lexical argument once")
 }
 
 #[bif(
@@ -244,8 +243,17 @@ fn echo(value: Term) -> Result<Term, Exception> {
     arity = 1,
     cost = 1
 )]
-fn increment(value: u64) -> u64 {
-    value + 1
+fn increment<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+    let value = match args.with_term_ref(0, |term| term.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => value,
+        Ok(Ok(_)) => return call.raise(ExceptionSpec::BadArg).expect("one terminal"),
+        _ => return call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
+    };
+    let value = value + 1;
+    call.return_built(args, &[], move |builder| {
+        let value = builder.unsigned_integer(value)?;
+        builder.select(value)
+    }).expect("install exact unsigned result")
 }
 
 #[derive(Decode)]
@@ -1428,26 +1436,17 @@ pub fn shutdown_outcome_name(outcome: ShutdownOutcome) -> &'static str {
     }
 }
 
-/// Typed service state exposed through the SDK inspection contract.
-#[derive(Inspect)]
+/// Typed service state admitted through a service specification.
 pub struct Counter {
     calls: u64,
 }
 
-impl Counter {
-    fn from_beam_args(_args: Vec<OwnedTerm>) -> Result<Self, String> {
-        Ok(Self { calls: 0 })
-    }
-}
 
 impl TypedGenServer for Counter {
     type Calls = calls![Ping];
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn inspect_state(&self) -> Option<&dyn Inspect> {
-        Some(self)
-    }
 }
 
 impl HandleCall<Ping> for Counter {
@@ -1504,7 +1503,10 @@ pub fn stop_with_reason(reason: OwnedTerm) -> TypedAction {
     TypedAction::Stop { reason }
 }
 
-register_native_typed_gen_server!(native_sdk_counter, Counter, Counter::from_beam_args);
+/// Construct the typed callback through the VM's current service admission.
+pub fn counter_service() -> ServiceSpec {
+    ServiceSpec::typed(|| Counter { calls: 0 })
+}
 
 /// Raw callback fixture registered under the type name used by the committed
 /// `native_spawn_contract` BEAM module.
@@ -1554,18 +1556,15 @@ impl GenServer for RawPlanner {
     }
 }
 
-register_native_gen_server!(typed_planner, RawPlanner);
-
-/// Native fiber fixture registered through the public SDK facade.
-pub struct Watcher;
-
-impl NativeFiber for Watcher {
-    fn run(_fiber: &mut Fiber<'_>, _node: Node, _init_args: EtfTerm) -> Result<(), ExitReason> {
-        Ok(())
-    }
+/// Construct the ETF callback with its existing initialization protocol.
+pub fn planner_service(initial: i32) -> ServiceSpec {
+    ServiceSpec::gen_server::<RawPlanner>(EtfTerm::Integer(initial))
 }
 
-register_native_fiber!(native_sdk_watcher, Watcher);
+/// Construct a VM-owned fiber using the current native terminal contract.
+pub fn watcher_process() -> sdk::process::FiberProcessSpec {
+    ProcessSpec::fiber(|_fiber| -> Result<(), sdk::process::SelectedNativeExitSource> { Ok(()) })
+}
 
 #[cfg(test)]
 mod tests {
@@ -2033,7 +2032,7 @@ mod tests {
     }
 
     #[test]
-    fn renamed_facade_registers_and_runs_a_raw_beam_started_gen_server() {
+    fn renamed_facade_runs_an_etf_service_and_real_beam_native_info() {
         let scratch = TestWorkspace::new("raw-registration");
         let scratch = scratch.path();
         let ebin = scratch.join("native_sdk_fixture-0.0.0/ebin");
@@ -2048,26 +2047,21 @@ mod tests {
 
         let vm = Vm::start_blocking(VmConfig::new().library_dir(&scratch))
             .expect("start external consumer VM");
-        let _: OwnedTerm = vm
-            .node()
-            .eval_blocking(
-                "native_spawn_contract",
-                "run",
-                &[] as &[i64],
-                Duration::from_secs(2),
-            )
-            .expect("interpreted BEAM reaches the raw registration");
+        let planner = vm.node()
+            .spawn_service_blocking(crate::planner_service(7).registered(atom("typed_planner")))
+            .expect("admit ETF service through the current specification");
+        assert_eq!(planner.call_blocking(RawAdd { value: 35 }, Duration::from_secs(2))
+            .expect("raw service answers through its ETF callback"), 42);
+        let waiting = vm.node().spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            while let Some(_delivery) = ctx.recv::<Ping>().await {}
+            Ok(())
+        })).expect("admit live native process for real BEAM inspection");
+        let visible: bool = vm.node().eval_blocking(
+            "native_spawn_contract", "native_info_contract", &[waiting.pid().clone()],
+            Duration::from_secs(2),
+        ).expect("committed BEAM inspects the current native owner");
+        assert!(visible);
 
-        assert_eq!(
-            vm.node()
-                .call_blocking(
-                    atom("typed_planner"),
-                    RawAdd { value: 35 },
-                    Duration::from_secs(2),
-                )
-                .expect("raw service answers through its ETF callback"),
-            42
-        );
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 
