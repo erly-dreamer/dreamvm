@@ -483,7 +483,11 @@ The displaced owning-Term callbacks and raw monitor-node helper are removed.
 `erlang:node/0` reads no `Term` argument slice and returns the exact node atom
 through the owner-local immediate atom terminal. `erlang:self/0` validates the
 scheduler's exact current process identity against its caller and returns that
-canonical PID through the ordinary destination-scoped build transaction. Cost,
+canonical PID through the ordinary destination-scoped build transaction.
+`erlang:group_leader/0` reads that caller's I/O leader from the same resident
+owner and builds its canonical PID through this transaction. Child admission
+preserves inherited leader identity, while an unset root field denotes self.
+The displaced owning zero-arity group-leader callback is removed. Cost,
 body, synchronous terminal, and panic contracts match the selected stateless
 table without merging the process capability pole into the stateless registry.
 These lexical rows are the only linked implementations of their MFAs; the

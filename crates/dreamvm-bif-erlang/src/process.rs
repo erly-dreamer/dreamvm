@@ -4656,16 +4656,14 @@ pub const GROUP_LEADER0_COST: u32 = 1;
 /// Reduction cost for `erlang:group_leader/2`.
 pub const GROUP_LEADER2_COST: u32 = 1;
 
-/// `erlang:group_leader/0` -- return the calling process's group leader pid.
+/// Return the calling process's group leader PID for I/O routing.
 ///
-/// OTP: `BIF_P->group_leader` (`bif.c::group_leader_0`). Every BEAM process
-/// has a GL field used for I/O redirection. When the field has never been
-/// explicitly set (v0.5: `group_leader` is `None`) the OTP-faithful fallback
-/// is `self()`: the root process is its own GL (`erl_process.c` initialises
-/// new processes with the parent's GL; the root process gets itself).
+/// For example, `group_leader()` identifies the process that receives ordinary
+/// I/O requests. Children inherit their parent's group leader; a root process
+/// without an explicit leader is its own group leader.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `group_leader_0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// OTP source: `erts/emulator/beam/bif.c::group_leader_0`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "group_leader",
@@ -4673,15 +4671,28 @@ pub const GROUP_LEADER2_COST: u32 = 1;
     cost = 1,
     wants_process = true
 )]
-fn bif_group_leader_0(
+fn bif_group_leader_0_selected<'call>(
     caller: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let caller_erl = local_pid_key(caller, table)?;
-    let gl_pid = table
-        .group_leader(&caller_erl)
-        .unwrap_or_else(|| caller.clone());
-    Ok(Term::pid(gl_pid))
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("an invalid caller leaves the exception terminal available");
+    }
+    let Some(leader) = process.current_group_leader() else {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("a missing caller leaves the exception terminal available");
+    };
+    match call.return_pid(args, leader) {
+        Ok(outcome) => outcome,
+        Err(_) => call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected PID build leaves the exception terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------

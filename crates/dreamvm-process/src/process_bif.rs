@@ -1552,6 +1552,20 @@ impl<'resident> ProcessBifContext<'resident> {
         self.residents.current_pid()
     }
 
+    /// Return the current process's canonical group leader for I/O routing.
+    ///
+    /// An unset root-process field denotes the process itself; child admission
+    /// retains the parent's group leader through the same resident owner.
+    #[must_use]
+    pub fn current_group_leader(&self) -> Option<Pid> {
+        let caller = self.residents.current_pid()?;
+        Some(
+            self.residents
+                .group_leader(caller)
+                .unwrap_or_else(|| caller.clone()),
+        )
+    }
+
     /// Resolve one canonical atom through the VM-local name registry.
     ///
     /// The result owns only the canonical PID or port identity. The selected
