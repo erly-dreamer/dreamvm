@@ -16,7 +16,7 @@
 %% filter/2, filtermap/2, map/2, fold/3, foreach/2, with/2, without/2) and the
 %% erts map BIFs for the native surface.
 -module(maps_advanced_diff).
--export([run/0]).
+-export([run/0, iterator_contract/0]).
 
 -define(M3, #{1 => 10, 2 => 20, 3 => 30}).
 
@@ -24,6 +24,7 @@ run() ->
     Ma = ?M3,
     Mb = #{2 => 200, 3 => 300, 4 => 400},
     [
+        {iterator_contract, iterator_contract()},
         %% --- groups_from_list/2: group by key fun ----------------------------
         {g2_even_odd,
          norm(maps:groups_from_list(fun(X) -> X rem 2 end, [1, 2, 3, 4, 5, 6, 7]))},
@@ -176,3 +177,30 @@ consume(I) ->
         none -> [];
         {K, _V, Next} -> [K | consume(Next)]
     end.
+
+%% Numeric iterator paths belong to their originating VM and map layout.
+%% Drive returned paths through the ordinary maps module, and compare only
+%% portable associations. List mode must preserve its supplied accumulator.
+iterator_contract() ->
+    M = large(),
+    Expected = norm(M),
+    Traversal = lists:sort(consume_associations(maps:iterator(M))),
+    WithTail = finish_map_list(erts_internal:map_next(0, M, [sentinel])),
+    {Traversal =:= Expected,
+     WithTail =:= maps:to_list(M) ++ [sentinel],
+     [reason(fun() -> erts_internal:map_next(0, M, invalid_mode) end),
+      reason(fun() -> erts_internal:map_next(0, notamap, iterator) end),
+      reason(fun() -> erts_internal:map_next(-(1 bsl 80), M, iterator) end),
+      reason(fun() -> erts_internal:map_next([missing], M, iterator) end),
+      reason(fun() -> erts_internal:map_next([1 | improper], M, iterator) end),
+      reason(fun() -> erts_internal:map_next(invalid_path, M, iterator) end)]}.
+
+consume_associations(I) ->
+    case maps:next(I) of
+        none -> [];
+        {K, V, Next} -> [{K, V} | consume_associations(Next)]
+    end.
+
+finish_map_list([Path, M | Acc]) when is_integer(Path), is_map(M) ->
+    finish_map_list(erts_internal:map_next(Path, M, Acc));
+finish_map_list(Acc) -> Acc.

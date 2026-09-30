@@ -50,6 +50,10 @@ const OTP_EXPECTED: &[(&str, &str)] = &[
     ("with", "[{1, 10}, {3, 30}]"),
     ("without", "[{1, 10}, {3, 30}]"),
     ("take", "{20, [{1, 10}, {3, 30}]}"),
+    (
+        "iterator_contract",
+        "{true, true, [badarg, badarg, badarg, badarg, badarg, badarg]}",
+    ),
     ("kv_zip_small", "true"),
     ("kv_zip_large", "true"),
     ("iter_ordered_small", "true"),
