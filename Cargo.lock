@@ -5536,6 +5536,8 @@ dependencies = [
  "dreamvm-code-server",
  "dreamvm-error",
  "dreamvm-etf",
+ "dreamvm-ir",
+ "dreamvm-loader",
  "dreamvm-nif",
  "dreamvm-process",
  "dreamvm-resources",
