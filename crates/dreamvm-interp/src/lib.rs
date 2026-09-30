@@ -6304,6 +6304,8 @@ struct SelectedCallTraceEvaluationHolder {
     tail_call: bool,
     caller_mfa: Option<(Atom, Atom, u32)>,
     process_dump: Vec<u8>,
+    caller_line: Option<ResidentStacktraceFrame>,
+    stack_frames: Vec<ResidentStacktraceFrame>,
     next_route: usize,
     workspace: Option<SelectedTraceMatchEvaluationWorkspace>,
     pending_emission: Option<SelectedCallTracePendingEmission>,
@@ -36478,6 +36480,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: &SelectedTracePatternSourceRequest,
         cohort: dreamvm_term::OwnedTermCohort,
+        backtrace_depth: usize,
     ) -> Result<
         (),
         (
@@ -36506,7 +36509,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         assert!(sources.next().is_none());
         let target = holder.plan.subject.target();
         holder.state = SelectedTracePatternCompileState::Compiling(
-            SelectedTraceMatchCompileWorkspace::new(source, target),
+            SelectedTraceMatchCompileWorkspace::with_backtrace_depth(
+                source,
+                target,
+                backtrace_depth,
+            ),
         );
         Ok(())
     }
@@ -54958,6 +54965,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 tail_call: false,
                 caller_mfa: None,
                 process_dump: Vec::new(),
+                caller_line: None,
+                stack_frames: Vec::new(),
                 next_route: 0,
                 workspace: None,
                 pending_emission: None,
@@ -55536,6 +55545,114 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok((caller, dump))
     }
 
+    /// Capture logical continuation metadata before the trace body executes.
+    /// The depth comes from the immutable program's OTP compilation option.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn capture_selected_call_frames(
+        &self,
+        tail_call: bool,
+        cap: usize,
+    ) -> Result<
+        (
+            Option<ResidentStacktraceFrame>,
+            Vec<ResidentStacktraceFrame>,
+        ),
+        InterpError,
+    > {
+        let current = self.cur_module.owner().dispatch_borrow();
+        let failure = || InterpError::SelectedTraceSemanticService {
+            resume_ip: self.process.ip,
+            allocation_retry: true,
+        };
+        let describe =
+            |module: &ExecutionModuleDispatchBorrow, function_ip: usize, line_ip: usize| {
+                if function_ip >= module.instructions.len() {
+                    return None;
+                }
+                let function = module.function_at_ip(function_ip)?;
+                let (file, line) = module
+                    .location_at_ip(line_ip)
+                    .map(|location| (Some(location.file), location.line))
+                    .unwrap_or((None, 0));
+                Some(ResidentStacktraceFrame {
+                    module: module.atom(module.name).atom().clone(),
+                    function: module.atom(function.name).atom().clone(),
+                    arity: i64::from(function.arity),
+                    file,
+                    line,
+                })
+            };
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(cap).map_err(|_| failure())?;
+        let mut caller = None;
+        let mut previous: Option<(ExecutionModuleDispatchBorrow, usize)> = None;
+        if !tail_call {
+            let cp = self.process.ip.saturating_add(1);
+            caller = describe(&current, self.process.ip, cp);
+            if cap != 0 {
+                if let Some(frame) = describe(&current, self.process.ip, self.process.ip) {
+                    frames.push(frame);
+                }
+            }
+            previous = Some((current.shared_dispatch_borrow(), cp));
+        }
+        let mut active = None;
+        let mut caller_pending = tail_call;
+        for frame in self.process.call_stack.iter().rev() {
+            if frame.return_ip == TAIL_TRACE_RETURN_SENTINEL
+                || frame
+                    .return_trace
+                    .as_ref()
+                    .is_some_and(|mark| mark.native_origin.is_some())
+            {
+                continue;
+            }
+            let (module, cp) = if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+                // An ETS callback's sentinel represents its original caller
+                // continuation. A root termination sentinel has no real CP.
+                let parent = frame.resident_ets_fold.and_then(|sentinel| {
+                    self.process
+                        .parked_resident_ets_folds
+                        .iter()
+                        .rev()
+                        .find(|holder| holder.generation == sentinel.generation)
+                });
+                if let Some(parent) = parent {
+                    (&parent.owner, parent.resume_ip.saturating_add(1))
+                } else {
+                    caller_pending = false;
+                    continue;
+                }
+            } else {
+                let module = match &frame.return_module {
+                    Some(owner) => {
+                        active = Some(owner.dispatch_borrow());
+                        active.as_ref().expect("a return owner was retained")
+                    }
+                    None => active.as_ref().unwrap_or(&current),
+                };
+                (module, frame.return_ip)
+            };
+            if caller_pending {
+                caller = describe(module, cp, cp);
+                caller_pending = false;
+            }
+            let duplicate = previous.as_ref().is_some_and(|(owner, previous_cp)| {
+                *previous_cp == cp && owner.same_dispatch_owner(module)
+            });
+            if !duplicate && frames.len() < cap {
+                if let Some(frame) = describe(module, cp.saturating_sub(1), cp.saturating_sub(1)) {
+                    frames.push(frame);
+                }
+            }
+            previous = Some((module.shared_dispatch_borrow(), cp));
+            if !caller_pending && frames.len() == cap {
+                break;
+            }
+        }
+        Ok((caller, frames))
+    }
+
     /// Finish every selected call route before the callee body becomes live.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_call_trace_preflight(
@@ -55663,6 +55780,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     resume_ip: self.process.ip,
                     allocation_retry: true,
                 })?;
+            let mut stack_depth = 0;
+            for route in &routes {
+                if let dreamvm_trace::registry::SelectedCallTracePattern::Program(program) =
+                    &route.pattern
+                {
+                    let program = program
+                        .clone()
+                        .downcast_arc::<SelectedTraceMatchProgram>()
+                        .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
+                    stack_depth = stack_depth.max(program.backtrace_depth());
+                }
+            }
+            let (caller_line, stack_frames) =
+                self.capture_selected_call_frames(tail_call, stack_depth)?;
             let (caller_mfa, process_dump) = self.capture_selected_call_context(tail_call)?;
             let generation = self
                 .process
@@ -55687,6 +55818,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 tail_call,
                 caller_mfa,
                 process_dump,
+                caller_line,
+                stack_frames,
                 next_route: 0,
                 workspace: None,
                 pending_emission: None,
@@ -55740,6 +55873,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             tracee: &holder.tracee,
                             caller: &holder.caller_mfa,
                             dump: &holder.process_dump,
+                            caller_line: &holder.caller_line,
+                            stack_frames: &holder.stack_frames,
                         },
                         budget,
                     );

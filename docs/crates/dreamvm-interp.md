@@ -246,8 +246,13 @@ current session flags govern call and terminal emission. Enable, disable and
 trace body actions bind their flag inputs to the same yielding root slab and
 reuse the selected trace membership publication transaction. The existing
 flag-list parser processes disable before enable without replaying a committed
-mutation. Additional trace body operations remain required before this whole
-authority can retire.
+mutation. Caller-line and current-stack recipes consume frozen logical
+continuation metadata through the same canonical result builder. The compiler
+captures the calling VM's backtrace depth; later flag changes cannot alter
+that program's stack-depth clamp. Caller-line uses undefined for absent source
+locations; stack capture skips trace frames and consecutive duplicate CPs.
+The complete ordinary trace boundary must still be verified before its old
+reader family can retire.
 
 Pattern source selection uses the existing ETS evaluator for container shape,
 qualified literals, repeated variables and exact map-key lookup. Guard and

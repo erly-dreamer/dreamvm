@@ -335,6 +335,7 @@ pub struct SelectedTraceMatchProgram {
     identity: u64,
     source: OwnedTerm,
     target: TraceMatchSpecTarget,
+    backtrace_depth: usize,
     nodes: Vec<SourceNode>,
     edges: Vec<SourceEdge>,
     root: SourceNodeId,
@@ -355,6 +356,12 @@ impl dreamvm_trace::registry::SelectedTraceMatchProgram for SelectedTraceMatchPr
 }
 
 impl SelectedTraceMatchProgram {
+    /// Depth captured when the trace pattern is compiled, as in OTP dmc_current_stacktrace.
+    #[must_use]
+    pub const fn backtrace_depth(&self) -> usize {
+        self.backtrace_depth
+    }
+
     /// Target-specific trace dialect used for validation.
     #[must_use]
     pub const fn target(&self) -> TraceMatchSpecTarget {
@@ -2005,6 +2012,7 @@ enum ValidationTask {
 #[doc(hidden)]
 pub struct SelectedTraceMatchCompileWorkspace {
     target: TraceMatchSpecTarget,
+    backtrace_depth: usize,
     ets_pattern: bool,
     ets_object: bool,
     ets_events: Vec<OwnedTermBoundedVisitEvent>,
@@ -2551,6 +2559,7 @@ impl SelectedTraceMatchCompileWorkspace {
     pub fn new(source: OwnedTerm, target: TraceMatchSpecTarget) -> Self {
         Self {
             target,
+            backtrace_depth: 8,
             ets_pattern: false,
             ets_object: false,
             ets_events: Vec::new(),
@@ -2564,6 +2573,20 @@ impl SelectedTraceMatchCompileWorkspace {
             state: CompileState::Reading,
             failed_source: None,
         }
+    }
+
+    /// Start one trace compile with the calling VM's current backtrace depth.
+    /// The immutable program retains this value across all compile retries and
+    /// later VM flag changes; it is not a term graph limit.
+    #[must_use]
+    pub fn with_backtrace_depth(
+        source: OwnedTerm,
+        target: TraceMatchSpecTarget,
+        depth: usize,
+    ) -> Self {
+        let mut workspace = Self::new(source, target);
+        workspace.backtrace_depth = depth;
+        workspace
     }
 
     /// Compile one ETS object pattern with the same bounded structural
@@ -2842,6 +2865,7 @@ impl SelectedTraceMatchCompileWorkspace {
                         identity: NEXT_SELECTED_TRACE_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
                         source,
                         target: self.target,
+                        backtrace_depth: self.backtrace_depth,
                         nodes,
                         edges,
                         root,
@@ -2960,6 +2984,13 @@ pub enum SelectedTraceValueRecipeOpcode {
     Map,
     Call(SelectedTraceCallOpcode),
     Sequence,
+    /// Live caller continuation metadata with its optional source location.
+    CallerLine,
+    /// Continuation stack metadata at the depth frozen by compilation.
+    CurrentStacktrace {
+        /// Effective depth after OTP's compile-time clamp.
+        depth: usize,
+    },
 }
 
 struct ValueRecipeNode {
@@ -3633,6 +3664,32 @@ impl SelectedTraceMatchEvaluationWorkspace {
                         None,
                         0,
                     ),
+                    SelectedTraceCallOpcode::CallerLine => {
+                        (SelectedTraceValueRecipeOpcode::CallerLine, None, 0)
+                    }
+                    SelectedTraceCallOpcode::CurrentStacktrace => {
+                        let depth = if arity == 1 {
+                            self.program.backtrace_depth
+                        } else {
+                            let edge = self.source_edge(operator.next.ok_or(
+                                SelectedTraceMatchEvaluationRejection::ProgramMalformed,
+                            )?)?;
+                            let SourceNodeKind::Small(depth) = self.source_node(edge.child)?.kind
+                            else {
+                                return Err(
+                                    SelectedTraceMatchEvaluationRejection::ProgramMalformed,
+                                );
+                            };
+                            usize::try_from(depth)
+                                .unwrap_or(usize::MAX)
+                                .min(self.program.backtrace_depth)
+                        };
+                        (
+                            SelectedTraceValueRecipeOpcode::CurrentStacktrace { depth },
+                            None,
+                            0,
+                        )
+                    }
                     SelectedTraceCallOpcode::ProcessDump => (
                         SelectedTraceValueRecipeOpcode::InputRole(
                             SelectedTraceInputRole::ProcessDump,
@@ -4559,6 +4616,7 @@ mod tests {
             identity: NEXT_SELECTED_TRACE_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
             source: OwnedTerm::portable_nil(),
             target,
+            backtrace_depth: 8,
             nodes: builder.nodes,
             edges: builder.edges,
             root: builder.root.unwrap(),
@@ -4602,6 +4660,7 @@ mod tests {
             identity: NEXT_SELECTED_TRACE_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
             source: OwnedTerm::portable_nil(),
             target: TraceMatchSpecTarget::Call,
+            backtrace_depth: 8,
             nodes: builder.nodes,
             edges: builder.edges,
             root: builder.root.unwrap(),

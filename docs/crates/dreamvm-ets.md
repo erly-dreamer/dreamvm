@@ -32,7 +32,10 @@ resident term owner. `SelectedTraceMatchCompileWorkspace` and
 `SelectedTraceMatchEvaluationWorkspace` compile and evaluate the pinned OTP
 trace-pattern dialect with bounded requests. The compiler retains a detached
 pattern source until the program is complete; the evaluator uses rootless
-input paths and typed semantic requests.
+input paths and typed semantic requests. Call patterns retain the VM's
+backtrace-depth option at compilation and lower current-stacktrace expressions
+into depth-qualified recipes, matching OTP's compile-time clamp. Runtime
+metadata providers and canonical term builders execute these recipes.
 
 `ResidentEtsTable::begin_binary_info` freezes one immutable table version and
 walks table-owned binary roots with a bounded cursor. `snapshot_all` freezes

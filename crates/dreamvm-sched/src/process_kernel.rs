@@ -14245,6 +14245,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         use dreamvm_interp::SelectedTracePatternSourceFailure as Failure;
 
+        let Some(vm) = self.vm_registries else {
+            return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
+        };
+        let backtrace_depth = vm.spawn_defaults.get().backtrace_depth;
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
         let progress = self.with_running_root_inventory(
@@ -14253,7 +14257,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             y_extent,
             root_plan,
             |term_lease, inventory| {
-                inventory.advance_selected_trace_pattern_detach(heap_scope, term_lease, &request)
+                inventory.advance_selected_trace_pattern_detach(
+                    heap_scope,
+                    term_lease,
+                    &request,
+                    backtrace_depth,
+                )
             },
         );
         let abort = |task: &mut crate::Task<crate::LatencyPolicy>, failure| {

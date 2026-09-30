@@ -4924,6 +4924,7 @@ impl<'roots> RunningRootInventory<'roots> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::SelectedTracePatternSourceRequest,
+        backtrace_depth: usize,
     ) -> Result<RunningSelectedTracePatternDetachOutcome, RunningSelectedTracePatternDetachFailure>
     {
         let Self { scope, plan } = self;
@@ -5051,7 +5052,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         work_charged: charged(work_charged),
                     })?;
                 if let Err((failure, cohort)) =
-                    interp.finish_selected_trace_pattern_detach(request, cohort)
+                    interp.finish_selected_trace_pattern_detach(request, cohort, backtrace_depth)
                 {
                     drop(cohort);
                     return Err(RunningSelectedTracePatternDetachFailure::Request(failure));

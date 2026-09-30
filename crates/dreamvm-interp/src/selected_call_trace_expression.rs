@@ -17,6 +17,8 @@ pub(crate) struct Context<'a> {
     pub tracee: &'a dreamvm_term::Pid,
     pub caller: &'a Option<(Atom, Atom, u32)>,
     pub dump: &'a [u8],
+    pub caller_line: &'a Option<super::super::ResidentStacktraceFrame>,
+    pub stack_frames: &'a [super::super::ResidentStacktraceFrame],
 }
 
 struct Frame {
@@ -697,6 +699,12 @@ impl Expression {
                     "false"
                 })));
             }
+            Op::CallerLine | Op::CurrentStacktrace { .. } if frame.gathered.is_empty() => {
+                self.build = Some(OwnedBuild {
+                    sources: Vec::new(),
+                    plan: frame_metadata_plan(frame.opcode, context)?,
+                });
+            }
             Op::Call(Call::SelfPid | Call::Caller | Call::ProcessDump)
                 if frame.gathered.is_empty() =>
             {
@@ -779,4 +787,68 @@ fn virtual_plan(
         builder.select_result(value)
     })
     .map_err(build_failure)
+}
+
+fn frame_metadata_plan(
+    opcode: Op,
+    context: &Context<'_>,
+) -> Result<PreparedTermBuildPlan, Failure> {
+    PreparedTermBuildPlan::build(0, |builder, _| {
+        let result = match opcode {
+            Op::CallerLine => match context.caller_line {
+                Some(frame) => {
+                    let module = builder.atom(frame.module.clone())?;
+                    let function = builder.atom(frame.function.clone())?;
+                    let arity = builder.small(frame.arity)?;
+                    let location = match &frame.file {
+                        Some(file) => {
+                            let file = frame_file_charlist(builder, file)?;
+                            let line = builder.small(i64::from(frame.line))?;
+                            builder.tuple(&[file, line])?
+                        }
+                        None => builder.atom(Atom::known("undefined"))?,
+                    };
+                    builder.tuple(&[module, function, arity, location])?
+                }
+                None => builder.atom(Atom::known("undefined"))?,
+            },
+            Op::CurrentStacktrace { depth } => {
+                let mut list = builder.nil()?;
+                for frame in context.stack_frames.iter().take(depth).rev() {
+                    let module = builder.atom(frame.module.clone())?;
+                    let function = builder.atom(frame.function.clone())?;
+                    let arity = builder.small(frame.arity)?;
+                    let mut location = builder.nil()?;
+                    if let Some(file) = &frame.file {
+                        let file = frame_file_charlist(builder, file)?;
+                        let file_key = builder.atom(Atom::known("file"))?;
+                        let file = builder.tuple(&[file_key, file])?;
+                        let line = builder.small(i64::from(frame.line))?;
+                        let line_key = builder.atom(Atom::known("line"))?;
+                        let line = builder.tuple(&[line_key, line])?;
+                        location = builder.cons(line, location)?;
+                        location = builder.cons(file, location)?;
+                    }
+                    let frame = builder.tuple(&[module, function, arity, location])?;
+                    list = builder.cons(frame, list)?;
+                }
+                list
+            }
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        builder.select_result(result)
+    })
+    .map_err(build_failure)
+}
+
+fn frame_file_charlist<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    file: &str,
+) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for character in file.chars().rev() {
+        let value = builder.small(i64::from(u32::from(character)))?;
+        list = builder.cons(value, list)?;
+    }
+    Ok(list)
 }
