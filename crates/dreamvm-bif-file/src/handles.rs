@@ -459,6 +459,9 @@ pub(crate) fn selected_handle_io(
 ) -> crate::trap::FileTrapTerminal {
     use crate::trap::{FileReply, FileTrapTerminal};
     use std::io::{ErrorKind, Write};
+    if token.is_cancelled() {
+        return FileTrapTerminal::Return(FileReply::error_named("closed"));
+    }
     let reply = match request {
         SelectedHandleRequest::Position(handle, mark, offset) => {
             return selected_seek(&handle, mark, offset, &token);
@@ -476,6 +479,9 @@ pub(crate) fn selected_handle_io(
                 .read_state
                 .lock()
                 .expect("file read state lock poisoned");
+            if token.is_cancelled() {
+                return FileTrapTerminal::Return(FileReply::error_named("closed"));
+            }
             if !state.buffer.is_empty() {
                 let offset = state.buffer.len() as i64;
                 state.buffer.clear();
@@ -493,6 +499,9 @@ pub(crate) fn selected_handle_io(
         }
         SelectedHandleRequest::Sync(handle, data_only) => {
             let guard = handle.file_ref().lock().expect("file sync lock poisoned");
+            if token.is_cancelled() {
+                return FileTrapTerminal::Return(FileReply::error_named("closed"));
+            }
             let Some(file) = guard.as_ref() else {
                 return FileTrapTerminal::Return(FileReply::error_named("einval"));
             };
@@ -526,6 +535,9 @@ pub(crate) fn selected_handle_io(
                 .read_state
                 .lock()
                 .expect("file read state lock poisoned");
+            if token.is_cancelled() {
+                return FileTrapTerminal::Return(FileReply::error_named("closed"));
+            }
             if !state.buffer.is_empty() {
                 use std::io::{Seek, SeekFrom};
                 let offset =
@@ -581,6 +593,9 @@ fn selected_read(
         .read_state
         .lock()
         .expect("file read state lock poisoned");
+    if cancel.is_cancelled() {
+        return reply(FileReply::error_named("closed"));
+    }
     if !handle.sequential_readable() {
         return reply(FileReply::error_named("ebadf"));
     }
@@ -735,6 +750,9 @@ fn selected_seek(
         .read_state
         .lock()
         .expect("file read state lock poisoned");
+    if cancel.is_cancelled() {
+        return reply(FileReply::error_named("closed"));
+    }
     let offset = match offset {
         Some(RegionSetNumber::Small(value)) => Some(num_bigint::BigInt::from(value)),
         Some(RegionSetNumber::BigInt(value)) => Some(value),
@@ -773,5 +791,53 @@ fn selected_seek(
         Err(error) => reply(crate::reply::selected_error_posix(io_error_to_posix(
             &error,
         ))),
+    }
+}
+
+#[cfg(test)]
+mod selected_worker_tests {
+    use super::*;
+    use crate::trap::{FileReply, FileTrapTerminal};
+    use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn cancelled_truncate_preserves_file_and_cached_reads() {
+        let mut file = tempfile::tempfile().expect("scratch descriptor");
+        file.write_all(b"abcdef").expect("seed file");
+        file.seek(SeekFrom::Start(4)).expect("seed position");
+        let handle = PrimFileHandle::new(file, true, Some(RegionSetNumber::Small(2)), None)
+            .expect("detached test handle");
+        handle
+            .read_state
+            .lock()
+            .unwrap()
+            .buffer
+            .extend_from_slice(b"cd");
+        let guard = handle.file_ref().lock().unwrap();
+        let token = dreamvm_resources::CancelToken::new();
+        let cancellation = dreamvm_resources::CancelOnDrop::new(token.clone());
+        let worker_handle = Arc::clone(&handle);
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            selected_handle_io(SelectedHandleRequest::Truncate(worker_handle), token)
+        });
+        waiting.recv().expect("worker started");
+        drop(cancellation);
+        drop(guard);
+        let FileTrapTerminal::Return(FileReply::Tuple(fields)) = worker.join().unwrap() else {
+            panic!("cancelled worker must return a closed reply");
+        };
+        assert!(
+            matches!(&fields[..], [FileReply::Atom(error), FileReply::Atom(reason)]
+            if error.as_str() == "error" && reason.as_str() == "closed")
+        );
+        let mut guard = handle.file_ref().lock().unwrap();
+        let file = guard
+            .as_mut()
+            .expect("cancellation does not close a live owner");
+        assert_eq!(file.metadata().unwrap().len(), 6);
+        assert_eq!(file.stream_position().unwrap(), 4);
+        assert_eq!(handle.read_state.lock().unwrap().buffer, b"cd");
     }
 }

@@ -149,6 +149,9 @@ pub(crate) fn run_selected_positioned(
         .file_ref()
         .lock()
         .expect("PrimFileHandle mutex poisoned in positioned worker");
+    if token.is_cancelled() {
+        return SelectedPositionedTerminal::Reply(FileReply::error(Atom::known("closed")));
+    }
     if matches!(
         request,
         SelectedPositionedRequest::PwriteOne { .. } | SelectedPositionedRequest::PwriteMany { .. }
