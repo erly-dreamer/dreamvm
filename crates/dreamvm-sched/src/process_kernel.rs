@@ -56328,7 +56328,11 @@ impl ProcessKernel {
 
     #[cfg(feature = "beam")]
     pub(crate) fn native_drivers_are_empty(&self) -> bool {
-        self.host_attachments.is_empty() && self.file_device_service.is_none()
+        // A Closing attachment can still own the terminal callback's FIFO
+        // send. Drive that retained operation even after its host is dropped.
+        self.host_attachments.is_empty()
+            && !self.host_attachments.selected_send_pending()
+            && self.file_device_service.is_none()
     }
 
     pub(crate) fn rust_host_pids(&self) -> Vec<DreamPid> {
