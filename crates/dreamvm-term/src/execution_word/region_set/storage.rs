@@ -23182,7 +23182,12 @@ impl RegionSetOwner {
         let record_bytes = DescriptorRecordKind::ALL.iter()
             .map(|kind| kind.layout().size().saturating_add(kind.layout().align()))
             .max().unwrap_or(0);
-        let cons_growth_words = if plan.is_bounded_cons_build()
+        // Match the ordinary installer shape, whose complete source cohort
+        // has no local-root bound from the yielding fast path.
+        let cons_growth_words = if plan.nodes.len() <= 64
+            && plan.cold_descriptors == 0
+            && plan.young_binary_words == 0
+            && plan.nodes.iter().all(|node| matches!(node, TermBuildNode::Cons { .. }))
             && source.descriptor.young_len.checked_add(plan.direct_words)
                 .is_some_and(|needed| needed > source.descriptor.young_capacity)
         {
@@ -67934,6 +67939,27 @@ mod tests {
         let record_bytes = size_of::<ColdDescriptorSlot>()
             + size_of::<ResidentFlatMapDescriptor>();
         assert!(charged >= source_bytes.saturating_add(record_bytes));
+        assert_eq!(owner_projection_state(&owner), before);
+        // Ordinary cons growth retains arbitrary source cohorts. Declaring
+        // more source roles must not suppress its geometric destination charge.
+        let cons_plan = |role_count| PreparedTermBuildPlan::build(role_count, |builder, _| {
+            let value = builder.small(17)?;
+            let nil = builder.nil()?;
+            let result = builder.cons(value, nil)?;
+            builder.select_result(result)
+        }).unwrap();
+        let small_cohort = cons_plan(1);
+        let large_cohort = cons_plan(66);
+        assert!(!large_cohort.is_bounded_cons_build());
+        let mut small_charge = 0usize;
+        let mut large_charge = 0usize;
+        owner.charge_term_build_attempt(&domain.lease, 66, &small_cohort, |work| {
+            small_charge = small_charge.saturating_add(work);
+        }).unwrap();
+        owner.charge_term_build_attempt(&domain.lease, 66, &large_cohort, |work| {
+            large_charge = large_charge.saturating_add(work);
+        }).unwrap();
+        assert_eq!(large_charge, small_charge);
         assert_eq!(owner_projection_state(&owner), before);
         let foreign = Domain::new();
         let mut foreign_charge = 0;
