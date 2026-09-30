@@ -543,3 +543,17 @@ and application paths such as `mod_cgi`.
 The implementation uses Tokio for asynchronous child I/O. Runtime handles and
 VM resources are supplied by the caller; the crate does not choose a global
 executor or process-global port table.
+
+## VM count and admission ceiling
+
+The shared port identity generator retains the committed live set across
+scheduler-local tables. `system_info(port_count)` reads that set, excluding
+unpublished reservations; committed close and table destruction retire IDs
+through the same owner. `system_info(port_limit)` reads the configured ceiling,
+which scheduler siblings inherit from their primary table.
+
+Admission currently compares that ceiling against each local table's occupied
+slots. The VM-wide aggregate ceiling is not yet enforced across simultaneous
+opens on different scheduler homes. The shared count is an observation of live
+identity authority, not a second admission counter. Cross-home aggregate port
+admission remains a correctness gap before final runtime acceptance.

@@ -5705,6 +5705,11 @@ impl PortTable {
         std::iter::empty()
     }
 
+    /// Number of committed ports across the VM's sibling tables.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    pub fn vm_port_count(&self) -> usize { self.id_gen.selected_port_count() }
+
     /// Number of currently open ports of every supported kind.
     pub fn len(&self) -> usize {
         self.occupied_slots()
@@ -7182,9 +7187,11 @@ mod tests {
             .expect("reserved port is local");
         assert_eq!(identity.table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
+        assert_eq!(live_on_sibling.selected_port_count(), 0);
         drop(identity);
         assert_eq!(table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
+        assert_eq!(live_on_sibling.selected_port_count(), 0);
 
         let identity = table
             .prepare_selected_port_open(
@@ -7204,9 +7211,12 @@ mod tests {
             .expect("prepare in-VM host");
         assert_eq!(prepared.table.is_port_open(&port), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(key));
+        assert_eq!(live_on_sibling.selected_port_count(), 0);
         assert_eq!(prepared.commit(), port);
         assert_eq!(table.is_port_open(&port), Ok(true));
         assert!(live_on_sibling.selected_port_is_live(key));
+        assert_eq!(live_on_sibling.selected_port_count(), 1);
+        assert_eq!(table.vm_port_count(), 1);
         let info = table
             .selected_info_snapshot(key, Some(crate::ResidentPortInfoItem::Name))
             .expect("port-info snapshot")
@@ -7219,6 +7229,7 @@ mod tests {
             .retire_port_data()
             .expect("selected close retires opaque data");
         assert!(!live_on_sibling.selected_port_is_live(key));
+        assert_eq!(live_on_sibling.selected_port_count(), 0);
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

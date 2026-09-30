@@ -69021,6 +69021,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let code_visibility = |query| {
                 dispatch::runtime_code_loading::selected_code_visibility(code_server, query)
             };
+            let ets_registry = ctx.resident_ets_registry.as_deref();
+            let ets_vm = ctx.resident_ops.identity_domain().clone();
+            let ets_system_info = |query| {
+                use dreamvm_process::process_bif::SelectedEtsSystemInfoQuery as Query;
+                let registry = ets_registry.ok_or(dreamvm_bif_traits::ExceptionSpec::SystemLimit)?;
+                if !registry.identity_domain().same_vm(&ets_vm) {
+                    return Err(dreamvm_bif_traits::ExceptionSpec::RustPanic);
+                }
+                Ok(match query {
+                    Query::Count => registry.table_count() as u64,
+                    Query::Limit => u64::from(registry.max_tables()),
+                })
+            };
             let vm_registries = ctx.vm_registries;
             let text_ref_scheduler_count = vm_registries.and_then(|vm| {
                 u16::try_from(
@@ -69037,6 +69050,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .with_local_fun_name_lookup(&local_fun_name_lookup)
                     .with_coverage_module_loaded(&coverage_module_loaded)
                     .with_code_visibility(&code_visibility)
+                    .with_ets_system_info(&ets_system_info)
                     .with_text_ref_scheduler_count(text_ref_scheduler_count)
                     .with_trace_info_state(vm_registries.map(|vm| &vm.trace))
                     .with_trace_info_port_liveness(&trace_info_port_liveness);

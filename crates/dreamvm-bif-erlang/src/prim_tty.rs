@@ -1687,14 +1687,12 @@ pub fn bif_prim_tty_read_nif_selected<'call>(
 ) -> NativeOutcome<'call> {
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(TtyReadSeed {
         scope: selected_tty_select_scope(),
-        registries: crate::vm_registries::current_or_fallback(),
     }))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct TtyReadSeed {
     scope: Option<TtySelectScope>,
-    registries: Arc<crate::vm_registries::VmRegistries>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1723,7 +1721,6 @@ impl YieldingBifSeed for TtyReadSeed {
             token: *token,
             count: *count,
             scope: self.scope,
-            registries: self.registries,
         }))
     }
 }
@@ -1734,7 +1731,6 @@ struct TtyReadContinuation {
     token: YieldingRootId,
     count: YieldingRootId,
     scope: Option<TtySelectScope>,
-    registries: Arc<crate::vm_registries::VmRegistries>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1774,10 +1770,9 @@ impl YieldingBifContinuation for TtyReadContinuation {
             reader_token: token,
             scope,
         });
-        let registries = Arc::clone(&self.registries);
         let future = Box::pin(async move {
             let reply =
-                tokio::task::spawn_blocking(move || tty_read_effect(&state, n_req, &registries))
+                tokio::task::spawn_blocking(move || tty_read_effect(&state, n_req))
                     .await
                     .unwrap_or(TtyReadReply::HostFailure);
             dreamvm_error::TrapCompletion::Resume(Box::new(TtyReadResumeRecipe { reply, arm }))
@@ -1803,7 +1798,6 @@ enum TtyReadReply {
 fn tty_read_effect(
     state: &ShellState,
     n_req: usize,
-    registries: &crate::vm_registries::VmRegistries,
 ) -> TtyReadReply {
     let _guard = STDIN_READ_GATE
         .lock()
@@ -1815,7 +1809,6 @@ fn tty_read_effect(
     match rustix::io::read(state.fd_in(), &mut bytes[..n_req]) {
         Ok(0) => TtyReadReply::Closed,
         Ok(len) => {
-            registries.add_io_input(len as u64);
             let mut result = Vec::new();
             if result.try_reserve_exact(len).is_err() {
                 return TtyReadReply::HostFailure;
@@ -3363,7 +3356,7 @@ mod tests {
         assert!(fired, "await_readable must report readable, not failure");
 
         let state = ShellState::on_owned(slave);
-        let result = tty_read_effect(&state, 1024, &crate::vm_registries::current_or_fallback());
+        let result = tty_read_effect(&state, 1024);
         let master = writer.join().expect("writer thread panicked");
 
         assert!(matches!(result, TtyReadReply::Data(bytes) if bytes == b"hello"));
@@ -3385,7 +3378,7 @@ mod tests {
         drop(master);
 
         let state = ShellState::on_owned(slave);
-        let result = tty_read_effect(&state, 1024, &crate::vm_registries::current_or_fallback());
+        let result = tty_read_effect(&state, 1024);
         assert!(matches!(
             result,
             TtyReadReply::Closed | TtyReadReply::Errno(_)
@@ -3403,7 +3396,7 @@ mod tests {
         };
 
         let state = ShellState::on_owned(slave);
-        let result = tty_read_effect(&state, 1024, &crate::vm_registries::current_or_fallback());
+        let result = tty_read_effect(&state, 1024);
         assert!(matches!(result, TtyReadReply::Empty));
         drop(master);
     }

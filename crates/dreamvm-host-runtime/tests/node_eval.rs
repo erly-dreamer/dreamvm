@@ -644,3 +644,19 @@ fn vm_information_reads_its_live_owners_and_updated_spawn_defaults() {
     assert!(actual.iter().all(|value| *value));
     assert!(!actual.is_empty());
 }
+
+#[test]
+#[cfg(unix)]
+fn accounting_statistics_observe_completed_gc_and_port_work() {
+    let vm = boot();
+    let actual: bool = vm
+        .node()
+        .eval_blocking(
+            "node_eval_probe",
+            "accounting_statistics",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("statistics read the current VM's accounting owners");
+    assert!(actual);
+}

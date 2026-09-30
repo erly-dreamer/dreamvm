@@ -94,6 +94,14 @@ impl PortIdGenerator {
             .contains(&id)
     }
 
+    /// Count committed local port identities across all sibling tables.
+    /// Unpublished reservations do not contribute.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    pub fn selected_port_count(&self) -> usize {
+        self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ids.len()
+    }
+
     /// Attach the VM receiver cleanup before any BEAM port can open.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn bind_selected_port_close_observer(&self, observer: Arc<dyn Fn(u64) + Send + Sync>) {

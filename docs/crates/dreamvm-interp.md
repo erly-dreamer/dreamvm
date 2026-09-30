@@ -979,6 +979,18 @@ live-process count grows, so DREAM does not add a process-count continuation
 that OTP does not have. Atom- and list-shaped `memory/1` arguments capture
 before category validation, like OTP; the scalar fallback does not.
 
+Selected `statistics(garbage_collection)` and `statistics(io)` read the exact
+calling VM's existing collection and port/classic-socket byte accounting
+owners. The scheduler builds the rootless observation directly in the caller's
+selected heap; no thread-local fallback or local process count contributes.
+These observations do not reset counters, so a storage retry can safely reread
+them. Destructive last-call counters and proportional scheduler snapshots still
+need their complete selected observation and terminal joins.
+Pinned OTP 29's modern terminal NIF bypasses port-driver accounting, so console
+input and output do not contribute to `statistics(io)`. The selected host sink
+and terminal reader retain no registry or separate console counter for this
+purpose. OTP `io.c` and `erl_bif_info.c::statistics_1` own the counter contract.
+
 The statistics gather audit follows the work DREAM actually performs.
 `scheduler_wall_time` and `microstate_accounting` clone their per-scheduler
 state and construct one record per total normal scheduler, including offline

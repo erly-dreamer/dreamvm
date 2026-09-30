@@ -2267,12 +2267,13 @@ impl Scheduler {
         #[cfg(feature = "term-heap-kernel-migration")]
         kernel.set_persistent_term_table(Arc::clone(&env.persistent_term_table));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
-        let io = SchedulerIo::new(
+        let mut io = SchedulerIo::new(
             io_accounting,
             environment,
             port_id_generator,
             identity_domain,
         );
+        io.port_table.set_max_ports(self.io.port_table.max_ports());
         #[cfg(feature = "term-heap-kernel-migration")]
         io.port_table.bind_selected_port_profile_timestamp(
             {
@@ -11815,8 +11816,10 @@ mod tests {
 
     #[test]
     fn scheduler_components_receive_one_vm_identity_at_construction() {
-        let primary = make_scheduler_with_atom_table(AtomTable::default());
+        let mut primary = make_scheduler_with_atom_table(AtomTable::default());
+        primary.io.port_table.set_max_ports(32_768);
         let sibling = primary.new_sibling(SchedulerId(2));
+        assert_eq!(sibling.io.port_table.max_ports(), primary.io.port_table.max_ports());
         let independent = make_scheduler_with_atom_table(AtomTable::default());
 
         let domain = primary.vm_identity_domain();

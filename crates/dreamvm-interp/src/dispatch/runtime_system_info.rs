@@ -599,16 +599,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
     let tuple = |elems: Vec<Term>| Term::tuple(elems);
 
     match key {
-        // OTP returns CONTEXT_REDS, the reductions available to one process
-        // before scheduler preemption. LatencyPolicy is DREAM's sole
-        // production BEAM scheduling policy, so its slot budget remains the
-        // single authority for both scheduling and this public readback.
-        // OTP source: `erl_bif_info.c::system_info_1` and `erl_vm.h`.
-        "context_reductions" => Some(Term::from(i64::from(
-            <crate::LatencyPolicy as crate::SchedulingPolicy>::SLOT_BUDGET,
-        ))),
-
-
         // `procs` -- a UTF-8 binary containing an OTP crash-dump-style text
         // dump of all live processes. Each process occupies one block starting
         // with `=proc:<PID>`.
@@ -635,13 +625,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::binary(bytes))
         }
 
-        "scheduler_id" => {
-            let id = ctx
-                .scheduler_info
-                .map(|s| s.scheduler_id as i64)
-                .unwrap_or(1);
-            Some(Term::from(id))
-        }
+
 
 
         // `outstanding_system_requests_limit` -- the cap on in-flight async
@@ -751,71 +735,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             )
         }
 
-
-        // `ets_count` -- number of live ETS tables.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_ets_count`.
-        "ets_count" => {
-            let count = ctx
-                .resident_ets_registry
-                .as_ref()
-                .map(|registry| registry.table_count() as i64)
-                .unwrap_or(0);
-            Some(Term::from(count))
-        }
-
-        // `ets_limit` -- maximum ETS tables per node.
-        //
-        // OTP probe (29.0.5): `erlang:system_info(ets_limit)` -> 8192.
-        //
-        // The earlier hardcoded value of 2053 referenced OTP 26/27's `db_tables_max`
-        // default (`erl_db.c::init_db()`). OTP 29.0.5 ships with 8192 as the default,
-        // matching the probe. Updated to 8192 in the key-shape sweep (2026-06).
-        //
-        // OTP source: `erl_bif_info.c::system_info_1` `am_ets_limit`.
-        "ets_limit" => Some(Term::from(8192_i64)),
-
-        // `ets_always_compress` -- whether every ETS table stores compressed
-        // terms, the `+ec` emulator flag. OTP defaults it off
-        // (`erl_bif_info.c::system_info_1` `am_ets_always_compress` ->
-        // `erts_ets_always_compress`, initialised to 0 and set only by `+ec`).
-        //
-        // DREAM has no compressed-term ETS storage and no `+ec` flag, so
-        // `false` is both the truthful answer and the one a stock `erl` gives.
-        // `ets_SUITE:default/1` reads it and asserts `ets:info(T, compressed)`
-        // agrees, so the two answers are a pair: `false` here is only correct
-        // while DREAM's `ets:info/2` also reports uncompressed.
-        "ets_always_compress" => Some(atom("false")),
-
-        // `port_count` -- number of currently open ports, read from the live
-        // `PortTable` the runtime threads through `ProcessBifCtx`. Falls back
-        // to 0 only when no port table is wired (unit-test ctx, single-process
-        // paths). OTP source: `erl_bif_info.c::system_info_1` `am_port_count`.
-        "port_count" => {
-            let count = ctx.port_table.as_ref().map(|t| t.len()).unwrap_or(0) as i64;
-            Some(Term::from(count))
-        }
-
-        // `port_limit` -- the CONFIGURED `+Q` ceiling, read from the live
-        // `PortTable`. Falls back to `PortTable::DEFAULT_MAX_PORTS` (524288)
-        // when no port table is wired into this ctx (unit-test paths).
-        //
-        // OTP source: `erl_bif_info.c::system_info_1` `am_port_limit` ->
-        //   `erts_ptab_max(&erts_port)` (the live table's configured maximum).
-        //
-        // OTP init: starts at `ERTS_DEFAULT_MAX_PORTS (1<<16 = 65536)` and
-        // raises to `sys_max_files()` (`RLIMIT_NOFILE`, i.e. `ulimit -n`) in
-        // `io.c::erts_init_io` when no `+Q` flag is given.
-        //
-        // OTP probe (29.0.5, Linux `ulimit -n` = 524288):
-        //   `erlang:system_info(port_limit)` -> `524288`.
-        "port_limit" => {
-            let limit = ctx
-                .port_table
-                .as_ref()
-                .map(|t| t.max_ports() as i64)
-                .unwrap_or(dreamvm_port::PortTable::DEFAULT_MAX_PORTS as i64);
-            Some(Term::from(limit))
-        }
 
         // NOTE: `memory` is NOT a system_info key (OTP 29 raises badarg).
         // Use erlang:memory/0 instead. Removed as DREAM-EXTRA cleanup --
@@ -1953,55 +1872,7 @@ mod tests {
         assert!(matches!(res.view(), ReprView::Int(1_000_000_000)));
     }
 
-    #[test]
-    fn port_count_reflects_live_port_table() {
-        // `system_info(port_count)` must read the live PortTable threaded
-        // through ProcessBifCtx, not a hardcoded 0. Open one real port and
-        // assert the count tracks it. OTP `erl_bif_info.c::system_info_1`
-        // `am_port_count` returns the number of currently open ports.
-        use dreamvm_port::{PortConfig, PortTable};
 
-        // A current-thread tokio runtime so Port::spawn has a handle.
-        let rt = tokio::runtime::Runtime::new().expect("test tokio runtime");
-        let handle = rt.handle().clone();
-
-        let atom_table = Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let owner = process_table.spawn(SpawnOpts::default());
-        let process_bif_table = ProcessBifTable::new();
-        let mut port_table = PortTable::new(process_table.identity_domain().clone());
-
-        // No ports open yet -> count is 0 (read from the live table).
-        {
-            let mut ctx =
-                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            ctx.port_table = Some(&mut port_table);
-            assert_eq!(
-                super::system_info_value("port_count", &ctx),
-                Some(Term::from(0_i64)),
-                "empty live port table must report 0"
-            );
-        }
-
-        // Open one real port; the count must now be 1.
-        let cfg = PortConfig {
-            program: "/bin/cat".to_string(),
-            binary_mode: true,
-            ..Default::default()
-        };
-        port_table
-            .open_port(&cfg, owner, &handle)
-            .expect("open_port /bin/cat");
-
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.port_table = Some(&mut port_table);
-        assert_eq!(
-            super::system_info_value("port_count", &ctx),
-            Some(Term::from(1_i64)),
-            "port_count must reflect the one open port in the live table, \
-             not a hardcoded 0"
-        );
-    }
 
     #[test]
     fn os_system_time_source_has_correct_shape() {
@@ -2127,67 +1998,6 @@ mod tests {
                 "process_limit must reflect custom set_max_processes(131072)"
             ),
             other => panic!("process_limit must be Repr::Int, got {other:?}"),
-        }
-    }
-
-    /// `system_info(port_limit)` reports the CONFIGURED maximum from the live
-    /// `PortTable`. With no port table wired (unit-test ctx), falls back to
-    /// `PortTable::DEFAULT_MAX_PORTS` (524288 on Linux -- the `sys_max_files()`
-    /// value OTP uses when no `+Q` is given, matching `ulimit -n` = 524288 on
-    /// this system).
-    ///
-    /// OTP source: `erl_bif_info.c::system_info_1` `am_port_limit` ->
-    ///   `erts_ptab_max(&erts_port)`.
-    ///
-    /// OTP probe (29.0.5, Linux, `ulimit -n` = 524288):
-    ///   `erlang:system_info(port_limit)` -> `524288`.
-    ///
-    /// `erts/emulator/beam/io.c::erts_init_io`: starts from
-    /// `ERTS_DEFAULT_MAX_PORTS (1<<16 = 65536)` and raises to `sys_max_files()`
-    /// (the process' `RLIMIT_NOFILE`) if larger -- hence 524288 on this system.
-    ///
-    /// The prior hardcoded 65536 was wrong on two counts:
-    ///   (a) Nothing in DREAM enforces 65536 -- `PortTable` had no cap field at all.
-    ///   (b) The BIF was not reading the live table, so `+Q` had no effect on the
-    ///       reported value.
-    #[test]
-    fn port_limit_matches_otp_default() {
-        // With no port table wired into ctx, system_info(port_limit) falls back
-        // to PortTable::DEFAULT_MAX_PORTS.
-        let t = si("port_limit").expect("port_limit must be Some");
-        match t.view() {
-            ReprView::Int(n) => assert_eq!(
-                n,
-                dreamvm_port::PortTable::DEFAULT_MAX_PORTS as i64,
-                "port_limit fallback must be PortTable::DEFAULT_MAX_PORTS = {}",
-                dreamvm_port::PortTable::DEFAULT_MAX_PORTS,
-            ),
-            other => panic!("port_limit must be Repr::Int, got {other:?}"),
-        }
-    }
-
-    /// `system_info(port_limit)` reflects `set_max_ports` on the live table
-    /// (mirrors `+Q` wiring).
-    #[test]
-    fn port_limit_reflects_set_max_ports() {
-        use dreamvm_port::PortTable;
-        let atom_table = Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let _pid = process_table.spawn(SpawnOpts::default());
-        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
-        let mut port_table = PortTable::new(process_table.identity_domain().clone());
-        port_table.set_max_ports(32_768);
-
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.port_table = Some(&mut port_table);
-
-        let t = super::system_info_value("port_limit", &ctx).expect("port_limit must be Some");
-        match t.view() {
-            ReprView::Int(n) => assert_eq!(
-                n, 32_768_i64,
-                "port_limit must reflect custom set_max_ports(32768)"
-            ),
-            other => panic!("port_limit must be Repr::Int, got {other:?}"),
         }
     }
 

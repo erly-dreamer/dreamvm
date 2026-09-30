@@ -905,44 +905,6 @@ pub struct VmRegistries {
     pub module_tracers: RwLock<HashMap<dreamvm_term::Pid, ModuleTracer>>,
 
     // -----------------------------------------------------------------------
-    // Cumulative I/O byte counters -- `erlang:statistics(io)`
-    // -----------------------------------------------------------------------
-    //
-    // OTP accumulates every byte the runtime receives from / sends to ALL
-    // ports in per-scheduler `io.in` / `io.out` counters
-    // (`erts/emulator/beam/erl_port_task.c`, `erl_io_queue`), gathered by
-    // `erts_request_io_bytes` -> `erts_internal:gather_io_bytes/2` and
-    // returned by `statistics(io)` as `{{input, In}, {output, Out}}`.
-    // The counters are monotonic for the life of the node and never reset.
-    //
-    // This counter is the CONSOLE source only (standard_io / standard_error /
-    // host stdin): the OUTPUT counter advances at every raw host-fd write
-    // performed by the `io:format` / `io:put_chars` path (`io_format.rs`), and
-    // the INPUT counter advances at every host-stdin `read(2)` performed by the
-    // `prim_tty:read_nif` reader (`prim_tty.rs`). It is one of two disjoint
-    // sources the `statistics(io)` reader sums (see
-    // `dreamvm-interp::dispatch::runtime_statistics`, the `io` arm):
-    //   - console bytes -- HERE;
-    //   - port and native socket-wire bytes -- the VM-owned `io_accounting`
-    //     handle, captured by port, socket, and transport objects before their
-    //     work moves off the scheduler slot.
-    // File I/O is deliberately NOT counted by any source -- a live OTP oracle
-    // shows a 100 MB `file:write` does not move `statistics(io)` at all.
-    //
-    // The ABSOLUTE value is VM-internal (boot I/O differs from C BEAM) and is
-    // NOT byte-matchable to C BEAM, exactly like GC counts; callers that
-    // compare must use deltas, not absolutes.
-    //
-    // Both counters use `Relaxed` ordering: they are statistical counters with
-    // no happens-before obligation to other memory, and a slightly stale read
-    // under concurrency only undercounts a count that is informational anyway.
-    /// Cumulative bytes read from the console input device (host stdin) since
-    /// node start. Advanced by `prim_tty:read_nif`. Read by `statistics(io)`.
-    pub io_input_bytes: AtomicU64,
-    /// Cumulative bytes written to the console output devices (host stdout /
-    /// stderr) since node start. Advanced by the `io:format` / `io:put_chars`
-    /// host-fd write path. Read by `statistics(io)`.
-    pub io_output_bytes: AtomicU64,
     /// Set by the CLI when an interactive VM starts with `/dev/null` as stdin.
     /// Epoll cannot register that file, so `prim_tty` cannot observe its EOF in
     /// the ordinary reader path. Pipe and terminal EOF stay ordered through
@@ -1439,8 +1401,6 @@ impl VmRegistries {
             port_tracers: RwLock::new(HashMap::new()),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             module_tracers: RwLock::new(HashMap::new()),
-            io_input_bytes: AtomicU64::new(0),
-            io_output_bytes: AtomicU64::new(0),
             console_input_eof: AtomicBool::new(false),
             run_queue_observer: std::sync::Mutex::new(None),
         }
@@ -1469,37 +1429,7 @@ impl VmRegistries {
         Some(observer())
     }
 
-    /// Add `n` bytes to the cumulative console-output byte counter.
-    ///
-    /// Called from the `io:format` / `io:put_chars` host-fd write path with the
-    /// exact byte length handed to the host stdout/stderr `write_all`. A no-op
-    /// when `n == 0`. See [`Self::io_output_bytes`].
-    pub fn add_io_output(&self, n: u64) {
-        if n != 0 {
-            self.io_output_bytes.fetch_add(n, Ordering::Relaxed);
-        }
-    }
 
-    /// Add `n` bytes to the cumulative console-input byte counter.
-    ///
-    /// Called from `prim_tty:read_nif` with the exact byte length of a host
-    /// `read(2)`. A no-op when `n == 0`. See [`Self::io_input_bytes`].
-    pub fn add_io_input(&self, n: u64) {
-        if n != 0 {
-            self.io_input_bytes.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-
-    /// Snapshot the cumulative `(input, output)` console byte counts.
-    ///
-    /// The pair that `erlang:statistics(io)` reports via
-    /// `erts_internal:gather_io_bytes/2`.
-    pub fn io_byte_totals(&self) -> (u64, u64) {
-        (
-            self.io_input_bytes.load(Ordering::Relaxed),
-            self.io_output_bytes.load(Ordering::Relaxed),
-        )
-    }
 }
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]

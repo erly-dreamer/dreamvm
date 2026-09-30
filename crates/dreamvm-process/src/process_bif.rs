@@ -397,6 +397,20 @@ pub enum SelectedSystemInfoHostQuery {
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedSystemInfoVmQuery {
+    /// The canonical production scheduler slot budget.
+    ContextReductions,
+    /// Actual current normal scheduler identity.
+    SchedulerId,
+    /// Validated lexical observation of the current VM's ETS directory.
+    EtsCount(u64),
+    /// Validated lexical observation of the effective ETS admission limit.
+    EtsLimit(u64),
+    /// Whether the VM forces compression on all ETS tables.
+    EtsAlwaysCompress,
+    /// Committed ports across every table sharing the VM's port owner.
+    PortCount,
+    /// The current port table's configured admission ceiling.
+    PortLimit,
     /// Number of admitted live processes across every home.
     ProcessCount,
     /// Configured process admission limit.
@@ -570,6 +584,16 @@ pub enum SelectedNativeInfoQuery {
     },
 }
 
+/// Non-destructive VM accounting observations for destination-owned results.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedStatisticsQuery {
+    /// Completed collections and reclaimed process-heap words.
+    GarbageCollection,
+    /// Port-driver and classic socket byte totals.
+    Io,
+}
+
 /// One purpose-bound post-call effect selected by a lexical process BIF.
 ///
 /// After panic and terminal validation, the scheduler prepares every required
@@ -596,6 +620,8 @@ pub enum SelectedProcessBifEffect {
     SystemInfo(SelectedSystemInfoQuery),
     /// Settle one DREAM-native diagnostic under the exact running owner.
     NativeInfo(SelectedNativeInfoQuery),
+    /// Read the current VM's existing accounting owners.
+    Statistics(SelectedStatisticsQuery),
     /// Read or replace the caller's canonical sequential-trace token.
     SeqTrace(SelectedSeqTraceOperation),
     /// Publish or deactivate one process alias after its exact return installs.
@@ -1302,6 +1328,11 @@ pub enum SelectedCodeVisibilitySnapshot {
     Modules(Vec<erly_symbols::Atom>),
 }
 
+/// Read-only observation of the exact VM's selected ETS directory.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedEtsSystemInfoQuery { Count, Limit }
+
 /// Heapless semantic process capability for one selected BIF body.
 ///
 /// Lexical arguments and the underlying [`ResidentOps`] share the slot's one
@@ -1310,6 +1341,8 @@ pub enum SelectedCodeVisibilitySnapshot {
 /// word, raw heap, or owning term carrier. Later root-bearing effects join this
 /// boundary through closed staged recipes.
 pub struct ProcessBifContext<'resident> {
+    ets_system_info: Option<&'resident dyn Fn(SelectedEtsSystemInfoQuery)
+        -> Result<u64, dreamvm_bif_traits::ExceptionSpec>>,
     residents: &'resident mut dyn SelectedProcessBifResidents,
     local_fun_name_lookup: Option<
         &'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>,
@@ -1355,6 +1388,7 @@ impl<'resident> ProcessBifContext<'resident> {
             local_fun_name_lookup: None,
             coverage_module_loaded: None,
             code_visibility: None,
+            ets_system_info: None,
             text_ref_scheduler_count: None,
             trace_info_state: None,
             trace_info_port_liveness: None,
@@ -1786,6 +1820,31 @@ impl<'resident> ProcessBifContext<'resident> {
         if self.effect.is_some() { return Err(()); }
         self.effect = Some(SelectedProcessBifEffect::Allocator(request));
         Ok(())
+    }
+
+    /// Stage one non-destructive accounting observation.
+    #[doc(hidden)]
+    pub fn select_statistics(&mut self, query: SelectedStatisticsQuery) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::Statistics(query));
+        Ok(())
+    }
+
+    /// Borrow an exact-context ETS observation without retaining its registry.
+    #[doc(hidden)]
+    pub fn with_ets_system_info(mut self, observe: &'resident dyn Fn(SelectedEtsSystemInfoQuery)
+        -> Result<u64, dreamvm_bif_traits::ExceptionSpec>) -> Self {
+        self.ets_system_info = Some(observe);
+        self
+    }
+
+    /// Read a scalar from the same-VM selected ETS authority.
+    #[doc(hidden)]
+    pub fn ets_system_info(&self, query: SelectedEtsSystemInfoQuery)
+        -> Result<u64, dreamvm_bif_traits::ExceptionSpec> {
+        self.ets_system_info.ok_or(dreamvm_bif_traits::ExceptionSpec::SystemLimit)?(query)
     }
 
     /// Stage one static build capability observation.
@@ -2244,6 +2303,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SystemFlag(_)
                     | SelectedProcessBifEffect::SystemInfo(_)
                     | SelectedProcessBifEffect::NativeInfo(_)
+                    | SelectedProcessBifEffect::Statistics(_)
                     | SelectedProcessBifEffect::Allocator(_)
                     | SelectedProcessBifEffect::SeqTrace(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
@@ -2497,6 +2557,7 @@ mod selected_atom_intern_tests {
             local_fun_name_lookup: None,
             coverage_module_loaded: None,
             code_visibility: None,
+            ets_system_info: None,
             text_ref_scheduler_count: None,
             trace_info_state: None,
             trace_info_port_liveness: None,

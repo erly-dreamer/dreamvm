@@ -2,7 +2,8 @@
 -export([add/2, pair/2, boom/0, stuck/0, shutdown_master/0,
          atom_limit/0, scheduler_info/0, scheduler_mask/2,
          park_scheduler_workers/2, internal_walltime_values/0,
-         host_capabilities/0, binary_list/0, vm_information_defaults/0]).
+         host_capabilities/0, binary_list/0, vm_information_defaults/0,
+         accounting_statistics/0]).
 
 add(A, B) ->
     A + B.
@@ -12,6 +13,23 @@ pair(A, B) ->
 
 binary_list() ->
     [<<"red">>, <<"dwarf">>].
+
+accounting_statistics() ->
+    {CollectionsBefore, WordsBefore, 0} = erlang:statistics(garbage_collection),
+    true = erts_internal:garbage_collect(major),
+    {CollectionsAfter, WordsAfter, 0} = erlang:statistics(garbage_collection),
+    {{input, InBefore}, {output, OutBefore}} = erlang:statistics(io),
+    Port = open_port({spawn_executable, "/bin/cat"}, [binary]),
+    true = port_command(Port, <<"accounting">>),
+    receive {Port, {data, <<"accounting">>}} -> ok end,
+    {{input, InAfter}, {output, OutAfter}} = erlang:statistics(io),
+    true = port_close(Port),
+    ok = io:put_chars("terminal-accounting-probe\n"),
+    {{input, _}, {output, OutTerminal}} = erlang:statistics(io),
+    CollectionsAfter > CollectionsBefore andalso WordsAfter >= WordsBefore
+        andalso InBefore >= 0 andalso InAfter >= InBefore + 10
+        andalso OutAfter >= OutBefore + 10
+        andalso OutTerminal =:= OutAfter.
 
 vm_information_defaults() ->
     Processes = erlang:system_info(process_count),

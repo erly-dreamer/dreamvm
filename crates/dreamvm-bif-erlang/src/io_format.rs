@@ -7,8 +7,6 @@
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::io::Write as _;
-#[cfg(feature = "term-heap-kernel-migration")]
-use std::sync::Arc;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, NativeCall};
@@ -40,7 +38,6 @@ pub fn bif_dreamvm_user_io_host_write_selected<'call>(
     };
     NativeOutcome::YieldingBifStart(dreamvm_error::YieldingBifStart::new(HostSinkSeed {
         device,
-        vm: crate::vm_registries::current_or_fallback(),
     }))
 }
 
@@ -54,7 +51,6 @@ enum HostSinkDevice {
 #[cfg(feature = "term-heap-kernel-migration")]
 struct HostSinkSeed {
     device: HostSinkDevice,
-    vm: Arc<crate::vm_registries::VmRegistries>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -81,7 +77,6 @@ impl dreamvm_error::YieldingBifSeed for HostSinkSeed {
         }
         Ok(Box::new(HostSinkContinuation {
             device: self.device,
-            vm: self.vm,
             source: *source,
             length: None,
             offset: 0,
@@ -96,7 +91,6 @@ const HOST_SINK_COPY_SLICE: usize = 32 * 1024;
 #[cfg(feature = "term-heap-kernel-migration")]
 struct HostSinkContinuation {
     device: HostSinkDevice,
-    vm: Arc<crate::vm_registries::VmRegistries>,
     source: dreamvm_error::YieldingRootId,
     length: Option<usize>,
     offset: usize,
@@ -153,11 +147,9 @@ impl HostSinkContinuation {
         }
         let bytes = std::mem::take(&mut self.bytes);
         let device = self.device;
-        let vm = Arc::clone(&self.vm);
         let future = Box::pin(async move {
             let completed = tokio::task::spawn_blocking(move || {
                 let cooked = crate::prim_tty::cook_stdout_nl(&bytes);
-                vm.add_io_output(cooked.len() as u64);
                 match device {
                     HostSinkDevice::Stdout => {
                         let _ = std::io::stdout().write_all(&cooked);

@@ -136,62 +136,6 @@ pub(crate) fn statistics_value(
             let n = ctx.resident_ops.resident_count() as i64;
             Some(tuple(vec![int(n), int(0)]))
         }
-        // `{NumGcs, WordsReclaimed, 0}` -- node-wide GC aggregate.
-        //
-        // OTP: `erl_bif_info.c::statistics_1` (`am_garbage_collection` arm)
-        // reads the global `garbage_collection.{no,reclaimed}` counters and
-        // hard-codes the third element to 0 (historically "calls", now unused).
-        //
-        // The current VM's `GcAccounting` returns `(num_gcs, words_reclaimed)`
-        // accumulated at every production GC completion. "Words" == reclaimed
-        // `Term` cells, each one machine word under DREAM's NaN-boxed packing
-        // (see `dreamvm-gc::node_accounting` module docs for the faithful-unit
-        // mapping and the boxed-payload nuance).
-        "garbage_collection" => {
-            let (num_gcs, words_reclaimed) = runtime_vm.gc_accounting.totals();
-            Some(tuple(vec![
-                int(num_gcs as i64),
-                int(words_reclaimed as i64),
-                int(0),
-            ]))
-        }
-        // `{{input, TotalBytesIn}, {output, TotalBytesOut}}` -- node-wide I/O
-        // byte counters, summed over DREAM's host-byte sources.
-        //
-        // OTP: `erl_bif_info.c::statistics_1` (`am_io` arm) sums the global
-        // `bytes_in` / `bytes_out` aggregates -- every byte that crossed the
-        // port I/O layer. DREAM splits that flow across two chokepoints, both
-        // summed here:
-        //
-        //   1. The console (`standard_io` / `standard_error` / host stdin)
-        //      byte counters on `VmRegistries` -- `io:format` / `io:put_chars`
-        //      output via the raw `std::io::stdout`/`stderr` fast path (which
-        //      bypasses the port driver), plus `prim_tty:read_nif` stdin input.
-        //      Without this term a `-noshell` `io:format` -- the common case --
-        //      left the output counter frozen at 0.
-        //   2. the current VM's typed `IoAccounting` -- bytes through spawned
-        //      and fd ports plus the `gen_tcp` / `gen_udp` sockets. In C BEAM,
-        //      these are `inet_drv` ports, so their wire bytes count toward
-        //      `statistics(io)` (verified against a live OTP 29 oracle: a
-        //      `gen_tcp:send` of N advances the output total by N). DREAM's
-        //      native tokio sockets bypass the port layer, so `dreamvm-bif-inet`
-        //      captures this VM-owned handle in each socket before send/recv
-        //      completions move off the scheduler slot.
-        //
-        // The two sources are disjoint (a given byte takes exactly one path),
-        // so summing does not double-count. Deliberately still NOT counted,
-        // matching live OTP oracles: file I/O via the `file` BIFs (a 100 MB
-        // `file:write` moves `statistics(io)` by 0 -- the `efile` NIF does not
-        // touch the aggregates) and the modern `socket` NIF module
-        // (`prim_socket`, which does not flow through `inet_drv`).
-        "io" => {
-            let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
-            let (con_in, con_out) = vm.io_byte_totals();
-            let (io_in, io_out) = vm.io_accounting.totals();
-            let input = tuple(vec![atom("input"), int((con_in + io_in) as i64)]);
-            let output = tuple(vec![atom("output"), int((con_out + io_out) as i64)]);
-            Some(tuple(vec![input, output]))
-        }
         // `RunQueueLength` -- number of processes waiting in the scheduler run
         // queues (NOT the total process count).
         //
@@ -574,34 +518,6 @@ mod tests {
             }
         };
         (take(&outer[0]), take(&outer[1]))
-    }
-
-    /// `statistics(io)`'s output total includes the console (`io:format`) byte
-    /// flow, not just port-driver bytes -- the v0.6 fix for the historical
-    /// frozen `{{input,0},{output,0}}` on a `-noshell` `io:format`.
-    ///
-    /// DELTA-based (the absolute is VM-internal, not byte-matchable to C BEAM):
-    /// the console counter the `io:format` host-write path feeds lives on
-    /// `VmRegistries`; bumping it must be reflected in the summed `statistics(io)`
-    /// output total. Off-slot the BIF reads the same process-wide fallback the
-    /// bump targets, so the `>= N` delta holds (robust to sibling port traffic).
-    #[test]
-    fn statistics_io_includes_console_output_bytes() {
-        let (_in_before, out_before) =
-            io_pair(&stats("io").expect("statistics(io) must return Some"));
-
-        let n = 64u64;
-        dreamvm_bif_erlang::vm_registries::current_or_fallback().add_io_output(n);
-
-        let (_in_after, out_after) =
-            io_pair(&stats("io").expect("statistics(io) must return Some"));
-
-        assert!(
-            out_after - out_before >= n as i64,
-            "statistics(io) output must include the console byte flow: \
-             advanced by {} (expected >= {n}); the pre-fix path only summed port bytes",
-            out_after - out_before
-        );
     }
 
     #[test]

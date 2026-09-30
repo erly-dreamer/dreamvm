@@ -31424,6 +31424,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
         query: dreamvm_process::process_bif::SelectedSystemInfoQuery,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
@@ -31478,7 +31479,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         if let Query::Vm(query) = query {
-            return self.settle_running_selected_system_info_vm(task, heap_scope, call, query);
+            return self.settle_running_selected_system_info_vm(task, heap_scope, port_table, call, query);
         }
         // Resolve in the interpreter crate, whose assertions may differ from
         // this crate's assertions under a custom Cargo profile.
@@ -31505,6 +31506,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
         query: dreamvm_process::process_bif::SelectedSystemInfoVmQuery,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
@@ -31513,8 +31515,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::process_bif::SelectedSystemInfoVmQuery as Query;
         use std::sync::atomic::Ordering;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        if matches!(query, Query::PortCount | Query::PortLimit)
+            && !port_table.identity_domain().same_vm(self.context.state.identity_domain()) {
+            return Err(Failure::Dispatch);
+        }
+        let scheduler_id = if matches!(query, Query::SchedulerId) {
+            let router = self.query_router.ok_or(Failure::Dispatch)?;
+            if router.home >= router.senders.len() { return Err(Failure::Dispatch); }
+            Some(router.home + 1)
+        } else { None };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
+                Query::EtsAlwaysCompress => builder.atom(erly_symbols::Atom::known("false"))?,
                 Query::GarbageCollection
                 | Query::FullSweepAfter
                 | Query::MinHeapSize
@@ -31590,6 +31602,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 _ => {
                     let value = match query {
+                        Query::ContextReductions => u64::from(<dreamvm_interp::LatencyPolicy as dreamvm_interp::SchedulingPolicy>::SLOT_BUDGET),
+                        Query::SchedulerId => scheduler_id.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)? as u64,
+                        Query::EtsCount(value) | Query::EtsLimit(value) => value,
+                        Query::PortCount => port_table.vm_port_count() as u64,
+                        Query::PortLimit => u64::from(port_table.max_ports()),
                         Query::ProcessCount => self.context.state.live_set_handle().len() as u64,
                         Query::ProcessLimit => u64::from(self.context.state.max_processes()),
                         Query::AtomCount => self.context.state.atom_table().len() as u64,
@@ -31625,6 +31642,59 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         );
         task.interp
             .finish_direct_process_bif_return_build(call, built.built)?;
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
+    /// Render existing VM accounting into the exact caller's selected heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_statistics(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        query: dreamvm_process::process_bif::SelectedStatisticsQuery,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::process_bif::SelectedStatisticsQuery as Query;
+        let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        // OTP statistics_1 reads these cumulative owners without resetting them.
+        // No TLS fallback or home-local process count contributes to this read.
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let result = match query {
+                Query::GarbageCollection => {
+                    let (collections, words) = vm.gc_accounting.totals();
+                    let collections = builder.unsigned_integer(collections)?;
+                    let words = builder.unsigned_integer(words)?;
+                    let zero = builder.small(0)?;
+                    builder.tuple(&[collections, words, zero])?
+                }
+                Query::Io => {
+                    // OTP 29 io.c counts driver traffic; prim_tty NIF traffic
+                    // bypasses those counters, as do file and modern socket NIFs.
+                    let (input, output) = vm.io_accounting.totals();
+                    let input = builder.unsigned_integer(input)?;
+                    let output = builder.unsigned_integer(output)?;
+                    let input_key = builder.atom(erly_symbols::Atom::known("input"))?;
+                    let output_key = builder.atom(erly_symbols::Atom::known("output"))?;
+                    let input = builder.tuple(&[input_key, input])?;
+                    let output = builder.tuple(&[output_key, output])?;
+                    builder.tuple(&[input, output])?
+                }
+            };
+            builder.select_result(result)
+        }).map_err(|error| match error {
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => {
+                Failure::HolderAllocation
+            }
+            _ => Failure::TerminalInstall,
+        })?;
+        let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        report_running_resident_stateless_build_retirement(built.retirement_incident, "statistics");
+        task.interp.finish_direct_process_bif_return_build(call, built.built)?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
@@ -32267,7 +32337,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
                 Some(dreamvm_process::SelectedProcessBifEffect::SystemInfo(query)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_system_info_build(task, heap_scope, call, query);
+                return self.settle_running_selected_system_info_build(task, heap_scope, port_table, call, query);
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::Statistics(query)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_statistics(task, heap_scope, call, query);
             }
             (
                 ResidentStatelessBifInvocation::Synchronous {
@@ -35723,6 +35802,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | dreamvm_process::SelectedProcessBifEffect::SystemFlag(_)
             | dreamvm_process::SelectedProcessBifEffect::SystemInfo(_)
             | dreamvm_process::SelectedProcessBifEffect::NativeInfo(_)
+            | dreamvm_process::SelectedProcessBifEffect::Statistics(_)
             | dreamvm_process::SelectedProcessBifEffect::Allocator(_)
             | dreamvm_process::SelectedProcessBifEffect::SeqTrace(_)
             | dreamvm_process::SelectedProcessBifEffect::LinkAttempt { .. }

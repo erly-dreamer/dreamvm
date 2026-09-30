@@ -2535,3 +2535,13 @@ have no thread-specific allocator rows. The caller traps until all publication
 receipts arrive. Scheduler shutdown fails closed rather than returning a
 partial success. `no_aux_work_threads/0` reads the same normal scheduler count
 plus the reserved auxiliary slot, excluding dirty schedulers.
+
+The selected live `system_info/1` readers expose the production scheduler slot
+budget and actual current normal scheduler identity. ETS count and limit come
+from a same-VM lexical borrow of the canonical selected directory; the effect
+retains only validated scalars. `ets_always_compress` is false because the VM
+has no global force-compression setting, independently of table-local hints.
+Port count reads the committed identity set shared by all sibling port tables,
+excluding unpublished reservations. Port limit reads the actual configured
+table ceiling inherited when normal scheduler siblings are created. These
+queries have no TLS fallback or default-context substitute.

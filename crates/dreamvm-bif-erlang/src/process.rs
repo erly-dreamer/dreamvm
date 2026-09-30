@@ -306,6 +306,10 @@ fn bif_self_selected<'call>(
 /// `system_flag(cpu_topology, undefined)` resets it to host detection.
 /// Host queries report OS identity, kernel version, byte order, logical CPU
 /// availability, and the compiled runtime's heap, compiler, and trace backend.
+/// Live count and limit queries read the calling VM's process, atom, ETS, and
+/// port authorities. Port counts include committed ports on sibling schedulers;
+/// unpublished open reservations do not contribute. `scheduler_id` identifies
+/// the current normal scheduler, and `context_reductions` is its slot budget.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erlang", name = "system_info", arity = 1, cost = 1, wants_process = true)]
 fn bif_system_info_selected<'call>(
@@ -343,6 +347,20 @@ fn bif_system_info_selected<'call>(
             "heap_type" => Query::Host(Host::HeapType),
             "dynamic_trace" => Query::Host(Host::DynamicTrace),
             "dynamic_trace_probes" => Query::Host(Host::DynamicTraceProbes),
+            "context_reductions" => Query::Vm(Vm::ContextReductions),
+            "scheduler_id" => Query::Vm(Vm::SchedulerId),
+            "ets_count" | "ets_limit" => {
+                use dreamvm_process::process_bif::SelectedEtsSystemInfoQuery as Ets;
+                let query = if key.as_str() == "ets_count" { Ets::Count } else { Ets::Limit };
+                let value = match process.ets_system_info(query) {
+                    Ok(value) => value,
+                    Err(error) => return selected_process_observation_raise(call, error),
+                };
+                Query::Vm(if key.as_str() == "ets_count" { Vm::EtsCount(value) } else { Vm::EtsLimit(value) })
+            }
+            "ets_always_compress" => Query::Vm(Vm::EtsAlwaysCompress),
+            "port_count" => Query::Vm(Vm::PortCount),
+            "port_limit" => Query::Vm(Vm::PortLimit),
             "process_count" => Query::Vm(Vm::ProcessCount),
             "process_limit" => Query::Vm(Vm::ProcessLimit),
             "atom_count" => Query::Vm(Vm::AtomCount),
@@ -413,6 +431,66 @@ fn bif_system_info_selected<'call>(
     });
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         process.select_system_info(query)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// erlang:statistics/1
+// ---------------------------------------------------------------------------
+
+/// Read completed collection work or VM-wide I/O byte totals.
+///
+/// `statistics(garbage_collection)` returns `{Collections, Words, 0}`.
+/// `statistics(io)` returns `{{input, BytesIn}, {output, BytesOut}}`.
+/// The current VM's existing accounting owners supply both observations.
+/// Terminal, file, and modern socket NIF traffic bypasses port accounting,
+/// matching OTP 29's `io.c` and `erl_bif_info.c::statistics_1`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "statistics", arity = 1, cost = 1, wants_process = true)]
+fn bif_statistics_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_process::process_bif::SelectedStatisticsQuery as Query;
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    let query = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(key))) => match key.as_str() {
+            "garbage_collection" => Query::GarbageCollection,
+            "io" => Query::Io,
+            // These valid queries still require their selected owner joins.
+            "wall_clock" | "runtime" | "reductions" | "exact_reductions"
+            | "context_switches" | "run_queue" | "run_queue_lengths"
+            | "run_queue_lengths_all" | "active_tasks" | "active_tasks_all"
+            | "total_run_queue_lengths" | "total_active_tasks" | "run_queues"
+            | "scheduler_wall_time" | "scheduler_wall_time_all"
+            | "microstate_accounting" => {
+                return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+            }
+            _ => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        },
+        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let outcome = call.return_atom(args, Atom::known("ok")).unwrap_or_else(|rejection| {
+        use dreamvm_bif_traits::NativeCallInstallRejection;
+        let exception = match rejection {
+            NativeCallInstallRejection::Allocation
+            | NativeCallInstallRejection::Build(
+                dreamvm_term::RegionSetTermBuildRejection::Allocation
+                | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+            ) => ExceptionSpec::SystemLimit,
+            _ => ExceptionSpec::RustPanic,
+        };
+        selected_process_observation_raise(call, exception)
+    });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process.select_statistics(query)
             .expect("one selected process BIF installs at most one effect");
     }
     outcome
