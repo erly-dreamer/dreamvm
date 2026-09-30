@@ -19,8 +19,6 @@ term-heap-kernel-migration = [
     "dreamvm-bif-file/term-heap-kernel-migration",
     "dreamvm-bif-crypto/term-heap-kernel-migration",
     "dreamvm-bif-inet/term-heap-kernel-migration",
-    "dreamvm-bif-lists/term-heap-kernel-migration",
-    "dreamvm-bif-maps/term-heap-kernel-migration",
     "dreamvm-bif-os-mon/term-heap-kernel-migration",
     "dreamvm-bif-password/term-heap-kernel-migration",
     "dreamvm-ets/term-heap-kernel-migration",

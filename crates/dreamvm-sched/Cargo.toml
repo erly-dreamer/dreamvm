@@ -36,7 +36,6 @@ beam = [
     "dreamvm-rust-process/beam",
     "dreamvm-bif-erlang/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
-    "dreamvm-bif-lists/term-heap-kernel-migration",
     "dreamvm-test-harness/term-heap-kernel-migration",
 ]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module

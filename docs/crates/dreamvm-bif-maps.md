@@ -36,6 +36,8 @@ callers retain their current source-order destination preparation.
 `maps:values/1`. It has no owning `Term` map, callback table, or
 scheduler. Applications use the loaded OTP `maps` module.
 
+The lexical inventory is unconditional; the crate exposes no migration selector.
+
 ## Resident map boundary
 
 The lexical inventory resolves `maps:get/2`, `put/3`, `update/3`, and

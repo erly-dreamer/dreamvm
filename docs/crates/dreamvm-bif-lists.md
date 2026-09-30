@@ -14,6 +14,8 @@ The crate is sans-I/O and has no scheduler, process heap, loader, or
 code server. Application code calls Erlang's `lists` module rather
 than these Rust integration types.
 
+The lexical inventory is unconditional; the crate exposes no migration selector.
+
 ## Resident continuation boundary
 
 The `#[bif]` macro installs each lexical row in the

@@ -6,11 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "Resident Erlang map BIF admissions for DREAM"
 
-[features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-]
-
 [dependencies]
 erly-symbols = { workspace = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
