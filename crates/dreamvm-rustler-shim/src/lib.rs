@@ -2963,11 +2963,7 @@ mod tests {
             Error::Atom("ÿ").into_returned(env)
         })
         .unwrap();
-        assert!(
-            latin1
-                .atom_value()
-                .is_some_and(|value| value.as_str() == "ÿ")
-        );
+        assert!(latin1.atom().is_some_and(|value| value.as_str() == "ÿ"));
 
         let max: &'static str = Box::leak("x".repeat(255).into_boxed_str());
         assert!(

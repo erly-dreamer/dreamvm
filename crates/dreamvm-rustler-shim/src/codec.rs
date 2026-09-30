@@ -218,7 +218,6 @@ impl Encoder for PathBuf {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl<'a> Decoder<'a> for &'a Path {
     fn decode(term: Term<'a>) -> NifResult<Self> {
         let binary = term.decode_as_binary().map_err(|_| Error::BadArg)?;

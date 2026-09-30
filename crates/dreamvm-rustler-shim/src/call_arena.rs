@@ -305,7 +305,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use dreamvm_term::{ReprView, Term};
+    use dreamvm_bif_traits::NifCallTermDocument as Document;
 
     use super::*;
 
@@ -353,34 +353,30 @@ mod tests {
         });
     }
 
-    fn backing_address(term: &Term) -> *const () {
-        match term.view() {
-            ReprView::Binary(bytes) => bytes.as_ptr().cast(),
-            ReprView::Cons(head, _) => std::ptr::from_ref(head).cast(),
-            ReprView::Map(map) => std::ptr::from_ref(map).cast(),
-            other => panic!("test expected a backed term, got {other:?}"),
-        }
-    }
-
-    fn assert_root_and_promotion_preserve_backing(term: Term) {
-        let before = backing_address(&term);
-        let outcome = with_call_scope::<Term, _>(move |scope, completion| {
-            let rooted = scope.root(term);
-            assert_eq!(backing_address(rooted.get()), before);
+    fn assert_root_and_promotion_preserve_backing(document: Arc<Document>) {
+        let before = Arc::as_ptr(&document);
+        let outcome = with_call_scope::<Arc<Document>, _>(move |scope, completion| {
+            let rooted = scope.root(document);
+            assert_eq!(Arc::as_ptr(rooted.get()), before);
             completion.promote(rooted).unwrap();
         });
         let promoted = outcome.promoted.expect("selected root must be promoted");
-        assert_eq!(backing_address(&promoted), before);
+        assert_eq!(Arc::as_ptr(&promoted), before);
     }
 
     #[test]
-    fn rooting_and_promotion_move_owned_term_graphs_without_rebuilding_them() {
-        assert_root_and_promotion_preserve_backing(Term::binary(vec![1, 2, 3, 4]));
-        assert_root_and_promotion_preserve_backing(Term::cons(Term::int(1), Term::nil()));
-        assert_root_and_promotion_preserve_backing(Term::map_from_pairs(vec![(
-            Term::int(1),
-            Term::binary(vec![2, 3]),
-        )]));
+    fn rooting_and_promotion_move_document_graphs_without_rebuilding_them() {
+        assert_root_and_promotion_preserve_backing(Arc::new(Document::Binary(Arc::from([
+            1, 2, 3, 4,
+        ]))));
+        assert_root_and_promotion_preserve_backing(Arc::new(Document::cons(
+            Arc::new(Document::Integer(1.into())),
+            Arc::new(Document::Nil),
+        )));
+        assert_root_and_promotion_preserve_backing(Arc::new(Document::map(vec![(
+            Arc::new(Document::Integer(1.into())),
+            Arc::new(Document::Binary(Arc::from([2, 3]))),
+        )])));
     }
 
     struct DropProbe(Arc<AtomicUsize>);
