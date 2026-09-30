@@ -2016,14 +2016,14 @@ mod selected_tests {
         );
         let (target, source) = reply
             .into_unscoped_node_reply_source(17_i64)
-            .expect("the unscoped reply retains one semantic source");
+            .unwrap_or_else(|_| panic!("the unscoped reply retains one semantic source"));
         store
             .install_selected_send(
                 &pid,
                 directory,
                 PendingSelectedRustHostSend::unprepared_reply(target, source),
             )
-            .expect("the exact active attachment accepts one send head");
+            .unwrap_or_else(|_| panic!("the exact active attachment accepts one send head"));
 
         let (progressed, exits) = store.drive_selected_with(
             |_pid, work| match work {
@@ -2054,7 +2054,7 @@ mod selected_tests {
         assert!(!store.selected_send_pending());
         store
             .restore_selected_send(&taken_pid, taken_directory, taken_key, pending)
-            .expect("a retry restores the exact head");
+            .unwrap_or_else(|_| panic!("a retry restores the exact head"));
         assert!(store.selected_send_pending());
         assert_eq!(store.selected_send_identity(), Some((pid, directory, key)));
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
@@ -2091,7 +2091,7 @@ mod selected_tests {
                     source,
                 ),
             )
-            .expect("the active host accepts one semantic send head");
+            .unwrap_or_else(|_| panic!("the active host accepts one semantic send head"));
 
         let (taken_pid, taken_directory, taken_key, pending) = store
             .take_selected_send()
@@ -2102,7 +2102,7 @@ mod selected_tests {
         assert!(!store.selected_send_pending());
         store
             .restore_selected_send(&taken_pid, taken_directory, taken_key, pending)
-            .expect("recoverable pressure restores the exact semantic head");
+            .unwrap_or_else(|_| panic!("recoverable pressure restores the exact semantic head"));
         assert_eq!(
             store.selected_send_identity(),
             Some((pid.clone(), directory, key))

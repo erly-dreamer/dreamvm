@@ -5897,6 +5897,7 @@ mod selected_tests {
         let proof = execution_word_proof();
         let mut first = proof.small(11).unwrap();
         let mut second = proof.small(12).unwrap();
+        let expected = [first, second];
 
         heap.collect_with_region_root_inventory(
             &lease,
@@ -5907,7 +5908,7 @@ mod selected_tests {
                     RootCategory::ResidentOperand,
                     [&mut first, &mut second],
                 )?;
-                assert_eq!(roots.iter().copied().collect::<Vec<_>>(), [first, second]);
+                assert_eq!(roots.iter().copied().collect::<Vec<_>>(), expected);
                 Ok::<_, RootInventoryAdmissionError>((roots, ProcessRegionPostCollection::none()))
             },
         )
@@ -5934,14 +5935,14 @@ mod selected_tests {
             )
             .unwrap_err();
 
-        assert_eq!(
+        assert!(matches!(
             rejection,
             ProcessRegionCollectionFailure::Inventory(RootInventoryAdmissionError::Region {
                 category: RootCategory::ResidentOperand,
                 ordinal: 0,
                 rejection: RegionRootValidationRejection::ExternalSlotMissing,
             })
-        );
+        ));
     }
 
     #[test]
