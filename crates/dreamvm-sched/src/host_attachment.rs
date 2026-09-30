@@ -587,8 +587,11 @@ impl RustHostAttachmentRootAuthority<'_> {
         assert!(
             match self.purpose {
                 RustHostEffectPurpose::Live => matches!(phase, HostAttachmentPhase::Active(_)),
-                RustHostEffectPurpose::TerminalCallback =>
-                    matches!(phase, HostAttachmentPhase::Closing { .. }),
+                RustHostEffectPurpose::TerminalCallback => matches!(
+                    phase,
+                    HostAttachmentPhase::TerminalPending { .. }
+                        | HostAttachmentPhase::Closing { .. }
+                ),
             },
             "a RustHost root scope retains one live active attachment"
         );
@@ -1002,7 +1005,7 @@ impl HostAttachmentStore {
         Some(RustHostAttachmentRootAuthority { entry, purpose: RustHostEffectPurpose::Live })
     }
 
-    /// Retain the rootless host tombstone for a callback's close-qualified scope.
+    /// Retain the exact terminal host or tombstone for a close-qualified scope.
     pub(crate) fn exact_callback_root_authority(
         &self,
         pid: &Pid,
@@ -1013,7 +1016,10 @@ impl HostAttachmentStore {
             .entries
             .iter()
             .find(|entry| Self::entry_matches(entry, pid, key))?;
-        if !matches!(entry.phase, HostAttachmentPhase::Closing { .. }) {
+        if !matches!(
+            entry.phase,
+            HostAttachmentPhase::TerminalPending { .. } | HostAttachmentPhase::Closing { .. }
+        ) {
             return None;
         }
         Some(RustHostAttachmentRootAuthority {
@@ -1316,7 +1322,11 @@ impl HostAttachmentStore {
         let phase_matches = match pending.purpose() {
             RustHostEffectPurpose::Live => matches!(entry.phase, HostAttachmentPhase::Active(_)),
             RustHostEffectPurpose::TerminalCallback => {
-                matches!(entry.phase, HostAttachmentPhase::Closing { .. })
+                matches!(
+                    entry.phase,
+                    HostAttachmentPhase::TerminalPending { .. }
+                        | HostAttachmentPhase::Closing { .. }
+                )
             }
         };
         if !phase_matches || entry.pending_send.is_some() {
@@ -1423,7 +1433,11 @@ impl HostAttachmentStore {
             && prepared.directory == directory
             && self.entries.iter().any(|entry| {
                 Self::entry_matches(entry, pid, prepared.key)
-                    && matches!(entry.phase, HostAttachmentPhase::Closing { .. })
+                    && matches!(
+                        entry.phase,
+                        HostAttachmentPhase::TerminalPending { .. }
+                            | HostAttachmentPhase::Closing { .. }
+                    )
             })
     }
 
@@ -1524,7 +1538,11 @@ impl HostAttachmentStore {
         let phase_matches = match pending.purpose() {
             RustHostEffectPurpose::Live => matches!(entry.phase, HostAttachmentPhase::Active(_)),
             RustHostEffectPurpose::TerminalCallback => {
-                matches!(entry.phase, HostAttachmentPhase::Closing { .. })
+                matches!(
+                    entry.phase,
+                    HostAttachmentPhase::TerminalPending { .. }
+                        | HostAttachmentPhase::Closing { .. }
+                )
             }
         };
         if !phase_matches || entry.pending_send.is_some() {

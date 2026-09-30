@@ -319,7 +319,10 @@ termination publishes completion, while a panic watcher owns reason replacement.
 Typed orderly termination captures the service's admitted directory generation.
 Cleanup sends and timer cancellation use dedicated callback effects whose
 consumers validate that generation and host attachment against the retained
-deferred close. Cleanup sends retain the ordinary semantic send holder through
+deferred close. Callback-requested closes retain the terminal host payload,
+while VM-requested deferred exits retain its tombstone. Both exact attachment
+phases admit terminal effects only alongside the original generation-qualified
+close claim. Cleanup sends retain the ordinary semantic send holder through
 preflight, source construction, detach, and publication. Their collecting scope
 borrows the same parked close and complete process inventory, restoring the
 close on retry or unwinding. Native-only publication retains the same purpose
