@@ -34518,7 +34518,7 @@ impl RegionSetOwner {
                     &source,
                     &direct,
                     plan,
-                    &rewritten_existing_roots,
+                    existing_roots,
                     &literal_roots,
                     fragment_direct_end,
                     fragment_descriptor_end,
@@ -55202,6 +55202,81 @@ mod tests {
         let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfClone<_>>::proof;
         let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfSend<_>>::proof;
         let _ = <PhantomData<PreparedModuleLiteralTermBuild> as AmbiguousIfSync<_>>::proof;
+    }
+
+    #[test]
+    fn fused_tuple_update_relocates_existing_compound_roots_once() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let seed = PreparedTermBuildPlan::build(0, |builder, _| {
+            let nested = builder.small(17)?;
+            let child = builder.tuple(&[nested])?;
+            let other = builder.small(23)?;
+            let tuple = builder.tuple(&[child, other])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let seed = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                seed,
+            )
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+            let source = builder.existing(roots.get(0).unwrap())?;
+            let replacement = builder.existing(roots.get(1).unwrap())?;
+            let tuple = builder.tuple_update(source, 2, &[(1, replacement)])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_native_record_term_build(
+            crate::PreparedModuleLiteralValueBatch::empty(),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([0, 1])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_same_vm_module_literal_term_build(
+                &domain.lease,
+                Box::new([seed.exported_root, ExecutionWord::small(29).unwrap()]),
+                plan,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        owner
+            .with_owner_term_ref(commit.exported_root, |tuple| {
+                assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+                tuple
+                    .with_tuple_element(0, |child| {
+                        child
+                            .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(17)))
+                            .unwrap()
+                            .unwrap();
+                    })
+                    .unwrap()
+                    .unwrap();
+                tuple
+                    .with_tuple_element(1, |value| assert_eq!(value.as_small(), Some(29)))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref(commit.rewritten_existing_roots[0], |tuple| {
+                tuple
+                    .with_tuple_element(1, |value| assert_eq!(value.as_small(), Some(23)))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        owner.close();
     }
 
     #[test]
