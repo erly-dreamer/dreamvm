@@ -149,9 +149,9 @@ pub struct SelectedCallTraceRoute {
     pub destination: SelectedTraceDestination,
     /// Exact session flags observed with the route.
     ///
-    /// A call event must use this session-local snapshot for arity and
-    /// timestamp shaping. The process PCB is only the union fast path and
-    /// cannot qualify one custom session's message.
+    /// Entry admission uses this session-local snapshot. A match body can
+    /// change it, so call emission samples the session again after evaluation.
+    /// The process PCB is only the union fast path.
     pub flags: u32,
     /// Match program or unconditional enable.
     pub pattern: SelectedCallTracePattern,
@@ -963,6 +963,8 @@ pub struct SelectedTraceePreparedChange {
     pub publication: SelectedTraceePublication,
     pub effective_session_flags: u32,
     pub aggregate_process_flags: u32,
+    /// Whether a match action changes flags or the exact tracer association.
+    pub changed: bool,
 }
 
 /// A refused publication returns its complete source for retirement after the
@@ -1218,6 +1220,64 @@ impl SessionMap {
         enable: bool,
         mask: u32,
         proposed: Option<&SelectedTraceeAssociation>,
+        tracer_matches: impl FnMut(
+            &SelectedTraceeAssociation,
+            &SelectedTraceeAssociation,
+        ) -> Result<bool, ProbeFailure>,
+        old_tracer_enabled: impl FnMut(
+            &SelectedTraceeAssociation,
+            &ErlPid,
+        ) -> Result<bool, ProbeFailure>,
+    ) -> Result<SelectedTraceePreparedChange, SelectedTraceePrepareRejection<ProbeFailure>> {
+        self.prepare_selected_tracee_mutation(
+            session_id,
+            target,
+            enable,
+            mask,
+            None,
+            proposed,
+            tracer_matches,
+            old_tracer_enabled,
+        )
+    }
+
+    /// Prepare OTP's match-action disable-then-enable mutation. A missing
+    /// tracer clears tracee flags; an existing live tracer may be replaced.
+    /// This shares the ordinary preparation and publication transaction.
+    pub fn prepare_selected_tracee_delta<ProbeFailure>(
+        &self,
+        session_id: u64,
+        target: &ErlPid,
+        disable: u32,
+        enable: u32,
+        validate_tracer: bool,
+        proposed: Option<&SelectedTraceeAssociation>,
+        tracer_matches: impl FnMut(
+            &SelectedTraceeAssociation,
+            &SelectedTraceeAssociation,
+        ) -> Result<bool, ProbeFailure>,
+        tracer_enabled: impl FnMut(&SelectedTraceeAssociation, &ErlPid) -> Result<bool, ProbeFailure>,
+    ) -> Result<SelectedTraceePreparedChange, SelectedTraceePrepareRejection<ProbeFailure>> {
+        self.prepare_selected_tracee_mutation(
+            session_id,
+            target,
+            true,
+            0,
+            Some((disable, enable, validate_tracer)),
+            proposed,
+            tracer_matches,
+            tracer_enabled,
+        )
+    }
+
+    fn prepare_selected_tracee_mutation<ProbeFailure>(
+        &self,
+        session_id: u64,
+        target: &ErlPid,
+        enable: bool,
+        mask: u32,
+        delta: Option<(u32, u32, bool)>,
+        proposed: Option<&SelectedTraceeAssociation>,
         mut tracer_matches: impl FnMut(
             &SelectedTraceeAssociation,
             &SelectedTraceeAssociation,
@@ -1232,7 +1292,7 @@ impl SessionMap {
             .get(&session_id)
             .ok_or(SelectedTraceePrepareRejection::MissingSession)?;
         let previous = row.selected_tracees.get(target);
-        if enable {
+        if delta.is_none() && enable {
             let proposed = proposed.ok_or(SelectedTraceePrepareRejection::MissingTracer)?;
             if let Some((previous_flags, old_tracer, _)) = previous
                 && previous_flags & crate::flags::TRACEE_FLAGS != 0
@@ -1245,15 +1305,34 @@ impl SessionMap {
             }
         }
         let previous_flags = previous.map_or(0, |(flags, _, _)| *flags);
-        let effective_session_flags = if enable {
-            previous_flags | mask
+        if delta.is_some_and(|(_, _, validate)| validate)
+            && let Some(proposed) = proposed
+            && !old_tracer_enabled(proposed, target)
+                .map_err(SelectedTraceePrepareRejection::Probe)?
+        {
+            return Err(SelectedTraceePrepareRejection::MissingTracer);
+        }
+        let effective_session_flags = match delta {
+            Some(_) if proposed.is_none() => previous_flags & !crate::flags::TRACEE_FLAGS,
+            Some((disable, enable, _)) => (previous_flags & !disable) | enable,
+            None if enable => previous_flags | mask,
+            None => previous_flags & !mask,
+        };
+        let changed = if delta.is_none() {
+            false
+        } else if effective_session_flags == 0 {
+            previous.is_some()
+        } else if previous_flags != effective_session_flags {
+            true
+        } else if let (Some((_, old, _)), Some(proposed)) = (previous, proposed) {
+            !tracer_matches(old, proposed).map_err(SelectedTraceePrepareRejection::Probe)?
         } else {
-            previous_flags & !mask
+            false
         };
         let publication = if effective_session_flags == 0 {
             SelectedTraceePublication::Remove
         } else {
-            let association = if enable {
+            let association = if enable && proposed.is_some() {
                 proposed.ok_or(SelectedTraceePrepareRejection::MissingTracer)?
             } else {
                 &previous
@@ -1277,6 +1356,7 @@ impl SessionMap {
         });
         Ok(SelectedTraceePreparedChange {
             publication,
+            changed,
             effective_session_flags,
             aggregate_process_flags,
         })

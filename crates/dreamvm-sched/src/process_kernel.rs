@@ -18436,6 +18436,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.interp.charge_reductions(1);
             return Ok(None);
         }
+        use dreamvm_bif_erlang::trace::SelectedMatchTraceAction as TraceAction;
+        use dreamvm_ets::SelectedTraceCallOpcode as TraceOpcode;
+        let action = match opcode {
+            TraceOpcode::EnableTrace => Some(TraceAction::Enable),
+            TraceOpcode::EnableTraceFor => Some(TraceAction::EnableFor),
+            TraceOpcode::DisableTrace => Some(TraceAction::Disable),
+            TraceOpcode::DisableTraceFor => Some(TraceAction::DisableFor),
+            TraceOpcode::Trace => Some(TraceAction::Trace),
+            TraceOpcode::TraceFor => Some(TraceAction::TraceFor),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let vm = self.vm_registries.ok_or(Failure::ProgramGeneration)?;
+            let start = task
+                .interp
+                .selected_call_trace_action_start(request, heap_scope, vm, action)?;
+            match start {
+                Ok(start) => task
+                    .interp
+                    .install_selected_call_trace_primitive_yielding(request, start)?,
+                Err(
+                    dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                    | dreamvm_bif_traits::ExceptionSpec::RustPanic,
+                ) => return Err(Failure::Publication),
+                Err(_) => {
+                    task.interp.begin_selected_call_trace_special(request)?;
+                    task.interp
+                        .finish_selected_call_trace_primitive_owned(request, Err(()))?;
+                }
+            }
+            return Ok(None);
+        }
         let invocation = match task
             .interp
             .take_selected_call_trace_primitive_plan(request)?

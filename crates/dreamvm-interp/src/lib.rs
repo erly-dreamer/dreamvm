@@ -36773,6 +36773,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ))
     }
 
+    /// Bind one authoritative trace body action to the existing yielding owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_action_start(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        vm: &dreamvm_bif_erlang::vm_registries::VmRegistries,
+        action: dreamvm_bif_erlang::trace::SelectedMatchTraceAction,
+    ) -> Result<
+        Result<dreamvm_error::YieldingBifStart, ExceptionSpec>,
+        SelectedCallTraceEmissionFailure,
+    > {
+        let (session, generation) = self.selected_call_trace_action_session(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_ref()
+            .and_then(|holder| holder.primitive.as_ref())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        let backend = ResidentStatelessBifTermBackend {
+            arguments: &primitive.arguments,
+            scope: std::cell::RefCell::new(scope),
+        };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+        Ok(dreamvm_bif_erlang::trace::selected_match_trace_start(
+            vm, session, generation, &self.pid, action, args,
+        ))
+    }
+
     /// Mark a special operation once before its owner can commit an effect.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -37017,7 +37047,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_mut()
             .and_then(|holder| holder.primitive.as_mut())
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
-        if !primitive.invoked || primitive.result.is_some() {
+        if primitive.result.is_some() || primitive.next != primitive.arguments.len() {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
         let generation = self
@@ -37031,6 +37061,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.nil_word,
         )
         .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?;
+        primitive.invoked = true;
         candidate.trace_origin = Some((request.generation, request.resume_ip));
         primitive.result = Some(SelectedCallTraceSource::Building(self.nil_word));
         primitive.arguments.clear();

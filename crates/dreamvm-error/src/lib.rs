@@ -2573,14 +2573,43 @@ pub enum YieldingTraceDestination {
     },
 }
 
+/// Rootless process identity for an already parsed selected trace action.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum YieldingTraceTarget {
+    /// An exact canonical process identifier.
+    Process(dreamvm_term::Pid),
+    /// A registered process name resolved at the mutation boundary.
+    Registered(erly_symbols::Atom),
+}
+
+/// Result and flag rules for the existing selected trace mutation transaction.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum YieldingTrace4Purpose {
+    /// Ordinary trace/4 returns the exact-process count and checks conflicts.
+    Ordinary,
+    /// A match body applies both masks and returns a boolean.
+    MatchAction {
+        /// Flags removed before enabling the request's flags.
+        disable: u32,
+        /// Exact provider generation of the authoritative match program.
+        expected_generation: u64,
+        /// Trace2/3 returns whether state changed; one-flag actions return true.
+        return_changed: bool,
+    },
+}
+
 /// One source-free exact-process `erts_internal:trace/4` settlement.
 /// The yielding continuation pins the session magic-reference owner until
 /// this request has either committed or been retired.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct YieldingTrace4Request {
+    /// The validated current consumer selecting flag and terminal semantics.
+    pub purpose: YieldingTrace4Purpose,
     pub session_id: u64,
-    pub target: dreamvm_term::Pid,
+    pub target: YieldingTraceTarget,
     pub enable: bool,
     pub flags: u32,
     /// With `enable=true`, `None` selects the live session's tracer. A

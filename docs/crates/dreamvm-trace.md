@@ -91,6 +91,10 @@ Three modules, all pure (no per-VM container, no I/O):
     state through a source-free owner. The selected membership map is the only
     selected route source; the old PID-only map serves inverse callbacks.
     Admission reserves all target slots before flag and result publication.
+    Ordinary trace calls retain OTP's live-tracer conflict rule. Match actions
+    share the same preparation core but apply disable then enable masks and may
+    replace the tracer. Their boolean result compares exact flags and tracer
+    identity before one publication.
     Link inheritance snapshots reserve their complete owned vector before
     cloning existing session handles. Source one-shot flags clear only after
     the ordered Link carrier publishes under the same registry write guard.

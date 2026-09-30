@@ -2824,8 +2824,9 @@ impl YieldingBifContinuation for SelectedTrace4Continuation {
                         None
                     };
                     self.request = Some(YieldingTrace4Request {
+                        purpose: dreamvm_error::YieldingTrace4Purpose::Ordinary,
                         session_id: self.handle.identity().id(),
-                        target,
+                        target: dreamvm_error::YieldingTraceTarget::Process(target),
                         enable,
                         flags: parsed.flags,
                         destination,
@@ -2872,6 +2873,275 @@ fn selected_trace4_raise(
             Ok(YieldingBifStep::Yielded { reductions })
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Closed semantic operations admitted by the existing trace match catalog.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum SelectedMatchTraceAction {
+    /// Enable one flag on the calling process.
+    Enable,
+    /// Enable one flag on a named target process.
+    EnableFor,
+    /// Disable one flag on the calling process.
+    Disable,
+    /// Disable one flag on a named target process.
+    DisableFor,
+    /// Apply two flag lists to the calling process.
+    Trace,
+    /// Apply two flag lists to a named target process.
+    TraceFor,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedMatchTraceAction {
+    fn has_target(self) -> bool {
+        matches!(self, Self::EnableFor | Self::DisableFor | Self::TraceFor)
+    }
+
+    fn single_flag(self) -> Option<bool> {
+        match self {
+            Self::Enable | Self::EnableFor => Some(true),
+            Self::Disable | Self::DisableFor => Some(false),
+            Self::Trace | Self::TraceFor => None,
+        }
+    }
+}
+
+/// Admit a trace body action under the calling VM and exact program session.
+/// The seed binds its actual flag-list operands to the existing yielding slab.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn selected_match_trace_start(
+    vm: &crate::vm_registries::VmRegistries,
+    session_id: u64,
+    expected_generation: u64,
+    caller: &DreamPid,
+    action: SelectedMatchTraceAction,
+    args: BifArgs<'_>,
+) -> Result<YieldingBifStart, ExceptionSpec> {
+    let target = if action.has_target() {
+        match args.with_term_ref(0, |term| {
+            if let Some(pid) = term.with_pid(Clone::clone)? {
+                Ok(Some(dreamvm_error::YieldingTraceTarget::Process(pid)))
+            } else {
+                term.as_atom()
+                    .map(|atom| atom.map(dreamvm_error::YieldingTraceTarget::Registered))
+            }
+        }) {
+            Ok(Ok(Some(target))) => target,
+            Ok(Ok(None)) => return Err(ExceptionSpec::Badarg),
+            Ok(Err(error)) => return Err(selected_monitor_projection(error)),
+            Err(_) => return Err(ExceptionSpec::RustPanic),
+        }
+    } else {
+        dreamvm_error::YieldingTraceTarget::Process(caller.clone())
+    };
+    let operand = usize::from(action.has_target());
+    let single = match action.single_flag() {
+        Some(enable) => {
+            let flag = match args.with_term_ref(operand, |term| term.as_atom()) {
+                Ok(Ok(Some(atom))) => dreamvm_trace::flags::flag_from_atom(atom.as_str())
+                    .ok_or(ExceptionSpec::Badarg)?,
+                Ok(Ok(None)) => return Err(ExceptionSpec::Badarg),
+                Ok(Err(error)) => return Err(selected_monitor_projection(error)),
+                Err(_) => return Err(ExceptionSpec::RustPanic),
+            };
+            Some(if enable { (0, flag) } else { (flag, 0) })
+        }
+        None => None,
+    };
+    let (session_pin, destination, session_has_tracer) = {
+        let sessions = vm.trace.read().unwrap();
+        if selected_trace_pattern_generation(vm) != expected_generation {
+            // The source service treats this framework refusal as typed
+            // publication failure, never as a semantic body EXIT.
+            return Err(ExceptionSpec::RustPanic);
+        }
+        let row = sessions.get(session_id).ok_or(ExceptionSpec::RustPanic)?;
+        let pin = sessions.selected_session_handle(session_id);
+        let configured = pin
+            .as_ref()
+            .and_then(|handle| {
+                dreamvm_trace::registry::SelectedTraceeAssociation::Session(Arc::downgrade(handle))
+                    .destination()
+            })
+            .or_else(|| {
+                row.session_tracer
+                    .as_ref()
+                    .map(|pid| SelectedTraceDestination::Process(pid.clone()))
+            });
+        let has_tracer = configured.is_some();
+        let destination = configured.or_else(|| {
+            row.selected_tracees
+                .get(caller)
+                .and_then(|(_, association, _)| association.destination())
+        });
+        (pin, destination, has_tracer)
+    };
+    Ok(YieldingBifStart::new(SelectedMatchTraceSeed {
+        session_id,
+        expected_generation,
+        session_pin,
+        target,
+        destination,
+        session_has_tracer,
+        operand,
+        single,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedMatchTraceSeed {
+    session_id: u64,
+    expected_generation: u64,
+    session_pin: Option<Arc<SelectedTraceSessionHandle>>,
+    target: dreamvm_error::YieldingTraceTarget,
+    destination: Option<SelectedTraceDestination>,
+    session_has_tracer: bool,
+    operand: usize,
+    single: Option<(u32, u32)>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedMatchTraceSeed {
+    fn root_seed_count(&self) -> usize {
+        if self.single.is_some() { 0 } else { 2 }
+    }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (self.single.is_none() && index < 2)
+            .then_some(YieldingRootSeed::Argument(self.operand + index))
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !snapshots.is_empty() || roots.len() != self.root_seed_count() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let parser = roots
+            .first()
+            .map(|root| SelectedTrace4FlagParser::new(*root, self.session_has_tracer));
+        let second = roots.get(1).copied();
+        let (disable, enable) = self.single.unwrap_or((0, 0));
+        Ok(Box::new(SelectedMatchTraceContinuation {
+            session_id: self.session_id,
+            expected_generation: self.expected_generation,
+            _session_pin: self.session_pin,
+            target: self.target,
+            destination: self.destination,
+            session_has_tracer: self.session_has_tracer,
+            parser,
+            second,
+            disable,
+            enable,
+            return_changed: self.single.is_none(),
+            error: false,
+            request: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedMatchTraceContinuation {
+    session_id: u64,
+    expected_generation: u64,
+    _session_pin: Option<Arc<SelectedTraceSessionHandle>>,
+    target: dreamvm_error::YieldingTraceTarget,
+    destination: Option<SelectedTraceDestination>,
+    session_has_tracer: bool,
+    parser: Option<SelectedTrace4FlagParser>,
+    second: Option<YieldingRootId>,
+    disable: u32,
+    enable: u32,
+    return_changed: bool,
+    error: bool,
+    request: Option<YieldingTrace4Request>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedMatchTraceContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.error {
+            return selected_trace4_raise(context, SelectedTrace4Error::Badarg, 1);
+        }
+        if let Some(parser) = self.parser.as_mut() {
+            match parser.advance(context, 64)? {
+                SelectedTrace4ParseStep::Pending { elements } => {
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: elements.max(1),
+                    });
+                }
+                SelectedTrace4ParseStep::BadOption => {
+                    self.error = true;
+                    return selected_trace4_raise(context, SelectedTrace4Error::Badarg, 1);
+                }
+                SelectedTrace4ParseStep::Ready(parsed) => {
+                    self.parser = None;
+                    if parsed.cpu_timestamp {
+                        self.error = true;
+                        return selected_trace4_raise(context, SelectedTrace4Error::Badarg, 1);
+                    }
+                    if let Some(tracer) = parsed.explicit_tracer {
+                        self.destination = Some(tracer);
+                    }
+                    if let Some(second) = self.second.take() {
+                        self.disable = parsed.flags;
+                        self.parser = Some(SelectedTrace4FlagParser::new(
+                            second,
+                            self.session_has_tracer,
+                        ));
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
+                    self.enable = parsed.flags;
+                }
+            }
+        }
+        if self.request.is_none() {
+            let destination = self
+                .destination
+                .take()
+                .map(|destination| match destination {
+                    SelectedTraceDestination::Process(pid) => {
+                        YieldingTraceDestination::Process(pid)
+                    }
+                    SelectedTraceDestination::Port(port) => YieldingTraceDestination::Port(port),
+                    SelectedTraceDestination::Module { module, state } => {
+                        YieldingTraceDestination::Module { module, state }
+                    }
+                });
+            self.request = Some(YieldingTrace4Request {
+                purpose: dreamvm_error::YieldingTrace4Purpose::MatchAction {
+                    disable: self.disable,
+                    expected_generation: self.expected_generation,
+                    return_changed: self.return_changed,
+                },
+                session_id: self.session_id,
+                target: self.target.clone(),
+                enable: true,
+                flags: self.enable,
+                destination,
+            });
+        }
+        let request = self
+            .request
+            .as_ref()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        match context.settle_trace4(request) {
+            Ok(YieldingTrace4Settlement::Returned | YieldingTrace4Settlement::Raised) => {
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+            Err(error) if SelectedTrace4FlagParser::retryable(error) => {
+                Ok(YieldingBifStep::Yielded { reductions: 1 })
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

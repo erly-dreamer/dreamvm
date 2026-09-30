@@ -242,8 +242,12 @@ sole return encoder. Native and intercepted calls transfer completion marks
 through the actual return frame; exact caller ownership and invocation
 metadata prevent duplicate entry evaluation. Exception unwind and hibernate
 retire completed-entry metadata. Silent executes at its body expression and
-current session flags govern call and terminal emission. Additional trace body
-effects remain required before this whole authority can retire.
+current session flags govern call and terminal emission. Enable, disable and
+trace body actions bind their flag inputs to the same yielding root slab and
+reuse the selected trace membership publication transaction. The existing
+flag-list parser processes disable before enable without replaying a committed
+mutation. Additional trace body operations remain required before this whole
+authority can retire.
 
 Pattern source selection uses the existing ETS evaluator for container shape,
 qualified literals, repeated variables and exact map-key lookup. Guard and
