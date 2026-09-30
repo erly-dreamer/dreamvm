@@ -21345,10 +21345,11 @@ impl RegionSetOwner {
     ///
     /// Semantic building and destination atom resolution have already
     /// completed. Every resident child now names a checked complete-inventory
-    /// ordinal. When construction allocates direct nodes, the complete supplied
-    /// root cohort and the new result are rewritten into one replacement
-    /// candidate and become visible only after its single stopped swap.
-    /// Immediate-only builds do not replace the owner.
+    /// ordinal. Bounded cons construction first uses the audited nonmoving
+    /// writer when vacant capacity suffices. Other direct construction rewrites
+    /// the complete root cohort and result into one replacement candidate,
+    /// visible after its single stopped swap. Immediate-only builds retain
+    /// the owner.
     ///
     /// # Errors
     ///
@@ -21388,6 +21389,25 @@ impl RegionSetOwner {
                 replacement_old_binary_words,
                 retirement_incident: false,
             });
+        }
+
+        // Ordinary result builders use the selected audited cons writer when
+        // its complete plan fits vacant capacity. No root moves on this path.
+        if plan.nodes.len() <= 64
+            && plan.cold_descriptors == 0
+            && plan.young_binary_words == 0
+            && plan
+                .nodes
+                .iter()
+                .all(|node| matches!(node, TermBuildNode::Cons { .. }))
+            && let Some(commit) = self.try_install_prepared_cons_build(
+                lease,
+                &existing_roots,
+                &plan,
+                binary_vheap_base,
+            )?
+        {
+            return Ok(commit);
         }
 
         let prepared = self.prepare_term_build_candidate(
@@ -67955,9 +67975,15 @@ mod tests {
         assert!(owner.shallow_validate_root_word(&identity, young).is_err());
         let preserved_old = rewritten[1];
         let first = grown.exported_root;
+        // Ordinary provider builds reach the same nonmoving writer while
+        // retaining a complete root that is not selected by the cons plan.
         let appended = owner
-            .try_install_prepared_cons_build(&domain.lease, &[rewritten[0], first], &plan, base)
-            .unwrap()
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([rewritten[0], first, preserved_old]),
+                base,
+                plan,
+            )
             .unwrap();
         assert!(appended.rewritten_existing_roots.is_none());
         let after = owner.root_scan_identity(&domain.lease).unwrap();
