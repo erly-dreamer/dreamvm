@@ -397,6 +397,10 @@ pub enum SelectedSystemInfoHostQuery {
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedSystemInfoVmQuery {
+    /// Configured limit on outstanding system requests.
+    OutstandingSystemRequestsLimit,
+    /// Current emulator report destination in the exact VM.
+    SystemLogger,
     /// The canonical production scheduler slot budget.
     ContextReductions,
     /// Actual current normal scheduler identity.

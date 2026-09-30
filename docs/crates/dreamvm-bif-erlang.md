@@ -2545,3 +2545,12 @@ Port count reads the committed identity set shared by all sibling port tables,
 excluding unpublished reservations. Port limit reads the actual configured
 table ceiling inherited when normal scheduler siblings are created. These
 queries have no TLS fallback or default-context substitute.
+
+The selected `system_info(system_logger)` and
+`system_info(outstanding_system_requests_limit)` readers observe the same
+exact VM system-flags owner as their selected setters. The logger result is
+`logger`, `undefined`, or its canonical local PID; the request limit reflects
+its current configured value. The running owner retains the prepared result
+through destination allocation retries, so retry does not repeat the read.
+Pinned OTP `erl_bif_info.c` reads the corresponding current logger and request
+limit rather than reporting initial defaults.

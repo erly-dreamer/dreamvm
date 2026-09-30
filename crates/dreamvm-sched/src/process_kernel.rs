@@ -31533,6 +31533,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else { None };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
+                Query::SystemLogger => {
+                    use dreamvm_bif_erlang::vm_registries::SystemLoggerDestination;
+                    match vm.system_flags.system_logger_destination() {
+                        SystemLoggerDestination::Registered => builder.atom(erly_symbols::Atom::known("logger"))?,
+                        SystemLoggerDestination::Disabled => builder.atom(erly_symbols::Atom::known("undefined"))?,
+                        SystemLoggerDestination::Pid(pid) => builder.pid(pid)?,
+                    }
+                }
                 Query::EtsAlwaysCompress => builder.atom(erly_symbols::Atom::known("false"))?,
                 Query::GarbageCollection
                 | Query::FullSweepAfter
@@ -31609,6 +31617,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 _ => {
                     let value = match query {
+                        Query::OutstandingSystemRequestsLimit => vm.system_flags.outstanding_system_requests_limit() as u64,
                         Query::ContextReductions => u64::from(<dreamvm_interp::LatencyPolicy as dreamvm_interp::SchedulingPolicy>::SLOT_BUDGET),
                         Query::SchedulerId => scheduler_id.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)? as u64,
                         Query::EtsCount(value) | Query::EtsLimit(value) => value,

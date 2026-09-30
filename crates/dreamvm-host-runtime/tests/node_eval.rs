@@ -630,6 +630,21 @@ fn allocator_capability_preserves_otp_validation_precedence() {
 }
 
 #[test]
+fn system_information_reads_updated_limit_and_logger_destination() {
+    let vm = boot();
+    let actual: bool = vm
+        .node()
+        .eval_blocking(
+            "process_info_cross_list",
+            "system_flag_linkage",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("system-info getters observe their setters and restore both settings");
+    assert!(actual);
+}
+
+#[test]
 fn vm_information_reads_its_live_owners_and_updated_spawn_defaults() {
     let vm = boot();
     let actual: Vec<bool> = vm

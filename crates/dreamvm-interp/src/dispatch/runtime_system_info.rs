@@ -628,20 +628,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
 
 
-        // `outstanding_system_requests_limit` -- the cap on in-flight async
-        // system requests (`+zosrl`).
-        //
-        // OTP source: `erl_bif_info.c::system_info_1`
-        //   `am_outstanding_system_requests_limit` ->
-        //   `erts_get_outstanding_system_requests_limit()`.
-        // OTP default: `ERTS_DEFAULT_OUTSTANDING_SYSTEM_REQUESTS_LIMIT = 64`
-        //   (`erl_init.c`). OTP 29.0.5 probe: 64.
-        // DREAM has no separate system-request queue, but reports the OTP
-        // default so tools that read the limit (and the
-        // `system_information` report) see an OTP-shaped integer rather than
-        // `badarg`. Was previously unhandled.
-        "outstanding_system_requests_limit" => Some(Term::from(64_i64)),
-
         // `thread_pool_size` -- async thread pool worker count (+A flag).
         // OTP 29.0.5 probe: erlang:system_info(thread_pool_size) -> 1
         // OTP source: erl_bif_info.c:3032; default +A = 1 on OTP 29.
@@ -1027,21 +1013,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             };
             Some(tuple(vec![atom("sequential_tracer"), val]))
         }
-
-        // `system_logger` -- where the emulator sends the log events it
-        // generates itself. `logger` (the boot value, meaning the registered
-        // `logger` process), `undefined` (drop them), or the pid that claimed
-        // the role -- in practice `logger_proxy`.
-        //
-        // Unlike `sequential_tracer` this is the bare value, not a
-        // `{Key, Value}` tuple: `logger_proxy_SUITE` matches it directly
-        // against `whereis(logger_proxy)`.
-        //
-        // OTP source: `erl_bif_info.c::system_info_1` `system_logger` ->
-        // `erl_trace.c::erts_get_system_logger`.
-        "system_logger" => Some(dreamvm_bif_erlang::vm_registries::with_current_or_fallback(
-            |vm| vm.system_flags.system_logger(),
-        )),
 
         // ---------------------------------------------------------------------------
         // observer_cli unblock keys (B4 -- Phase 10 observer_cli investigation)

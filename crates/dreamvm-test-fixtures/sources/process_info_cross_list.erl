@@ -40,7 +40,8 @@
 %% reply structurally (B's pid by position, the per-key pairs + their order).
 -module(process_info_cross_list).
 -export([run/0, worker_loop/1, allocator_capability/0,
-         allocator_capability_contract/0, allocator_async_contract/0]).
+         allocator_capability_contract/0, allocator_async_contract/0,
+         system_flag_linkage/0]).
 
 worker_loop(Parent) ->
     R = deeper(Parent),
@@ -145,4 +146,27 @@ allocator_collect(Ref, Count, Acc) ->
     receive
         {Ref, Home, Rows} -> allocator_collect(Ref, Count - 1, [{Home, Rows} | Acc])
     after 5000 -> error(allocator_reply_timeout)
+    end.
+
+%% Read each configured value through the ordinary selected system-info call.
+%% Restore both VM-wide settings even if a getter or setter fails.
+system_flag_linkage() ->
+    Limit = erlang:system_info(outstanding_system_requests_limit),
+    Logger = erlang:system_info(system_logger),
+    Me = self(),
+    try
+        Limit = erlang:system_flag(outstanding_system_requests_limit, 97),
+        97 = erlang:system_info(outstanding_system_requests_limit),
+        97 = erlang:system_flag(outstanding_system_requests_limit, 101),
+        101 = erlang:system_info(outstanding_system_requests_limit),
+        Logger = erlang:system_flag(system_logger, logger),
+        logger = erlang:system_info(system_logger),
+        logger = erlang:system_flag(system_logger, undefined),
+        undefined = erlang:system_info(system_logger),
+        undefined = erlang:system_flag(system_logger, Me),
+        Me = erlang:system_info(system_logger),
+        true
+    after
+        erlang:system_flag(system_logger, Logger),
+        erlang:system_flag(outstanding_system_requests_limit, Limit)
     end.

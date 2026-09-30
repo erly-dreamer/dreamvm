@@ -310,6 +310,9 @@ fn bif_self_selected<'call>(
 /// port authorities. Port counts include committed ports on sibling schedulers;
 /// unpublished open reservations do not contribute. `scheduler_id` identifies
 /// the current normal scheduler, and `context_reductions` is its slot budget.
+/// `system_logger` returns the configured report destination (`logger`,
+/// `undefined`, or a local PID), and `outstanding_system_requests_limit` reads
+/// the current limit configured by `system_flag/2`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erlang", name = "system_info", arity = 1, cost = 1, wants_process = true)]
 fn bif_system_info_selected<'call>(
@@ -347,6 +350,8 @@ fn bif_system_info_selected<'call>(
             "heap_type" => Query::Host(Host::HeapType),
             "dynamic_trace" => Query::Host(Host::DynamicTrace),
             "dynamic_trace_probes" => Query::Host(Host::DynamicTraceProbes),
+            "outstanding_system_requests_limit" => Query::Vm(Vm::OutstandingSystemRequestsLimit),
+            "system_logger" => Query::Vm(Vm::SystemLogger),
             "context_reductions" => Query::Vm(Vm::ContextReductions),
             "scheduler_id" => Query::Vm(Vm::SchedulerId),
             "ets_count" | "ets_limit" => {
