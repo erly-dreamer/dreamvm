@@ -390,44 +390,6 @@ impl SelectedTraceMatchProgram {
         self.nodes.len()
     }
 
-    /// Whether the program is the bounded rootless call dialect currently
-    /// admitted by the selected interpreter.
-    ///
-    /// The check follows a fixed number of syntax-index edges. It therefore
-    /// adds no source walk or unbounded scan after the compiler has charged
-    /// every admitted node. The admitted form is one wildcard clause with no
-    /// guards and an empty body, which OTP defines as an emitting match.
-    #[must_use]
-    pub fn supports_rootless_call_v1(&self) -> bool {
-        let Some((clause, clauses_tail)) = self.two_children(self.root) else {
-            return false;
-        };
-        let Some((pattern, guards, body)) = self.three_children(clause) else {
-            return false;
-        };
-        !self.ets_pattern
-            && !self.ets_object
-            && self.target == TraceMatchSpecTarget::Call
-            && matches!(
-                self.node(self.root).map(|node| &node.kind),
-                Some(SourceNodeKind::Cons)
-            )
-            && matches!(
-                self.node(clause).map(|node| &node.kind),
-                Some(SourceNodeKind::Tuple { arity: 3 })
-            )
-            && matches!(
-                self.node(pattern).and_then(|node| node.pattern_opcode),
-                Some(SelectedTracePatternOpcode::Wildcard)
-            )
-            && [guards, body, clauses_tail].into_iter().all(|node| {
-                matches!(
-                    self.node(node).map(|node| &node.kind),
-                    Some(SourceNodeKind::Nil)
-                )
-            })
-    }
-
     /// Inspect rootless structural metadata for one qualified source node.
     #[must_use]
     pub fn program_node_shape(
@@ -4720,7 +4682,6 @@ mod tests {
             }
         };
         assert!(program.is_ets_pattern());
-        assert!(!program.supports_rootless_call_v1());
         let mut evaluation = SelectedTraceMatchEvaluationWorkspace::new(program);
         loop {
             match evaluation.resume(1).unwrap() {
@@ -4958,40 +4919,6 @@ mod tests {
         let empty = list(vec![clause(vec![atom("_")], Vec::new(), Vec::new())]);
         let mut empty = build_source_index(&empty);
         validate_builder(&mut empty, TraceMatchSpecTarget::Receive).unwrap();
-    }
-
-    #[test]
-    fn rootless_call_v1_admission_is_exact_and_constant_work() {
-        let admitted = synthetic_program(
-            list(vec![clause(vec![atom("_")], Vec::new(), Vec::new())]),
-            TraceMatchSpecTarget::Call,
-        );
-        assert!(admitted.supports_rootless_call_v1());
-
-        let guarded = synthetic_program(
-            list(vec![clause(
-                vec![atom("_")],
-                vec![call("is_atom", vec![vec![atom("$_")]])],
-                Vec::new(),
-            )]),
-            TraceMatchSpecTarget::Call,
-        );
-        assert!(!guarded.supports_rootless_call_v1());
-
-        let second_clause = synthetic_program(
-            list(vec![
-                clause(vec![atom("_")], Vec::new(), Vec::new()),
-                clause(vec![atom("_")], Vec::new(), Vec::new()),
-            ]),
-            TraceMatchSpecTarget::Call,
-        );
-        assert!(!second_clause.supports_rootless_call_v1());
-
-        let receive = synthetic_program(
-            list(vec![clause(vec![atom("_")], Vec::new(), Vec::new())]),
-            TraceMatchSpecTarget::Receive,
-        );
-        assert!(!receive.supports_rootless_call_v1());
     }
 
     #[test]

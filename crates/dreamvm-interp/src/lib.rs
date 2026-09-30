@@ -62615,23 +62615,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        if self
-            .process
-            .selected_trace_pattern_compile
-            .as_ref()
-            .and_then(|holder| match (&holder.plan.subject, &holder.state) {
-                (
-                    SelectedTracePatternSubject::Call(_),
-                    SelectedTracePatternCompileState::Ready(program),
-                ) => Some(program.supports_rootless_call_v1()),
-                _ => None,
-            })
-            == Some(false)
-        {
-            self.process.selected_trace_pattern_compile = None;
-            return Err(self.selected_trace_pattern_badarg(module, arity));
-        }
-
         let Some(ctx) = self.proc_ctx.as_deref_mut() else {
             self.process.selected_trace_pattern_compile = None;
             return Err(self.selected_trace_pattern_badarg(module, arity));
