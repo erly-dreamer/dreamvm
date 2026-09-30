@@ -2093,3 +2093,13 @@ integrated-candidate, and final-acceptance validation.
 limited to the shared registries, atomics, and staged-delivery structures
 needed by sibling scheduler owners. Async runtimes, transport drivers, run
 queues, and interpreter execution stay above this layer, following ADR 0002.
+
+## Scheduler binding authority
+
+`SchedulerBindings` retains one VM's configured CPU binding order, checked
+nonwrapping generation, requested assignments, realized OS results, and
+initial per-home affinity masks. The VM registry owns it once and scheduler
+siblings borrow it. A prepared policy retains exact owner provenance; another
+VM cannot activate it even when numeric generations match. Stale notifications
+do not invoke the OS syscall. A failed syscall preserves the prior realized
+binding. The owner carries scalar CPU identities and no resident term roots.

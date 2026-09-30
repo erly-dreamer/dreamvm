@@ -4915,6 +4915,10 @@ impl Scheduler {
                 aggregation.contribute(self.render_break_process_entries());
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            SubstrateQuery::SchedulerBindChange { domain, home, generation, core, reply } => {
+                let _ = reply.send(self.kernel.service_selected_scheduler_binding(domain, home, generation, core));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             SubstrateQuery::AllocatorObservation { domain, home, delivery, reply } => {
                 let _ = reply.send(self.kernel.service_selected_allocator_observation(domain, home, delivery));
             }

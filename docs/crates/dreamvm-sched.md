@@ -3414,3 +3414,23 @@ cargo xtask check-layers
 
 Follow the [working loop](../process/loop.md) for checkpoint and integration
 validation.
+
+## Scheduler CPU binding controls
+
+The selected binding setter admits every normal home's control request and
+its previous-policy return before publishing policy or sending notifications.
+Like OTP `erts_bind_schedulers`, it returns the previous policy without waiting
+for the thread syscalls. Each request carries exact VM identity, actual home,
+and a checked generation. The normal query drain applies it only on that
+home's thread, using the original affinity mask for `unbound` and surplus
+homes. Actual successful syscalls update the VM's realized assignment; refused
+syscalls retain its previous result and report a typed control outcome. A
+stopped ingress after policy publication uses the preadmitted process failure
+containment rather than reporting fabricated success.
+
+The safe affinity implementation currently supports Linux mask capture and
+restoration through rustix. Other platforms report unsupported binding;
+`unbound` remains valid when no binding was configured. Boot `+sbt` fails when
+binding support or topology is absent, while `+stbt` leaves the default unbound
+policy intact. Both seed the same VM owner used by dynamic calls. Binding
+ordering uses the canonical current topology and fallible scratch admission.

@@ -2,9 +2,11 @@
 //!
 //! When a bind type is set, each scheduler thread pins itself to a logical CPU
 //! as it starts and records the realized placement so
-//! `erlang:system_info(scheduler_bind_type)` and
-//! `erlang:system_info(scheduler_bindings)` report the actual binding rather
-//! than a stored intention.
+//! `erlang:system_info(scheduler_bind_type)` reports the configured policy;
+//! `erlang:system_info(scheduler_bindings)` reports actual OS results.
+//! Dynamic policy changes notify the exact normal scheduler homes without
+//! awaiting their syscalls. Each home restores its retained initial mask for
+//! `unbound`, and stale generations cannot change current affinity.
 //!
 //! # OTP model
 //!
@@ -26,11 +28,9 @@
 //! type's spread order, matching OTP's `write_schedulers_bind_change` walk
 //! rather than a flat ascending one.
 //!
-//! When no topology can be probed (containers, non-Linux) the spread order
-//! degrades to the ascending cpuset list: every spread comparator collapses to
-//! ascending on a single-level topology, so OTP's walk produces the same order
-//! there. The binding still takes effect; only the ordering gains hierarchy
-//! awareness when the hierarchy is observable.
+//! A binding request requires an observable CPU topology and safe platform
+//! affinity support. Unsupported tolerant boot requests retain the unbound
+//! default; strict boot requests and runtime setters report failure.
 //!
 //! The spread order is always computed over the full detected topology and then
 //! filtered to the cpuset-available cores, preserving order. OTP's
@@ -39,7 +39,6 @@
 
 use std::collections::HashSet;
 
-use core_affinity::CoreId;
 use dreamvm_interp::cpu_topology::{self, CpuTopology};
 
 /// Logical CPU ids available to this VM (after the cpuset / CPU-affinity mask),
@@ -89,38 +88,217 @@ pub fn plan_bindings(num_schedulers: usize, ordered_cores: &[u32]) -> Vec<Option
         .collect()
 }
 
-/// Pin the CURRENT thread to the logical CPU assigned to the scheduler numbered
-/// `scheduler_no` (1-based, matching OTP's scheduler ids) and record the pin.
-///
-/// Returns the bound logical CPU id on a successful pin, or `None` when:
-/// - no bind type is set (the default -- the thread is left unpinned, and the
-///   scheduler stays `unbound` in `system_info(scheduler_bindings)`);
-/// - the platform exposes no affinity info;
-/// - `scheduler_no` exceeds the available core count (OTP leaves the surplus
-///   schedulers unbound);
-/// - the OS pin syscall failed (nothing is recorded -- the observable never
-///   claims a binding that is not live).
-///
-/// Called once at the top of each scheduler thread's body, after the bind type
-/// has been applied from `+stbt` / `+sbt` at boot. Idempotent: re-pinning the
-/// same scheduler to the same core is a no-op.
-pub fn bind_current_scheduler_thread(scheduler_no: usize) -> Option<u32> {
-    if !dreamvm_process::scheduler_bind_type_is_set() {
-        return None;
+/// Apply or restore affinity only on the owning scheduler thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingApplyFailure {
+    Unsupported,
+    Os,
+    Owner,
+    Stale,
+}
+
+/// Probe and retain the original mask before this VM changes its thread affinity.
+pub fn capture_current_mask(
+    owner: &dreamvm_process::SchedulerBindings,
+    home: usize,
+) -> Result<(), BindingApplyFailure> {
+    if owner.with_initial_mask(home, |mask| mask.is_some()) {
+        return Ok(());
     }
-    let idx = scheduler_no.checked_sub(1)?;
-    let available = available_cores()?;
-    let bind_type = dreamvm_process::scheduler_bind_type_atom_name();
-    let ordered = spread_ordered_cores(bind_type, detected_topology(), &available);
-    let core = *ordered.get(idx)?;
-    if core_affinity::set_for_current(CoreId { id: core as usize }) {
-        dreamvm_process::record_scheduler_binding(scheduler_no, core);
-        Some(core)
-    } else {
-        // The pin syscall failed (e.g. a restrictive cgroup cpuset). Leave the
-        // scheduler unbound rather than record a fictional binding.
-        None
+    #[cfg(target_os = "linux")]
+    {
+        let mask = rustix::thread::sched_getaffinity(None)
+            .map_err(|_| BindingApplyFailure::Unsupported)?;
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(mask.count() as usize)
+            .map_err(|_| BindingApplyFailure::Owner)?;
+        for cpu in 0..rustix::thread::CpuSet::MAX_CPU {
+            if mask.is_set(cpu) {
+                ids.push(cpu as u32);
+            }
+        }
+        return owner
+            .retain_initial_mask(home, ids)
+            .map_err(|_| BindingApplyFailure::Owner);
     }
+    #[cfg(not(target_os = "linux"))]
+    Err(BindingApplyFailure::Unsupported)
+}
+
+/// Verify safe affinity support without changing the current mask.
+fn probe_support() -> Result<(), BindingApplyFailure> {
+    #[cfg(target_os = "linux")]
+    {
+        let mask = rustix::thread::sched_getaffinity(None)
+            .map_err(|_| BindingApplyFailure::Unsupported)?;
+        rustix::thread::sched_setaffinity(None, &mask).map_err(|_| BindingApplyFailure::Unsupported)
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(BindingApplyFailure::Unsupported)
+}
+
+pub(crate) fn probe_binding_support(
+    owner: &dreamvm_process::SchedulerBindings,
+    home: usize,
+) -> Result<(), BindingApplyFailure> {
+    probe_support()?;
+    capture_current_mask(owner, home)
+}
+
+/// Commit an actual current-generation OS result. Stale notifications do no work.
+pub fn apply_current_binding(
+    owner: &dreamvm_process::SchedulerBindings,
+    home: usize,
+    generation: u64,
+    core: Option<u32>,
+) -> Result<Option<u32>, BindingApplyFailure> {
+    #[cfg(target_os = "linux")]
+    {
+        capture_current_mask(owner, home)?;
+        let mask = owner
+            .with_initial_mask(home, |initial| {
+                let mut mask = rustix::thread::CpuSet::new();
+                match core {
+                    Some(cpu) if (cpu as usize) < rustix::thread::CpuSet::MAX_CPU => {
+                        mask.set(cpu as usize)
+                    }
+                    Some(_) => return None,
+                    None => {
+                        for &cpu in initial? {
+                            mask.set(cpu as usize);
+                        }
+                    }
+                }
+                Some(mask)
+            })
+            .ok_or(BindingApplyFailure::Owner)?;
+        match owner.apply(generation, home, || {
+            rustix::thread::sched_setaffinity(None, &mask).map_err(|_| BindingApplyFailure::Os)?;
+            Ok(core)
+        }) {
+            Ok(result) => result,
+            Err(dreamvm_process::SchedulerBindingFailure::Stale) => Err(BindingApplyFailure::Stale),
+            Err(_) => Err(BindingApplyFailure::Owner),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (owner, home, generation, core);
+        Err(BindingApplyFailure::Unsupported)
+    }
+}
+
+/// Join the actual VM at scheduler-thread entry, preserving its initial mask.
+pub fn bind_current_scheduler_thread(
+    vm: &dreamvm_bif_erlang::VmRegistries,
+    scheduler_no: usize,
+) -> Option<u32> {
+    let home = scheduler_no.checked_sub(1)?;
+    capture_current_mask(&vm.scheduler_bindings, home).ok()?;
+    let (generation, requested) = vm.scheduler_bindings.current_request(home);
+    let core = match requested {
+        Some(core) => core,
+        None => {
+            let (policy, policy_generation) = vm.scheduler_bindings.configuration();
+            if generation != policy_generation {
+                return None;
+            }
+            if policy == "unbound" {
+                None
+            } else {
+                let topology = vm
+                    .system_flags
+                    .read_cpu_topology(|value| cpu_topology::validate_cpu_topology(value.clone()))
+                    .ok()?
+                    .or_else(cpu_topology::detect)?;
+                prepare_bindings(
+                    &vm.scheduler_bindings,
+                    home,
+                    policy,
+                    &topology,
+                    scheduler_no,
+                )
+                .ok()?
+                .get(home)
+                .copied()
+                .flatten()
+            }
+        }
+    };
+    apply_current_binding(&vm.scheduler_bindings, home, generation, core)
+        .ok()
+        .flatten()
+}
+
+/// Seed the same owner before normal scheduler threads enter.
+/// Unsupported tolerant boot requests leave the default unbound policy intact.
+pub fn configure_boot_binding(
+    vm: &dreamvm_bif_erlang::VmRegistries,
+    policy: &str,
+    strict: bool,
+) -> Result<(), BindingApplyFailure> {
+    if policy != "unbound" {
+        if let Err(error) = probe_support() {
+            return if !strict && error == BindingApplyFailure::Unsupported {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        let topology = vm
+            .system_flags
+            .read_cpu_topology(|value| cpu_topology::validate_cpu_topology(value.clone()))
+            .map_err(|_| BindingApplyFailure::Owner)?
+            .or_else(cpu_topology::detect);
+        if topology.is_none() {
+            return if strict {
+                Err(BindingApplyFailure::Unsupported)
+            } else {
+                Ok(())
+            };
+        }
+    }
+    let count = vm
+        .total_schedulers
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let prepared = vm
+        .scheduler_bindings
+        .prepare(policy, count)
+        .map_err(|_| BindingApplyFailure::Owner)?;
+    vm.scheduler_bindings
+        .activate(prepared)
+        .map_err(|_| BindingApplyFailure::Owner)
+}
+
+/// Prepare assignments from the canonical used topology and the original mask.
+pub(crate) fn prepare_bindings(
+    owner: &dreamvm_process::SchedulerBindings,
+    home: usize,
+    policy: &str,
+    topology: &CpuTopology,
+    count: usize,
+) -> Result<Vec<Option<u32>>, BindingApplyFailure> {
+    capture_current_mask(owner, home)?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(count)
+        .map_err(|_| BindingApplyFailure::Owner)?;
+    let ordered = topology
+        .try_spread_order(policy)
+        .map_err(|_| BindingApplyFailure::Owner)?;
+    owner.with_initial_mask(home, |mask| {
+        let mut next = ordered
+            .into_iter()
+            .filter(|cpu| mask.is_some_and(|mask| mask.contains(cpu)));
+        for _ in 0..count {
+            result.push(if policy == "unbound" {
+                None
+            } else {
+                next.next()
+            });
+        }
+    });
+    Ok(result)
 }
 
 /// The CPU topology, probed once and cached: it cannot change while the VM
@@ -136,19 +314,6 @@ fn detected_topology() -> Option<&'static CpuTopology> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
-
-    // The bind type is a VM-global cell shared with every other test in this
-    // binary. Serialize the tests that mutate it so they do not race, and always
-    // reset it + the bindings map on the way out.
-    static BIND_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct BindTypeReset;
-    impl Drop for BindTypeReset {
-        fn drop(&mut self) {
-            dreamvm_process::set_scheduler_bind_type("unbound");
-            dreamvm_process::clear_scheduler_bindings();
-        }
-    }
 
     use dreamvm_interp::cpu_topology::{CpuCoord, CpuTopology};
 
@@ -261,23 +426,36 @@ mod tests {
 
     #[test]
     fn bind_is_a_noop_when_unbound() {
-        let _guard = BIND_GUARD.lock().unwrap();
-        let _reset = BindTypeReset;
-        dreamvm_process::set_scheduler_bind_type("unbound");
-        dreamvm_process::clear_scheduler_bindings();
+        let vm = dreamvm_bif_erlang::VmRegistries::new();
+        let foreign = dreamvm_process::SchedulerBindings::default();
+        let prepared = foreign.prepare("spread", 1).unwrap();
+        assert!(matches!(
+            vm.scheduler_bindings.activate(prepared),
+            Err(dreamvm_process::SchedulerBindingFailure::Stale)
+        ));
+        let prepared = vm.scheduler_bindings.prepare("unbound", 1).unwrap();
+        let stale = prepared.generation();
+        vm.scheduler_bindings.activate(prepared).unwrap();
+        let prepared = vm.scheduler_bindings.prepare("unbound", 1).unwrap();
+        vm.scheduler_bindings.activate(prepared).unwrap();
+        assert!(matches!(
+            vm.scheduler_bindings
+                .apply(stale, 0, || -> Result<Option<u32>, ()> {
+                    panic!("stale notifications must not reach the syscall");
+                }),
+            Err(dreamvm_process::SchedulerBindingFailure::Stale)
+        ));
 
-        assert_eq!(bind_current_scheduler_thread(1), None);
+        assert_eq!(bind_current_scheduler_thread(&vm, 1), None);
         assert!(
-            dreamvm_process::scheduler_bindings().is_empty(),
+            vm.scheduler_bindings
+                .with_realized(|slots| slots.iter().all(Option::is_none)),
             "an unbound VM must record no scheduler bindings"
         );
     }
 
     #[test]
     fn threads_really_pin_and_the_observable_reflects_it() {
-        let _guard = BIND_GUARD.lock().unwrap();
-        let _reset = BindTypeReset;
-
         let Some(available) = available_cores() else {
             eprintln!("no affinity info on this platform; skipping real-pin assertion");
             return;
@@ -286,8 +464,7 @@ mod tests {
         let n = available.len().min(4);
         assert!(n >= 1, "expected at least one available core");
 
-        dreamvm_process::clear_scheduler_bindings();
-        dreamvm_process::set_scheduler_bind_type("spread");
+        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
 
         // The cores schedulers 1..n are expected to pin to: the `spread` order
         // over the detected topology, filtered to the cpuset. On a flat / no
@@ -298,6 +475,12 @@ mod tests {
         // box-specific order.
         let expected: Vec<u32> =
             spread_ordered_cores("spread", detected_topology(), &available)[..n].to_vec();
+        let prepared = vm
+            .scheduler_bindings
+            .prepare("spread", n)
+            .unwrap()
+            .with_requests(expected.iter().copied().map(Some).collect());
+        vm.scheduler_bindings.activate(prepared).unwrap();
 
         // Each scheduler pins ITS OWN thread -- exactly the daemon's model, where
         // `set_for_current` acts on the calling thread. The barrier makes the N
@@ -306,9 +489,10 @@ mod tests {
         let mut handles = Vec::with_capacity(n);
         for i in 0..n {
             let barrier = Arc::clone(&barrier);
+            let vm = Arc::clone(&vm);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                bind_current_scheduler_thread(i + 1)
+                bind_current_scheduler_thread(&vm, i + 1)
             }));
         }
         let bound: Vec<Option<u32>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -326,7 +510,7 @@ mod tests {
         }
 
         // The observable now reads REAL core ids, not `{unbound}`.
-        let map = dreamvm_process::scheduler_bindings();
+        let map = vm.scheduler_bindings.with_realized(|slots| slots.to_vec());
         assert_eq!(map.len(), n, "one binding slot per pinned scheduler");
         for i in 0..n {
             assert_eq!(map[i], Some(expected[i]));

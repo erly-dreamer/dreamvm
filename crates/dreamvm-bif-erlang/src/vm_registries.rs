@@ -427,6 +427,8 @@ pub struct VmRegistries {
     pub runtime_metrics: Arc<dreamvm_resources::runtime_metrics::RuntimeMetrics>,
     /// Mutable `system_flag/2` values and heap-independent logger destinations.
     pub system_flags: Arc<SystemFlagState>,
+    /// Sole scheduler binding policy and realized assignments for this VM.
+    pub scheduler_bindings: dreamvm_process::SchedulerBindings,
     /// Defaults applied to processes spawned by this VM and the stacktrace
     /// depth consulted while its scheduler slot is active.
     pub spawn_defaults: Arc<SpawnDefaultsStore>,
@@ -1320,6 +1322,7 @@ impl VmRegistries {
             regex_programs: crate::regex_registry::RegexRegistry::with_identity(&identity_domain),
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
+            scheduler_bindings: dreamvm_process::SchedulerBindings::default(),
             system_flags: Arc::new(SystemFlagState::new(identity_domain.clone())),
             spawn_defaults,
             cookies: RwLock::new(CookieStore::default()),

@@ -2727,24 +2727,8 @@ fn selected_system_flag_plan(
             // The exact owner validates cput_e2i grammar and physical entities
             // after detaching this argument and before prior-result admission.
             "cpu_topology" => Flag::CpuTopology { value_argument: 1 },
-            "scheduler_bind_type" => {
-                let name = atom()?;
-                if !matches!(
-                    name.as_str(),
-                    "unbound"
-                        | "spread"
-                        | "processor_spread"
-                        | "thread_spread"
-                        | "thread_no_node_processor_spread"
-                        | "default_bind"
-                        | "no_node_processor_spread"
-                        | "no_node_thread_spread"
-                        | "no_spread"
-                ) {
-                    return Err(ExceptionSpec::Badarg);
-                }
-                Flag::SchedulerBindType(name)
-            }
+            // Support is probed by the exact scheduler owner before policy validation.
+            "scheduler_bind_type" => Flag::SchedulerBindType(selected_system_flag_projection(value.as_atom())?),
             "microstate_accounting" => Flag::MicrostateAccounting(match atom()?.as_str() {
                 "true" => Some(true),
                 "false" => Some(false),

@@ -2565,3 +2565,11 @@ commit hold the lock. No trap or extra schedule-out
 is introduced to obtain these observations. Pinned OTP `statistics_1` uses
 elapsed milliseconds and folded reductions for the corresponding queries;
 `exact_reductions` and CPU runtime require their distinct source contracts.
+
+Selected scheduler binding readers use the calling VM's sole binding owner.
+The setter probes OS support before policy validation, normalizes
+`default_bind`, and admits all home notifications before publishing the policy.
+Absent support raises `notsup`, except an already unbound VM can remain unbound.
+Supported malformed policies or missing topology raise `badarg`. Realized
+bindings remain distinct from requested policy until actual scheduler-thread
+syscalls complete; no process-global binding cells or TLS fallback participate.

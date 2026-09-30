@@ -7599,7 +7599,7 @@ fn run_erl_shim_flags_scaled(
                     // #158: pin this scheduler thread to its assigned logical CPU
                     // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
                     // scheduler `i + 2` (the primary is 1). No-op when unbound.
-                    dreamvm_sched::affinity::bind_current_scheduler_thread(i + 2);
+                    dreamvm_sched::affinity::bind_current_scheduler_thread(&sib.vm_registries(), i + 2);
                     loop {
                         if forced_scheduler_stop_requested(&stop_sib, &sib) {
                             break;
@@ -8568,6 +8568,22 @@ fn configure_vm_flags(
         let limit = n.min(u32::MAX as u64) as u32;
         scheduler.set_max_processes(limit);
         tracing::info!(max_processes = limit, "+P: process limit set");
+    }
+    if let Some(binding) = vm_flags.scheduler_bind_type.as_ref() {
+        use dreamvm_config::SchedulerBindType as Binding;
+        let policy = match binding {
+            Binding::Unbound => "unbound", Binding::DefaultBind => "default_bind",
+            Binding::Spread => "spread", Binding::ProcessorSpread => "processor_spread",
+            Binding::ThreadSpread => "thread_spread", Binding::ThreadNoNodeProcessorSpread => "thread_no_node_processor_spread",
+            Binding::NoNodeProcessorSpread => "no_node_processor_spread", Binding::NoNodeThreadSpread => "no_node_thread_spread",
+            Binding::NoSpread => "no_spread",
+        };
+        let strict = synthetic.flags.iter().rev().find_map(|flag| {
+            if flag.name.starts_with("+stbt") { Some(false) }
+            else if flag.name.starts_with("+sbt") { Some(true) } else { None }
+        }).unwrap_or(true);
+        dreamvm_sched::affinity::configure_boot_binding(&scheduler.vm_registries(), policy, strict)
+            .map_err(|error| DaemonError::usage(format!("scheduler CPU binding is unavailable: {error:?}")))?;
     }
     // +Q: wire into the PortTable limit.
     // OTP source: `io.c::erts_init_io` sets `port_tab_size` from the +Q value.
@@ -10985,7 +11001,7 @@ async fn drive_scheduler_until_signal(
         // #158: this thread drives the primary scheduler (scheduler 1). Pin
         // it to its assigned logical CPU when a bind type (`+stbt` / `+sbt`)
         // is set; no-op when unbound.
-        dreamvm_sched::affinity::bind_current_scheduler_thread(1);
+        dreamvm_sched::affinity::bind_current_scheduler_thread(&scheduler.vm_registries(), 1);
 
         // Track whether we have already delivered teardown signals so we
         // call `begin_shutdown_drain` exactly once.
@@ -11218,7 +11234,7 @@ async fn drive_scheduler_until_signal(
                     // #158: pin this scheduler thread to its assigned logical CPU
                     // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
                     // scheduler `i + 2` (the primary is 1). No-op when unbound.
-                    dreamvm_sched::affinity::bind_current_scheduler_thread(i + 2);
+                    dreamvm_sched::affinity::bind_current_scheduler_thread(&sib.vm_registries(), i + 2);
                     loop {
                         if forced_scheduler_stop_requested(&stop_sib, &sib) {
                             break;

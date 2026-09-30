@@ -75,6 +75,11 @@ pub enum AllocatorObservationFailure {
     Publication,
 }
 
+/// Outcome of an exact scheduler-thread binding control.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulerBindingControlResult { Applied, Stale, Domain, Unsupported, OsFailure }
+
 /// Shared completion state for one node-wide memory query.
 ///
 /// This is public only because it travels in the public [`SubstrateQuery`]
@@ -953,6 +958,21 @@ pub enum SubstrateQuery {
         reply: QueryReply<Option<dreamvm_bif_traits::ProcessSummary>>,
     },
 
+    /// Apply an admitted binding change on its exact normal scheduler thread.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SchedulerBindChange {
+        /// Exact requesting VM domain.
+        domain: dreamvm_term::VmIdentityDomain,
+        /// Zero-based normal scheduler home.
+        home: usize,
+        /// Checked nonwrapping binding policy generation.
+        generation: u64,
+        /// Desired logical CPU, or restoration of the initial affinity mask.
+        core: Option<u32>,
+        /// Typed current-generation application receipt.
+        reply: QueryReply<SchedulerBindingControlResult>,
+    },
+
     /// Publish one allocation-complete allocator response from its exact home.
     ///
     /// The selected caller admits every source role and destination route before
@@ -1019,7 +1039,7 @@ impl SubstrateQuery {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::LargestProcessMemoryPart { pid, .. } => Some(pid),
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::AllocatorObservation { .. } => None,
+            Self::AllocatorObservation { .. } | Self::SchedulerBindChange { .. } => None,
             Self::CanonicalLocalPid { .. }
             | Self::Whereis { .. }
             | Self::BreakInfo { .. }

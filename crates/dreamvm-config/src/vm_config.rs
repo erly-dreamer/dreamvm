@@ -613,9 +613,11 @@ pub struct CrashdumpConfig {
 /// Scheduler bind type (`+stbt` / `+sbt`).
 ///
 /// Controls how the emulator binds scheduler threads to CPU cores. DREAM
-/// accepts the value for compatibility with stock OTP `vm.args` files but
-/// does not yet implement CPU affinity (tokio owns the thread pool). The
-/// stored value is surfaced via `erlang:system_info(scheduler_bind_type)`.
+/// applies the policy on its normal scheduler threads. The configured policy
+/// is reported by `erlang:system_info(scheduler_bind_type)`; actual OS results
+/// are reported by `erlang:system_info(scheduler_bindings)`. Safe affinity mask
+/// restoration currently supports Linux. `+sbt` requires support and topology,
+/// while `+stbt` tolerates their absence and leaves the VM unbound.
 ///
 /// Accepted strings match OTP's `erts_init_scheduler_bind_type_string`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -313,6 +313,9 @@ fn bif_self_selected<'call>(
 /// `system_logger` returns the configured report destination (`logger`,
 /// `undefined`, or a local PID), and `outstanding_system_requests_limit` reads
 /// the current limit configured by `system_flag/2`.
+/// `scheduler_bind_type` reads the configured CPU binding policy, while
+/// `scheduler_bindings` reports actual per-scheduler OS results. Policy changes
+/// notify scheduler threads asynchronously, so those results may settle later.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erlang", name = "system_info", arity = 1, cost = 1, wants_process = true)]
 fn bif_system_info_selected<'call>(
@@ -352,6 +355,8 @@ fn bif_system_info_selected<'call>(
             "dynamic_trace_probes" => Query::Host(Host::DynamicTraceProbes),
             "outstanding_system_requests_limit" => Query::Vm(Vm::OutstandingSystemRequestsLimit),
             "system_logger" => Query::Vm(Vm::SystemLogger),
+            "scheduler_bind_type" => Query::Vm(Vm::SchedulerBindType),
+            "scheduler_bindings" => Query::Vm(Vm::SchedulerBindings),
             "context_reductions" => Query::Vm(Vm::ContextReductions),
             "scheduler_id" => Query::Vm(Vm::SchedulerId),
             "ets_count" | "ets_limit" => {

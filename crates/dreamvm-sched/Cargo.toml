@@ -175,6 +175,7 @@ dreamvm-nif = { path = "../dreamvm-nif", optional = true }
 # CPUs (`affinity` module). Leaf external crate -- no layer edge. Safe wrapper
 # over sched_setaffinity / SetThreadAffinityMask; no `unsafe` in DREAM's use.
 core_affinity = { version = "0.8.3", optional = true }
+rustix = { workspace = true }
 
 [dev-dependencies]
 rustler = { path = "../dreamvm-rustler-shim" }

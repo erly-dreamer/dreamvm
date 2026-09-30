@@ -397,3 +397,9 @@ cargo test -p dreamvm-node-substrate
 ```
 
 Repository-wide layer and documentation checks run as part of `just gate`.
+
+Scheduler binding controls carry exact VM and home identities, a scalar
+current policy generation, and the requested CPU or mask restoration. They
+use normal scheduler query ingress and produce typed application receipts;
+this protocol owns no independent binding state and does not wait for homes
+in the originating BIF. The service preserves realized state on OS refusal.

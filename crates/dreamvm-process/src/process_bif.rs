@@ -397,6 +397,10 @@ pub enum SelectedSystemInfoHostQuery {
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedSystemInfoVmQuery {
+    /// Current configured scheduler binding policy.
+    SchedulerBindType,
+    /// Actual per-home OS scheduler bindings.
+    SchedulerBindings,
     /// Configured limit on outstanding system requests.
     OutstandingSystemRequestsLimit,
     /// Current emulator report destination in the exact VM.
@@ -1008,7 +1012,7 @@ pub enum SelectedSystemFlag {
         value_argument: usize,
     },
     /// Set the scheduler binding reporting policy.
-    SchedulerBindType(erly_symbols::Atom),
+    SchedulerBindType(Option<erly_symbols::Atom>),
     /// Enable, disable, or reset microstate counters.
     MicrostateAccounting(Option<bool>),
     /// Enable or disable scheduler wall time accounting.

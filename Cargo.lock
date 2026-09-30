@@ -2370,6 +2370,7 @@ dependencies = [
  "futures-util",
  "num-bigint",
  "proptest",
+ "rustix",
  "rustler",
  "serde",
  "thiserror",

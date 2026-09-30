@@ -48004,15 +48004,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.save_dispatch_module();
                     return Err(e);
                 }
-                Err(DispatchStop::Error(e @ InterpError::ApplyFunRequested { .. })) => {
-                    // Boundary: the apply handler owns the exact process IP and
-                    // dispatch owner. An entered closure points at its body; an
-                    // unentered MFA, admission, or autoload carrier retains the
-                    // retry site and restricted caller owner. Flush only the
-                    // budget so neither state is replaced by the loop locals.
-                    self.process.fcalls = fcalls;
-                    return Err(e);
-                }
                 Err(DispatchStop::Error(e)) => {
                     // Boundary: a cold/call handler that returns an Err may have
                     // set `self.process.ip` itself (cross-module resume targets).

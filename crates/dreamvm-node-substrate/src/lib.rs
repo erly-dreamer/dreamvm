@@ -1741,3 +1741,6 @@ impl NodeSubstrate for DreamSubstrateTx {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use query::SchedulerBindingControlResult;

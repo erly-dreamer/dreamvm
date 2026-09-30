@@ -210,13 +210,24 @@ impl CpuTopology {
     /// `unbound` and unrecognised names fall back to the canonical
     /// (`cpu_cmp`) order.
     pub fn spread_order(&self, bind_type: &str) -> Vec<u32> {
-        let Some((cmp, no_node)) = bind_comparator(bind_type) else {
-            return self.coords.iter().map(|c| c.logical as u32).collect();
-        };
-        let mut data = self.coords.clone();
-        make_cpudata_id_seq(&mut data, no_node);
-        data.sort_by(cmp);
-        data.iter().map(|c| c.logical as u32).collect()
+        self.try_spread_order(bind_type).expect("CPU spread ordering storage")
+    }
+
+    /// Apply the canonical bind comparator with checked scratch admission.
+    pub fn try_spread_order(&self, bind_type: &str) -> Result<Vec<u32>, std::collections::TryReserveError> {
+        let mut result = Vec::new();
+        result.try_reserve_exact(self.coords.len())?;
+        if let Some((cmp, no_node)) = bind_comparator(bind_type) {
+            let mut data = Vec::new();
+            data.try_reserve_exact(self.coords.len())?;
+            data.extend_from_slice(&self.coords);
+            make_cpudata_id_seq(&mut data, no_node);
+            data.sort_unstable_by(cmp);
+            result.extend(data.iter().map(|c| c.logical as u32));
+        } else {
+            result.extend(self.coords.iter().map(|c| c.logical as u32));
+        }
+        Ok(result)
     }
 
     /// The nested OTP term for `erlang:system_info(cpu_topology)`:

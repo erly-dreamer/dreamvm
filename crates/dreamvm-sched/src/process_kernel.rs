@@ -31533,6 +31533,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else { None };
         let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
             let result = match query {
+                Query::SchedulerBindType => builder.atom(erly_symbols::Atom::known(vm.scheduler_bindings.policy()))?,
+                Query::SchedulerBindings => {
+                    let count = vm.total_schedulers.load(Ordering::Relaxed);
+                    let mut values = Vec::new();
+                    values.try_reserve_exact(count).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    vm.scheduler_bindings.with_realized(|slots| -> Result<(), RegionSetTermBuildRejection> {
+                        for home in 0..count {
+                            values.push(match slots.get(home).copied().flatten() {
+                                Some(core) => builder.unsigned_integer(u64::from(core))?,
+                                None => builder.atom(erly_symbols::Atom::known("unbound"))?,
+                            });
+                        }
+                        Ok(())
+                    })?;
+                    builder.tuple(&values)?
+                }
                 Query::SystemLogger => {
                     use dreamvm_bif_erlang::vm_registries::SystemLoggerDestination;
                     match vm.system_flags.system_logger_destination() {
@@ -31801,6 +31817,106 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
+    /// Admit every home control and the prior return before changing binding policy.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_scheduler_binding(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        name: Option<erly_symbols::Atom>,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::SchedulerBindingFailure as BindingFailure;
+        let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        let _setter = vm.system_flags.lock_selected_setter();
+        let router = self.query_router.ok_or(Failure::Dispatch)?;
+        let count = router.senders.len();
+        if router.home >= count || router.notifies.len() != count
+            || count != vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Failure::Dispatch);
+        }
+        let unsupported = match crate::affinity::probe_binding_support(&vm.scheduler_bindings, router.home) {
+            Ok(()) => false,
+            Err(crate::affinity::BindingApplyFailure::Unsupported) => true,
+            Err(_) => return Err(Failure::HolderAllocation),
+        };
+        let exception = if unsupported && !(vm.scheduler_bindings.policy() == "unbound"
+            && name.as_ref().is_some_and(|name| name.as_str() == "unbound")) {
+            Some(dreamvm_bif_traits::ExceptionSpec::ErrorName("notsup"))
+        } else if name.is_none() { Some(dreamvm_bif_traits::ExceptionSpec::Badarg) } else { None };
+        if let Some(spec) = exception {
+            return self.settle_running_direct_process_bif(task, heap_scope, process_table, port_table, call,
+                dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                    terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception { spec, value: None }, retained_pins: Vec::new(),
+                }, None);
+        }
+        let name = name.expect("validated binding atom");
+        let prepared = match vm.scheduler_bindings.prepare(name.as_str(), count) {
+            Ok(prepared) => prepared,
+            Err(BindingFailure::Storage) => return Err(Failure::HolderAllocation),
+            Err(_) => return self.settle_running_direct_process_bif(task, heap_scope, process_table, port_table, call,
+                dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                    terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception { spec: dreamvm_bif_traits::ExceptionSpec::Badarg, value: None }, retained_pins: Vec::new(),
+                }, None),
+        };
+        let normalized = if name.as_str() == "default_bind" { "thread_no_node_processor_spread" } else { name.as_str() };
+        let cores = if unsupported {
+            Vec::new()
+        } else {
+            let topology = vm.system_flags.read_cpu_topology(|value| dreamvm_interp::cpu_topology::validate_cpu_topology(value.clone()));
+            let topology = match topology {
+                Ok(Some(topology)) => Some(topology),
+                Ok(None) => dreamvm_interp::cpu_topology::detect(),
+                Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation) => return Err(Failure::HolderAllocation),
+                Err(_) => return Err(Failure::Dispatch),
+            };
+            let Some(topology) = topology else {
+                return self.settle_running_direct_process_bif(task, heap_scope, process_table, port_table, call,
+                    dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                        terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception { spec: dreamvm_bif_traits::ExceptionSpec::Badarg, value: None }, retained_pins: Vec::new(),
+                    }, None);
+            };
+            crate::affinity::prepare_bindings(&vm.scheduler_bindings, router.home, normalized, &topology, count)
+                .map_err(|_| Failure::HolderAllocation)?
+        };
+        let mut requests = Vec::new();
+        requests.try_reserve_exact(cores.len()).map_err(|_| Failure::HolderAllocation)?;
+        for (home, core) in cores.iter().copied().enumerate() {
+            let (reply, _wait) = tokio::sync::oneshot::channel();
+            requests.push((router.senders[home].clone(), router.notifies[home].clone(),
+                SubstrateQuery::SchedulerBindChange {
+                    domain: self.identity_domain().clone(), home, generation: prepared.generation(), core, reply: reply.into(),
+                }));
+        }
+        let prepared = prepared.with_requests(cores);
+        let prior = prepared.prior();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let result = builder.atom(erly_symbols::Atom::known(prior))?;
+            builder.select_result(result)
+        }).map_err(|error| match error {
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => Failure::HolderAllocation,
+            _ => Failure::TerminalInstall,
+        })?;
+        let containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        report_running_resident_stateless_build_retirement(built.retirement_incident, "scheduler-bind-prior");
+        task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+        if vm.scheduler_bindings.activate(prepared).is_err() {
+            return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment));
+        }
+        for (sender, notify, request) in requests {
+            if sender.send(request).is_err() {
+                tracing::error!("scheduler binding control home stopped after policy publication");
+                return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment));
+            }
+            notify.notify_one();
+        }
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     /// Admit the exact previous flag value before publishing its replacement.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_system_flag(
@@ -31820,6 +31936,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::process_bif::SelectedSystemFlag as Flag;
         use std::sync::atomic::Ordering;
 
+        if let Flag::SchedulerBindType(name) = &flag {
+            return self.settle_running_selected_scheduler_binding(task, heap_scope, process_table, port_table, call, name.clone());
+        }
         if matches!(flag, Flag::ResetSeqTrace) {
             return self.settle_running_selected_seq_trace_reset(task, heap_scope, process_table, port_table, call);
         }
@@ -32058,36 +32177,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             result?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
-        if let Flag::SchedulerBindType(value) = &flag {
-            let mut incident = false;
-            let result =
-                dreamvm_process::commit_scheduler_bind_type_after(value.as_str(), |prior| {
-                    let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-                        if !roots.is_empty() {
-                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                        }
-                        let value = builder.atom(erly_symbols::Atom::known(prior))?;
-                        builder.select_result(value)
-                    })
-                    .map_err(|_| Failure::TerminalInstall)?;
-                    let built = self.build_running_resident_stateless_term(
-                        task,
-                        heap_scope,
-                        plan,
-                        Vec::new(),
-                    )?;
-                    incident = built.retirement_incident;
-                    task.interp
-                        .finish_direct_process_bif_return_build(call, built.built)
-                })
-                .ok_or(Failure::Dispatch)?;
-            report_running_resident_stateless_build_retirement(
-                incident,
-                "binding-policy-prior-value",
-            );
-            result?;
-            return Ok(RunningSelectedProcessBifSettlement::Continue);
-        }
+
 
 
         enum Prior {
@@ -32116,9 +32206,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Prior::Unsigned(vm.system_flags.outstanding_system_requests_limit() as u64)
             }
             Flag::SchedulersOnline(_) => Prior::Unsigned(online as u64),
-            Flag::SchedulerBindType(_) => Prior::Atom(erly_symbols::Atom::known(
-                dreamvm_process::scheduler_bind_type_atom_name(),
-            )),
+            Flag::SchedulerBindType(_) => unreachable!("binding policy settles through exact home controls"),
             Flag::MicrostateAccounting(_) => boolean(vm.msacc_enabled.load(Ordering::Relaxed)),
             Flag::SchedulerWallTime(_) => boolean(vm.wall_time_enabled.load(Ordering::Relaxed)),
             Flag::SequentialTracer(_) => match vm
@@ -32188,9 +32276,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 vm.dirty_cpu_schedulers_online
                     .store(adjusted, Ordering::Relaxed);
             }
-            Flag::SchedulerBindType(atom) => {
-                dreamvm_process::set_scheduler_bind_type(atom.as_str());
-            }
+            Flag::SchedulerBindType(_) => unreachable!("binding policy settles through exact home controls"),
             Flag::MicrostateAccounting(state) => {
                 dreamvm_bif_erlang::msacc::set_enabled_on(vm, state);
             }
@@ -52268,6 +52354,37 @@ impl ProcessKernel {
         None
     }
 
+    /// Apply a binding notification only on its exact current normal home.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn service_selected_scheduler_binding(
+        &mut self,
+        domain: dreamvm_term::VmIdentityDomain,
+        home: usize,
+        generation: u64,
+        core: Option<u32>,
+    ) -> dreamvm_node_substrate::SchedulerBindingControlResult {
+        use dreamvm_node_substrate::SchedulerBindingControlResult as Result;
+        #[cfg(feature = "beam")]
+        {
+            let Some(router) = self.query_router.as_ref() else { return Result::Domain; };
+            let Some(vm) = self.vm_registries.as_deref() else { return Result::Domain; };
+            if !self.context.state.identity_domain().same_vm(&domain)
+                || home != router.home || home >= router.senders.len() { return Result::Domain; }
+            match crate::affinity::apply_current_binding(&vm.scheduler_bindings, home, generation, core) {
+                Ok(_) => Result::Applied,
+                Err(crate::affinity::BindingApplyFailure::Stale) => Result::Stale,
+                Err(crate::affinity::BindingApplyFailure::Unsupported) => Result::Unsupported,
+                Err(crate::affinity::BindingApplyFailure::Os) => {
+                    tracing::warn!(home, generation, "scheduler CPU binding syscall failed; prior realized binding remains current");
+                    Result::OsFailure
+                }
+                Err(crate::affinity::BindingApplyFailure::Owner) => Result::Domain,
+            }
+        }
+        #[cfg(not(feature = "beam"))]
+        { let _ = (domain, home, generation, core); Result::Unsupported }
+    }
+
     /// Commit one preadmitted allocator response on its actual normal home.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn service_selected_allocator_observation(
@@ -57652,6 +57769,10 @@ impl ProcessKernel {
                     let summary =
                         self.with_resident_ops(|residents| residents.process_summary(&pid));
                     let _ = reply.send(summary);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                SubstrateQuery::SchedulerBindChange { domain, home, generation, core, reply } => {
+                    let _ = reply.send(self.service_selected_scheduler_binding(domain, home, generation, core));
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 SubstrateQuery::AllocatorObservation { domain, home, delivery, reply } => {
