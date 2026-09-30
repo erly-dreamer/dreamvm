@@ -159,6 +159,9 @@ External consumer and oracle gates:
   standalone consumer workspaces. It covers the default, native-only, and
   feature-unified application shapes, a test helper that depends only on
   `dreamvm-test`, and the Rust-first examples.
+  Rustler feature resolution checks the safe upstream feature chain; the
+  ordinary process dependency does not introduce an ownership selector or
+  optional runtime authority.
 - `check-rustler-oracle`: validate the retained Rustler NIF oracle under stock
   BEAM. This is a preflight stage.
 

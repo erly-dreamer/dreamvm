@@ -1653,20 +1653,7 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
             HashSet::from(["nif_version_2_16".to_owned()]),
         ),
         ("serde".to_owned(), HashSet::from(["dep:serde".to_owned()])),
-        (
-            "term-heap-kernel-migration".to_owned(),
-            HashSet::from([
-                "dreamvm-bif-erlang/term-heap-kernel-migration".to_owned(),
-                "dreamvm-code-server/term-heap-kernel-migration".to_owned(),
-                "dreamvm-error/term-heap-kernel-migration".to_owned(),
-                "dreamvm-etf/term-heap-kernel-migration".to_owned(),
-                "dreamvm-nif/term-heap-kernel-migration".to_owned(),
-                "dep:dreamvm-process".to_owned(),
-                "dreamvm-process/term-heap-kernel-migration".to_owned(),
-                "dreamvm-resources/term-heap-kernel-migration".to_owned(),
-                "dreamvm-term/term-heap-kernel-migration".to_owned(),
-            ]),
-        ),
+
     ]);
     if declared_rustler_features != expected_declared_rustler_features {
         return Err(format!(
@@ -1680,13 +1667,12 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         .map(|dependency| (dependency.name.to_string(), dependency.req.to_string()))
         .collect::<HashSet<_>>();
     let expected_optional_rustler_dependencies = HashSet::from([
-        ("dreamvm-process".to_owned(), "*".to_owned()),
         ("num-bigint".to_owned(), "^0.4".to_owned()),
         ("serde".to_owned(), "^1".to_owned()),
     ]);
     if optional_rustler_dependencies != expected_optional_rustler_dependencies {
         return Err(format!(
-            "Rustler 0.37.4 must declare exactly its safe optional dependencies and the internal selected-process edge: found {optional_rustler_dependencies:?}, expected {expected_optional_rustler_dependencies:?}"
+            "Rustler 0.37.4 must declare exactly its safe optional dependencies: found {optional_rustler_dependencies:?}, expected {expected_optional_rustler_dependencies:?}"
         ));
     }
     let rustler_node = feature_graph
