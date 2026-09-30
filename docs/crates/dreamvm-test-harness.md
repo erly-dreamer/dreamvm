@@ -13,9 +13,8 @@ start an embedded VM.
 
 The default `runtime` feature provides fixture loading, selected VM calls,
 assertions, and tracing. The harness enters the selected term-heap runtime
-through its `dreamvm` and interpreter dependencies. Its
-`term-heap-kernel-migration` feature remains a forwarding spelling for
-workspace consumers; it does not select another parser or result authority.
+through its `dreamvm` and interpreter dependencies. Runtime consumers request
+`runtime` directly; no migration selector changes parser or result authority.
 
 Leaf crates can disable default features to use only the oracle schema and ETF
 notation parser. This graph does not pull in the VM, interpreter, or fixtures.

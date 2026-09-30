@@ -16,7 +16,7 @@ inventory = { workspace = true }
 
 [dev-dependencies]
 dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["term-heap-kernel-migration"] }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["runtime"] }
 erly-etf = { workspace = true }
 
 [lints]

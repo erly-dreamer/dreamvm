@@ -110,11 +110,9 @@ test-group = 'cli-subprocesses'
 [[profile.default.overrides]]
 filter = '''
 binary(macro_tests)
-| binary(tribunal)
 | binary(process_spec_ui)
 | binary(supervisor_spec_ui)
 | binary(facade_boundary_ui)
-| binary(ui)
 | binary(call_arena_ui)
 | binary(codec_ui)
 | binary(derive_ui)

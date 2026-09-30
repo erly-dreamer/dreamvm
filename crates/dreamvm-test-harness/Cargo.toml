@@ -22,7 +22,6 @@ runtime = [
     "dep:tracing-subscriber",
 ]
 unsafe-arena = ["runtime", "dreamvm/unsafe-arena"]
-term-heap-kernel-migration = ["runtime"]
 
 [dependencies]
 dreamvm = { path = "../dreamvm", default-features = false, optional = true }

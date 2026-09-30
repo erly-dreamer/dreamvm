@@ -10,7 +10,7 @@ description = "Test BEAM modules and native services inside an embedded DREAM VM
 # The test facade drives the same selected production authority as DREAM.
 default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
-    "dreamvm-test-harness/term-heap-kernel-migration",
+    "dreamvm-test-harness/runtime",
     "dreamvm-node/term-heap-kernel-migration",
     "dreamvm-bif-erlang/term-heap-kernel-migration",
 ]

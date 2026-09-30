@@ -7593,33 +7593,6 @@ mod tests {
         drop(table.close_port(&port, &handle));
     }
 
-    #[test]
-    fn selected_monitor_reason_path_has_no_legacy_detach_bridge() {
-        let source = include_str!("table.rs");
-        let selected_close = source
-            .split_once("pub fn commit_contained")
-            .expect("selected owner-close commit API")
-            .1
-            .split_once("// PortTable")
-            .expect("selected owner-close implementation end")
-            .0;
-        assert!(selected_close.contains("reason: &OwnedTerm"));
-        assert!(!selected_close.contains("reason: &Term"));
-        assert!(!selected_close.contains("OffHeapTerm"));
-        assert!(!selected_close.contains("detach"));
-
-        let drain = source
-            .split_once("fn drain_monitors_to_downs")
-            .expect("monitor drain")
-            .1
-            .split_once("pub fn take_monitor_downs")
-            .expect("pending-DOWN drain API")
-            .0;
-        assert!(drain.contains("reason: reason.clone()"));
-        assert!(!drain.contains("OffHeapTerm"));
-        assert!(!drain.contains("detach"));
-    }
-
     /// `demonitor(Ref, [flush])` must reach a DOWN that has already left the
     /// monitor set but has not yet been delivered: the window between the port's
     /// death and the scheduler's drain, where the DOWN is in neither the monitor

@@ -160,7 +160,7 @@ tempfile = { workspace = true }
 # runtime edge.
 dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false, features = ["runtime"] }
 # Dev-only pinned C BEAM discovery for ADR 0008 differential tests. This adds
 # no interpreter production dependency or runtime toolchain lookup.
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
