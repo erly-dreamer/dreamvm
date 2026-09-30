@@ -72378,11 +72378,17 @@ mod tests {
             Some(self.tracker.clone())
         }
 
-        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        fn handle_message_owned(
+            &mut self,
+            _msg: dreamvm_term::OwnedTerm,
+        ) -> Vec<dreamvm_term::OwnedTerm> {
             Vec::new()
         }
 
-        fn handle_exit(&mut self, _reason: Term) -> dreamvm_rust_process::ExitDisposition {
+        fn handle_exit_owned(
+            &mut self,
+            _reason: dreamvm_term::OwnedTerm,
+        ) -> dreamvm_rust_process::ExitDisposition {
             self.exits.fetch_add(1, Ordering::SeqCst);
             assert!(!self.panic_on_exit, "unstarted exit callback must not run");
             dreamvm_rust_process::ExitDisposition::Immediate
@@ -72933,7 +72939,9 @@ mod tests {
     }
 
     impl dreamvm_error::DeferredMessageBuilder for TwoSliceDeferredBuilder {
-        fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
+        fn execution_word_roots_mut(
+            &mut self,
+        ) -> Box<dyn Iterator<Item = &mut dreamvm_term::ExecutionWord> + '_> {
             Box::new(std::iter::empty())
         }
 
@@ -72982,7 +72990,10 @@ mod tests {
         struct OpaqueHost;
 
         impl dreamvm_rust_process::RustProcess for OpaqueHost {
-            fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            fn handle_message_owned(
+                &mut self,
+                _msg: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
                 Vec::new()
             }
         }
@@ -73006,7 +73017,10 @@ mod tests {
         struct RecordingHost(Arc<AtomicUsize>);
 
         impl dreamvm_rust_process::RustProcess for RecordingHost {
-            fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            fn handle_message_owned(
+                &mut self,
+                _msg: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Vec::new()
             }
