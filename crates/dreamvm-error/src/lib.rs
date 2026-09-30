@@ -1192,7 +1192,8 @@ impl<'resume> ResumeContext<'resume> {
                 if !failure.retirement_incident()
                     && matches!(
                         failure.kind(),
-                        ResumeFailureKind::RootInventory
+                        ResumeFailureKind::Resource
+                            | ResumeFailureKind::RootInventory
                             | ResumeFailureKind::AtomResolution
                             | ResumeFailureKind::Build
                             | ResumeFailureKind::Install
@@ -1243,7 +1244,8 @@ impl<'resume> ResumeContext<'resume> {
                 if !failure.retirement_incident()
                     && matches!(
                         failure.kind(),
-                        ResumeFailureKind::RootInventory
+                        ResumeFailureKind::Resource
+                            | ResumeFailureKind::RootInventory
                             | ResumeFailureKind::AtomResolution
                             | ResumeFailureKind::Build
                             | ResumeFailureKind::Install
@@ -1343,13 +1345,7 @@ impl<'resume> ResumeContext<'resume> {
             }
             Err(failure)
                 if !failure.retirement_incident()
-                    && matches!(
-                        failure.kind(),
-                        ResumeFailureKind::RootInventory
-                            | ResumeFailureKind::AtomResolution
-                            | ResumeFailureKind::Build
-                            | ResumeFailureKind::Install
-                    ) =>
+                    && failure.kind() == ResumeFailureKind::Resource =>
             {
                 self.terminal = ResumeContextTerminal::Unattempted;
                 Ok(ResumeDisposition::retry(recipe))
@@ -1671,6 +1667,8 @@ impl ResumeRecipe for PrimFileListDirRetryRecipe {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeFailureKind {
+    /// Fallible allocation or storage admission refused before publication.
+    Resource,
     /// The target process or exact resident lease no longer exists.
     DestinationUnavailable,
     /// Destination atom resolution or admission failed.

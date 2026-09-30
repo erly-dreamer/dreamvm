@@ -49845,7 +49845,8 @@ impl ProcessKernel {
 
         if let Err(failure) = self.install_parked_trap_return(pid, return_plan) {
             return match failure.kind() {
-                ResumeFailureKind::RootInventory | ResumeFailureKind::Install => {
+                ResumeFailureKind::RootInventory | ResumeFailureKind::Install
+                | ResumeFailureKind::Resource => {
                     Err(Rejection::retry(request))
                 }
                 ResumeFailureKind::DestinationUnavailable
@@ -50028,7 +50029,8 @@ impl ProcessKernel {
         };
         if let Err(failure) = self.install_parked_trap_return(pid, return_plan) {
             return match failure.kind() {
-                ResumeFailureKind::RootInventory | ResumeFailureKind::Install => {
+                ResumeFailureKind::RootInventory | ResumeFailureKind::Install
+                | ResumeFailureKind::Resource => {
                     Err(Rejection::retry(request))
                 }
                 ResumeFailureKind::DestinationUnavailable
@@ -50127,7 +50129,16 @@ impl ProcessKernel {
                         })
                 })
                 .transpose()
-                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+                .map_err(|failure| {
+                    let kind = match failure {
+                        dreamvm_process::inbox::ResidentMessageFlushPreparationFailure::Capacity =>
+                            ResumeFailureKind::Resource,
+                        dreamvm_process::inbox::ResidentMessageFlushPreparationFailure::Classify(_)
+                        | dreamvm_process::inbox::ResidentMessageFlushPreparationFailure::GenerationExhausted =>
+                            ResumeFailureKind::Build,
+                    };
+                    ResumeFailure::new(kind, false)
+                })?;
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
@@ -50171,13 +50182,17 @@ impl ProcessKernel {
                 )) => {
                     return Err(ResumeFailure::new(ResumeFailureKind::AtomResolution, false));
                 }
+                Err(PreparationFailure::Plan(
+                    dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                ) | PreparationFailure::Pins(
+                    dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
+                ) | PreparationFailure::RootScratchAllocationFailure) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::Resource, false));
+                }
                 Err(PreparationFailure::Plan(_) | PreparationFailure::Pins(_)) => {
                     return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
                 }
-                Err(
-                    PreparationFailure::TermDomain(_)
-                    | PreparationFailure::RootScratchAllocationFailure,
-                ) => {
+                Err(PreparationFailure::TermDomain(_)) => {
                     return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
                 }
             };
@@ -50185,7 +50200,15 @@ impl ProcessKernel {
                 .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
             let commit = prepared
                 .build()
-                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
+                .map_err(|failure| {
+                    let kind = match failure {
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                        | dreamvm_term::RegionSetTermBuildRejection::Capacity =>
+                            ResumeFailureKind::Resource,
+                        _ => ResumeFailureKind::Install,
+                    };
+                    ResumeFailure::new(kind, false)
+                })?;
             let (built, _objects, _words, retirement_incident) = commit.into_parts();
             drop(retained_zero_roots);
             if let Some(prepared_pg_flush) = prepared_pg_flush {

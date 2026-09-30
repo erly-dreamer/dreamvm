@@ -1513,19 +1513,14 @@ dependencies = [
 name = "dreamvm-bif-pg"
 version = "0.8.0-dev"
 dependencies = [
- "dreamvm-atom-table",
- "dreamvm-bif-erlang",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-host-runtime",
- "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-resources",
- "dreamvm-sched",
  "dreamvm-term",
- "dreamvm-test-harness",
  "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
@@ -1533,11 +1528,7 @@ dependencies = [
  "erly-pg-tokio",
  "erly-symbols",
  "inventory",
- "num-bigint",
- "serde",
- "thiserror",
  "tokio",
- "toml 0.8.23",
 ]
 
 [[package]]

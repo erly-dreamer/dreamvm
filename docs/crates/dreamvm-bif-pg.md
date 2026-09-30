@@ -21,8 +21,12 @@ The process request retains an arbitrary group argument under the complete
 running root inventory. The host operation starts only after the caller's
 trap is durable. Canonical detached source conversion supplies the host's ETF
 group key; the resume recipe constructs the result in the destination resident.
-Host waits park only the caller and do not block a scheduler thread. Resource
-and identity authority stays with the existing process and host owners.
+Host waits park only the caller and do not block a scheduler thread. Completed
+host results retain their original ETF source and exact VM domain through
+recipe compilation and destination allocation refusal. Retry reconstructs only
+the completed result, never join, subscription or unsubscribe side effects.
+Invariant, identity and atom-admission failures remain typed failure terminals.
+Resource and identity authority stays with the existing process and host owners.
 
 Join and leave validate local PIDs against the host's VM identity domain in
 source order. Membership reads observe the host's merged local and peer
