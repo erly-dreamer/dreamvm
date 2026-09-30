@@ -181,29 +181,11 @@ nix = { version = "0.31", default-features = false, features = [
 signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 [features]
-# The shipped binary uses the Cheney arena collector. Build without default
-# features to select the safe snapshot reference collector. See ADR 0009 and
-# `docs/crates/dreamvm-gc.md`.
-#
-# unsafe-jit is DEFAULT-ON as of the v0.7 perf program (ADR 0024): the shipped
-# `dream` binary runs the type-specializing Cranelift JIT. The evidence gate
-# (win-or-neutral + the full acceptance battery green on the JIT binary +
-# the compiled-subset correctness gates) is recorded in
-# docs/perf/experiments/jit-net-win.md "Default-on readiness". Opt OUT with
-# `--no-default-features --features unsafe-arena,embedded-otp,embedded-elixir`
-# (a pure safe-Rust interpreter build, ~2-3% faster on PURE message-passing,
-# multiples slower on compute).
-#
-# alloc-jemalloc is DEFAULT-ON as of the v0.7 cut (ADR 0028 increment 1): the
-# allocator IS the term-build-residual mechanism, and jemalloc's per-thread
-# heaps recycle the fixed-size boxed-term blocks on the rows the term-model
-# program targets (jiffy -22%, etf -9%, timer -8% ins; flat RSS). The decision
-# battery + the split-profile finding (mimalloc wins mix-compile at +RSS;
-# jemalloc wins the term-churn rows) is in
-# docs/perf/runs/jemalloc-decision-2026-07-11.md. mimalloc stays a supported
-# OPT-IN for compile-heavy workflows; enabling both is a compile_error.
-# Opt OUT of jemalloc with `--no-default-features --features
-# unsafe-arena,embedded-otp,embedded-elixir,unsafe-jit` (system allocator).
+# Ordinary execution uses the selected safe process heap and interpreter.
+# Generated native entry stays closed until its separate authority cutover.
+# The shipped executable embeds OTP, Elixir, and the assembly source bundle,
+# and uses jemalloc. The alloc-jemalloc and alloc-mimalloc features are
+# mutually exclusive; omitting both selects the system allocator.
 default = ["term-heap-kernel-migration", "embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
 # Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]

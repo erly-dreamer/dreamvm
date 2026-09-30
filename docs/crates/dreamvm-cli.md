@@ -966,19 +966,20 @@ and helper descendants are stopped with it.
 
 ## Cargo features
 
-The default executable enables the copying arena, JIT, jemalloc, embedded OTP,
-embedded Elixir, and the source bundle needed by `dreamvm build`.
+The default executable uses the safe process heap and interpreter, jemalloc,
+embedded OTP, embedded Elixir, and the source bundle needed by `dreamvm build`.
 
 The composition features are:
 
 - `embedded-otp` and `embedded-elixir`, which package runtime module trees;
 - `embedded-source`, which packages the unpublished DREAM and erly sources
   needed to generate portable assembly projects;
-- `unsafe-arena` and `unsafe-jit`, which forward the measured runtime feature
-  gates to their implementation crates;
-- `term-heap-kernel-migration`, a doc-hidden maintainer composition that must
-  be selected with `--no-default-features` and rejects both old heap authority
-  and all generated native entries;
+- `term-heap-kernel-migration`, the temporary default composition label for
+  the selected process heap, execution words, and root inventory; generated
+  native entries remain disabled in this composition;
+- `unsafe-arena` and `unsafe-jit`, legacy forwarding labels which do not
+  enable their replaced collectors or generated execution in the selected
+  default composition;
 - `test-observability`, which forwards maintainer-only scheduler, process,
   collection, running-process root composition, trap-result ownership,
   map-update, explicit code-service, and socket-builder counters plus
@@ -992,12 +993,11 @@ The composition features are:
 features remain isolated in their owning crates under the repository's feature
 gate and evidence rules.
 
-The CLI names the facade with `default-features = false` and owns its runtime
-selection explicitly. Its ordinary defaults still select the shipped arena
-and JIT. With `--no-default-features`, no host-runtime dependency silently
-re-enables the facade's arena default, so the migration composition is a safe,
-interpreter-only build. The focused proof is recorded in the
-[term-heap kernel build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
+The CLI names the facade with `default-features = false` and requests its
+selected runtime composition explicitly. The ordinary executable therefore
+uses one process heap and root authority and does not execute the retired
+owning-term native product. Removing the remaining migration labels is a
+maintainer closeout task; those labels do not describe application profiles.
 
 Application-specific builds should select a runtime profile through
 `dream.build.toml` rather than manually reconstructing the generated Cargo
