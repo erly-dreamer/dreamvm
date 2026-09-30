@@ -28818,9 +28818,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
-    /// Install a retained configuration recipe under the caller's full root inventory.
+    /// Install one retained source-role recipe under the caller's full root inventory.
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn build_running_config_fd_plan(
+    fn build_running_retained_owned_plan(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -28850,7 +28850,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Preparation::Inventory(_) => Failure::RootInventory,
                 _ => Failure::TerminalInstall,
             })?;
-            let retained = zero.expect("configuration installation admits its complete inventory");
+            let retained = zero.expect("retained plan installation admits its complete inventory");
             let commit = match prepared.install_recoverable() {
                 Ok(commit) => commit,
                 Err(failure) => {
@@ -28929,7 +28929,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some((values, recipe)) = source {
                     let mut owned = Some(values);
                     let mut plan = Some(recipe);
-                    match self.build_running_config_fd_plan(task, heap_scope, &mut owned, &mut plan) {
+                    match self.build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan) {
                         Ok(build) => {
                             report_running_resident_stateless_build_retirement(build.retirement_incident, "configuration map source");
                             if let Err(failure) = task.interp.install_init_config_fd_map_source(target, heap_scope, build.built) {
@@ -28984,7 +28984,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 values.push(source);
                 let mut owned = Some(values);
                 let mut plan = Some(plan);
-                let built = match self.build_running_config_fd_plan(task, heap_scope, &mut owned, &mut plan) {
+                let built = match self.build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan) {
                     Ok(built) => built,
                     Err(ResidentStatelessBifFailure::HolderAllocation) => {
                         return match task.interp.init_config_fd_system_limit(target) {

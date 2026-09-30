@@ -1066,8 +1066,15 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 
 fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
     let args = parse_bif_args(attr)?;
-    let rustler_dirty =
-        args.schedule.is_dirty() && args.authoring_surface == AuthoringSurface::Rustler;
+    // A Rustler process purpose admits a source-free callback for runtime
+    // settlement. Its lexical producer never crosses the worker boundary.
+    let selected_rustler_process = args.wants_process
+        && !args.wants_env
+        && args.authoring_surface == AuthoringSurface::Rustler
+        && has_selected_process_signature(&user_fn);
+    let rustler_dirty = args.schedule.is_dirty()
+        && args.authoring_surface == AuthoringSurface::Rustler
+        && !selected_rustler_process;
 
     // A dirty BIF's body crosses a worker-thread boundary. It cannot also be
     // `wants_process`: the calling process and
@@ -1075,7 +1082,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // dirty class is that the closure carries owned data + the cancel token
     // only, never `Env`. Reject the combination loudly rather than emit code
     // that cannot compile with a confusing downstream error.
-    if args.schedule.is_dirty() && args.wants_process {
+    if args.schedule.is_dirty() && args.wants_process && !selected_rustler_process {
         return Err(syn::Error::new_spanned(
             &user_fn.sig,
             "#[bif(schedule = \"dirty_*\")] is incompatible with wants_process: a dirty \
@@ -1144,7 +1151,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // one number the reader would otherwise repeat is read off the signature.
     let selected_process_signature = args.wants_process
         && !args.wants_env
-        && args.schedule == Schedule::Normal
+        && (args.schedule == Schedule::Normal || selected_rustler_process)
         && has_selected_process_signature(&user_fn);
     let selected_native_signature = selected_process_signature
         || (!args.wants_process
@@ -1460,7 +1467,9 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // decodes owned args, offloads to the blocking pool, and returns a
     // trap (cancellable for DREAM-native bodies; run-to-completion for a
     // generated Rustler companion).
-    let shim_fn = if args.wants_env {
+    let shim_fn = if selected_process_signature {
+        build_selected_process_shim_fn(&shim_name, &inner_name, arity)
+    } else if args.wants_env {
         build_env_shim_fn(
             &shim_name,
             &inner_name,

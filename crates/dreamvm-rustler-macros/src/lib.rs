@@ -354,18 +354,6 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     validate_nif_name(&exported_name, exported_name_span)?;
 
     let env_param = rustler_env_param(&user_fn)?;
-    if schedule.is_dirty() {
-        lower_dirty_semantic_call(&mut user_fn, env_param.as_ref())?;
-        // A Rustler dirty NIF is an ordinary function; DREAM's dirty `#[bif]`
-        // body contract adds a trailing `token: CancelToken`. Synthesize and
-        // ignore it: ignoring the token reproduces stock-BEAM run-to-completion
-        // (a dirty NIF is not cancellable), so the dual run holds. Native
-        // `#[bif]`s keep their own cancellation lever.
-        append_ignored_cancel_token(&mut user_fn);
-    } else {
-        lower_normal_semantic_call(&mut user_fn, env_param.as_ref())?;
-    }
-
     // Collapse repeated Rustler options only after parsing all of them:
     // Rustler 0.37 overwrites its stored name/schedule on every occurrence, so
     // only the final value reaches the generated NIF registration.
@@ -373,12 +361,6 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     let schedule_option = schedule
         .dream_schedule()
         .map(|schedule| quote! { schedule = #schedule });
-    // Every normal Rustler NIF selects the Env registration pole, including a
-    // source function that does not spell an Env parameter. The semantic codec
-    // lowering injects EnvOps so decode/body/return share one arena; the BIF
-    // macro also relies on this invariant when installing Rustler's normal
-    // scheduler-thread query guard. Dirty calls use their worker-only guard.
-    let env_option = (!schedule.is_dirty()).then(|| quote! { wants_env = true });
     // Rustler's source-compatible baseline is fixed at one reduction and must
     // never be silently replaced by DREAM-native calibration. The body owns
     // any additional live charge requested through consume_timeslice.
@@ -390,17 +372,14 @@ fn lower_nif(attr: TokenStream2, mut user_fn: ItemFn) -> syn::Result<TokenStream
     let extra = name_option
         .into_iter()
         .chain(schedule_option)
-        .chain(env_option)
         .chain(cost_options);
 
     // The module is read from the crate-root const `init!` defines. The `bif`
     // attribute is named through the shim's `__private` re-export so it resolves
     // in a crate that only `use rustler::...`.
     let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
-    Ok(quote! {
-        #[::rustler::__private::bif(module = crate::#module_const #(, #extra)*)]
-        #user_fn
-    })
+    let options = quote! { module = crate::#module_const #(, #extra)* };
+    lower_selected_semantic_call(&mut user_fn, env_param.as_ref(), &schedule, options)
 }
 
 /// Return the first Rustler `Env` parameter, rejecting every placement Rustler
@@ -431,192 +410,77 @@ fn is_rustler_env_type(ty: &Type) -> bool {
     )
 }
 
-/// Move every normal NIF onto one raw-term process Env pole.
-///
-/// DREAM's `#[bif]` sees only borrowed raw terms. Rustler owns rooting,
-/// `Decoder` argument conversion, the unchanged user body, semantic
-/// `NifReturnable` conversion, promotion, and the panic boundary under one
-/// higher-ranked call lifetime. Because the macro never inspects the return
-/// type's spelling, aliases behave exactly like their resolved Rust types.
-fn lower_normal_semantic_call(
+fn lower_selected_semantic_call(
     user_fn: &mut ItemFn,
     env_param: Option<&(Pat, Type)>,
-) -> syn::Result<()> {
+    schedule: &RustlerSchedule,
+    bif_options: TokenStream2,
+) -> syn::Result<TokenStream2> {
     rebind_call_lifetimes(user_fn);
-    let original_body = user_fn.block.clone();
-    let original_output: Type = match &user_fn.sig.output {
+    let original_body = &user_fn.block;
+    let output: Type = match &user_fn.sig.output {
         ReturnType::Default => parse_quote! { () },
         ReturnType::Type(_, ty) => (**ty).clone(),
     };
-    let mut decode_bindings = Vec::new();
-    let mut raw_index = 0_usize;
-
-    for input in &mut user_fn.sig.inputs {
-        let FnArg::Typed(param) = input else {
-            continue;
-        };
-        if is_rustler_env_type(&param.ty) {
-            continue;
-        }
-        let binding_pattern = (*param.pat).clone();
-        let binding_type = (*param.ty).clone();
-        let raw_ident = Ident::new(&format!("__rustler_raw_arg_{raw_index}"), param.span());
-        raw_index += 1;
-        decode_bindings.push(quote_spanned! {param.span()=>
-            let #binding_pattern: #binding_type = match ::rustler::Decoder::decode(
-                ::rustler::__private::root_term(
-                    __rustler_call_env,
-                    (*#raw_ident).clone(),
-                ),
-            ) {
-                ::core::result::Result::Ok(__rustler_decoded) => __rustler_decoded,
-                ::core::result::Result::Err(__rustler_error) => {
-                    return ::rustler::__private::NifReturnable::into_returned(
-                        __rustler_error,
-                        __rustler_call_env,
-                    );
-                }
-            };
-        });
-        *param.pat = parse_quote! { #raw_ident };
-        *param.ty = parse_quote! { &::rustler::__private::term::Term };
-    }
-
-    let env_binding = env_param.map(|(pattern, _)| {
-        quote! { let #pattern = __rustler_call_env; }
-    });
-    if env_param.is_some() {
-        let first = user_fn
-            .sig
-            .inputs
-            .first_mut()
-            .expect("an Env parameter was found");
-        *first = parse_quote! {
-            __rustler_env_ops: &mut dyn ::rustler::__private::bif_traits::EnvOps
-        };
-    } else {
-        user_fn.sig.inputs.insert(
-            0,
-            parse_quote! {
-                __rustler_env_ops: &mut dyn ::rustler::__private::bif_traits::EnvOps
-            },
-        );
-    }
-
-    *user_fn.block = parse_quote!({
-        ::rustler::__private::with_process_nif_call(
-            __rustler_env_ops,
-            move |__rustler_call_env| {
-                #env_binding
-                #(#decode_bindings)*
-                let __rustler_returned: #original_output =
-                    (move || -> #original_output #original_body)();
-                ::rustler::__private::NifReturnable::into_returned(
-                    __rustler_returned,
-                    __rustler_call_env,
-                )
-            },
-        )
-    });
-    user_fn.sig.output = parse_quote! {
-        -> ::core::result::Result<
-            ::rustler::__private::term::Term,
-            ::rustler::__private::error::Exception,
-        >
-    };
-    Ok(())
-}
-
-/// Move one dirty Rustler call through owned scheduler-to-worker transport,
-/// then restore Rustler's ordinary codec semantics inside a worker-local arena.
-///
-/// The general `#[bif]` dirty adapter decodes each raw argv term to
-/// `OwnedTerm` on the scheduler. This wrapper receives those detached values
-/// on the worker, roots all of them in one fresh branded arena, runs Rustler's
-/// `Decoder`, unchanged body, and `NifReturnable` fold, and returns the one
-/// promoted raw term or exception. The outer dirty adapter immediately
-/// detaches that completion for the scheduler handoff.
-fn lower_dirty_semantic_call(
-    user_fn: &mut ItemFn,
-    env_param: Option<&(Pat, Type)>,
-) -> syn::Result<()> {
-    rebind_call_lifetimes(user_fn);
-    let original_body = user_fn.block.clone();
-    let original_output: Type = match &user_fn.sig.output {
-        ReturnType::Default => parse_quote! { () },
-        ReturnType::Type(_, ty) => (**ty).clone(),
-    };
-    let mut decode_bindings = Vec::new();
-    let mut transport_inputs = Punctuated::new();
-    let mut transport_names = Vec::new();
-    let mut raw_index = 0_usize;
-
+    let mut decode = Vec::new();
+    let mut arity = 0_usize;
     for input in &user_fn.sig.inputs {
         let FnArg::Typed(param) = input else {
-            continue;
+            return Err(syn::Error::new_spanned(input, "Rustler NIFs cannot receive self"));
         };
-        if is_rustler_env_type(&param.ty) {
-            continue;
-        }
-        let binding_pattern = (*param.pat).clone();
-        let binding_type = (*param.ty).clone();
-        let transport_ident = Ident::new(&format!("__rustler_owned_arg_{raw_index}"), param.span());
-        let argument_index = syn::Index::from(raw_index);
-        raw_index += 1;
-        decode_bindings.push(quote_spanned! {param.span()=>
-            let #binding_pattern: #binding_type = match ::rustler::Decoder::decode(
-                __rustler_args[#argument_index],
-            ) {
-                ::core::result::Result::Ok(__rustler_decoded) => __rustler_decoded,
-                ::core::result::Result::Err(__rustler_error) => {
-                    return ::rustler::__private::NifReturnable::into_returned(
-                        __rustler_error,
-                        __rustler_call_env,
-                    );
-                }
+        if is_rustler_env_type(&param.ty) { continue; }
+        let pattern = &param.pat;
+        let ty = &param.ty;
+        let index = syn::Index::from(arity);
+        arity += 1;
+        decode.push(quote_spanned! {param.span()=>
+            let #pattern: #ty = match ::rustler::Decoder::decode(__rustler_args[#index]) {
+                ::core::result::Result::Ok(value) => value,
+                ::core::result::Result::Err(error) => return
+                    ::rustler::__private::NifReturnable::into_returned(error, __rustler_env),
             };
         });
-        transport_inputs.push(parse_quote! {
-            #transport_ident: ::rustler::__private::nif::OwnedTerm
-        });
-        transport_names.push(transport_ident);
     }
-
-    let env_binding = env_param.map(|(pattern, _)| {
-        quote! { let #pattern = __rustler_call_env; }
-    });
-    transport_inputs.insert(
-        0,
-        parse_quote! {
-            __rustler_dirty_vm: ::core::option::Option<
-                ::rustler::__private::bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'_>
-            >
-        },
-    );
-    user_fn.sig.inputs = transport_inputs;
-    *user_fn.block = parse_quote!({
-        ::rustler::__private::with_dirty_nif_call(
-            __rustler_dirty_vm,
-            [#(#transport_names),*],
-            move |__rustler_call_env, __rustler_args| {
-                #env_binding
-                #(#decode_bindings)*
-                let __rustler_returned: #original_output =
-                    (move || -> #original_output #original_body)();
-                ::rustler::__private::NifReturnable::into_returned(
-                    __rustler_returned,
-                    __rustler_call_env,
-                )
-            },
-        )
-    });
-    user_fn.sig.output = parse_quote! {
-        -> ::core::result::Result<
-            ::rustler::__private::term::Term,
-            ::rustler::__private::error::Exception,
-        >
+    let env = env_param.map(|(pattern, _)| quote! { let #pattern = __rustler_env; });
+    let name = &user_fn.sig.ident;
+    let callback = Ident::new(&format!("__dream_rustler_{name}_call"), name.span());
+    let attrs = &user_fn.attrs;
+    let visibility = &user_fn.vis;
+    let scheduler = match schedule {
+        RustlerSchedule::Normal => quote! { Normal },
+        RustlerSchedule::DirtyCpu(_) => quote! { DirtyCpu },
+        RustlerSchedule::DirtyIo(_) => quote! { DirtyIo },
     };
-    Ok(())
+    Ok(quote! {
+        fn #callback(
+            process: &mut dyn ::rustler::__private::bif_traits::NifLoadProcessEnv,
+            timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
+            arguments: &[::std::sync::Arc<::rustler::__private::bif_traits::NifCallTermDocument>],
+        ) -> ::rustler::__private::SelectedNifCallOutcome {
+            ::rustler::__private::with_selected_nif_call(process, timeslice, arguments,
+                |__rustler_env, __rustler_args| {
+                    #env
+                    #(#decode)*
+                    let value: #output = (move || -> #output #original_body)();
+                    ::rustler::__private::NifReturnable::into_returned(value, __rustler_env)
+                })
+        }
+        #(#attrs)*
+        #[::rustler::__private::bif(#bif_options, arity = #arity, wants_process = true)]
+        #visibility fn #name<'call>(
+            _caller: &::rustler::__private::term::Pid,
+            call: &mut ::rustler::__private::bif_traits::NativeCall<'call>,
+            args: ::rustler::__private::bif_traits::BifArgs<'call>,
+            process: &mut ::rustler::__private::process::ProcessBifContext<'_>,
+        ) -> ::rustler::__private::bif_traits::NativeOutcome<'call> {
+            ::rustler::__private::stage_selected_nif_call(call, args, process,
+                ::rustler::__private::process::SelectedRustlerCall {
+                    callback: #callback,
+                    schedule: ::rustler::__private::error::BifSchedule::#scheduler,
+                    arity: #arity as u32,
+                })
+        }
+    })
 }
 
 /// Rebind source-declared call lifetimes to the higher-ranked Env lifetime.
@@ -711,20 +575,6 @@ impl RustlerSchedule {
             Self::DirtyIo(source) => Some(LitStr::new("dirty_io", source.span())),
         }
     }
-}
-
-/// Append the trailing `token: CancelToken` parameter DREAM's dirty `#[bif]`
-/// body contract requires, ignored by the user's (unchanged) body.
-///
-/// A Rustler dirty NIF has no token parameter; `#[bif]` errors when a dirty
-/// function's parameter count is not `arity + 1`. The leading underscore keeps
-/// the ignored parameter warning-free, and the type is named through the shim's
-/// `__private::resources` alias so it resolves in a crate that only depends on
-/// `rustler`.
-fn append_ignored_cancel_token(user_fn: &mut ItemFn) {
-    user_fn.sig.inputs.push(parse_quote! {
-        _rustler_cancel_token: ::rustler::__private::resources::cancel::CancelToken
-    });
 }
 
 /// The module string carried by `init!`.
@@ -1011,10 +861,9 @@ mod tests {
             .expect("normal semantic lowering")
             .to_string();
 
-        assert!(expanded.contains("with_process_nif_call"));
+        assert!(expanded.contains("with_selected_nif_call"));
         assert!(expanded.contains("Decoder :: decode"));
         assert!(expanded.contains("NifReturnable :: into_returned"));
         assert!(expanded.contains("AppResult < '_ >"));
-        assert!(!expanded.contains("fn echo < 'call >"));
     }
 }

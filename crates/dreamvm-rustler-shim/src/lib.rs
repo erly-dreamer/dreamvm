@@ -2028,7 +2028,7 @@ pub mod __private {
             bif_cost_arg_len,
         };
         pub use dreamvm_bif_traits::{
-            NifLoadProcessEnv, NifLoadTermDocument, NifResourceCallbackEnv,
+            NifCallTermDocument, NifLoadProcessEnv, NifLoadTermDocument, NifResourceCallbackEnv,
         };
 
         /// Scheduler marker installed around Rustler-authored calls.
@@ -2356,6 +2356,36 @@ pub mod __private {
     /// panic is distinguished from Rustler's explicit `BadArg` result.
     #[doc(hidden)]
     pub use dreamvm_bif_traits::NifCallOutcome as SelectedNifCallOutcome;
+
+    /// Admit the internal control terminal for one linked Rustler callback.
+    /// The runtime consumes this marker and installs the callback's actual result.
+    #[doc(hidden)]
+    pub fn stage_selected_nif_call<'call>(
+        call: &mut dreamvm_bif_traits::NativeCall<'call>,
+        args: dreamvm_bif_traits::BifArgs<'call>,
+        process: &mut dreamvm_process::ProcessBifContext<'_>,
+        selected: dreamvm_process::process_bif::SelectedRustlerCall,
+    ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+        use dreamvm_bif_traits::{ExceptionSpec, NativeCallInstallRejection, NativeOutcome};
+        use dreamvm_term::RegionSetTermBuildRejection;
+        let outcome = call.return_atom(args, erly_symbols::Atom::known("ok"))
+            .unwrap_or_else(|rejection| {
+                let reason = match rejection {
+                    NativeCallInstallRejection::Allocation
+                    | NativeCallInstallRejection::Build(
+                        RegionSetTermBuildRejection::Allocation
+                        | RegionSetTermBuildRejection::Capacity,
+                    ) => ExceptionSpec::SystemLimit,
+                    _ => ExceptionSpec::RustPanic,
+                };
+                call.raise(reason).expect("a rejected control terminal remains available")
+            });
+        if matches!(&outcome, NativeOutcome::Return(_)) {
+            process.select_rustler_call(selected)
+                .expect("one admitted process BIF selects one effect");
+        }
+        outcome
+    }
 
     /// Run one normal or admitted dirty NIF body over source-free arguments.
     ///
