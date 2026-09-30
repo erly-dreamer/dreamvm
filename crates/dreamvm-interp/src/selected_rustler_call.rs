@@ -93,10 +93,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         call: &ResidentProcessBifCall,
     ) -> Result<Option<dreamvm_process::process_bif::SelectedRustlerCall>, ResidentStatelessBifFailure> {
+        let Some(holder) = self.resident_rustler_call.as_ref() else {
+            return Ok(None);
+        };
         self.validate_direct_process_bif_call(call)?;
-        self.resident_rustler_call.as_ref().map(|holder| {
-            if holder.matches(call) { Ok(holder.selected) }
-            else { Err(ResidentStatelessBifFailure::StaleRequest) }
-        }).transpose()
+        if holder.matches(call) {
+            Ok(Some(holder.selected))
+        } else {
+            Err(ResidentStatelessBifFailure::StaleRequest)
+        }
     }
 }
