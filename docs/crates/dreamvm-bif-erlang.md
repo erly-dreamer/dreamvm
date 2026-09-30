@@ -80,6 +80,14 @@ available and online processors observe the OS affinity mask. OS version uses
 the shared host version authority. The replaced owning-term match arms are
 deleted; no VM registry fallback is involved in these host observations.
 
+VM counters and spawn defaults use a closed query under the running owner's
+exact context. Process count reads the shared live identity set rather than
+only the caller's home. Atom count and limit read its canonical atom table;
+scheduler counts read its configured total and online cells. Garbage collection
+defaults retain OTP's ordered list, named minimum-size and fullsweep tuples,
+and maximum-heap policy map. The complete spawn-default snapshot comes from
+the same owner updated by `system_flag/2`. Replaced owning-term arms are absent.
+
 The remaining generic and VM-owned `system_info/1` reader is unfinished in the
 selected composition. Its valid atom and tuple query forms fail explicitly
 until the same producer is extended to close that reader. This bounded static

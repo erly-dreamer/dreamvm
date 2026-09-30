@@ -607,16 +607,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         "context_reductions" => Some(Term::from(i64::from(
             <crate::LatencyPolicy as crate::SchedulingPolicy>::SLOT_BUDGET,
         ))),
-        // Node-wide, matching `erlang:processes/0`'s length rather than the
-        // calling scheduler's resident count. OTP source:
-        // `erl_bif_info.c::system_info_1` `am_process_count` ->
-        // `erts_ptab_count(&erts_proc)`, the same global table `processes_0`
-        // walks. A per-scheduler count would make `length(processes())` and
-        // `process_count` disagree on a multi-scheduler node.
-        "process_count" => {
-            let count = ctx.resident_ops.vm_live_count() as i64;
-            Some(Term::from(count))
-        }
+
 
         // `procs` -- a UTF-8 binary containing an OTP crash-dump-style text
         // dump of all live processes. Each process occupies one block starting
@@ -644,46 +635,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(Term::binary(bytes))
         }
 
-        // `process_limit` -- the CONFIGURED `+P` ceiling, not a cosmetic constant.
-        //
-        // OTP source: `erl_bif_info.c::system_info_1` `am_process_limit` ->
-        //   `erts_ptab_max(&erts_proc)` (the live table's configured maximum).
-        //
-        // OTP default: `ERTS_DEFAULT_MAX_PROCESSES = 1 << 20 = 1048576`
-        //   (`erts/emulator/beam/erl_process.h`).
-        //
-        // OTP probe (29.0.5): `erlang:system_info(process_limit)` -> `1048576`.
-        //
-        // The process-limit default is already 1048576 and ProcessState
-        // enforces it at admission. Reading the live value here means `+P` wiring
-        // and `system_info` stay in sync automatically.
-        "process_limit" => Some(Term::from(ctx.resident_ops.process_limit() as i64)),
-        // `schedulers` -- the fixed TOTAL normal-scheduler count (`+S`), never
-        // changed by `system_flag(schedulers_online, _)`.
-        "schedulers" => {
-            let n = ctx
-                .scheduler_info
-                .map(|s| s.scheduler_count as i64)
-                .unwrap_or(1);
-            Some(Term::from(n))
-        }
-        // `schedulers_online` -- the mutable ONLINE count that
-        // `erlang:system_flag(schedulers_online, N)` writes. Read the live
-        // per-VM atomic when running on a scheduler so a `system_info` call later
-        // in the SAME reduction slot observes the change immediately, as OTP
-        // does. Detached/unit contexts fall back to the slot snapshot. Equals
-        // `schedulers` on a fully-online VM. OTP source:
-        // `erl_bif_info.c::system_info_1` `am_schedulers_online`.
-        "schedulers_online" => {
-            let n = dreamvm_bif_erlang::current_vm()
-                .map(|vm| {
-                    vm.online_schedulers
-                        .load(std::sync::atomic::Ordering::Relaxed) as i64
-                })
-                .or_else(|| ctx.scheduler_info.map(|s| s.online_count as i64))
-                .unwrap_or(1);
-            Some(Term::from(n))
-        }
         "scheduler_id" => {
             let id = ctx
                 .scheduler_info
@@ -801,18 +752,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         }
 
 
-        // ---------------------------------------------------------------------------
-        // v0.6 Chain B Batch 2: new system_info keys
-        // ---------------------------------------------------------------------------
-
-        // `atom_count` -- live atom count from AtomTable.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_atom_count`.
-        "atom_count" => Some(Term::from(ctx.atom_table.len() as i64)),
-
-        // `atom_limit` -- configured maximum atoms for this VM.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_atom_limit`.
-        "atom_limit" => Some(Term::from(ctx.atom_table.capacity() as i64)),
-
         // `ets_count` -- number of live ETS tables.
         // OTP source: `erl_bif_info.c::system_info_1` `am_ets_count`.
         "ets_count" => {
@@ -914,155 +853,8 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `q` reach its clean `halt()` branch.
         "break_ignored" => Some(atom("false")),
 
-        // Dirty-scheduler keys. OTP ALWAYS has dirty schedulers -- they are
-        // mandatory (the `--disable-dirty-schedulers` build flag was removed;
-        // `erl_process.c::erts_init_scheduling` asserts
-        // `no_dirty_cpu_schedulers >= 1`). Reporting 0 is a divergence: code
-        // that sizes dirty-NIF pools or guards on `dirty_cpu_schedulers > 0`
-        // before scheduling dirty work would misbehave.
-        //
-        // OTP defaults (`erl_init.c::early_init`):
-        //   `dirty_cpu_scheds        = no_schedulers`         (= normal count)
-        //   `dirty_cpu_scheds_online = no_schedulers_online`
-        //   `dirty_io_scheds         = 10`                    (fixed default)
-        // The CPU counts are clamped to `>= 1` and `<= schdlrs`.
-        //
-        // DREAM has no separate dirty-CPU execution pool. It keeps a per-VM
-        // compatibility total initialized from the configured normal total
-        // and a mutable online readback for `system_flag(
-        // dirty_cpu_schedulers_online, N)`. These describe the BIF contract,
-        // not worker topology. Dirty-IO remains the fixed OTP default of 10.
-        //
-        // OTP source: `erl_bif_info.c::system_info_1` dirty-scheduler keys;
-        // `erl_init.c::early_init` (defaults).
-        "dirty_cpu_schedulers" => {
-            let n = dreamvm_bif_erlang::current_vm()
-                .map(|vm| {
-                    vm.dirty_cpu_schedulers
-                        .load(std::sync::atomic::Ordering::Relaxed) as i64
-                })
-                .or_else(|| ctx.scheduler_info.map(|s| s.scheduler_count as i64))
-                .unwrap_or(1);
-            Some(Term::from(n))
-        }
-        "dirty_cpu_schedulers_online" => {
-            let n = dreamvm_bif_erlang::current_vm()
-                .map(|vm| {
-                    vm.dirty_cpu_schedulers_online
-                        .load(std::sync::atomic::Ordering::Relaxed) as i64
-                })
-                .or_else(|| ctx.scheduler_info.map(|s| s.online_count as i64))
-                .unwrap_or(1);
-            Some(Term::from(n))
-        }
         "dirty_io_schedulers" => Some(Term::from(10_i64)),
 
-        // `run_queues` -- fixed number of normal run queues, one per normal
-        // scheduler. Offline schedulers keep their queues, so `+S N:M` reports
-        // N here rather than M. Dirty queues are included by the `statistics`
-        // run-queue keys, not by this `system_info` key.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_run_queues`.
-        "run_queues" => {
-            let n = ctx
-                .scheduler_info
-                .map(|s| s.scheduler_count as i64)
-                .unwrap_or(1);
-            Some(Term::from(n))
-        }
-
-        // GC tuning defaults -- read from this VM's SpawnDefaultsStore so
-        // that `erlang:system_flag(Flag, Val)` mutations are reflected here.
-        //
-        // OTP: `erl_bif_info.c::system_info_1`:
-        //   `fullsweep_after`    -> `{fullsweep_after, N}`   (TUPLE2)
-        //   `min_heap_size`      -> `{min_heap_size, N}`      (TUPLE2)
-        //   `min_bin_vheap_size` -> `{min_bin_vheap_size, N}` (TUPLE2)
-        //
-        // OTP defaults: `H_DEFAULT_SIZE = 233` (`erl_init.c`),
-        // `MAX_FULLSWEEP_AFTER = u16::MAX`, `H_DEFAULT_MIN_BIN_VHEAP_SIZE = 46422`.
-        "min_heap_size" => {
-            let d = ctx.resident_ops.spawn_defaults();
-            Some(tuple(vec![
-                atom("min_heap_size"),
-                Term::from(d.min_heap_size as i64),
-            ]))
-        }
-        "fullsweep_after" => {
-            let d = ctx.resident_ops.spawn_defaults();
-            Some(tuple(vec![
-                atom("fullsweep_after"),
-                Term::from(d.fullsweep_after as i64),
-            ]))
-        }
-        "min_bin_vheap_size" => {
-            let d = ctx.resident_ops.spawn_defaults();
-            Some(tuple(vec![
-                atom("min_bin_vheap_size"),
-                Term::from(d.min_bin_vheap_size as i64),
-            ]))
-        }
-
-        // `garbage_collection` -- proplist of VM-wide GC defaults.
-        //
-        // The observable ORDER is load-bearing for BEAM-compat. OTP builds the
-        // list with a CONS chain (`erl_bif_info.c::system_info_1`
-        // `am_garbage_collection`) that CONS-es `fullsweep_after` FIRST (so it
-        // lands at the TAIL) and `max_heap_size` LAST (so it lands at the HEAD):
-        //   tup = {fullsweep_after, N};    res = [tup];
-        //   tup = {min_heap_size, N};      res = [tup | res];
-        //   tup = {min_bin_vheap_size, N}; res = [tup | res];
-        //   tup = {max_heap_size, N};      res = [tup | res];
-        // so the observable order is
-        //   `[{max_heap_size,N},{min_bin_vheap_size,N},{min_heap_size,N},{fullsweep_after,N}]`.
-        // Verified against OTP 29.0.5; the earlier reversed (fullsweep-first)
-        // order was a BEAM-compat divergence -- same CONS-order trap already
-        // fixed for the per-process `process_info(Pid, garbage_collection)`.
-        //
-        // `max_heap_size` here is the BARE integer system default (0 = unlimited),
-        // NOT the per-process 4-key map. OTP uses `make_small(H_MAX_SIZE)`.
-        "garbage_collection" => {
-            let d = ctx.resident_ops.spawn_defaults();
-            let pair = |k: &str, v: i64| tuple(vec![atom(k), Term::from(v)]);
-            let pairs = vec![
-                pair("max_heap_size", d.max_heap_size as i64),
-                pair("min_bin_vheap_size", d.min_bin_vheap_size as i64),
-                pair("min_heap_size", d.min_heap_size as i64),
-                pair("fullsweep_after", d.fullsweep_after as i64),
-            ];
-            let mut list = Term::nil();
-            for p in pairs.into_iter().rev() {
-                list = Term::cons(p, list);
-            }
-            Some(list)
-        }
-        // NOTE: `backtrace_depth` is NOT a system_info key (OTP 29 raises badarg).
-        // It is a system_flag key (bif.c:5098 in system_flag_2). Removed as
-        // DREAM-EXTRA cleanup -- OTP probe confirms: erlang:system_info(backtrace_depth)
-        // -> {'EXIT',{badarg,...}}.
-
-        // `max_heap_size` -- VM-wide default max-heap-size as a 4-key map.
-        //
-        // OTP probe (29.0.5):
-        //   `erlang:system_info(max_heap_size)` ->
-        //   `#{error_logger => true, include_shared_binaries => false, kill => true, size => 0}`
-        //
-        // OTP source: `erl_bif_info.c::system_info_1` `am_max_heap_size` ->
-        //   `erts_max_heap_size_map(BIF_P, MAX_HEAP_SIZE_GET(BIF_P), MAX_HEAP_SIZE_FLAGS_GET(BIF_P))`.
-        //
-        // The prior integer-0 return was a shape divergence: OTP always returns the map.
-        // Note the distinct formats: `system_info(garbage_collection)` uses
-        // `{max_heap_size, integer()}` (size only), while `system_info(max_heap_size)`
-        // returns the full 4-key map (matching `erts_max_heap_size_map`).
-        //
-        // Default values: size=0 (no limit), kill=true, error_logger=true,
-        // include_shared_binaries=false (OTP's default; DREAM's max_heap_size
-        // check does not fold the binary virtual heap into the compared total).
-        "max_heap_size" => Some(Term::map_from_pairs(vec![
-            (atom("size"), Term::from(0_i64)),
-            (atom("kill"), atom("true")),
-            (atom("error_logger"), atom("true")),
-            (atom("include_shared_binaries"), atom("false")),
-        ])),
 
         // Time-related keys.
         //

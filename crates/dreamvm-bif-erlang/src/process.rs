@@ -317,6 +317,7 @@ fn bif_system_info_selected<'call>(
     use dreamvm_process::process_bif::{SelectedSystemInfoQuery as Query, SelectedCpuTopologyQuery as Cpu};
     use dreamvm_process::process_bif::SelectedSystemInfoIdentityQuery as Identity;
     use dreamvm_process::process_bif::SelectedSystemInfoHostQuery as Host;
+    use dreamvm_process::process_bif::SelectedSystemInfoVmQuery as Vm;
     if process.current_pid() != Some(caller) {
         return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
     }
@@ -342,6 +343,19 @@ fn bif_system_info_selected<'call>(
             "heap_type" => Query::Host(Host::HeapType),
             "dynamic_trace" => Query::Host(Host::DynamicTrace),
             "dynamic_trace_probes" => Query::Host(Host::DynamicTraceProbes),
+            "process_count" => Query::Vm(Vm::ProcessCount),
+            "process_limit" => Query::Vm(Vm::ProcessLimit),
+            "atom_count" => Query::Vm(Vm::AtomCount),
+            "atom_limit" => Query::Vm(Vm::AtomLimit),
+            "schedulers" | "run_queues" => Query::Vm(Vm::Schedulers),
+            "schedulers_online" => Query::Vm(Vm::SchedulersOnline),
+            "dirty_cpu_schedulers" => Query::Vm(Vm::DirtyCpuSchedulers),
+            "dirty_cpu_schedulers_online" => Query::Vm(Vm::DirtyCpuSchedulersOnline),
+            "garbage_collection" => Query::Vm(Vm::GarbageCollection),
+            "fullsweep_after" => Query::Vm(Vm::FullSweepAfter),
+            "min_heap_size" => Query::Vm(Vm::MinHeapSize),
+            "min_bin_vheap_size" => Query::Vm(Vm::MinBinVHeapSize),
+            "max_heap_size" => Query::Vm(Vm::MaxHeapSize),
             "wordsize_internal" | "wordsize_external" => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
             "build_type" => Query::BuildType,
             "emu_type" => Query::EmulatorType,

@@ -1087,28 +1087,39 @@ pub fn bif_erts_internal_erase_persistent_terms_selected<'call>(
 
 /// `erts_internal:no_aux_work_threads() -> non_neg_integer()`.
 ///
-/// Returns the number of auxiliary work threads. Used by `erlang.erl`'s
-/// `memory/0` implementation to allocate the right number of response slots.
-/// DREAM does not expose a separate aux-work thread pool through this surface.
-/// It returns the compatibility count `1`.
+/// Returns the calling VM's configured normal scheduler count plus one.
+/// OTP's allocator collection subtracts the reserved auxiliary slot and waits
+/// for one response from each normal scheduler. Dirty schedulers are excluded.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl:13220`;
-/// `erts/emulator/beam/global.h` `erts_no_aux_work_threads`.
+/// OTP source: `erts/emulator/beam/erl_process.c`, auxiliary work initialization.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "no_aux_work_threads",
     arity = 0,
-    cost = 1
+    cost = 1,
+    wants_process = true
 )]
 pub fn bif_erts_internal_no_aux_work_threads_selected<'call>(
+    caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    process: &mut dreamvm_process::process_bif::ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
-    match call.return_small(args, 1) {
-        Ok(outcome) => outcome,
-        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    if process.current_pid() != Some(caller) {
+        return call.raise(ExceptionSpec::RustPanic)
+            .expect("auxiliary count retains its exception terminal");
     }
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => return selected_scalar_install_failure(call, rejection),
+    };
+    if matches!(&outcome, NativeOutcome::Return(_)) {
+        process.select_system_info(
+            dreamvm_process::process_bif::SelectedSystemInfoQuery::AuxWorkThreads,
+        ).expect("auxiliary count owns one exact VM query");
+    }
+    outcome
 }
 
 // ---------------------------------------------------------------------------

@@ -628,3 +628,19 @@ fn allocator_capability_preserves_otp_validation_precedence() {
         .expect("allocator queries return their capability and validation results");
     assert!(actual);
 }
+
+#[test]
+fn vm_information_reads_its_live_owners_and_updated_spawn_defaults() {
+    let vm = boot();
+    let actual: Vec<bool> = vm
+        .node()
+        .eval_blocking(
+            "node_eval_probe",
+            "vm_information_defaults",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("VM counters and defaults retain their query contracts");
+    assert!(actual.iter().all(|value| *value));
+    assert!(!actual.is_empty());
+}

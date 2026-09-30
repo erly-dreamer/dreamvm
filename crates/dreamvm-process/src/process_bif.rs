@@ -393,10 +393,44 @@ pub enum SelectedSystemInfoHostQuery {
     DynamicTraceProbes,
 }
 
+/// Runtime counters and process defaults read from the calling VM.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedSystemInfoVmQuery {
+    /// Number of admitted live processes across every home.
+    ProcessCount,
+    /// Configured process admission limit.
+    ProcessLimit,
+    /// Number of interned atoms.
+    AtomCount,
+    /// Configured atom admission limit.
+    AtomLimit,
+    /// Configured normal scheduler count.
+    Schedulers,
+    /// Currently online normal schedulers.
+    SchedulersOnline,
+    /// Configured dirty CPU compatibility count.
+    DirtyCpuSchedulers,
+    /// Currently online dirty CPU compatibility count.
+    DirtyCpuSchedulersOnline,
+    /// Ordered global garbage collection defaults.
+    GarbageCollection,
+    /// Default major collection interval.
+    FullSweepAfter,
+    /// Default minimum process heap size.
+    MinHeapSize,
+    /// Default minimum binary virtual heap size.
+    MinBinVHeapSize,
+    /// Complete default maximum heap size policy.
+    MaxHeapSize,
+}
+
 /// A system-information observation settled by the running owner.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedSystemInfoQuery {
+    /// Normal scheduler observations plus the reserved auxiliary thread slot.
+    AuxWorkThreads,
     /// Runtime build variant, such as `debug` or `opt`.
     BuildType,
     /// Emulator build variant, matching the runtime build variant.
@@ -413,6 +447,8 @@ pub enum SelectedSystemInfoQuery {
     Identity(SelectedSystemInfoIdentityQuery),
     /// Read host or compiled representation capabilities.
     Host(SelectedSystemInfoHostQuery),
+    /// Read the exact VM's runtime counters and spawn defaults.
+    Vm(SelectedSystemInfoVmQuery),
 }
 
 /// Preadmitted scalar reply for one ordered native diagnostic observation.

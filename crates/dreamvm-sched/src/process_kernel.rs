@@ -31256,6 +31256,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         query: dreamvm_process::process_bif::SelectedSystemInfoQuery,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_process::process_bif::SelectedSystemInfoQuery as Query;
+        if let Query::AuxWorkThreads = query {
+            use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+            let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+            let normal = vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed);
+            if normal == 0 {
+                return Err(Failure::Dispatch);
+            }
+            let count = normal.checked_add(1).ok_or(Failure::HolderAllocation)?;
+            let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let value = builder.unsigned_integer(count as u64)?;
+                builder.select_result(value)
+            }).map_err(|error| match error {
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => Failure::HolderAllocation,
+                _ => Failure::TerminalInstall,
+            })?;
+            let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            report_running_resident_stateless_build_retirement(built.retirement_incident, "aux-work-thread-count");
+            task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
+        }
         if let Query::CpuTopology(query) = query {
             return self.settle_running_selected_cpu_topology(task, heap_scope, call, query);
         }
@@ -31285,9 +31305,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.interp.finish_direct_process_bif_return_build(call, built.built)?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
+        if let Query::Vm(query) = query {
+            return self.settle_running_selected_system_info_vm(task, heap_scope, call, query);
+        }
         // Resolve in the interpreter crate, whose assertions may differ from
         // this crate's assertions under a custom Cargo profile.
         let capability = match query {
+            Query::AuxWorkThreads => unreachable!("auxiliary count settles through its exact VM"),
             Query::BuildType | Query::EmulatorType => dreamvm_interp::compiled_emulator_type(),
             Query::EmulatorFlavor => "emu",
             Query::DebugCompiled => if dreamvm_interp::compiled_emulator_type() == "debug" { "true" } else { "false" },
@@ -31295,10 +31319,140 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::CpuTopology(_) => unreachable!("CPU topology settles through its owner"),
             Query::Identity(_) => unreachable!("version metadata settles through its prepared plan"),
             Query::Host(_) => unreachable!("host metadata settles through its prepared plan"),
+            Query::Vm(_) => unreachable!("VM observations settle through their exact owners"),
         };
         let atom = erly_symbols::Atom::known(capability);
         task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
         task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
+    /// Read the calling VM's admitted identities, configuration, and defaults.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_system_info_vm(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        query: dreamvm_process::process_bif::SelectedSystemInfoVmQuery,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::process_bif::SelectedSystemInfoVmQuery as Query;
+        use std::sync::atomic::Ordering;
+        let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let result = match query {
+                Query::GarbageCollection
+                | Query::FullSweepAfter
+                | Query::MinHeapSize
+                | Query::MinBinVHeapSize
+                | Query::MaxHeapSize => {
+                    let defaults = vm.spawn_defaults.get();
+                    match query {
+                        Query::GarbageCollection => {
+                            let pairs = [
+                                ("max_heap_size", defaults.max_heap_size as u64),
+                                ("min_bin_vheap_size", defaults.min_bin_vheap_size as u64),
+                                ("min_heap_size", defaults.min_heap_size as u64),
+                                ("fullsweep_after", u64::from(defaults.fullsweep_after)),
+                            ];
+                            let mut list = builder.nil()?;
+                            for (key, value) in pairs.into_iter().rev() {
+                                let key = builder.atom(erly_symbols::Atom::known(key))?;
+                                let value = builder.unsigned_integer(value)?;
+                                let pair = builder.tuple(&[key, value])?;
+                                list = builder.cons(pair, list)?;
+                            }
+                            list
+                        }
+                        Query::MaxHeapSize => {
+                            let size = builder.unsigned_integer(defaults.max_heap_size as u64)?;
+                            let kill = builder.atom(erly_symbols::Atom::known(
+                                if defaults.max_heap_size_kill {
+                                    "true"
+                                } else {
+                                    "false"
+                                },
+                            ))?;
+                            let logger = builder.atom(erly_symbols::Atom::known(
+                                if defaults.max_heap_size_error_logger {
+                                    "true"
+                                } else {
+                                    "false"
+                                },
+                            ))?;
+                            let shared = builder.atom(erly_symbols::Atom::known(
+                                if defaults.max_heap_size_include_shared_binaries {
+                                    "true"
+                                } else {
+                                    "false"
+                                },
+                            ))?;
+                            builder.ordered_atom_map(&[
+                                (erly_symbols::Atom::known("error_logger"), logger),
+                                (erly_symbols::Atom::known("include_shared_binaries"), shared),
+                                (erly_symbols::Atom::known("kill"), kill),
+                                (erly_symbols::Atom::known("size"), size),
+                            ])?
+                        }
+                        Query::FullSweepAfter | Query::MinHeapSize | Query::MinBinVHeapSize => {
+                            let (key, value) = match query {
+                                Query::FullSweepAfter => {
+                                    ("fullsweep_after", u64::from(defaults.fullsweep_after))
+                                }
+                                Query::MinHeapSize => {
+                                    ("min_heap_size", defaults.min_heap_size as u64)
+                                }
+                                Query::MinBinVHeapSize => {
+                                    ("min_bin_vheap_size", defaults.min_bin_vheap_size as u64)
+                                }
+                                _ => unreachable!("default tuple query"),
+                            };
+                            let key = builder.atom(erly_symbols::Atom::known(key))?;
+                            let value = builder.unsigned_integer(value)?;
+                            builder.tuple(&[key, value])?
+                        }
+                        _ => unreachable!("spawn default query"),
+                    }
+                }
+                _ => {
+                    let value = match query {
+                        Query::ProcessCount => self.context.state.live_set_handle().len() as u64,
+                        Query::ProcessLimit => u64::from(self.context.state.max_processes()),
+                        Query::AtomCount => self.context.state.atom_table().len() as u64,
+                        Query::AtomLimit => self.context.state.atom_table().capacity() as u64,
+                        Query::Schedulers => vm.total_schedulers.load(Ordering::Relaxed) as u64,
+                        Query::SchedulersOnline => {
+                            vm.online_schedulers.load(Ordering::Relaxed) as u64
+                        }
+                        Query::DirtyCpuSchedulers => {
+                            vm.dirty_cpu_schedulers.load(Ordering::Relaxed) as u64
+                        }
+                        Query::DirtyCpuSchedulersOnline => {
+                            vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed) as u64
+                        }
+                        _ => unreachable!("VM scalar query"),
+                    };
+                    builder.unsigned_integer(value)?
+                }
+            };
+            builder.select_result(result)
+        })
+        .map_err(|error| match error {
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => {
+                Failure::HolderAllocation
+            }
+            _ => Failure::TerminalInstall,
+        })?;
+        let built =
+            self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        report_running_resident_stateless_build_retirement(
+            built.retirement_incident,
+            "system-info-vm",
+        );
+        task.interp
+            .finish_direct_process_bif_return_build(call, built.built)?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 

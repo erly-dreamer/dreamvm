@@ -2,7 +2,7 @@
 -export([add/2, pair/2, boom/0, stuck/0, shutdown_master/0,
          atom_limit/0, scheduler_info/0, scheduler_mask/2,
          park_scheduler_workers/2, internal_walltime_values/0,
-         host_capabilities/0, binary_list/0]).
+         host_capabilities/0, binary_list/0, vm_information_defaults/0]).
 
 add(A, B) ->
     A + B.
@@ -12,6 +12,35 @@ pair(A, B) ->
 
 binary_list() ->
     [<<"red">>, <<"dwarf">>].
+
+vm_information_defaults() ->
+    Processes = erlang:system_info(process_count),
+    AtomCount = erlang:system_info(atom_count),
+    Schedulers = erlang:system_info(schedulers),
+    Online = erlang:system_info(schedulers_online),
+    Dirty = erlang:system_info(dirty_cpu_schedulers),
+    DirtyOnline = erlang:system_info(dirty_cpu_schedulers_online),
+    [{max_heap_size, Max}, {min_bin_vheap_size, Bin},
+     {min_heap_size, Min}, {fullsweep_after, Sweep}] =
+        erlang:system_info(garbage_collection),
+    Previous = erlang:system_flag(fullsweep_after, 149),
+    try
+        [Processes > 0 andalso erlang:system_info(process_limit) >= Processes,
+         AtomCount > 0 andalso erlang:system_info(atom_limit) >= AtomCount,
+         Schedulers >= Online andalso Online > 0,
+         Dirty >= DirtyOnline andalso DirtyOnline > 0,
+         erlang:system_info(run_queues) =:= Schedulers,
+         erlang:system_info(min_heap_size) =:= {min_heap_size, Min},
+         erlang:system_info(min_bin_vheap_size) =:= {min_bin_vheap_size, Bin},
+         erlang:map_get(size, erlang:system_info(max_heap_size)) =:= Max,
+         Previous =:= Sweep,
+         erlang:system_info(fullsweep_after) =:= {fullsweep_after, 149},
+         erlang:system_info(garbage_collection) =:=
+             [{max_heap_size, Max}, {min_bin_vheap_size, Bin},
+              {min_heap_size, Min}, {fullsweep_after, 149}]]
+    after
+        erlang:system_flag(fullsweep_after, Previous)
+    end.
 
 boom() ->
     erlang:error(byebye).
