@@ -25,6 +25,19 @@ use std::{
 
 use crate::ResidentOps;
 
+/// One linked Rustler body selected by its canonical process-BIF registration.
+/// Arguments stay in the call's existing root inventory until runtime detachment.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct SelectedRustlerCall {
+    /// Source-free callback, never an execution-word adapter.
+    pub callback: dreamvm_resources::NativeNifCallCallback,
+    /// Scheduler class declared by the NIF's canonical metadata.
+    pub schedule: dreamvm_bif_traits::BifSchedule,
+    /// Exact BEAM-visible argument count.
+    pub arity: u32,
+}
+
 /// Closed rejection from selected process-scoped atom interning.
 ///
 /// Atom names are validated by the lexical BIF before this capability runs.
@@ -634,6 +647,8 @@ pub enum SelectedProcessBifEffect {
     SystemInfo(SelectedSystemInfoQuery),
     /// Settle one DREAM-native diagnostic under the exact running owner.
     NativeInfo(SelectedNativeInfoQuery),
+    /// Execute one Rustler body and retain its actual terminal across retries.
+    RustlerCall(SelectedRustlerCall),
     /// Read the current VM's existing accounting owners.
     Statistics(SelectedStatisticsQuery),
     /// Read or replace the caller's canonical sequential-trace token.
@@ -1895,6 +1910,14 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Select a linked callback after its internal control terminal is admitted.
+    #[doc(hidden)]
+    pub fn select_rustler_call(&mut self, call: SelectedRustlerCall) -> Result<(), ()> {
+        if self.effect.is_some() { return Err(()); }
+        self.effect = Some(SelectedProcessBifEffect::RustlerCall(call));
+        Ok(())
+    }
+
     /// Borrow only the exact VM identity needed to validate a continuation.
     #[doc(hidden)]
     pub fn native_info_identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
@@ -2333,6 +2356,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SystemFlag(_)
                     | SelectedProcessBifEffect::SystemInfo(_)
                     | SelectedProcessBifEffect::NativeInfo(_)
+                    | SelectedProcessBifEffect::RustlerCall(_)
                     | SelectedProcessBifEffect::Statistics(_)
                     | SelectedProcessBifEffect::Allocator(_)
                     | SelectedProcessBifEffect::SeqTrace(_)

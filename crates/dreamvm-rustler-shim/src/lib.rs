@@ -2024,6 +2024,7 @@ pub mod __private {
         #[cfg(feature = "term-heap-kernel-migration")]
         pub use dreamvm_bif_traits::{
             BifArgs, BifCostFn, BifCostModel, BifRegistration, NativeCall, NativeOutcome,
+            ExceptionSpec, NativeCallInstallRejection,
             bif_cost_arg_len,
         };
         pub use dreamvm_bif_traits::{
@@ -2072,6 +2073,7 @@ pub mod __private {
     pub mod process {
         pub use dreamvm_process::__dreamvm_selected_process_bif;
         pub use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};
+        pub use dreamvm_process::process_bif::SelectedRustlerCall;
     }
 
     /// Exact resource-registration and dirty-dispatch vocabulary emitted by
@@ -2079,7 +2081,7 @@ pub mod __private {
     #[doc(hidden)]
     pub mod resources {
         pub use dreamvm_resources::{
-            CaughtDispatch, NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceDomain,
+            CaughtDispatch, NativeLoadTimeslice, NativeNifCallCallback, NativeResourceDeclaration, NativeResourceDomain,
             NativeResourceTransaction,
         };
 

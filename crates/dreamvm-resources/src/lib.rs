@@ -208,7 +208,7 @@ pub use native_panic::{
 #[doc(hidden)]
 pub use native_registration::{
     MAX_NATIVE_RESOURCE_TYPES_PER_GENERATION, MAX_PENDING_NATIVE_RESOURCE_FINALIZERS,
-    NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceDestructor, NativeResourceDomain,
+    NativeLoadTimeslice, NativeNifCallCallback, NativeResourceDeclaration, NativeResourceDestructor, NativeResourceDomain,
     NativeResourceDown, NativeResourceMonitor, NativeResourceOpenError, NativeResourceOpenMode,
     NativeResourceProcessLiveness, NativeResourceRegistration, NativeResourceRegistrationError,
     NativeResourceSchedulerLease, NativeResourceSet, NativeResourceTransaction,
