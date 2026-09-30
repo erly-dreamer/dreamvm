@@ -117,7 +117,9 @@ pub(crate) enum PendingSelectedHostedExitState {
         retirement_incident: bool,
     },
     Owned(dreamvm_term::OwnedTerm),
-    Waiting,
+    Waiting {
+        callback_reason: Option<dreamvm_term::OwnedTerm>,
+    },
 }
 
 /// Contained owner for the exact hosted-exit source at the HostOp FIFO head.
@@ -1436,7 +1438,7 @@ impl HostAttachmentStore {
                         .pending_hosted_exit
                         .as_ref()
                         .map(|pending| pending.state.as_ref()),
-                    Some(Some(PendingSelectedHostedExitState::Waiting))
+                    Some(Some(PendingSelectedHostedExitState::Waiting { .. }))
                 )
         })
     }
@@ -1464,11 +1466,13 @@ impl HostAttachmentStore {
             return false;
         };
         let (state, ack) = pending.into_parts();
-        assert!(
-            matches!(state, PendingSelectedHostedExitState::Waiting),
-            "only a prepared hosted exit releases its HostOp cutoff"
-        );
-        drop(ack);
+        let PendingSelectedHostedExitState::Waiting { callback_reason } = state else {
+            panic!("only a prepared hosted exit releases its HostOp cutoff");
+        };
+        if let (Some(ack), Some(reason)) = (ack, callback_reason) {
+            let _ =
+                ack.complete(dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Ready(reason));
+        }
         true
     }
 

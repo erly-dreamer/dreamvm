@@ -312,8 +312,9 @@ waits for scheduler acknowledgement. The context is neither cloneable nor
 and typed constructors remain state-only; raw `handle_continue` and typed
 `started` provide the first context-aware callback before mailbox delivery.
 Callback-requested raw exits and failed hibernation resumes wait for the same
-selected hosted-exit source receipt before publishing completion. Source
-preparation retains its arguments through retries; only successful callback
+selected hosted-exit source receipt before publishing completion. Readiness
+means the exact deferred close is parked, rather than merely that preparation
+has entered a retry. Source preparation retains its arguments through retries; only successful callback
 termination publishes completion, while a panic watcher owns reason replacement.
 Typed orderly termination captures the service's admitted directory generation.
 Cleanup sends and timer cancellation use dedicated callback effects whose

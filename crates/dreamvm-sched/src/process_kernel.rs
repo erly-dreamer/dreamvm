@@ -57021,7 +57021,7 @@ impl ProcessKernel {
         }
 
         let (state, ack) = pending.into_parts();
-        if !matches!(state, PendingSelectedHostedExitState::Waiting)
+        if !matches!(state, PendingSelectedHostedExitState::Waiting { .. })
             && ack
                 .as_ref()
                 .is_some_and(dreamvm_node_substrate::SelectedHostedExitAck::is_closed)
@@ -57161,7 +57161,7 @@ impl ProcessKernel {
             PendingSelectedHostedExitState::Owned(reason) => {
                 let callback_reason = ack.as_ref().map(|_| reason.clone());
                 let waiting = PendingSelectedHostedExit::from_parts(
-                    PendingSelectedHostedExitState::Waiting,
+                    PendingSelectedHostedExitState::Waiting { callback_reason },
                     ack.clone(),
                 );
                 if self
@@ -57184,23 +57184,32 @@ impl ProcessKernel {
                             .complete_selected_hosted_exit_preparation(&pid);
                         RustHostSelectedExitDrive::Retired
                     }
-                    Ok(
-                        ResidentTerminalStart::Deferred
-                        | ResidentTerminalStart::Ready(_)
-                        | ResidentTerminalStart::Prepared(_),
-                    ) => {
-                        if let (Some(ack), Some(callback_reason)) = (&ack, callback_reason) {
+                    Ok(ResidentTerminalStart::Deferred) => {
+                        // Deferred also includes preparation retry. The exact
+                        // parked-close commit publishes readiness later.
+                        RustHostSelectedExitDrive::Installed
+                    }
+                    Ok(ResidentTerminalStart::Ready(selected)) => {
+                        if let Some(ack) = &ack {
                             let _ = ack.complete(
-                                dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Ready(
-                                    callback_reason,
-                                ),
+                                dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
                             );
                         }
+                        self.finish_selected_resident_terminal(selected);
+                        RustHostSelectedExitDrive::Installed
+                    }
+                    Ok(ResidentTerminalStart::Prepared(prepared)) => {
+                        if let Some(ack) = &ack {
+                            let _ = ack.complete(
+                                dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
+                            );
+                        }
+                        self.finish_prepared_selected_resident_terminal(prepared);
                         RustHostSelectedExitDrive::Installed
                     }
                 };
             }
-            PendingSelectedHostedExitState::Waiting => PendingSelectedHostedExitState::Waiting,
+            waiting @ PendingSelectedHostedExitState::Waiting { .. } => waiting,
         };
         match self.host_attachments.restore_selected_hosted_exit(
             &pid,
