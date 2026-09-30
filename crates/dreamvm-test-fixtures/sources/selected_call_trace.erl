@@ -10,6 +10,11 @@
     source_worker/1,
     source_pair/4,
     source_tracer/1,
+    metadata/0,
+    metadata_worker/1,
+    metadata_outer/0,
+    metadata_caller/0,
+    metadata_target/0,
     run_with/2,
     run_host/0,
     worker/1,
@@ -423,3 +428,53 @@ classify_source([
     selected_call_source_matches_before_body;
 classify_source(_, _) ->
     wrong_selected_call_source.
+
+%% The compiled pattern retains its depth after the VM default changes.
+metadata() ->
+    Parent = self(),
+    Worker = spawn(?MODULE, metadata_worker, [Parent]),
+    Previous = erlang:system_flag(backtrace_depth, 2),
+    Match = [{'_', [], [{message, {{{caller_line}, {current_stacktrace},
+        {current_stacktrace, 64}, {current_stacktrace, 0}}}}]}],
+    try
+        1 = erlang:trace_pattern({?MODULE, metadata_target, 0}, Match, [local])
+    after
+        erlang:system_flag(backtrace_depth, Previous)
+    end,
+    1 = erlang:trace(Worker, true, [call, {tracer, Parent}]),
+    Worker ! metadata_go,
+    Result = receive
+        {trace, Worker, call, {?MODULE, metadata_target, []}, Metadata} ->
+            classify_metadata(Metadata)
+    end,
+    receive {metadata_done, Worker} -> ok end,
+    1 = erlang:trace_pattern({?MODULE, metadata_target, 0}, false, [local]),
+    Result.
+
+metadata_worker(Parent) ->
+    receive metadata_go -> ok end,
+    metadata_outer(),
+    Parent ! {metadata_done, self()}.
+
+metadata_outer() ->
+    metadata_caller(),
+    put(metadata_outer, done).
+
+metadata_caller() ->
+    metadata_target(),
+    put(metadata_caller, done).
+
+metadata_target() ->
+    get(metadata_target).
+
+classify_metadata({
+    {?MODULE, metadata_caller, 0, {File, Line}},
+    [{?MODULE, metadata_caller, 0, CallerLocation},
+     {?MODULE, metadata_outer, 0, OuterLocation}] = Stack,
+    Stack,
+    []
+}) when is_list(File), is_integer(Line), Line > 0,
+        is_list(CallerLocation), is_list(OuterLocation) ->
+    selected_call_metadata;
+classify_metadata(Other) ->
+    {wrong_selected_call_metadata, Other}.
