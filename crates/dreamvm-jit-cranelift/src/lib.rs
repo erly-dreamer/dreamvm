@@ -119,6 +119,7 @@ mod compiler;
 mod context;
 mod dispatch;
 mod frame;
+mod legacy_layout;
 #[allow(dead_code)]
 mod native_code_service;
 #[cfg(feature = "register-storage-tournament")]

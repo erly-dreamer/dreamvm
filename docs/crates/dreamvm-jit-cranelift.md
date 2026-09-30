@@ -38,6 +38,12 @@ product and its resident runtime material projection remain typed blockers.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
+Pointer-free object lowering describes the historical owning-term ABI through
+private scalar layout records. Address-shaped fields are machine-word positions,
+not pointers, process roots, runtime helpers, or callable bindings. Inspection
+retains historical product and helper identities so stale objects remain
+recognizable; it does not grant generated execution on the selected runtime.
+
 Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose

@@ -156,24 +156,26 @@ use crate::code_observation::{
     capture_current_native_definition, record_emitted_definition,
 };
 use crate::context::{
-    CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
-    CODE_CTX_SLOTS_OFFSET, CodeBinding, CodeBindingSpec, LocalContextBinding,
+    CodeBinding, CodeBindingSpec, LocalContextBinding,
     MATERIAL_LITERAL_FLAG, MaterialBindingError, MaterialOperand, MaterialRef,
-    MaterializationStore, PublishedNativeTarget, RUNTIME_CTX_EPOCH_OFFSET,
-    RUNTIME_CTX_HELPERS_OFFSET, register_binding, unregister_binding,
+    MaterializationStore, PublishedNativeTarget, register_binding, unregister_binding,
 };
 #[cfg(feature = "unsafe-jit")]
 use crate::context::{JitCodeCtx, registered_code_ctx_for_owner};
 #[cfg(all(feature = "unsafe-jit", feature = "test-observability"))]
 use crate::dispatch::dispatch_trampoline_generation;
 use crate::dispatch::{
-    DISPATCH_SLOT_TARGET_OFFSET, DispatchSlot, DispatchTable, NATIVE_TARGET_CODE_CTX_OFFSET,
-    NATIVE_TARGET_ENTRY_OFFSET,
+    DispatchSlot, DispatchTable,
 };
 #[cfg(feature = "unsafe-jit")]
 use crate::static_catalog::{
     StaticArtifactCatalog, StaticBoundEntry, StaticEntryAdmission, StaticEntryFallback,
     linked_static_artifacts,
+};
+use crate::legacy_layout::{
+    CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
+    CODE_CTX_SLOTS_OFFSET, DISPATCH_SLOT_TARGET_OFFSET, NATIVE_TARGET_CODE_CTX_OFFSET,
+    NATIVE_TARGET_ENTRY_OFFSET, RUNTIME_CTX_EPOCH_OFFSET, RUNTIME_CTX_HELPERS_OFFSET,
 };
 use crate::text_artifact_observation::{
     TextArtifactBudgetDeclarations, TextArtifactBudgetDeclaredBytes,
@@ -5378,17 +5380,17 @@ pub(crate) fn current_static_artifact_provider(runtime: RuntimeIdentity) -> Stat
         AbiHeader::new(
             AbiKind::RUNTIME_CTX,
             product.abi_version(),
-            AbiLayout::of::<crate::context::JitRuntimeCtx>(),
+            AbiLayout::of::<crate::legacy_layout::LegacyRuntimeLayout>(),
         ),
         AbiHeader::new(
             AbiKind::CODE_CTX,
             product.abi_version(),
-            AbiLayout::of::<crate::context::JitCodeCtx>(),
+            AbiLayout::of::<crate::legacy_layout::LegacyCodeLayout>(),
         ),
         AbiHeader::new(
             AbiKind::NATIVE_FRAME,
             product.abi_version(),
-            AbiLayout::of::<crate::frame::JitFrame>(),
+            AbiLayout::of::<crate::legacy_layout::LegacyFrameLayout>(),
         ),
         HELPER_CATALOG_VERSION,
         u32::try_from(NativeHelper::COUNT).expect("native helper count fits its ABI field"),
@@ -7625,25 +7627,25 @@ fn unique_native_boundary_external_site(
 /// load/store it directly from generated code (no per-iteration shim call).
 /// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
 /// is ever reordered.
-const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, fcalls) as i32;
-const CONT_STACK_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_stack) as i32;
-const CONT_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_len) as i32;
-const CONT_CAP_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_cap) as i32;
-const ENTRY_LABEL_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, entry_label) as i32;
+const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, fcalls) as i32;
+const CONT_STACK_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_stack) as i32;
+const CONT_LEN_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_len) as i32;
+const CONT_CAP_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_cap) as i32;
+const ENTRY_LABEL_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, entry_label) as i32;
 const NATIVE_YIELD_ALLOWED_OFFSET: i32 =
-    std::mem::offset_of!(crate::frame::JitFrame, native_yield_allowed) as i32;
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_yield_allowed) as i32;
 const NATIVE_RESUME_LABEL_OFFSET: i32 =
-    std::mem::offset_of!(crate::frame::JitFrame, native_resume_label) as i32;
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_label) as i32;
 const NATIVE_RESUME_CONT_ID_OFFSET: i32 =
-    std::mem::offset_of!(crate::frame::JitFrame, native_resume_cont_id) as i32;
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_cont_id) as i32;
 const NATIVE_RESUME_X0_OFFSET: i32 =
-    std::mem::offset_of!(crate::frame::JitFrame, native_resume_x0) as i32;
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_x0) as i32;
 const NATIVE_RESUME_Y0_OFFSET: i32 =
-    std::mem::offset_of!(crate::frame::JitFrame, native_resume_y0) as i32;
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_y0) as i32;
 const NATIVE_RESUME_Y_LEN_OFFSET: i32 =
-    std::mem::offset_of!(crate::frame::JitFrame, native_resume_y_len) as i32;
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_y_len) as i32;
 const NATIVE_RESUME_IP_OFFSET: i32 =
-    std::mem::offset_of!(crate::frame::JitFrame, native_resume_ip) as i32;
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_ip) as i32;
 
 /// Emit `frame.fcalls -= cost` into the CURRENT Cranelift block -- the #207
 /// CFG-aware per-block reduction charge. Called once per emitted instruction
@@ -8391,17 +8393,17 @@ fn emit_materialize_typed_y_frame(
 /// the Tier-2 fixnum fast path to load an operand's tagged word inline (no shim).
 /// `#[repr(C)]` on the frame + `#[repr(transparent)]` on `Term` make the resulting
 /// `load.i64` at an 8-byte stride a sound read of the tagged word.
-const X_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, x_regs) as i32;
+const X_REGS_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, x_regs) as i32;
 
 /// Byte offsets of `JitFrame.y_regs` / `JitFrame.y_len`, for the Tier-2 fixnum
 /// fast path's inline Y-operand load (`Y(i)` = `y_regs[y_len-1-i]`, the same
 /// top-relative convention the shims and the interpreter share).
-const Y_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_regs) as i32;
-const Y_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_len) as i32;
-const Y_CAP_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_cap) as i32;
-const STACK_WORDS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, stack_words) as i32;
+const Y_REGS_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_regs) as i32;
+const Y_LEN_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_len) as i32;
+const Y_CAP_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_cap) as i32;
+const STACK_WORDS_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, stack_words) as i32;
 const FAST_STACK_LIMIT_OFFSET: i32 =
-    std::mem::offset_of!(crate::frame::JitFrame, fast_stack_limit) as i32;
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, fast_stack_limit) as i32;
 
 /// Lower one function body under a pre-declared `func_id`, but do not submit
 /// it to the backend yet. The object adapter validates the completed CLIF at
