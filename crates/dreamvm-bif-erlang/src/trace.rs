@@ -1201,6 +1201,22 @@ pub fn selected_trace_pattern_generation(vm: &crate::vm_registries::VmRegistries
     vm.selected_trace_pattern_generation.load(Ordering::Acquire)
 }
 
+/// Read flags for the exact call program's session and current process.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn selected_session_process_flags(
+    vm: &crate::vm_registries::VmRegistries,
+    session_id: u64,
+    pid: &DreamPid,
+) -> Option<u32> {
+    vm.trace
+        .read()
+        .unwrap()
+        .get(session_id)
+        .and_then(|registry| registry.selected_tracees.get(pid))
+        .map(|(flags, _, _)| *flags)
+}
+
 /// Publish one selected call pattern against an explicit VM.
 ///
 /// The caller must have decoded the subject and compiled any source under its
@@ -1472,6 +1488,7 @@ pub fn prepare_unconditional_selected_send_event_with_owned_target(
 #[doc(hidden)]
 pub struct SelectedExceptionFromTraceMark {
     expected_generation: u64,
+    session_id: u64,
     destination: SelectedTraceDestination,
     module: Atom,
     function: Atom,
@@ -1500,6 +1517,12 @@ impl SelectedExceptionFromTraceMark {
     #[doc(hidden)]
     pub fn provider_generation(&self) -> u64 {
         self.expected_generation
+    }
+
+    /// Read the exact session retained by this call frame.
+    #[doc(hidden)]
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     /// Read the callee identity retained before entry.
@@ -1557,6 +1580,7 @@ impl SelectedExceptionFromTraceMark {
     #[doc(hidden)]
     pub fn new(
         expected_generation: u64,
+        session_id: u64,
         destination: SelectedTraceDestination,
         module: Atom,
         function: Atom,
@@ -1565,6 +1589,7 @@ impl SelectedExceptionFromTraceMark {
     ) -> Self {
         Self {
             expected_generation,
+            session_id,
             destination,
             module,
             function,
@@ -1619,6 +1644,7 @@ pub fn prepare_selected_exception_from_event(
     }
     let SelectedExceptionFromTraceMark {
         expected_generation,
+        session_id: _,
         destination,
         module,
         function,

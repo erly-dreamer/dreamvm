@@ -247,7 +247,6 @@ fn selected_call_preflight_is_generation_exact_and_precedes_the_body() {
         .find("selected_call_trace_preflight_mfa")
         .expect("an exported target reaches the shared holder");
     assert!(export_at < holder_at);
-    assert!(named.contains("selected_call_trace_preflight_mfa(module, function, arity, false)"));
     assert!(!named.contains("current_vm"));
     assert!(!named.contains("trace_vm()"));
 }

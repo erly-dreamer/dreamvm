@@ -14326,6 +14326,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let (expected_generation, tracer, recipe) = match pending {
             PendingResidentExceptionFromEvent::Unprepared { mark, value } => {
+                // Return trace frames retain their session. OTP samples silent
+                // when emitting the terminal event, independently of entry.
+                if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
+                    == mark.provider_generation()
+                    && dreamvm_bif_erlang::trace::selected_session_process_flags(
+                        vm,
+                        mark.session_id(),
+                        tracee,
+                    )
+                    .is_some_and(|flags| flags & dreamvm_trace::flags::TRACE_SILENT != 0)
+                {
+                    let retirement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop((mark, value))
+                    }))
+                    .err();
+                    return RunningResidentExceptionFromSettlement::Settled(retirement);
+                }
                 match dreamvm_bif_erlang::trace::prepare_selected_exception_from_event(
                     vm,
                     tracee.clone(),
@@ -18196,15 +18213,116 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         if let Some(prior) = task
             .interp
-            .take_selected_call_trace_control_word_result(request)?
+            .take_selected_call_trace_scalar_result(request)?
         {
-            let result = dreamvm_term::OwnedTerm::portable_small(i64::from(prior))
-                .map_err(|_| Failure::Publication)?;
+            let result =
+                match prior {
+                    dreamvm_interp::SelectedCallTraceScalarResult::TraceControlWord(prior) => {
+                        dreamvm_term::OwnedTerm::portable_small(i64::from(prior))
+                            .map_err(|_| Failure::Publication)?
+                    }
+                    dreamvm_interp::SelectedCallTraceScalarResult::Boolean(value) => {
+                        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                            if value { "true" } else { "false" },
+                        ))
+                    }
+                };
             task.interp
                 .finish_selected_call_trace_primitive_owned(request, Ok(result))?;
             return Ok(None);
         }
         let opcode = task.interp.selected_call_trace_primitive_opcode(request)?;
+        if opcode == dreamvm_ets::SelectedTraceCallOpcode::Silent {
+            let value = task
+                .interp
+                .selected_call_trace_silent_value(request, heap_scope)?;
+            let Some(value) = value else {
+                task.interp.begin_selected_call_trace_special(request)?;
+                task.interp.publish_selected_call_trace_scalar_result(
+                    request,
+                    dreamvm_interp::SelectedCallTraceScalarResult::Boolean(true),
+                )?;
+                return Ok(Some(false));
+            };
+            let (session_id, expected_generation) =
+                task.interp.selected_call_trace_action_session(request)?;
+            let vm = self.vm_registries.ok_or(Failure::ProgramGeneration)?;
+            let pid = task.interp.pid.clone();
+            let mut sessions = vm.trace.write().unwrap();
+            if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
+                != expected_generation
+            {
+                return Err(Failure::ProgramGeneration);
+            }
+            let reservation = match sessions.reserve_selected_tracee(session_id, 0) {
+                Ok(reservation) => reservation,
+                Err(dreamvm_trace::registry::SelectedTraceePublicationRejection::Allocation) => {
+                    drop(sessions);
+                    return Ok(Some(true));
+                }
+                Err(_) => return Err(Failure::ProgramGeneration),
+            };
+            let association = sessions
+                .get(session_id)
+                .and_then(|row| row.selected_tracees.get(&pid))
+                .map(|(_, association, _)| association);
+            let Some(association) = association else {
+                drop(sessions);
+                task.interp.begin_selected_call_trace_special(request)?;
+                task.interp.publish_selected_call_trace_scalar_result(
+                    request,
+                    dreamvm_interp::SelectedCallTraceScalarResult::Boolean(true),
+                )?;
+                return Ok(Some(false));
+            };
+            let prepared = sessions.prepare_selected_tracee_change(
+                session_id,
+                &pid,
+                value,
+                dreamvm_trace::flags::TRACE_SILENT,
+                Some(association),
+                // Both references identify this same immutable stored association
+                // under the write guard. Silent never replaces tracer authority.
+                |old, proposed| Ok::<bool, ()>(std::ptr::eq(old, proposed)),
+                |_, _| Err(()),
+            );
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(_) => {
+                    drop(sessions);
+                    return Err(Failure::Publication);
+                }
+            };
+            if let Err(error) = task.interp.begin_selected_call_trace_special(request) {
+                drop(sessions);
+                drop(prepared);
+                return Err(error);
+            }
+            let aggregate = prepared.aggregate_process_flags;
+            let applied = self.with_resident_ops(heap_scope, |ops| {
+                ops.with_selected_tracee_aggregate(&pid, aggregate, || {
+                    task.interp
+                        .publish_selected_call_trace_scalar_result(
+                            request,
+                            dreamvm_interp::SelectedCallTraceScalarResult::Boolean(true),
+                        )
+                        .expect("admitted trace action installs only its scalar terminal");
+                })
+            });
+            if applied.is_none() {
+                drop(sessions);
+                drop(prepared);
+                return Err(Failure::Publication);
+            }
+            let displaced = sessions
+                .publish_selected_tracee(&reservation, pid, prepared.publication)
+                .expect("the write guard retains the reserved trace session");
+            drop(sessions);
+            drop(displaced);
+            task.interp.refresh_selected_current_trace_flags(aggregate);
+            task.interp.charge_reductions(1);
+            return Ok(Some(false));
+        }
         if matches!(
             opcode,
             dreamvm_ets::SelectedTraceCallOpcode::GetTraceControlWord

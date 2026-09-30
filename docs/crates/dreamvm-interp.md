@@ -238,8 +238,12 @@ then permits the caller CP and module to change. Tail return-to collapse tests
 session identity, as OTP's trace frame does. Exception preparation reserves the
 complete mark vector before moving snapshots; abort restores each mark to its
 exact frame and route slot. The existing process and port event recipe is the
-sole return encoder. Native and intercepted completion marks and additional
-body effects remain required before this whole authority can retire.
+sole return encoder. Native and intercepted calls transfer completion marks
+through the actual return frame; exact caller ownership and invocation
+metadata prevent duplicate entry evaluation. Exception unwind and hibernate
+retire completed-entry metadata. Silent executes at its body expression and
+current session flags govern call and terminal emission. Additional trace body
+effects remain required before this whole authority can retire.
 
 Pattern source selection uses the existing ETS evaluator for container shape,
 qualified literals, repeated variables and exact map-key lookup. Guard and

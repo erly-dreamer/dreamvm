@@ -6253,6 +6253,17 @@ enum SelectedCallTraceSource {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+/// Scalar trace terminals whose lock-scoped installation cannot retire roots.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum SelectedCallTraceScalarResult {
+    /// The prior VM trace-control word.
+    TraceControlWord(u32),
+    /// A trace action's boolean terminal.
+    Boolean(bool),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedCallTracePrimitive {
     opcode: dreamvm_ets::SelectedTraceCallOpcode,
     sources: Vec<dreamvm_term::OwnedTerm>,
@@ -6260,7 +6271,7 @@ struct SelectedCallTracePrimitive {
     next: usize,
     invoked: bool,
     once_plan: Option<PreparedTermBuildPlan>,
-    control_word_result: Option<u32>,
+    scalar_result: Option<SelectedCallTraceScalarResult>,
     result: Option<SelectedCallTraceSource>,
 }
 
@@ -14801,6 +14812,8 @@ fn do_hibernate3<P: SchedulingPolicy>(
     // discarded return and catch owners carry the callable-generation records
     // of every continuation `hibernate/3` promises never to resume. The active
     // owner is replaced with the direct resume module below.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    { process.selected_completed_call_trace_entry = None; }
     process.call_stack.clear();
     process.y_stack.clear();
     process.y_top = 0;
@@ -36668,7 +36681,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next: 0,
             invoked: false,
             once_plan: None,
-            control_word_result: None,
+            scalar_result: None,
             result: None,
         });
         Ok(true)
@@ -36816,32 +36829,97 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &SelectedCallTraceSourceRequest,
         prior: u32,
     ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.publish_selected_call_trace_scalar_result(
+            request,
+            SelectedCallTraceScalarResult::TraceControlWord(prior),
+        )
+    }
+
+    /// Stage a callback-free scalar terminal under the owning state lock.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_selected_call_trace_scalar_result(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        result: SelectedCallTraceScalarResult,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
         self.validate_selected_call_trace_source(request)?;
         let primitive = self
             .selected_call_trace
             .as_mut()
             .and_then(|holder| holder.primitive.as_mut())
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
-        if !primitive.invoked || primitive.control_word_result.is_some() {
+        if !primitive.invoked || primitive.scalar_result.is_some() {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
-        primitive.control_word_result = Some(prior);
+        primitive.scalar_result = Some(result);
         Ok(())
     }
 
-    /// Consume the retained scalar terminal outside the owner lock.
+    /// Consume the retained scalar terminal outside the owning state lock.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn take_selected_call_trace_control_word_result(
+    pub fn take_selected_call_trace_scalar_result(
         &mut self,
         request: &SelectedCallTraceSourceRequest,
-    ) -> Result<Option<u32>, SelectedCallTraceEmissionFailure> {
+    ) -> Result<Option<SelectedCallTraceScalarResult>, SelectedCallTraceEmissionFailure> {
         self.validate_selected_call_trace_source(request)?;
         Ok(self
             .selected_call_trace
             .as_mut()
             .and_then(|holder| holder.primitive.as_mut())
-            .and_then(|primitive| primitive.control_word_result.take()))
+            .and_then(|primitive| primitive.scalar_result.take()))
+    }
+
+    /// Read the exact current program session for a selected trace action.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_action_session(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<(u64, u64), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let holder = self
+            .selected_call_trace
+            .as_ref()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if !matches!(holder.purpose, SelectedCallTracePurpose::Entry) {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        holder
+            .routes
+            .get(holder.next_route)
+            .map(|route| (route.session_id, holder.provider_generation))
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)
+    }
+
+    /// Project a silent operand without guessing its physical representation.
+    /// Nonboolean values are an OTP-defined no-op.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_silent_value(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<Option<bool>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let word = *self
+            .selected_call_trace
+            .as_ref()
+            .and_then(|holder| holder.primitive.as_ref())
+            .and_then(|primitive| primitive.arguments.first())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        scope
+            .with_term_ref(word, |value| value.as_atom())
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?
+            .map(|value| {
+                value.and_then(|atom| match atom.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                })
+            })
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)
     }
 
     /// Invoke the existing selected primitive exactly once over inventoried seats.
@@ -42213,6 +42291,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.exception
             .take()
             .expect("a validated unwind request retains its installed exception");
+        // A caught retry can revisit the same owner and IP. Its entry is a
+        // new invocation, while crossed trace marks belong only to this unwind.
+        self.selected_completed_call_trace_entry = None;
         // The caught registers below are a new execution frontier. A `live`
         // hint recorded by the abandoned instruction stream cannot describe
         // X0 through X3 after unwind, and retaining it can exclude the newly
@@ -54925,7 +55006,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .mark
                 .as_ref()
                 .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
-            let event = if *return_to_phase {
+            let silent = dreamvm_bif_erlang::trace::selected_session_process_flags(
+                vm,
+                route.session_id,
+                &holder.tracee,
+            )
+            .is_some_and(|flags| flags & dreamvm_trace::flags::TRACE_SILENT != 0);
+            let event = if silent {
+                None
+            } else if *return_to_phase {
                 if route.return_to {
                     caller
                         .as_ref()
@@ -55941,18 +56030,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             };
 
-            let timestamp = dreamvm_trace::message::snapshot_timestamp(
-                dreamvm_trace::flags::ts_type(route.flags),
-            );
+            // OTP re-reads this session's flags after the match body. A removed
+            // reference has no flags; silent suppresses terminal marks as well
+            // as the triggering call (erl_trace.c, erts_call_trace).
+            let flags = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.vm_registries)
+                .and_then(|vm| {
+                    dreamvm_bif_erlang::trace::selected_session_process_flags(
+                        vm,
+                        route.session_id,
+                        &self.process.pid,
+                    )
+                })
+                .unwrap_or(0);
+            let silent = flags & dreamvm_trace::flags::TRACE_SILENT != 0;
+            let timestamp =
+                dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(flags));
             let holder = self
                 .process
                 .selected_call_trace
                 .as_mut()
                 .expect("an evaluated call route retains its holder");
-            let return_to = supports_exception_trace
+            let return_to = emit
+                && !silent
+                && supports_exception_trace
                 && route.local
-                && route.flags & dreamvm_trace::flags::TRACE_RETURN_TO != 0;
-            if arm_return_trace || return_to {
+                && flags & dreamvm_trace::flags::TRACE_RETURN_TO != 0;
+            if !silent && (arm_return_trace || return_to) {
                 let terminal = holder
                     .armed_return_trace
                     .as_mut()
@@ -55963,6 +56069,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     mark: Some(
                         dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark::new(
                             holder.provider_generation,
+                            route.session_id,
                             route.destination.clone(),
                             holder.module.clone(),
                             holder.function.clone(),
@@ -55977,7 +56084,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 terminal.return_from |= arm_return_trace;
                 terminal.return_to |= return_to;
             }
-            if !emit {
+            if !emit || silent {
                 holder.next_route += 1;
                 holder.workspace = None;
                 holder.source_cache = Default::default();
@@ -55994,7 +56101,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     timestamp,
                 )
                 .with_call_payload(
-                    if route.flags & dreamvm_trace::flags::TRACE_ARITY_ONLY == 0 {
+                    if flags & dreamvm_trace::flags::TRACE_ARITY_ONLY == 0 {
                         match holder.arguments_source.as_ref() {
                             Some(SelectedCallTraceSource::Ready(arguments)) => {
                                 Some(arguments.clone())
@@ -56057,7 +56164,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Ok(());
         }
-        if self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
+        if self.process.selected_call_trace.is_none()
+            && self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0
+        {
             return Ok(());
         }
         // Reserve the actual continuation frame before expression effects.

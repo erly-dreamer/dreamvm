@@ -99,7 +99,6 @@ pub(super) struct Expression {
     message: Option<OwnedTerm>,
     return_trace: bool,
     exception_trace: bool,
-    silent: Option<bool>,
 }
 
 impl Expression {
@@ -119,7 +118,6 @@ impl Expression {
             message: None,
             return_trace: false,
             exception_trace: false,
-            silent: None,
         }
     }
 
@@ -260,7 +258,7 @@ impl Expression {
                                 result_slot: result.as_ref().map(|_| 0),
                                 return_trace: self.return_trace,
                                 exception_trace: self.exception_trace,
-                                silent: self.silent,
+                                silent: None,
                                 flag_actions: Vec::new().into_boxed_slice(),
                             },
                             result,
@@ -725,14 +723,6 @@ impl Expression {
             Op::Call(Call::Message) if frame.gathered.len() == 1 => {
                 self.message = frame.gathered.into_iter().next();
                 self.returned = Some(OwnedTerm::portable_atom(Atom::known("true")));
-            }
-            Op::Call(Call::Silent) if frame.gathered.len() == 1 => {
-                if let Some(value) = frame.gathered.first().and_then(boolean) {
-                    self.silent = Some(value);
-                    self.returned = Some(OwnedTerm::portable_atom(Atom::known("true")));
-                } else {
-                    self.semantic_failure();
-                }
             }
             Op::Call(opcode) => {
                 self.primitive = Some(Primitive {
