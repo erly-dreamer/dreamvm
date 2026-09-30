@@ -79,9 +79,16 @@ fn run_battery() -> Vec<(String, Term)> {
         .load_fixture("maps_advanced_diff")
         .expect("maps_advanced_diff fixture must load");
 
-    let result = harness
-        .run_scheduled_etf("maps_advanced_diff", "run", &[])
-        .expect_ok();
+    let call = harness.run_scheduled_etf("maps_advanced_diff", "run", &[]);
+    if call.result.is_err() {
+        let (class, _, reason, stacktrace) = call.expect_exception().into_parts();
+        panic!(
+            "maps fixture raised {class:?}: reason={:?}, stacktrace={:?}",
+            dreamvm_etf::owned_to_etf(reason),
+            dreamvm_etf::owned_to_etf(stacktrace),
+        );
+    }
+    let result = call.expect_ok();
     let result = dreamvm_etf::owned_to_etf(result).expect("run/0 has an ETF projection");
     let Term::List { elements, tail } = &result else {
         panic!("run/0 must return a nonempty proper list, got {result:?}");
