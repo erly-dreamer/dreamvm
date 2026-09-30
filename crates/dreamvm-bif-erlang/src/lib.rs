@@ -182,6 +182,10 @@ pub mod prim_tty;
 pub mod process;
 mod re;
 mod regex_registry;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod allocator;
+#[cfg(feature = "term-heap-kernel-migration")]
+pub mod memory;
 pub mod scheduler_wall_time;
 pub mod seq_trace;
 pub(crate) mod stdlib;
@@ -384,6 +388,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_new_connection_selected_shim as *const (),
         erts_internal::bif_erts_internal_create_dist_channel_selected_shim as *const (),
         erts_internal::bif_erts_internal_map_hashmap_children_selected_shim as *const (),
+        memory::bif_memory_0_selected_shim as *const (),
+        memory::bif_memory_1_selected_shim as *const (),
         erts_internal::bif_erts_internal_purge_module_selected_shim as *const (),
         erts_internal::bif_erts_internal_scheduler_wall_time_selected_shim as *const (),
         erts_internal::bif_erts_internal_system_flag_scheduler_wall_time_selected_shim as *const (),

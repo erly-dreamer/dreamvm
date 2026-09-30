@@ -2,13 +2,16 @@
 -export([add/2, pair/2, boom/0, stuck/0, shutdown_master/0,
          atom_limit/0, scheduler_info/0, scheduler_mask/2,
          park_scheduler_workers/2, internal_walltime_values/0,
-         host_capabilities/0]).
+         host_capabilities/0, binary_list/0]).
 
 add(A, B) ->
     A + B.
 
 pair(A, B) ->
     {A, B}.
+
+binary_list() ->
+    [<<"red">>, <<"dwarf">>].
 
 boom() ->
     erlang:error(byebye).

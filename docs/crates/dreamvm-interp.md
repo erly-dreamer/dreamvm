@@ -1656,3 +1656,10 @@ The most useful focused coverage includes:
 Cross-crate scheduler and CLI suites are required for changes to parking,
 autoload, purge, tracing, or runtime intercepts. Finish with `just gate`; use
 `just preflight` at integration checkpoints.
+
+The raw memory and allocator tuple intercepts and their owning-value helper
+packet are absent. Canonical selected BIF producers report allocator capability
+without synthetic carrier ratios. The existing diagnostic `system_info(info)`
+text reader labels untracked allocator totals and allocated-area fields
+`unavailable`, while retaining observed table counts. It does not substitute
+estimates for the complete Erlang allocator memory query.

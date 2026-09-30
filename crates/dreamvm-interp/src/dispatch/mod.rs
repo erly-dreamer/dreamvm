@@ -27,7 +27,6 @@ pub(crate) mod runtime_atom;
 pub(crate) mod runtime_code_loading;
 pub(crate) mod runtime_erts_internal;
 pub(crate) mod runtime_match_spec;
-pub(crate) mod runtime_memory;
 pub(crate) mod runtime_native_info;
 pub(crate) mod runtime_statistics;
 pub(crate) mod runtime_system_info;

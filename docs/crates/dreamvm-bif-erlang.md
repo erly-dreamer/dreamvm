@@ -2496,3 +2496,26 @@ The selected `erts_internal:purge_module/2` leaf raises `error:notsup` for every
 ordinary call before argument validation, matching OTP's privileged code-purger
 role check. Public purge operations retain their canonical code-service path.
 No process name or token confers the internal C execution role.
+
+The selected `erlang:memory/{0,1}` producers explicitly report `error:notsup`
+because DREAM has no complete per-VM allocator accounting for the requested
+process, atom, binary, code, and ETS categories. No count-based estimates are
+returned. As in the pinned `erlang.erl` unavailable-allocator branch, `memory/1`
+checks its top-level atom or cons/nil guard first: those inputs raise `notsup`
+before category, element, or improper-tail validation; other shapes raise
+`badarg`. The native memory diagnostic service remains a separate aggregate
+of VM-tracked process state, not the complete Erlang allocator query.
+
+The selected `system_info({allocator|allocator_sizes, NameOrNames})` capability
+reader validates the pinned allocator catalogue, rejects duplicates, empty
+lists, improper tails, and unknown names, and preserves valid request order.
+Its fixed scratch array is bounded by OTP's unique catalogue semantics. ERTS
+allocation utilities and mmap/mseg mechanisms are absent and report `false`.
+DREAM's enabled Rust global allocator reports `sys_alloc` options with `e=true`
+and `m=rust_global`; sizes contain the empty instance information, without
+synthetic carrier counters or libc tuning fields. `alloc_util` itself reports
+DREAM's absent mechanism as `false`, differing from OTP's present global
+allocation-utility options. The atom query `alloc_util_allocators` retains the
+pinned ERTS allocation-utility catalogue. Valid three-element allocator and
+`memory_internal` request/reply forms still need their selected publication
+join before the complete family is accepted.

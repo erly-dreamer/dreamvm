@@ -18,16 +18,27 @@ use dreamvm_host_runtime::{
     CompileError, EvalError, Node, SchedulerRuntime, ThreadTierPool, runtime_assembly,
 };
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_nif::{ExceptionClass, OwnedTerm};
+use dreamvm_nif::{
+    Decode, ExceptionClass, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+    OwnedTerm,
+};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::ReprView;
+use dreamvm_term::{
+    OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
+    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection,
+};
 use erly_symbols::{AtomError, Mfa};
 
 /// Build a scheduler with the committed probe loaded and boot it persistently
 /// via `SchedulerRuntime`, the same off-VM embedding shape used by the facade.
 fn scheduler() -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    for name in ["node_eval_probe", "native_spawn_contract", "purge_live_frame"] {
+    for name in [
+        "node_eval_probe",
+        "native_spawn_contract",
+        "purge_live_frame",
+        "process_info_cross_list",
+    ] {
         let bytes = dreamvm_test_fixtures::fixture_bytes(name);
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
         let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
@@ -41,6 +52,52 @@ fn scheduler() -> Scheduler {
 
 fn boot() -> SchedulerRuntime {
     SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts")
+}
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve owned source cursor")),
+            OwnedDecodeProgress::Ready { value, .. } => return value,
+            _ => panic!("decode the exact owned result"),
+        };
+    }
+}
+
+fn is_nonempty_list(source: OwnedTerm) -> bool {
+    struct RootShape;
+    impl OwnedTermBoundedVisitor for RootShape {
+        type Error = bool;
+        fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), bool> {
+            Err(matches!(event, OwnedTermBoundedVisitEvent::BeginCons))
+        }
+    }
+    let mut cursor = OwnedTermVisitCursor::new(source);
+    loop {
+        match cursor.resume(&mut RootShape, 1) {
+            Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
+                cursor
+                    .reserve_work_capacity(required)
+                    .expect("reserve root shape cursor");
+            }
+            Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {}
+            Err(failure) => {
+                return match failure.rejection {
+                    OwnedTermVisitCursorRejection::Visitor(nonempty) => nonempty,
+                    _ => panic!("project the exact stacktrace root"),
+                };
+            }
+            _ => panic!("a stacktrace root emits its shape"),
+        }
+    }
 }
 
 /// Build a public `Node` without starting the scheduler and fill its bounded
@@ -188,13 +245,10 @@ fn eval_blocking_preserves_exception_class_reason_and_stacktrace() {
     match outcome {
         Err(EvalError::Raised(exception)) => {
             assert_eq!(exception.class, ExceptionClass::Error);
-            let reason: erly_symbols::Atom = exception.reason.decode().expect("atom reason");
+            let reason: erly_symbols::Atom = decode_owned(exception.reason);
             assert_eq!(reason.as_str(), "byebye");
             assert!(
-                matches!(
-                    exception.stacktrace.borrow().raw().view(),
-                    ReprView::Cons(..)
-                ),
+                is_nonempty_list(exception.stacktrace),
                 "error-class eval should preserve a non-empty stacktrace"
             );
         }
@@ -309,14 +363,25 @@ async fn eval_mfa_async_runs_a_reusable_typed_target() {
 async fn eval_terms_async_accepts_different_argument_shapes_and_owns_the_reply() {
     let vm = boot();
 
+    let words = vm
+        .node()
+        .eval_terms(
+            "node_eval_probe",
+            "binary_list",
+            Vec::new(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("retain the exact returned list source");
+
     let reply = vm
         .node()
         .eval_terms(
             "node_eval_probe",
             "pair",
             vec![
-                OwnedTerm::encode(&42_i64),
-                OwnedTerm::encode(&vec!["red".to_owned(), "dwarf".to_owned()]),
+                OwnedTerm::portable_small(42).expect("portable integer"),
+                words,
             ],
             Duration::from_secs(5),
         )
@@ -325,7 +390,7 @@ async fn eval_terms_async_accepts_different_argument_shapes_and_owns_the_reply()
 
     drop(vm);
 
-    let pair: (i64, Vec<String>) = reply.decode().expect("decode the owned reply");
+    let pair: (i64, Vec<String>) = decode_owned(reply);
     assert_eq!(pair, (42, vec!["red".to_owned(), "dwarf".to_owned()]));
 }
 
@@ -451,66 +516,115 @@ fn native_info_joins_real_owner_and_metadata_through_beam_eval() {
 
     let vm = boot();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let process = vm.node().spawn_process_blocking(ProcessSpec::async_task(
-        move |mut context| async move {
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
             context.ready();
             let _ = release_rx.await;
             Ok(())
-        },
-    )).expect("native process starts");
+        }))
+        .expect("native process starts");
     let pid = process.pid().clone();
-    let observed: bool = vm.node().eval_blocking(
-        "native_spawn_contract", "native_info_contract", &[pid.clone()],
-        Duration::from_secs(5),
-    ).expect("real BEAM diagnostic contract");
+    let observed: bool = vm
+        .node()
+        .eval_blocking(
+            "native_spawn_contract",
+            "native_info_contract",
+            &[pid.clone()],
+            Duration::from_secs(5),
+        )
+        .expect("real BEAM diagnostic contract");
     assert!(observed);
 
     let other_vm = boot();
-    let foreign: bool = other_vm.node().eval_blocking(
-        "native_spawn_contract", "native_info_undefined", &[pid.clone()],
-        Duration::from_secs(5),
-    ).expect("foreign VM lookup is a legitimate query");
+    let foreign: bool = other_vm
+        .node()
+        .eval_blocking(
+            "native_spawn_contract",
+            "native_info_undefined",
+            &[pid.clone()],
+            Duration::from_secs(5),
+        )
+        .expect("foreign VM lookup is a legitimate query");
     assert!(foreign);
     release_tx.send(()).expect("release native process");
     let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while process.summary_blocking().expect("owner answers").is_some() {
-        assert!(std::time::Instant::now() < deadline, "native process retires");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "native process retires"
+        );
         std::thread::yield_now();
     }
-    let dead: bool = vm.node().eval_blocking(
-        "native_spawn_contract", "native_info_undefined", &[pid],
-        Duration::from_secs(5),
-    ).expect("dead native lookup is a legitimate query");
+    let dead: bool = vm
+        .node()
+        .eval_blocking(
+            "native_spawn_contract",
+            "native_info_undefined",
+            &[pid],
+            Duration::from_secs(5),
+        )
+        .expect("dead native lookup is a legitimate query");
     assert!(dead);
 }
 
 #[test]
 fn internal_purge_rejects_ordinary_beam_callers_before_argument_checks() {
     let vm = boot();
-    let actual: (bool, bool) = vm.node().eval_blocking(
-        "purge_live_frame", "internal_purge_rejections", &[] as &[i64],
-        Duration::from_secs(5),
-    ).expect("ordinary internal purge calls return caught notsup");
+    let actual: (bool, bool) = vm
+        .node()
+        .eval_blocking(
+            "purge_live_frame",
+            "internal_purge_rejections",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("ordinary internal purge calls return caught notsup");
     assert_eq!(actual, (true, true));
 }
 
 #[test]
 fn internal_walltime_uses_exact_vm_state_and_true_only_enablement() {
     let vm = boot();
-    let actual: Vec<bool> = vm.node().eval_blocking(
-        "node_eval_probe", "internal_walltime_values", &[] as &[i64],
-        Duration::from_secs(5),
-    ).expect("internal wall-time returns each prior state");
+    let actual: Vec<bool> = vm
+        .node()
+        .eval_blocking(
+            "node_eval_probe",
+            "internal_walltime_values",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("internal wall-time returns each prior state");
     assert_eq!(actual, [false, false, true, false]);
 }
 
 #[test]
 fn host_system_information_uses_selected_caller_results() {
     let vm = boot();
-    let actual: Vec<bool> = vm.node().eval_blocking(
-        "node_eval_probe", "host_capabilities", &[] as &[i64],
-        Duration::from_secs(5),
-    ).expect("host queries return their semantic contracts");
+    let actual: Vec<bool> = vm
+        .node()
+        .eval_blocking(
+            "node_eval_probe",
+            "host_capabilities",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("host queries return their semantic contracts");
     assert!(actual.iter().all(|value| *value));
     assert!(!actual.is_empty());
+}
+
+#[test]
+fn allocator_capability_preserves_otp_validation_precedence() {
+    let vm = boot();
+    let actual: bool = vm
+        .node()
+        .eval_blocking(
+            "process_info_cross_list",
+            "allocator_capability_contract",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("allocator queries return their capability and validation results");
+    assert!(actual);
 }

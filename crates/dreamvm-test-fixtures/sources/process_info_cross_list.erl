@@ -39,7 +39,8 @@
 %% `run/0` returns `{ok, B, ListResult}` so the scheduler-driven test can pin the
 %% reply structurally (B's pid by position, the per-key pairs + their order).
 -module(process_info_cross_list).
--export([run/0, worker_loop/1]).
+-export([run/0, worker_loop/1, allocator_capability/0,
+         allocator_capability_contract/0]).
 
 worker_loop(Parent) ->
     R = deeper(Parent),
@@ -69,3 +70,46 @@ run() ->
                               registered_name, status]),
     B ! stop,
     {ok, B, Result}.
+
+%% Run the OTP oracle with required allocators disabled (+Mea min).
+%% Capability failure precedes memory category and element validation.
+allocator_capability() ->
+    Memory = [memory_all_result(), memory_result(total),
+              memory_result(unknown_category), memory_result([]),
+              memory_result([total, total]), memory_result([17]),
+              memory_result([total | bad]), memory_result(17)],
+    Allocator = [allocator_result({allocator, eheap_alloc}),
+                 allocator_result({allocator_sizes, eheap_alloc}),
+                 allocator_result({allocator, [eheap_alloc]}),
+                 allocator_result({allocator, []}),
+                 allocator_result({allocator, [eheap_alloc, eheap_alloc]}),
+                 allocator_result({allocator, [eheap_alloc | bad]}),
+                 allocator_result({allocator, unknown_allocator}),
+                 allocator_result({allocator, 17}),
+                 allocator_result({allocator_sizes, sys_alloc})],
+    {Memory, Allocator}.
+
+allocator_capability_contract() ->
+    allocator_capability() =:=
+        {[{error, notsup}, {error, notsup}, {error, notsup},
+          {error, notsup}, {error, notsup}, {error, notsup},
+          {error, notsup}, {error, badarg}],
+         [{ok, false}, {ok, false}, {ok, [{eheap_alloc, false}]},
+          {error, badarg}, {error, badarg}, {error, badarg},
+          {error, badarg}, {error, function_clause},
+          {ok, [{instance, 0, []}]}]}.
+
+memory_all_result() ->
+    try erlang:memory() of Value -> {ok, Value}
+    catch error:Reason -> {error, Reason}
+    end.
+
+memory_result(Argument) ->
+    try erlang:memory(Argument) of Value -> {ok, Value}
+    catch error:Reason -> {error, Reason}
+    end.
+
+allocator_result(Argument) ->
+    try erlang:system_info(Argument) of Value -> {ok, Value}
+    catch error:Reason -> {error, Reason}
+    end.
