@@ -237,9 +237,14 @@ pub mod codec {
     //! [`SelectedEncodeContext`] and returns a [`BuiltTerm`] or a typed
     //! [`RegionSetTermBuildRejection`]. The context keeps destination ownership
     //! inside the runtime.
+    //! A manual [`Decode`] implementation advances through a
+    //! [`SelectedTermDocument`] using its [`SelectedNodeId`] and reports
+    //! [`SelectedDecodeProgress`] under the runtime's work budget.
     //!
     pub use dreamvm_nif::selected_traits::{Decode, Encode};
-    pub use dreamvm_nif::SelectedEncodeContext;
+    pub use dreamvm_nif::{
+        SelectedDecodeProgress, SelectedEncodeContext, SelectedNodeId, SelectedTermDocument,
+    };
     pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
     pub use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
@@ -320,6 +325,7 @@ pub mod bif {
     pub use dreamvm_bif_macro::{bif, bif_module};
     pub use dreamvm_bif_traits::{
         BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermIntegerSignMagnitude,
+        TermRefListItem, TermRefListVisit,
     };
     pub use dreamvm_code_server::register_nif_interception;
     pub use dreamvm_resources::cancel::CancelToken;

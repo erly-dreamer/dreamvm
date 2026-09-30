@@ -5,12 +5,12 @@ use sdk::process::ServiceContext as SvcCtx;
 use sdk::process::raw::Context as Ctx;
 
 use sdk::prelude::*;
-use sdk::bif::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermIntegerSignMagnitude, CancelToken, Exception, ReprView, Term, bif};
-use sdk::env::EnvOps;
+use sdk::bif::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermIntegerSignMagnitude, TermRefListItem, TermRefListVisit, Exception, Term, bif};
 use sdk::codec::{
-    BeamException, ConvError, ConvErrorPathSegment, Inspect, IoData, TermBuilder, TermRef,
+    BeamException, ConvError, ConvErrorPathSegment, Inspect, IoData, TermRef,
+    BuiltTerm, RegionSetTermBuildRejection, SelectedEncodeContext,
+    SelectedTermDocument, SelectedNodeId, SelectedDecodeProgress,
 };
-use sdk::config::{AppEnvError, AppEnvLookupError, app_env};
 use sdk::embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
     BeamBootErrorNodeExt, BeamEnvironmentError, BootError, BootExecError,
@@ -20,7 +20,7 @@ use sdk::embed::{
     RuntimeBundleError, SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError,
     SpawnLimitError, VmConfigNodeExt,
 };
-use sdk::imports::{EnvImportHost, ImportError, beam_module};
+use sdk::imports::{ImportError, beam_module};
 use sdk::bif::register_nif_interception;
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
 use sdk::messaging::{
@@ -50,10 +50,8 @@ register_nif_interception! {
     functions: [
         ECHO_BIF,
         INCREMENT_BIF,
-        CURRENT_PROCESS_BIF,
         LIST_SIZE_BIF,
         BYTE_COUNT_BIF,
-        CONFIGURED_POOL_SIZE_BIF,
     ],
     load: already_loaded,
     verified: {
@@ -249,7 +247,9 @@ fn increment<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> Nativ
         Ok(Ok(_)) => return call.raise(ExceptionSpec::BadArg).expect("one terminal"),
         _ => return call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
     };
-    let value = value + 1;
+    let Some(value) = value.checked_add(1) else {
+        return call.raise(ExceptionSpec::BadArg).expect("one terminal");
+    };
     call.return_built(args, &[], move |builder| {
         let value = builder.unsigned_integer(value)?;
         builder.select(value)
@@ -273,119 +273,48 @@ fn diagnostic_sum(input: NativeDiagnosticInput) -> u64 {
     input.items.into_iter().sum()
 }
 
-#[bif(
-    module = "Elixir.NativeSdkConsumer.Nif",
-    name = "self",
-    arity = 0,
-    cost = 1,
-    wants_env = true
-)]
-fn current_process(env: &mut dyn EnvOps) -> Term {
-    Term::pid(env.self_pid().into())
+/// Read the executing native process identity from its current context.
+pub fn current_process_from_context(context: &AsyncCtx) -> Pid {
+    context.self_pid()
 }
 
-#[bif(
-    module = "Elixir.NativeSdkConsumer.Nif",
-    name = "list_size",
-    arity = 1,
-    cost = "len(arg1)",
-    wants_env = true
-)]
-fn list_size(_env: &mut dyn EnvOps, values: U64ListLength<'_>) -> u64 {
-    values.len
-}
-
-struct U64ListLength<'term> {
-    len: u64,
-    _term: std::marker::PhantomData<&'term Term>,
-}
-
-impl<'term> DecodeRef<'term> for U64ListLength<'term> {
-    fn decode_ref(term: TermRef<'term>) -> Result<Self, ConvError> {
-        let head = term.raw();
-        let mut cursor = head;
-        let mut len = 0_usize;
-
-        loop {
-            match cursor.view() {
-                ReprView::Nil => {
-                    return Ok(Self {
-                        len: len as u64,
-                        _term: std::marker::PhantomData,
-                    });
-                }
-                ReprView::Cons(item, tail) => {
-                    u64::decode(TermRef::new(item))
-                        .map_err(|error| error.at_index(len))?;
-                    len += 1;
-                    cursor = tail;
-                }
-                _ => {
-                    return Err(if std::ptr::eq(cursor, head) {
-                        ConvError::wrong_type("list", term)
-                    } else {
-                        ConvError::improper_list(TermRef::new(cursor)).at_index(len)
-                    });
-                }
-            }
-        }
+#[bif(module = "Elixir.NativeSdkConsumer.Nif", name = "list_size", arity = 1, cost = "len(arg1)")]
+fn list_size<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+    let result = args.with_term_ref(0, |value| {
+        let mut valid = true;
+        let visited = value.visit_list(usize::MAX, |item| {
+            valid = match item {
+                TermRefListItem::Element(item) => matches!(item.integer_sign_magnitude(),
+                    Ok(TermIntegerSignMagnitude::Nonnegative(_))),
+                TermRefListItem::ImproperTail(_) => false,
+            };
+            valid
+        });
+        visited.map(|visited| match visited {
+            TermRefListVisit::Proper { elements } if valid => Some(elements),
+            _ => None,
+        })
+    });
+    match result {
+        Ok(Ok(Some(length))) => call.return_built(args, &[], move |builder| {
+            let result = builder.unsigned_integer(length as u64)?;
+            builder.select(result)
+        }).expect("install validated list length"),
+        Ok(Ok(None)) => call.raise(ExceptionSpec::BadArg).expect("one terminal"),
+        _ => call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
     }
 }
 
-/// `env` is the single facade home of the BIF call context; the fully
-/// qualified path proves it resolves without a second `bif` alias.
-pub fn current_process_from_named_env(env: &mut dyn sdk::env::EnvOps) -> Pid {
-    env.self_pid()
-}
-
-/// A BIF body uses the executing VM's quota for names selected at runtime.
-pub fn dynamic_atom_from_env(
-    env: &mut dyn sdk::env::EnvOps,
-    name: &str,
-) -> Result<Term, Exception> {
-    env.intern_atom(name)
-}
-
-#[bif(
-    module = "Elixir.NativeSdkConsumer.Nif",
-    name = "byte_count",
-    arity = 1,
-    cost = 10,
-    schedule = "dirty_cpu"
-)]
-fn byte_count(bytes: Bytes, cancel: CancelToken) -> Term {
-    if cancel.is_cancelled() {
-        Term::atom(Atom::known("cancelled"))
-    } else {
-        Term::int(bytes.as_slice().len() as i64)
+#[bif(module = "Elixir.NativeSdkConsumer.Nif", name = "byte_count", arity = 1, cost = 10)]
+fn byte_count<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+    match args.with_term_ref(0, |value| value.with_binary_bytes(|bytes| bytes.len())) {
+        Ok(Ok(Some(length))) => call.return_built(args, &[], move |builder| {
+            let result = builder.unsigned_integer(length as u64)?;
+            builder.select(result)
+        }).expect("install binary byte count"),
+        Ok(Ok(None)) => call.raise(ExceptionSpec::BadArg).expect("one terminal"),
+        _ => call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
     }
-}
-
-/// Dirty functions keep typed returns through the renamed one-dependency
-/// facade; only the arguments need to be owned before the worker handoff.
-#[bif(
-    module = "native_sdk_typed_dirty",
-    name = "byte_count",
-    arity = 1,
-    cost = 10,
-    schedule = "dirty_cpu"
-)]
-fn typed_dirty_byte_count(bytes: Bytes, _cancel: CancelToken) -> u64 {
-    bytes.len() as u64
-}
-
-/// Byte-list protocols use their own explicit facade type at a typed boundary;
-/// the owned binary contract remains `Bytes`.
-#[bif(
-    module = "native_sdk_byte_list_contract",
-    name = "reverse",
-    arity = 1,
-    cost = 1
-)]
-fn reverse_byte_list(value: ByteList) -> ByteList {
-    let mut value = value.into_vec();
-    value.reverse();
-    value.into()
 }
 
 /// Configure an application archive using only the one-dependency SDK facade.
@@ -561,8 +490,11 @@ pub struct RawAdd {
 pub struct ManualPong(pub Pong);
 
 impl Encode for ManualPong {
-    fn encode(&self, builder: &mut TermBuilder) {
-        self.0.encode(builder);
+    fn selected_owned_role_count(&self) -> usize { self.0.selected_owned_role_count() }
+    fn encode_selected<'build>(&self, context: &mut SelectedEncodeContext<'build, '_>)
+        -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection>
+    {
+        self.0.encode_selected(context)
     }
 }
 
@@ -609,17 +541,6 @@ pub fn reply_from_detached_work_blocking(
     value: Pong,
 ) -> Result<(), DetachedReplyError> {
     node.reply_blocking(from, value)
-}
-
-/// A reply capability parsed from a raw gen-call envelope inside a BIF uses
-/// the explicitly Env-only path. Process-home deliveries instead reply through
-/// their context or a detached `Node` handle.
-pub fn reply_from_bif_env(
-    env: &mut dyn EnvOps,
-    from: ReplyTo,
-    value: Pong,
-) -> Result<(), ReplyError> {
-    from.reply_in_env(env, value)
 }
 
 /// Borrowed text field decoded without allocating an owned string.
@@ -681,20 +602,31 @@ pub struct Envelope<T> {
 pub struct WireMarker<T>(std::marker::PhantomData<fn() -> T>);
 
 impl<T> Encode for WireMarker<T> {
-    fn encode(&self, builder: &mut TermBuilder) {
-        ().encode(builder);
+    fn encode_selected<'build>(&self, context: &mut SelectedEncodeContext<'build, '_>)
+        -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection>
+    {
+        ().encode_selected(context)
     }
 }
 
 impl<T> Decode for WireMarker<T> {
-    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
-        <()>::decode(term).map(|()| Self(std::marker::PhantomData))
+    type State = <() as Decode>::State;
+    fn begin_decode(document: &SelectedTermDocument, node: SelectedNodeId)
+        -> Result<Self::State, ConvError>
+    {
+        <()>::begin_decode(document, node)
     }
-}
-
-impl<'a, T> DecodeRef<'a> for WireMarker<T> {
-    fn decode_ref(term: TermRef<'a>) -> Result<Self, ConvError> {
-        <()>::decode_ref(term).map(|()| Self(std::marker::PhantomData))
+    fn resume_decode(state: &mut Self::State, document: &SelectedTermDocument, work_budget: usize)
+        -> SelectedDecodeProgress<Self>
+    {
+        match <()>::resume_decode(state, document, work_budget) {
+            SelectedDecodeProgress::Pending { work_charged } => SelectedDecodeProgress::Pending { work_charged },
+            SelectedDecodeProgress::NeedCapacity { work_charged, additional } => SelectedDecodeProgress::NeedCapacity { work_charged, additional },
+            SelectedDecodeProgress::Ready { value: (), work_charged } => SelectedDecodeProgress::Ready {
+                value: Self(std::marker::PhantomData), work_charged,
+            },
+            SelectedDecodeProgress::Failed { error, work_charged } => SelectedDecodeProgress::Failed { error, work_charged },
+        }
     }
 }
 
@@ -702,7 +634,7 @@ impl<'a, T> DecodeRef<'a> for WireMarker<T> {
 pub struct MarkerWithoutCodec;
 
 /// Envelope whose wire field supplies the only required codec bound.
-#[derive(Decode, DecodeRef, Encode)]
+#[derive(Decode, Encode)]
 pub struct FieldBoundEnvelope<T> {
     /// Marker wrapper with an unconditional wire contract.
     pub marker: WireMarker<T>,
@@ -800,8 +732,8 @@ pub mod beam {
     #[import]
     pub fn length(value: Vec<u64>) -> u64;
 
-    /// Return the absolute value of an integer through inline dispatch.
-    #[import(inline)]
+    /// Return the absolute value through an isolated BEAM entry.
+    #[import]
     pub fn abs(value: i64) -> i64;
 }
 
@@ -907,39 +839,11 @@ pub fn receive_from_fiber_with_timeout<T: Decode>(
     fiber.recv_timeout(timeout)
 }
 
-/// Run an explicitly inline import from a native BIF context.
-pub fn inline_abs(env: &mut dyn EnvOps, value: i64) -> Result<i64, ImportError> {
-    beam::abs(&EnvImportHost::new(env), value)
-}
-
-/// Typed application environment readers for the fixture application.
-#[app_env("native_sdk_consumer")]
-pub mod config {
-    /// Read the configured worker pool size.
-    #[env]
-    pub fn pool_size() -> u64;
-}
-
-/// Read typed application configuration from an ordinary native BIF context.
-#[bif(
-    module = "Elixir.NativeSdkConsumer.Nif",
-    name = "configured_pool_size",
-    arity = 0,
-    cost = 1,
-    wants_env = true
-)]
-fn configured_pool_size(env: &mut dyn EnvOps) -> Result<u64, Exception> {
-    config::pool_size(env).map_err(|error| match error {
-        AppEnvError::Undefined { .. } => {
-            Exception::error(Term::atom(Atom::known("undefined")))
-        }
-        AppEnvError::Decode { .. } => {
-            Exception::error(Term::atom(Atom::known("bad_config")))
-        }
-        AppEnvError::Lookup { .. } => {
-            Exception::error(Term::atom(Atom::known("config_unavailable")))
-        }
-    })
+/// Read application configuration through the existing isolated BEAM query.
+pub async fn application_pool_size(node: &Node, timeout: std::time::Duration)
+    -> Result<OwnedTerm, EvalError>
+{
+    node.eval("application", "get_env", &[atom("native_sdk_consumer"), atom("pool_size")], timeout).await
 }
 
 /// Resource used to prove owner-bound SDK resource operations.
@@ -1143,8 +1047,6 @@ pub fn fiber_server_down_reason(error: &FiberCallError) -> Option<&OwnedTerm> {
 pub fn assert_public_error_contracts() {
     fn assert_error<E: std::error::Error>() {}
 
-    assert_error::<AppEnvError>();
-    assert_error::<AppEnvLookupError>();
     assert_error::<ApplicationBundleError>();
     assert_error::<AppKeysLoadError>();
     assert_error::<AtomError>();
