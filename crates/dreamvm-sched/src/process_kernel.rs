@@ -37252,6 +37252,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         match effect {
+            dreamvm_process::SelectedProcessBifEffect::RustlerCall(_) => {
+                // A callback purpose must consume its control terminal in its
+                // owning settlement path. Never publish that marker as a NIF
+                // result or invoke a callback from generic effect preparation.
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
             dreamvm_process::SelectedProcessBifEffect::Yield
             | dreamvm_process::SelectedProcessBifEffect::SelfGc { .. }
             | dreamvm_process::SelectedProcessBifEffect::ProcessFlag(_)
