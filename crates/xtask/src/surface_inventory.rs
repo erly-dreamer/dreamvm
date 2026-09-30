@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use syn::parse::Parser as _;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_error::BifVisibility;
+use dreamvm_bif_traits::BifVisibility;
 
 /// The stability tiers accepted by the inventory.
 ///

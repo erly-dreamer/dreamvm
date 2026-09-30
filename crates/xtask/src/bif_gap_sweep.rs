@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_error::BifVisibility;
+use dreamvm_bif_traits::BifVisibility;
 use erly_beam_format::ParsedBeam;
 
 use crate::mfa_set::MfaSet;
