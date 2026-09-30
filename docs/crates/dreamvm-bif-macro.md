@@ -121,8 +121,10 @@ Use the focused library suite for parser and expansion changes:
 cargo test -p dreamvm-bif-macro --lib --no-fail-fast
 ```
 
-The existing compile fixtures and runtime consumers are being updated to the
-lexical contract during file 02 closeout. Their retired typed and environment
-examples must be converted or removed before final acceptance. External SDK
-and assembled extension consumers prove facade rewriting and real BEAM
-entry. Follow the working loop for the integrated gate and final preflight.
+The compile fixtures exercise lexical stateless and resident signatures,
+module stamping, dependency paths, and invalid declarations. Cost metadata
+checks preserve authored provenance and accounting owners. Rustler's real
+scheduler fixture consumers cover native worker outcomes, resources, and
+cancellation. External SDK and assembled extension consumers prove facade
+rewriting and real BEAM entry. Follow the working loop for the integrated gate
+and final preflight.

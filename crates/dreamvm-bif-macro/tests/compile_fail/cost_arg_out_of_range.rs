@@ -7,8 +7,8 @@
 use dreamvm_bif_macro::bif;
 
 #[bif(module = "erlang", name = "foo", arity = 2, cost = "len(arg3)")]
-fn bif_foo(a: u32, b: u32) -> u32 {
-    a + b
+fn bif_foo<'call>(call: &mut dreamvm_bif_traits::NativeCall<'call>, args: dreamvm_bif_traits::BifArgs<'call>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_argument(args, 0).expect("declared argument")
 }
 
 fn main() {}

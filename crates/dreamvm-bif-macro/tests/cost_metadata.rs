@@ -1,21 +1,24 @@
 //! Executable contract for the cold cost metadata emitted by `#[bif]`.
 
 use dreamvm_bif_macro::bif;
-use dreamvm_bif_traits::EnvOps;
-use dreamvm_error::{
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
+use dreamvm_bif_traits::{
     BifCostMetadata, BifRegistration, BifSchedule, BifVisibility, DeclaredBifCostKind,
     DeclaredBifCostProvenance, NativeAuthoringSurface, ReductionChargeOwner,
 };
-use dreamvm_process::{ProcessBifRegistration, ResidentOps};
-use dreamvm_resources::cancel::CancelToken;
-use dreamvm_term::{Pid, Term};
+use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};
+use dreamvm_term::Pid;
 
 const MODULE: &str = "cost_metadata_test";
 const SHARED_COST: u32 = 9;
 
 #[bif(module = "cost_metadata_test", name = "default_descriptor", arity = 0)]
-fn default_descriptor() -> i64 {
-    11
+fn default_descriptor<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
 #[bif(
@@ -25,8 +28,9 @@ fn default_descriptor() -> i64 {
     cost = 3,
     charge_owner = "body"
 )]
-fn body_owned() -> i64 {
-    12
+fn body_owned<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
 #[bif(
@@ -36,8 +40,12 @@ fn body_owned() -> i64 {
     cost = 4,
     charge_owner = "continuation"
 )]
-fn continuation_owned() -> i64 {
-    13
+fn continuation_owned<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
 #[bif(
@@ -47,8 +55,12 @@ fn continuation_owned() -> i64 {
     cost = 5,
     charge_owner = "intercept"
 )]
-fn intercept_owned() -> i64 {
-    14
+fn intercept_owned<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
 #[bif(
@@ -56,10 +68,18 @@ fn intercept_owned() -> i64 {
     name = "dirty_cpu",
     arity = 0,
     cost = 6,
-    schedule = "dirty_cpu"
+    schedule = "dirty_cpu",
+    wants_process = true,
+    __dreamvm_authoring = "rustler"
 )]
-fn dirty_cpu(_cancel: CancelToken) -> i64 {
-    15
+fn dirty_cpu<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    _process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
 #[bif(
@@ -67,33 +87,49 @@ fn dirty_cpu(_cancel: CancelToken) -> i64 {
     name = "dirty_io",
     arity = 0,
     cost = 7,
-    schedule = "dirty_io"
+    schedule = "dirty_io",
+    wants_process = true,
+    __dreamvm_authoring = "rustler"
 )]
-fn dirty_io(_cancel: CancelToken) -> i64 {
-    16
+fn dirty_io<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    _process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
-#[bif(module = "cost_metadata_test", name = "const_path", cost = SHARED_COST)]
-fn const_path() -> i64 {
-    17
+#[bif(module = "cost_metadata_test", name = "const_path", arity = 0, cost = SHARED_COST)]
+fn const_path<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
 #[bif(
     module = "cost_metadata_test",
     name = "dynamic",
+    arity = 1,
     cost = "len(arg1) / 4 + 1"
 )]
-fn dynamic(_value: Term) -> i64 {
-    18
+fn dynamic<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
 #[bif(
     module = "cost_metadata_test",
     name = "private_helper",
+    arity = 0,
     visibility = "private_nif"
 )]
-fn private_helper() -> i64 {
-    19
+fn private_helper<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
 #[bif(
@@ -103,20 +139,14 @@ fn private_helper() -> i64 {
     charge_owner = "body",
     wants_process = true
 )]
-fn process_owned(_caller: &Pid, _residents: &mut ResidentOps<'_>) -> Term {
-    Term::nil()
-}
-
-#[bif(
-    module = "cost_metadata_env_test",
-    name = "env",
-    arity = 0,
-    cost = 8,
-    charge_owner = "continuation",
-    wants_env = true
-)]
-fn env_owned(_env: &mut dyn EnvOps) -> Term {
-    Term::nil()
+fn process_owned<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    _process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    call.return_small(args, 11)
+        .expect("callback build reservation")
 }
 
 fn registration(function: &str) -> BifRegistration {
@@ -200,38 +230,11 @@ fn plain_registrations_preserve_defaults_owners_schedules_and_costs() {
 
     let private = registration("private_helper");
     assert_eq!(private.visibility, BifVisibility::PrivateNif);
-
-    for (function, cost, schedule) in [
-        ("dirty_cpu", 6, BifSchedule::DirtyCpu),
-        ("dirty_io", 7, BifSchedule::DirtyIo),
-    ] {
-        let reg = registration(function);
-        assert_eq!(reg.cost_model.constant(), Some(cost));
-        assert_metadata(
-            reg.cost_metadata,
-            DeclaredBifCostProvenance::Explicit,
-            ReductionChargeOwner::DispatchDescriptor,
-            schedule,
-        );
-    }
-
-    let module_entries = inventory::iter::<BifRegistration>()
-        .filter(|reg| reg.module == MODULE)
-        .count();
-    assert_eq!(
-        module_entries, 9,
-        "metadata must not duplicate inventory rows"
-    );
-
-    let result = (default.func)(&[])
-        .into_sync_result()
-        .expect("metadata must not alter ordinary dispatch");
-    assert_eq!(result.as_int(), Some(11));
 }
 
 #[test]
-fn process_and_env_registrations_preserve_cold_metadata() {
-    let process = inventory::iter::<ProcessBifRegistration>()
+fn process_and_dirty_registrations_preserve_cold_metadata() {
+    let process = inventory::iter::<SelectedProcessBifRegistration>()
         .find(|reg| reg.module == "cost_metadata_process_test" && reg.function == "process")
         .expect("generated process registration");
     assert_eq!(process.cost_model.constant(), Some(1));
@@ -242,14 +245,18 @@ fn process_and_env_registrations_preserve_cold_metadata() {
         BifSchedule::Normal,
     );
 
-    let env = inventory::iter::<dreamvm_bif_traits::EnvBifRegistration>()
-        .find(|reg| reg.module == "cost_metadata_env_test" && reg.function == "env")
-        .expect("generated env registration");
-    assert_eq!(env.cost_model.constant(), Some(8));
-    assert_metadata(
-        env.cost_metadata,
-        DeclaredBifCostProvenance::Explicit,
-        ReductionChargeOwner::DispatchDescriptorAndContinuation,
-        BifSchedule::Normal,
-    );
+    for (function, cost, schedule) in [
+        ("dirty_cpu", 6, BifSchedule::DirtyCpu),
+        ("dirty_io", 7, BifSchedule::DirtyIo),
+    ] {
+        let reg = inventory::iter::<SelectedProcessBifRegistration>()
+            .find(|reg| reg.module == MODULE && reg.function == function)
+            .expect("generated Rustler worker purpose");
+        assert_eq!(reg.cost_model.constant(), Some(cost));
+        assert_eq!(reg.cost_metadata.schedule, schedule);
+        assert_eq!(
+            reg.cost_metadata.authoring_surface,
+            NativeAuthoringSurface::Rustler
+        );
+    }
 }

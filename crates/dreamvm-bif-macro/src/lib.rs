@@ -103,11 +103,12 @@ pub fn bif(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// bif_module! {
 ///     module: "Elixir.MyApp.Native",
 ///
-///     #[bif]
-///     fn noop() {}
-///
-///     #[bif(cost = "len(arg1) / 16 + 1")]
-///     fn checksum(binary: &[u8]) -> u64 { /* ... */ }
+///     #[bif(arity = 1)]
+///     fn identity<'call>(
+///         call: &mut NativeCall<'call>, args: BifArgs<'call>,
+///     ) -> NativeOutcome<'call> {
+///         call.return_argument(args, 0).expect("declared argument exists")
+///     }
 /// }
 /// ```
 ///

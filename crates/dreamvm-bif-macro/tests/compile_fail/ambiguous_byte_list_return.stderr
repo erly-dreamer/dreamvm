@@ -1,5 +1,0 @@
-error: a typed BIF return containing `Vec<u8>` is ambiguous: it encodes a BEAM list, not a binary; use `ByteList` for an intentional byte list or `Bytes` for binary data
- --> tests/compile_fail/ambiguous_byte_list_return.rs:4:17
-  |
-4 | fn produce() -> Vec<u8> {
-  |                 ^^^^^^^
