@@ -45,6 +45,12 @@ Root completeness and exclusive process access are safety invariants, not a
 sandbox. DREAM trusts validated bytecode and complete runtime bookkeeping.
 Hostile workloads require a separate process or OS boundary.
 
+A fresh heap records whether it has completed collection. Copied spawn
+arguments are not mature data; its first overflowing reservation takes the
+full-sweep resize path, preserving OTP's zero minor-GC count. The scalar is
+updated only after collection commits. Root inventory slots do not add to
+physical heap occupancy.
+
 ## Process heap contract
 
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)

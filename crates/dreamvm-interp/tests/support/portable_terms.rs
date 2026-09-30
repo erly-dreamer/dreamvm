@@ -20,7 +20,10 @@ pub fn cons(head: Term, mut tail: Term) -> Term {
         elements.insert(0, head);
         tail
     } else {
-        Term::List { elements: vec![head], tail: Box::new(tail) }
+        Term::List {
+            elements: vec![head],
+            tail: Box::new(tail),
+        }
     }
 }
 

@@ -353,7 +353,6 @@ SDK consumers       default, native-only, and feature-unified Rust
 Rustler oracle      stock BEAM NIF differential
 object inspection   private object-loader clippy and test, scheduled sieve
                     stack regression (release)
-migration matrix    temporary term-heap kernel composition check
 integrity           corpus-status, check-ecosystem-anchors,
                     check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,
@@ -369,10 +368,9 @@ Unix-only           pinned launcher compatibility differential, interactive
                     single-threaded; skipped with a notice off Unix)
 ```
 
-The selected C1 composition is now an ordinary product default. The migration
-matrix remains a temporary preflight stage while its obsolete feature
-assumptions are removed. When a stage fails, run that stage directly rather
-than re-running the sweep.
+The C1 composition is the ordinary product default. Its behavioral and root
+tests run in workspace nextest; the temporary selector matrix is retired.
+When a stage fails, run that stage directly rather than re-running the sweep.
 
 The `feature skew` stage is the one build stage that is NOT a workspace build.
 `cargo build`/`clippy --workspace` unify features, so a crate and its

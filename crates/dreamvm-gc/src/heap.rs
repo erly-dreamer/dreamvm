@@ -970,6 +970,8 @@ pub struct ProcessHeapObservation {
     pub min_bin_vheap_size: usize,
     pub minor_gcs: u16,
     pub max_minor_gcs: u16,
+    /// Whether this heap has completed any collection.
+    pub has_collected: bool,
     /// BEAM-visible young heap capacity with selected off-heap mailbox-only
     /// storage removed from RegionSet's physical capacity history.
     pub max_heap_young_limit: usize,
@@ -3919,7 +3921,9 @@ impl ProcessTermScope<'_> {
         plan: &PreparedTermBuildPlan,
         charge: impl FnMut(usize),
     ) -> Result<(), RegionSetTermBuildRejection> {
-        self.heap.region_set.charge_term_build_attempt(lease, complete_root_count, plan, charge)
+        self.heap
+            .region_set
+            .charge_term_build_attempt(lease, complete_root_count, plan, charge)
     }
 
     /// Try a bounded rooted-cons plan before enumerating complete roots.
@@ -7716,6 +7720,8 @@ pub struct ProcessHeap {
     ///
     /// OTP default: `u16::MAX`. See `DEFAULT_MAX_MINOR_GCS`.
     max_minor_gcs: u16,
+    /// Fresh copied arguments have not yet crossed a collection boundary.
+    has_collected: bool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -7882,6 +7888,7 @@ impl ProcessHeap {
             min_bin_vheap_size: self.binary_vheap_policy.min_bin_vheap_size,
             minor_gcs: self.minor_gc_count(),
             max_minor_gcs: self.max_minor_gcs(),
+            has_collected: self.has_collected,
             max_heap_young_limit: self.max_heap_limits.young,
             max_heap_old_limit: self.max_heap_limits.old,
         }
@@ -7965,6 +7972,7 @@ impl ProcessHeap {
             binary_vheap_policy: ProcessBinaryVHeapPolicy::new(min_bin_vheap_size),
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
+            has_collected: false,
         })
     }
 
@@ -8026,6 +8034,7 @@ impl ProcessHeap {
             &mut words,
             excluded_roots,
         )?;
+        self.has_collected = true;
         for (slot, word) in roots.slots_mut().zip(words.iter().copied()) {
             **slot = word;
         }

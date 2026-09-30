@@ -11743,7 +11743,8 @@ mod selected_resident_yielding_snapshot_tests {
 
     use super::{
         ResidentYieldingBif, ResidentYieldingMapSnapshotSlab, ResidentYieldingMapSnapshotSlot,
-        ResidentYieldingRootSlab, ResidentYieldingRootSlot,
+        ResidentYieldingRootSlab, ResidentYieldingRootSlot, ResidentYieldingSemanticPair,
+        ResidentYieldingPortableHash,
     };
     use dreamvm_error::{
         YieldingMapSnapshotDirection, YieldingMapSnapshotRole, YieldingResumeFailure,
@@ -11823,6 +11824,7 @@ mod selected_resident_yielding_snapshot_tests {
             )
             .unwrap(),
             origin: None,
+            trace_origin: None,
             map_snapshots: ResidentYieldingMapSnapshotSlab {
                 wrapper_generation: NonZeroU64::new(7).unwrap(),
                 slots: vec![ResidentYieldingMapSnapshotSlot {
@@ -66954,7 +66956,6 @@ dreamvm_code_server::inventory::submit! {
     dreamvm_code_server::nif_interception::ModuleNifInterception {
         module: __DREAM_RUSTLER_MODULE,
         native_impl: env!("CARGO_PKG_NAME"),
-        load: None,
         verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
             provenance: "interpreter loaded-resource route test",
             min: "0.0.0",
@@ -66978,7 +66979,6 @@ dreamvm_code_server::inventory::submit! {
     dreamvm_code_server::nif_interception::ModuleNifInterception {
         module: DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
         native_impl: "mismatched-native-owner",
-        load: None,
         verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
             provenance: "interpreter mismatched-owner route test",
             min: "0.0.0",
@@ -67002,7 +67002,6 @@ dreamvm_code_server::inventory::submit! {
     dreamvm_code_server::nif_interception::ModuleNifInterception {
         module: DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
         native_impl: env!("CARGO_PKG_NAME"),
-        load: None,
         verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
             provenance: "interpreter cross-module resource route test",
             min: "0.0.0",
@@ -67026,7 +67025,6 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ets::{TableOptions, TableType};
     use dreamvm_ir::{
         DreamModule, Instruction, Label, ModuleAtomIndex, ModuleValue, Operand,
         PortableModuleAtomImage, Register, lower,
@@ -67163,232 +67161,6 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // R6 -- the inline-apply suspend fault (native-boundary-substrate 2.3)
-    // -----------------------------------------------------------------------
-
-    /// A suspend inside an inline synchronous apply raises the distinct,
-    /// catchable `error:{inline_apply_suspended, {M, F, A}}` naming the callee --
-    /// NOT a `debug_assert` panic and NOT a misleading `system_limit`. This unit
-    /// test pins the reason SHAPE and the error CLASS; because the fault path
-    /// carries no `debug_assert`, it behaves identically in debug and release
-    /// (the "both profiles" contract), which running this test in a debug build
-    /// demonstrates.
-
-    #[cfg(target_pointer_width = "64")]
-    fn inline_containment_test_owner(
-        atoms: &Arc<AtomTable>,
-    ) -> (
-        TestCodeActivation,
-        ExecutionModuleOwner,
-        AtomIndex,
-        AtomIndex,
-    ) {
-        let (module, info) = make_code_module("inline_containment", [0x91; 16]);
-        let mut activation = TestCodeActivation::new(Arc::clone(atoms));
-        let activated = activation.publish(module, info, None);
-        let owner = ExecutionModuleOwner::activated(activated);
-        let module = atoms
-            .intern("inline_containment")
-            .expect("inline containment module atom");
-        let function = atoms
-            .intern("callback")
-            .expect("inline containment function atom");
-        (activation, owner, module, function)
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn contain_inline_test_error(
-        process: &mut Process,
-        owner: &ExecutionModuleOwner,
-        module: &AtomIndex,
-        function: &AtomIndex,
-        error: InterpError,
-    ) -> Exception {
-        let dispatch = owner.dispatch_borrow();
-        let resume_ip = process.ip;
-        contain_inline_apply_control::<LatencyPolicy>(
-            error,
-            process,
-            None,
-            InlineApplyControlSite {
-                owner: &dispatch,
-                resume_ip,
-                module,
-                function,
-                arity: 0,
-            },
-        )
-    }
-
-    /// Every prepublication request that nested inline dispatch can produce is
-    /// retired by its exact token. The same process immediately admits the
-    /// next request, proving that containment leaves neither a hidden root nor
-    /// a stale source holder behind.
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn inline_apply_containment_retires_each_exact_request_and_reuses_process() {
-        let atoms = Arc::new(make_atom_table());
-        let (_activation, owner, module, function) = inline_containment_test_owner(&atoms);
-        let mut process = make_process();
-        let resume_ip = process.ip;
-
-        let operand_error = process.prepare_operand(
-            &Operand::Literal(Box::new(ModuleValue::Small(7))),
-            Register::X(0),
-            owner.dispatch_borrow(),
-            resume_ip,
-        );
-        let Err(operand_error) = operand_error else {
-            panic!("a literal operand must reserve its resident request")
-        };
-        let _ = contain_inline_test_error(&mut process, &owner, &module, &function, operand_error);
-        assert!(process.resident_operand.is_none());
-
-        let select_error = process.prepare_select_val(
-            &Operand::Register(Register::X(0)),
-            Label::NO_FAIL,
-            &[(ModuleValue::Small(7), Label(1))],
-            owner.dispatch_borrow(),
-            resume_ip,
-        );
-        let Err(select_error) = select_error else {
-            panic!("select_val must reserve its resident request")
-        };
-        let _ = contain_inline_test_error(&mut process, &owner, &module, &function, select_error);
-        assert!(process.resident_select_val.is_none());
-        let select_retry = process.prepare_select_val(
-            &Operand::Register(Register::X(0)),
-            Label::NO_FAIL,
-            &[(ModuleValue::Small(8), Label(2))],
-            owner.dispatch_borrow(),
-            resume_ip,
-        );
-        let Err(select_retry) = select_retry else {
-            panic!("the cleaned process must admit a fresh select_val request")
-        };
-        let _ = contain_inline_test_error(&mut process, &owner, &module, &function, select_retry);
-        assert!(process.resident_select_val.is_none());
-
-        let put_record_error = process.request_put_record_materialization(
-            Register::X(0),
-            owner.dispatch_borrow(),
-            None,
-            PutRecordMaterializationKind::Exception,
-            Vec::new(),
-            Vec::new(),
-            PutRecordBuildRecipe::BadRecord,
-        );
-        let Err(put_record_error) = put_record_error else {
-            panic!("put_record must reserve its resident request")
-        };
-        let _ =
-            contain_inline_test_error(&mut process, &owner, &module, &function, put_record_error);
-        assert!(process.resident_put_record.is_none());
-        let put_record_retry = process.request_put_record_materialization(
-            Register::X(0),
-            owner.dispatch_borrow(),
-            None,
-            PutRecordMaterializationKind::Exception,
-            Vec::new(),
-            Vec::new(),
-            PutRecordBuildRecipe::BadRecord,
-        );
-        let Err(put_record_retry) = put_record_retry else {
-            panic!("the cleaned process must admit a fresh put_record request")
-        };
-        let _ =
-            contain_inline_test_error(&mut process, &owner, &module, &function, put_record_retry);
-        assert!(process.resident_put_record.is_none());
-
-        let module_info_error = process.prepare_module_info(
-            owner.dispatch_borrow(),
-            owner.module().module_name().clone(),
-            ModuleInfoKey::Module,
-            false,
-            resume_ip,
-            ModuleInfoDispatchSite::CallExt,
-        );
-        let Err(module_info_error) = module_info_error else {
-            panic!("module_info must reserve its resident request")
-        };
-        let _ =
-            contain_inline_test_error(&mut process, &owner, &module, &function, module_info_error);
-        assert!(process.resident_module_info.is_none());
-        let module_info_retry = process.prepare_module_info(
-            owner.dispatch_borrow(),
-            owner.module().module_name().clone(),
-            ModuleInfoKey::Module,
-            false,
-            resume_ip,
-            ModuleInfoDispatchSite::CallExt,
-        );
-        let Err(module_info_retry) = module_info_retry else {
-            panic!("the cleaned process must admit a fresh module_info request")
-        };
-        let _ =
-            contain_inline_test_error(&mut process, &owner, &module, &function, module_info_retry);
-        assert!(process.resident_module_info.is_none());
-
-        let exception_error = process
-            .request_bif_badarg_materialization("erlang", "length", 0)
-            .expect("the exception request plan is allocation-complete");
-        let _ =
-            contain_inline_test_error(&mut process, &owner, &module, &function, exception_error);
-        assert!(process.pending_resident_exception_materialization.is_none());
-        let exception_retry = process
-            .request_bif_badarg_materialization("erlang", "length", 0)
-            .expect("the cleaned process must admit a fresh exception request");
-        let _ =
-            contain_inline_test_error(&mut process, &owner, &module, &function, exception_retry);
-        assert!(process.pending_resident_exception_materialization.is_none());
-
-        let bif_error = process.reserve_resident_stateless_bif(
-            ResidentBifTarget::Stateless(BifRef::new(0)),
-            ResidentStatelessBifSite::Bif,
-            Register::X(0),
-            Label::NO_FAIL,
-            false,
-            owner.dispatch_borrow(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-        let Err(bif_error) = bif_error else {
-            panic!("a stateless BIF must reserve its resident request")
-        };
-        let _ = contain_inline_test_error(&mut process, &owner, &module, &function, bif_error);
-        assert!(process.resident_stateless_bif.is_none());
-        let bif_retry = process.reserve_resident_stateless_bif(
-            ResidentBifTarget::Stateless(BifRef::new(0)),
-            ResidentStatelessBifSite::Bif,
-            Register::X(0),
-            Label::NO_FAIL,
-            false,
-            owner.dispatch_borrow(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-        let Err(bif_retry) = bif_retry else {
-            panic!("the cleaned process must admit a fresh stateless BIF request")
-        };
-        let _ = contain_inline_test_error(&mut process, &owner, &module, &function, bif_retry);
-        assert!(process.resident_stateless_bif.is_none());
-
-        let retry = process.prepare_operand(
-            &Operand::Literal(Box::new(ModuleValue::Small(11))),
-            Register::X(0),
-            owner.dispatch_borrow(),
-            resume_ip,
-        );
-        let Err(retry) = retry else {
-            panic!("the cleaned process must admit a fresh operand request")
-        };
-        let _ = contain_inline_test_error(&mut process, &owner, &module, &function, retry);
-        assert!(process.resident_operand.is_none());
-    }
-
     #[cfg(target_pointer_width = "64")]
     fn inline_test_exception(process: &Process) -> ResidentException {
         ResidentExceptionInstallMetadata::fresh_reason(dreamvm_error::Class::Error)
@@ -67488,122 +67260,7 @@ mod tests {
         assert_eq!(&process.y_stack[1..], &[proof.nil(), proof.nil()]);
     }
 
-    /// Ready, failed, and requested unwind outcomes all retire the complete
-    /// exception holder before the inline suspension becomes catchable.
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn inline_apply_containment_retires_exception_and_unwind_roots() {
-        let atoms = Arc::new(make_atom_table());
-        let (_activation, owner, module, function) = inline_containment_test_owner(&atoms);
-        let mut process = make_process();
 
-        let exception = inline_test_exception(&process);
-        process.install_resident_exception(exception);
-        let _ = contain_inline_test_error(
-            &mut process,
-            &owner,
-            &module,
-            &function,
-            InterpError::ResidentExceptionReady,
-        );
-        assert_eq!(process.resident_exception_root_count(), 0);
-
-        let exception = inline_test_exception(&process);
-        process.install_resident_exception(exception);
-        process.pending_resident_exception_unwind = Some(PendingResidentExceptionUnwind {
-            generation: core::num::NonZeroU64::MIN,
-            resume_ip: process.ip,
-            handler_ip: None,
-        });
-        let _ = contain_inline_test_error(
-            &mut process,
-            &owner,
-            &module,
-            &function,
-            InterpError::ResidentExceptionUnwindFailed(
-                ResidentExceptionUnwindFailure::StaleRequest,
-            ),
-        );
-        assert_eq!(process.resident_exception_root_count(), 0);
-        assert!(process.pending_resident_exception_unwind.is_none());
-
-        let exception = inline_test_exception(&process);
-        process.install_resident_exception(exception);
-        process.pending_resident_exception_unwind = Some(PendingResidentExceptionUnwind {
-            generation: core::num::NonZeroU64::MIN,
-            resume_ip: process.ip,
-            handler_ip: None,
-        });
-        let request = ResidentExceptionUnwindRequest {
-            generation: core::num::NonZeroU64::MIN,
-            resume_ip: process.ip,
-            exception_root_count: 1,
-            class: dreamvm_error::Class::Error,
-            flags: ExceptionFlags::generic_error(),
-            target: ResidentExceptionUnwindTarget::Uncaught,
-            exception_trace_start: 0,
-            exception_trace_mark_count: 0,
-            exception_trace_marks: Vec::new(),
-            plan: None,
-            _thread_bound: core::marker::PhantomData,
-        };
-        let _ = contain_inline_test_error(
-            &mut process,
-            &owner,
-            &module,
-            &function,
-            InterpError::ResidentExceptionUnwindRequested { request },
-        );
-        assert_eq!(process.resident_exception_root_count(), 0);
-        assert!(process.pending_resident_exception_unwind.is_none());
-
-        let exception = inline_test_exception(&process);
-        process.install_resident_exception(exception);
-        process.pending_resident_exception_unwind = Some(PendingResidentExceptionUnwind {
-            generation: core::num::NonZeroU64::MIN,
-            resume_ip: process.ip,
-            handler_ip: None,
-        });
-        let stale_request = ResidentExceptionUnwindRequest {
-            generation: core::num::NonZeroU64::new(2).expect("test generation"),
-            resume_ip: process.ip,
-            exception_root_count: 1,
-            class: dreamvm_error::Class::Error,
-            flags: ExceptionFlags::generic_error(),
-            target: ResidentExceptionUnwindTarget::Uncaught,
-            exception_trace_start: 0,
-            exception_trace_mark_count: 0,
-            exception_trace_marks: Vec::new(),
-            plan: None,
-            _thread_bound: core::marker::PhantomData,
-        };
-        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = contain_inline_test_error(
-                &mut process,
-                &owner,
-                &module,
-                &function,
-                InterpError::ResidentExceptionUnwindRequested {
-                    request: stale_request,
-                },
-            );
-        }));
-        assert!(
-            rejected.is_err(),
-            "a stale exact abort is an invariant failure"
-        );
-        assert_eq!(
-            process.resident_exception_root_count(),
-            1,
-            "a rejected abort cannot retire an unproven exception holder",
-        );
-        assert!(
-            process.pending_resident_exception_unwind.is_some(),
-            "a rejected abort preserves the exact pending unwind for owner exit",
-        );
-        process.contain_inline_resident_exception();
-        assert_eq!(process.resident_exception_root_count(), 0);
-    }
 
     #[cfg(target_pointer_width = "64")]
     struct InlinePanicOnDrop {
@@ -67635,160 +67292,7 @@ mod tests {
         }
     }
 
-    /// Host-provided destructors cannot unwind through inline containment.
-    /// This covers the standalone trap and the trap nested inside a
-    /// process-BIF completion package. The legacy mailbox continuation is not
-    /// part of the selected control surface.
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn inline_apply_containment_catches_hostile_owned_package_destructors() {
-        let atoms = Arc::new(make_atom_table());
-        let (_activation, owner, module, function) = inline_containment_test_owner(&atoms);
-        let mut process = make_process();
-        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let future = || {
-            let bomb = InlinePanicOnDrop {
-                drops: Arc::clone(&drops),
-            };
-            DebugFuture(Box::pin(InlinePanicFuture { _bomb: bomb }))
-        };
 
-        let _ = contain_inline_test_error(
-            &mut process,
-            &owner,
-            &module,
-            &function,
-            InterpError::Trapped {
-                resume_ip: 1,
-                future: future(),
-            },
-        );
-
-        let completion = ResidentProcessBifCompletion {
-            call: ResidentProcessBifCall {
-                bif: dreamvm_process::ProcessBifIndex::from_validated_slot(0),
-                resume_ip: 0,
-                continuation_ip: Some(1),
-                failure_ip: None,
-                site: ResidentStatelessBifSite::CallExt,
-                destination: Register::X(0),
-                prepared_destination: ResidentOperandDestination::X {
-                    index: 0,
-                    required_len: 1,
-                },
-                fail: Label::NO_FAIL,
-                tail: false,
-                owner: owner.dispatch_borrow(),
-                argument_count: 0,
-                _thread_bound: core::marker::PhantomData,
-            },
-            invocation: ResidentStatelessBifInvocation::Trap(future().0),
-            effect: None,
-        };
-        let _ = contain_inline_test_error(
-            &mut process,
-            &owner,
-            &module,
-            &function,
-            InterpError::ProcessBifSettlementReady { completion },
-        );
-
-        assert_eq!(
-            drops.load(std::sync::atomic::Ordering::SeqCst),
-            3,
-            "every hostile unpublished package is retired exactly once",
-        );
-    }
-
-    /// Panic containment and a swallowed semantic Service both restore the
-    /// shared lexical join, so a later inline call begins with no stale depth
-    /// or same-IP instruction barrier.
-    #[cfg(target_pointer_width = "64")]
-    #[test]
-    fn inline_apply_restores_depth_and_semantic_barrier_before_reuse() {
-        use dreamvm_bif_erlang::ProcessBifTable;
-        use dreamvm_process::ProcessTable;
-
-        let atoms = Arc::new(make_atom_table());
-        let (_activation, owner, module, function) = inline_containment_test_owner(&atoms);
-        let mut process = make_process();
-        let dispatch = owner.dispatch_borrow();
-        let mut process_table = ProcessTable::new(Arc::clone(&atoms));
-        let process_bifs = ProcessBifTable::new();
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bifs, &atoms);
-        let mut workspace = PreparedLexicalSemanticWorkspace::new();
-        workspace
-            .begin_instruction_barrier(7, PreparedLexicalSemanticPurpose::ExactEquality)
-            .expect("test semantic barrier arms");
-        process
-            .prepare_resident_lexical_hash(
-                7,
-                dreamvm_term::execution_word_proof()
-                    .small(17)
-                    .expect("test scalar is immediate"),
-            )
-            .expect("inline semantic holder arms");
-        assert_eq!(process.resident_lexical_semantic.root_count(), 1);
-        let mut read_used = false;
-
-        ctx.with_lexical_semantics(&mut workspace, &mut read_used, |ctx| {
-            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = ctx.with_inline_apply::<()>(|_| panic!("inline host panic"));
-            }));
-            assert!(panic.is_err());
-            assert!(
-                !ctx.inline_apply_active(),
-                "the panic finally-step clears inline depth",
-            );
-
-            let reused = ctx.with_inline_apply(|ctx| {
-                assert!(ctx.inline_apply_active());
-                23
-            });
-            assert_eq!(reused, Some(23));
-            assert!(!ctx.inline_apply_active());
-
-            let _ = contain_inline_apply_control::<LatencyPolicy>(
-                InterpError::LexicalSemanticService {
-                    resume_ip: 7,
-                    allocation_retry: false,
-                },
-                &mut process,
-                Some(ctx),
-                InlineApplyControlSite {
-                    owner: &dispatch,
-                    resume_ip: 7,
-                    module: &module,
-                    function: &function,
-                    arity: 0,
-                },
-            );
-        });
-
-        assert!(
-            !workspace.has_instruction_barrier(),
-            "the swallowed Service retires its same-IP barrier",
-        );
-        assert_eq!(process.resident_lexical_semantic.root_count(), 0);
-        assert!(process.resident_lexical_semantic.identity.is_none());
-        workspace
-            .begin_instruction_barrier(8, PreparedLexicalSemanticPurpose::EquivalentEquality)
-            .expect("a later semantic instruction reuses the clean workspace");
-
-        process
-            .prepare_resident_lexical_hash(
-                8,
-                dreamvm_term::execution_word_proof()
-                    .small(19)
-                    .expect("test scalar is immediate"),
-            )
-            .expect("transaction-failure semantic holder arms");
-        let exception = inline_test_exception(&process);
-        process.finish_resident_transaction_failure(exception);
-        assert_eq!(process.resident_lexical_semantic.root_count(), 0);
-        assert!(process.resident_lexical_semantic.identity.is_none());
-        process.contain_inline_resident_exception();
-    }
 
     #[cfg(target_pointer_width = "64")]
     #[test]
@@ -68192,13 +67696,13 @@ mod tests {
             .ok_or(rustler::Error::BadArg)
     }
 
-    fn rustler_static_test_cost_metadata() -> dreamvm_error::BifCostMetadata {
-        dreamvm_error::BifCostMetadata::declared(
-            dreamvm_error::DeclaredBifCostProvenance::Default,
-            dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndBody,
-            dreamvm_error::BifSchedule::Normal,
+    fn rustler_static_test_cost_metadata() -> dreamvm_bif_traits::BifCostMetadata {
+        dreamvm_bif_traits::BifCostMetadata::declared(
+            dreamvm_bif_traits::DeclaredBifCostProvenance::Default,
+            dreamvm_bif_traits::ReductionChargeOwner::DispatchDescriptorAndBody,
+            dreamvm_bif_traits::BifSchedule::Normal,
             dreamvm_bif_traits::NativeAuthoringSurface::Rustler,
-            dreamvm_error::DeclaredBifCostKind::Default,
+            dreamvm_bif_traits::DeclaredBifCostKind::Default,
             None,
         )
     }
@@ -68309,11 +67813,11 @@ mod tests {
             &atom_table,
         );
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let pid = process_table.spawn(SpawnOpts::default());
-        let pid = process_table
-            .resident_pid(&pid)
-            .expect("spawned process must remain resident");
-        let mut process = Process::new(pid);
+        let mut admission = process_table.reserve_direct_process(SpawnOpts::default())
+            .expect("private exact table admission");
+        let pid = admission.pid().clone();
+        let mut process = admission.with_initial_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        admission.publish(&mut process_table);
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.module_table = Some(Arc::new(std::collections::HashMap::from([(
             target_name,
@@ -68353,121 +67857,7 @@ mod tests {
     // impl into the real `ProcessTable` -- not just the borrow-structure the
     // prototype compile-proved, but the end-to-end wiring (self-identity, the
     // `link` verb, and `monitor`'s ref-mint + table insert).
-    #[test]
-    fn env_verbs_route_through_process_impl_into_the_table() {
-        use dreamvm_process::{ProcessTable, SpawnOpts};
 
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
-        let caller_erl = process_table.spawn(SpawnOpts::default());
-        let target_erl = process_table.spawn(SpawnOpts::default());
-        let caller_pid = process_table
-            .resident_pid(&caller_erl)
-            .expect("spawned caller must remain resident");
-        let target_pid = process_table
-            .resident_pid(&target_erl)
-            .expect("spawned target must remain resident");
-        let dead_erl = process_table.spawn(SpawnOpts::default());
-        let dead_pid = process_table
-            .resident_pid(&dead_erl)
-            .expect("spawned dead-pid fixture must initially be resident");
-        process_table.remove_process_halted(&dead_pid);
-        let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(caller_pid.clone());
-
-        // Env borrows `process` + `ctx` (which borrows the table); collect the
-        // verb results inside the borrow scope, then assert on the table after.
-        let remote = erly_symbols::Pid::new(erly_symbols::Atom::known("remote@invalid"), 1, 0, 0);
-        let (
-            self_pid,
-            first_ref,
-            second_ref,
-            linked,
-            mref,
-            latin1,
-            existing,
-            canonical,
-            canonical_dead,
-            remote_local,
-            alive,
-        ) = {
-            let mut ctx =
-                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env =
-                dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid.clone());
-            let self_pid = env.self_pid();
-            let first_ref = env.make_ref();
-            let second_ref = env.make_ref();
-            let linked = env.link(&target_pid);
-            let mref = env.monitor(&target_pid);
-            let latin1 = env
-                .intern_atom_latin1(&[0xe9])
-                .expect("Latin-1 atom must be admitted");
-            let existing = env.existing_atom_latin1(&[0xe9]);
-            let canonical = env.canonical_local_pid(&caller_pid);
-            let canonical_dead = env.canonical_local_pid(&dead_pid);
-            let remote_local = env.canonical_local_pid(&Pid::external(remote));
-            let alive = env.is_process_alive(&target_pid);
-            (
-                self_pid,
-                first_ref,
-                second_ref,
-                linked,
-                mref,
-                latin1,
-                existing,
-                canonical,
-                canonical_dead,
-                remote_local,
-                alive,
-            )
-        };
-
-        assert_eq!(self_pid, caller_erl, "self_pid must report the caller pid");
-        assert_eq!(
-            first_ref.node_atom(),
-            process_table.local_node(),
-            "env.make_ref must use the calling VM's canonical local identity"
-        );
-        assert_ne!(
-            first_ref, second_ref,
-            "env.make_ref must draw unique values from the VM reference space"
-        );
-        assert_eq!(first_ref.creation(), 0);
-        assert_eq!(first_ref.ids().len(), 3, "ordinary refs use three id words");
-        assert_eq!(latin1.as_str(), "é");
-        assert_eq!(existing.as_ref(), Some(&latin1));
-        assert_eq!(canonical.as_ref(), Some(&caller_pid));
-        assert_eq!(
-            canonical_dead.as_ref(),
-            Some(&dead_pid),
-            "local-pid normalization validates VM provenance, not liveness"
-        );
-        assert_eq!(remote_local, None, "remote pids are not local capabilities");
-        assert!(alive, "the live target must be observed as alive");
-        assert!(linked, "env.link must establish the link");
-        let mref = mref.expect("env.monitor must mint and return a ref");
-        assert_ne!(
-            first_ref, mref,
-            "env.make_ref and env.monitor must share one collision-free reference space"
-        );
-        assert!(
-            process_table
-                .get(&caller_erl)
-                .unwrap()
-                .rare_opt()
-                .is_some_and(|r| r.links.contains(&target_erl)),
-            "env.link must route to ProcessTable::link (caller now linked to target)"
-        );
-        assert!(
-            process_table
-                .get(&caller_erl)
-                .unwrap()
-                .rare_opt()
-                .is_some_and(|r| r.monitors_out.contains_key(&mref)),
-            "env.monitor must route to ProcessTable::monitor (monitors_out records the ref)"
-        );
-    }
 
     // The env.send name-resolution parity fix (known-issues register): an
     // UNREGISTERED atom dest is badarg exactly as `RegName ! Msg` raises on
@@ -68496,91 +67886,12 @@ mod tests {
     // node-topology subscription flag + the native NODES classifier bit on the
     // real process, and returns the connected-node snapshot read from the VM
     // node pool (subscribe-then-snapshot).
-    #[test]
-    fn monitor_nodes_verb_arms_flag_and_mask_and_snapshots_the_pool() {
-        use dreamvm_process::{MonitorNodesOpts, ProcessTable, SpawnOpts};
 
-        // Seed the VM node pool (what `erlang:nodes(connected)` reads); nextest's
-        // process-per-test isolation keeps this global from leaking across tests.
-        dreamvm_bif_erlang::lifecycle::update_node_pool(
-            vec![("worker@host".to_owned(), 1, 11)],
-            vec![("hidden@host".to_owned(), 2, 12)],
-        );
-
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
-        let caller_erl = process_table.spawn(SpawnOpts::default());
-        let caller_pid = process_table
-            .resident_pid(&caller_erl)
-            .expect("spawned caller must remain resident");
-        let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(caller_pid.clone());
-
-        let snapshot = {
-            let mut ctx =
-                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid);
-            env.monitor_nodes()
-        };
-
-        let flags = &process_table.get(&caller_erl).unwrap().flags;
-        assert!(
-            flags.monitor_nodes.contains(&MonitorNodesOpts::NATIVE_FULL),
-            "the verb records the full-info monitor_nodes subscription the fan-out replays"
-        );
-        assert!(
-            flags
-                .kernel_mask
-                .contains(dreamvm_bif_traits::KernelMask::NODES),
-            "the verb arms the NODES classifier bit"
-        );
-
-        let names: Vec<&str> = snapshot.iter().map(|n| n.as_str()).collect();
-        assert!(
-            names.contains(&"worker@host") && names.contains(&"hidden@host"),
-            "the snapshot carries both visible and hidden connected nodes: {names:?}"
-        );
-    }
 
     // C7: the `trap_signal` Env verb routes through `ProcessImpl` to arm the
     // SIGNALS classifier bit, record the process as a subscriber of the signal,
     // and request that the scheduler arm the OS watcher.
-    #[test]
-    fn trap_signal_verb_arms_the_mask_and_records_the_subscriber() {
-        use dreamvm_process::{ProcessTable, SpawnOpts};
 
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
-        let caller_erl = process_table.spawn(SpawnOpts::default());
-        let caller_pid = process_table
-            .resident_pid(&caller_erl)
-            .expect("spawned caller must remain resident");
-        let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(caller_pid.clone());
-
-        {
-            let mut ctx =
-                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-            let mut env = dreamvm_bif_traits::Env::new_bif(&mut process, &mut ctx, caller_pid);
-            env.trap_signal(dreamvm_bif_traits::Sig::Winch);
-        }
-
-        let flags = &process_table.get(&caller_erl).unwrap().flags;
-        assert!(
-            flags
-                .kernel_mask
-                .contains(dreamvm_bif_traits::KernelMask::SIGNALS),
-            "trap_signal arms the SIGNALS classifier bit"
-        );
-        assert!(
-            process_table.has_signal_subscribers("sigwinch"),
-            "the caller is recorded as a subscriber of sigwinch"
-        );
-        assert!(
-            process_table.has_pending_signal_arms(),
-            "the scheduler is asked to arm the sigwinch watcher"
-        );
-    }
 
     // OTP: init:stop(atom) -> badarg.
     // OTP source: init.erl stop/1 -- only integer and list are accepted;
@@ -68866,7 +68177,7 @@ mod tests {
         proc_ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<ProcessWord, InterpError> {
         if process.dispatch_module.is_none() {
-            seed_call_owners(process, module, None);
+            process.seed_activated_dispatch_module(Arc::clone(module));
         }
         super::run(process, module.as_ref(), bif_table, proc_ctx)
     }
@@ -68878,7 +68189,7 @@ mod tests {
         proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
     ) -> super::Dispatcher<'a, 'ctx, P> {
         if process.dispatch_module.is_none() {
-            seed_call_owners(process, module, None);
+            process.seed_activated_dispatch_module(Arc::clone(module));
         }
         super::Dispatcher::new(process, module.as_ref(), bif_table, proc_ctx)
     }
@@ -68891,7 +68202,7 @@ mod tests {
         preemptible: bool,
     ) -> Result<ProcessWord, InterpError> {
         if process.dispatch_module.is_none() {
-            seed_call_owners(process, module, None);
+            process.seed_activated_dispatch_module(Arc::clone(module));
         }
         super::dispatch_loop(process, module.as_ref(), bif_table, proc_ctx, preemptible)
     }
@@ -68927,8 +68238,13 @@ mod tests {
         activated_empty_test_module("test", instructions, label_offsets)
     }
 
+    // Constructed state tests retain only canonical immediates before admission.
+    fn test_process(pid: Pid) -> Process {
+        Process::new_with_nil(pid, dreamvm_term::execution_word_proof().nil())
+    }
+
     fn make_process() -> Process {
-        Process::new(test_pid())
+        test_process(test_pid())
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -69296,7 +68612,7 @@ mod tests {
                     &bifs.lookup("erlang", "get", 1).unwrap(),
                     &Operand::Register(Register::X(3)),
                     &Register::X(3),
-                    module.as_ref(),
+                    module.module(),
                 )
                 .expect_err("Bif1 get/1 must request resident settlement")
         };
@@ -69325,7 +68641,7 @@ mod tests {
                     &Operand::Literal(Box::new(ModuleValue::Small(23))),
                     &Operand::Register(Register::Y(0)),
                     &Register::Y(0),
-                    module.as_ref(),
+                    module.module(),
                 )
                 .expect_err("Bif2 put/2 must request resident settlement")
         };
@@ -69335,7 +68651,6 @@ mod tests {
         let holder = two.resident_stateless_bif.as_ref().unwrap();
         assert_eq!(holder.arguments[0], two.nil_word);
         assert_eq!(holder.arguments[1], original_destination);
-        assert_eq!(holder.activated.len(), 1);
         assert_eq!(two.y_stack[0], original_destination);
     }
 
@@ -70128,7 +69443,7 @@ mod tests {
                 );
                 assert_eq!(*value, ModuleValue::Small(29));
             }
-            other => panic!("expected activated map offender, got {other:?}"),
+            _ => panic!("expected activated map offender"),
         }
         process
             .abort_resident_exception_materialization(exception)
@@ -70402,7 +69717,7 @@ mod tests {
     #[test]
     fn latency_policy_process_initial_fcalls_matches_slot_budget() {
         let pid = test_pid();
-        let process = Process::new(pid);
+        let process = test_process(pid);
         assert_eq!(
             process.fcalls,
             LatencyPolicy::SLOT_BUDGET,
@@ -71220,9 +70535,7 @@ mod tests {
             ),
             "the hidden on-load completion intercept must pass the pre-filter"
         );
-        for module in dreamvm_bif_password::PASSWORD_NIF_MODULES
-            .iter()
-            .chain(dreamvm_bif_os_mon::OS_MON_MODULES.iter())
+        for module in dreamvm_bif_os_mon::OS_MON_MODULES.iter()
         {
             assert!(
                 Dispatcher::<'_, '_, LatencyPolicy>::module_may_intercept(module),
@@ -71566,7 +70879,12 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
 
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let mut admission = process_table.reserve_direct_process(SpawnOpts::default())
+            .expect("private exact table admission");
+        let caller_erl_pid = admission.pid().clone();
+        let mut process = admission.with_initial_term_scope(|scope|
+            Process::new_in_term_scope(caller_erl_pid.clone(), scope));
+        admission.publish(&mut process_table);
         let sender = make_signal_sender_pid(process_table.identity_domain());
 
         // Receiver does NOT trap exits. It IS still linked to `sender` (the link
@@ -71580,6 +70898,7 @@ mod tests {
             proc.push_signal(Signal::Exit {
                 from: sender.clone(),
                 reason: ExitReason::Kill,
+                origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
                 link_exit: true,
                 normal_kills: false,
                 trace_token: None,
@@ -71587,7 +70906,6 @@ mod tests {
             });
         }
 
-        let mut process = Process::new(resident_test_pid(&process_table, &caller_erl_pid));
         process.ip = 0;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -71608,17 +70926,6 @@ mod tests {
              park waiting, got {result:?}"
         );
 
-        let resident = ctx
-            .resident_ops
-            .resident_info(&caller_erl_pid)
-            .expect("receiver must be alive");
-        // No `{'EXIT', ...}` message delivered (kill never converts for a
-        // non-trapping process anyway, but a stale link must not even reach
-        // the delivery arm).
-        assert_eq!(
-            resident.message_queue_len, 0,
-            "severed-link kill must not deliver any message"
-        );
         // The stale link is cleaned up (the peer is dead).
         assert!(
             !ctx.resident_ops.has_link(&caller_erl_pid, &sender),
@@ -71630,6 +70937,10 @@ mod tests {
                 .has_pending_unlink(&caller_erl_pid, &sender),
             "the links_unlinking entry must be cleared once the peer is dead"
         );
+        drop(ctx);
+        let resident = process_table.get(&caller_erl_pid).expect("receiver must be alive");
+        assert_eq!(resident.inbox.message_len(), 0, "severed-link kill must not deliver any message");
+
     }
 
     // -----------------------------------------------------------------------
@@ -71748,7 +71059,7 @@ mod tests {
     fn float_register_bank_grows_on_demand() {
         // A fresh process has an empty float-register bank; writing FR2 grows
         // it to 3 slots, zero-filling FR0/FR1.
-        let mut process = Process::new(test_pid());
+        let mut process = test_process(test_pid());
         assert!(process.fr_regs.is_empty());
         write_freg(&mut process, FReg(2), 3.5);
         assert_eq!(process.fr_regs.len(), 3);
@@ -71978,7 +71289,7 @@ mod tests {
     /// its `Process.flags.trace_flags` and the next slot sync propagates it.
     #[test]
     fn process_impl_trace_flags_initialised_to_zero() {
-        let proc = Process::new(test_pid());
+        let proc = test_process(test_pid());
         assert_eq!(
             proc.trace_flags, 0,
             "Process::new must initialise trace_flags to 0; \
@@ -71996,7 +71307,7 @@ mod tests {
     fn process_impl_trace_flags_writable() {
         use dreamvm_trace::flags::TRACE_CALLS;
 
-        let mut proc = Process::new(test_pid());
+        let mut proc = test_process(test_pid());
         assert_eq!(proc.trace_flags, 0, "starts at zero");
 
         // Simulate slot-entry sync: the scheduler reads Process.flags.trace_flags

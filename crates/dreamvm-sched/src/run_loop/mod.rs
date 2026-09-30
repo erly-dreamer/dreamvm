@@ -460,6 +460,7 @@ struct RunningGcSnapshot {
     /// fresh-heap reservation test below can be settled before the collection
     /// rather than inside the `proc` borrow.
     old_before_gc: usize,
+    has_collected: bool,
     /// Whether a minor pass would escalate to a full sweep. Read here so the
     /// sweep KIND is known before the `gc_*_start` trace event is emitted,
     /// mirroring OTP's decide-then-trace order (`erl_gc.c:800`).
@@ -509,6 +510,7 @@ impl Default for RunningGcSnapshot {
             young_limit: usize::MAX,
             binary_vheap_full: false,
             old_before_gc: 0,
+            has_collected: false,
             minor_escalates: false,
             gc_request: None,
             trace_flags: 0,
@@ -7226,6 +7228,7 @@ impl Scheduler {
                             > selected_heap_observation.bin_vheap_size,
 
                         old_before_gc: selected_heap_observation.old_len,
+                        has_collected: selected_heap_observation.has_collected,
 
                         minor_escalates: selected_heap_observation.minor_gcs
                             >= selected_heap_observation.max_minor_gcs
@@ -7264,12 +7267,9 @@ impl Scheduler {
                     })
                     .unwrap_or_default();
 
-                // Only the safe compatibility collector needs a prediction
-                // plan. It snapshots every root into its young Vec before
-                // deciding whether that push crossed the limit. The production
-                // arena collector decides from physical occupancy and does not
-                // count or enumerate a non-collecting slot's roots.
-
+                // Prepare the complete inventory without charging its root
+                // slots as additional heap words. RegionSet occupancy already
+                // includes every physical process allocation.
                 let predicted_root_plan = plan_running_gc_roots(
                     active_kernel.process(),
                     task,
@@ -7277,7 +7277,6 @@ impl Scheduler {
                     y_gc_extent,
                 );
 
-                let predicted_roots_len = predicted_root_plan.capacity();
 
                 // Chain B trace + system_monitor hooks both need state from inside
                 // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
@@ -7301,14 +7300,11 @@ impl Scheduler {
                 // arrives before the GC pause, end arrives after.
                 //
                 // `will_gc` exactly mirrors the later boundary decision so the
-                // start/end trace pair stays balanced. The arena reads physical
-                // young occupancy directly. The safe model includes the root
-                // snapshots it is about to push into its compatibility Vec.
+                // start/end pair stays balanced. The sole heap observation
+                // reads physical occupancy without copying inventory roots.
 
-                let predicted_heap_full = gc_snapshot
-                    .heap_before_gc
-                    .checked_add(predicted_roots_len)
-                    .is_none_or(|occupancy| occupancy > gc_snapshot.young_limit);
+                let predicted_heap_full =
+                    gc_snapshot.heap_before_gc > gc_snapshot.young_limit;
 
                 let will_gc = allocation_pressure
                     || heap_capacity_request.is_some()
@@ -7317,15 +7313,16 @@ impl Scheduler {
                     || gc_snapshot.binary_vheap_full
                     || gc_snapshot.minor_escalates;
                 // A fresh OTP process has no old generation or mature young
-                // data. A heap reservation that does not fit takes the full-
+                // data, including copied spawn arguments before its first GC.
+                // A heap reservation that does not fit takes the full-
                 // sweep resize path, leaving `minor_gcs` at zero and avoiding
                 // an empty old generation. Settled from the snapshot rather
                 // than re-read inside the `proc` borrow so the trace tag and
                 // the collection cannot be decided from two different states
                 // (the start event itself can allocate into a self-tracing
                 // process's heap).
-                let reservation_on_empty_heap = heap_capacity_request.is_some()
-                    && gc_snapshot.heap_before_gc == 0
+                let reservation_without_mature_data = heap_capacity_request.is_some()
+                    && (gc_snapshot.heap_before_gc == 0 || !gc_snapshot.has_collected)
                     && gc_snapshot.old_before_gc == 0;
                 // OTP tests which kind of collection to run BEFORE it emits the
                 // start event -- `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) &
@@ -7342,7 +7339,7 @@ impl Scheduler {
                     Some(dreamvm_process::GcRequest::Major)
                 );
                 let major_sweep =
-                    explicit_major || reservation_on_empty_heap || gc_snapshot.minor_escalates;
+                    explicit_major || reservation_without_mature_data || gc_snapshot.minor_escalates;
 
                 // The trace delivery above is a runtime mutation. In
                 // particular, a process tracing itself can gain an on-heap
@@ -7454,7 +7451,7 @@ impl Scheduler {
                                     observation.young_len.saturating_add(observation.old_len),
                                 );
                                 let kind = if explicit_major
-                                    || reservation_on_empty_heap
+                                    || reservation_without_mature_data
                                     || gc_snapshot.minor_escalates
                                 {
                                     dreamvm_term::RegionSetCollectionKind::Full

@@ -202,6 +202,10 @@ fn interp_oracle_passes() {
                 .load_fixture("otp/json")
                 .expect("otp/json.beam must load for the json fixtures");
         }
+        if fixture_name == "heap_need_probe" {
+            harness.load_fixture("otp/erlang")
+                .expect("OTP spawn wrappers load for the heap fixture");
+        }
         if fixture_name == "bitstring_badarg" {
             harness
                 .load_fixture("otp/binary")
@@ -244,6 +248,18 @@ fn interp_oracle_passes() {
             } else {
                 harness.call(fixture_name, &entry.function, &args)
             };
+            if let Err(dreamvm::VmError::CallError(
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            )) = &call_result.result
+                && entry.expected_value.is_some()
+            {
+                eprintln!(
+                    "oracle {} raised {:?} with {:?}",
+                    entry.name,
+                    portable(exception.reason().clone()),
+                    portable(exception.stacktrace().clone())
+                );
+            }
             let oracle_entry = to_oracle_entry(entry);
             match &entry.known_divergence {
                 None => {
