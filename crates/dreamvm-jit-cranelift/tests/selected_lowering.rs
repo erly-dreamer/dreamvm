@@ -1,7 +1,5 @@
 //! Real BEAM object lowering remains available without generated execution.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use dreamvm_bif_erlang::BifTable;

@@ -469,9 +469,9 @@ baseline without measuring anything more.
   `fmt --check`, `build`, `clippy -D warnings`, the nextest and doctest suites,
   the default/native-only/feature-unified external Rust consumers, the strict
   launcher differential, the stock BEAM Rustler oracle, the JIT `unsafe-jit`
-  stages, and the full `just gate` integrity set. The temporary term-heap
-  composition matrix still runs here while its old feature assumptions are
-  retired. Its "all required gates green" claim covers every gate `just gate`
+  stages, and the full `just gate` integrity set. Canonical heap and root tests
+  run in ordinary nextest; the temporary selector matrix is retired.
+  Its "all required gates green" claim covers every gate `just gate`
   treats as mandatory; missing release prerequisites are errors, not skips.
 - `check-preflight-prerequisites`: run only the strict, read-only environment
   check used after `preflight` prepares dependencies. Useful after setting up

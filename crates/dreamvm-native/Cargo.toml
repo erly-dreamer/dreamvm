@@ -17,7 +17,6 @@ beam = [
     "dep:dreamvm-code-server",
     "dep:dreamvm-node",
     "dreamvm-host-runtime/beam",
-    "dreamvm-node/term-heap-kernel-migration",
 ]
 
 [dependencies]

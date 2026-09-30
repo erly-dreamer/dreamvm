@@ -5616,4 +5616,241 @@ mod tests {
         NodeName::parse(name).expect("valid node name")
     }
 
+    fn named_node(name: &str, at: &Arc<AtomTable>) -> DreamNode {
+        DreamNode::start(node_name(name), "testcookie", Arc::clone(at))
+            .expect("valid node name")
+    }
+
+    #[test]
+    fn net_ticktime_builder_updates_the_node() {
+        let node = dream_node(&atom_table()).with_net_ticktime(Duration::from_secs(7));
+        assert_eq!(node.net_ticktime, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn net_ticktime_transition_rounds_and_defers_shortening() {
+        let mut node = DreamNode::start(
+            node_name("dream-tick-short@localhost"),
+            "cookie",
+            atom_table(),
+        )
+        .unwrap();
+        let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
+
+        let reply = node.begin_net_ticktime_change(20_001, 1_000, &state);
+        assert_eq!(
+            reply,
+            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+        );
+        assert_eq!(node.net_ticktime, Duration::from_secs(60));
+        assert_eq!(
+            state.snapshot(),
+            dreamvm_resources::net_ticktime::NetTicktimeSnapshot::ChangingTo(20_004)
+        );
+        assert_eq!(
+            node.begin_net_ticktime_change(8_000, 0, &state),
+            dreamvm_resources::net_ticktime::NetTicktimeReply::OngoingChangeTo(20_004)
+        );
+    }
+
+    #[test]
+    fn zero_period_ticktime_transition_applies_live_value_and_stabilizes() {
+        use dreamvm_resources::DistInbox;
+
+        let mut node = DreamNode::start(
+            node_name("dream-tick-zero@localhost"),
+            "cookie",
+            atom_table(),
+        )
+        .unwrap();
+        let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
+        let (inbox, _receiver) =
+            DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+
+        assert_eq!(
+            node.begin_net_ticktime_change(20_000, 0, &state),
+            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+        );
+        assert_eq!(node.net_ticktime, Duration::from_secs(60));
+        node.advance_net_ticktime_change(&state, &inbox);
+        assert_eq!(node.net_ticktime, Duration::from_secs(20));
+        assert_eq!(
+            state.snapshot(),
+            dreamvm_resources::net_ticktime::NetTicktimeSnapshot::Stable(20_000)
+        );
+
+        assert_eq!(
+            node.begin_net_ticktime_change(60_001, 0, &state),
+            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+        );
+        assert_eq!(node.net_ticktime, Duration::from_millis(60_004));
+    }
+
+    #[test]
+    fn simultaneous_tiebreak_is_symmetric_and_deterministic() {
+        let at = atom_table();
+        // a@h < b@h lexicographically.
+        let a = named_node("a@h", &at);
+        let b = named_node("b@h", &at);
+
+        // Greater node b@h: its OUTBOUND to a@h wins; an incoming INBOUND from
+        // a@h loses.
+        assert!(
+            b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Outbound),
+            "greater node keeps its outbound"
+        );
+        assert!(
+            !b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Inbound),
+            "greater node drops the incoming inbound"
+        );
+
+        // Lesser node a@h: its INBOUND (b dialed it) wins; its own OUTBOUND to
+        // b@h loses.
+        assert!(
+            a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Inbound),
+            "lesser node keeps the inbound the greater node dialed"
+        );
+        assert!(
+            !a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Outbound),
+            "lesser node drops its own outbound"
+        );
+
+        // Cross-check: both ends keep the SAME physical link (b -> a). b keeps
+        // its outbound (b -> a); a keeps its inbound (b -> a). Consistent.
+        let b_keeps_outbound =
+            b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Outbound);
+        let a_keeps_inbound =
+            a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Inbound);
+        assert!(
+            b_keeps_outbound && a_keeps_inbound,
+            "the surviving link is greater-node-outbound = lesser-node-inbound on both ends"
+        );
+    }
+
+    #[test]
+    fn simultaneous_tiebreak_orders_by_full_node_name() {
+        let at = atom_table();
+        let lo = named_node("node1@host", &at);
+        // "node1@host" < "node2@host": lo keeps its inbound from the greater peer.
+        assert!(
+            lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Inbound)
+        );
+        assert!(
+            !lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Outbound)
+        );
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_each_failure_then_caps() {
+        let mut backoff = ReconnectBackoff::new();
+        let t0 = Instant::now();
+
+        // A freshly-dropped peer is due immediately, the first re-dial fires
+        // on the very next sweep, so a transient blip heals promptly.
+        assert!(backoff.is_due(t0), "fresh drop must be due immediately");
+
+        // Each failed dial defers the next attempt by a doubling interval,
+        // capped: 2s, 4s, 8s, 16s, 32s, then 60s forever.
+        let expected_gaps = [2u64, 4, 8, 16, 32, 60, 60];
+        backoff.record_failure(t0);
+        let mut now = t0;
+        for (step, gap) in expected_gaps.iter().enumerate() {
+            assert!(
+                !backoff.is_due(now),
+                "step {step}: peer must wait out its {gap}s backoff"
+            );
+            now += Duration::from_secs(*gap);
+            assert!(backoff.is_due(now), "step {step}: due after {gap}s");
+            backoff.record_failure(now);
+        }
+    }
+
+    #[test]
+    fn reconnect_backoff_throttles_a_permanently_dead_peer() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+
+        // A non-seed peer that dialed in once, then died for good.
+        let dead = node_name("ghost@localhost");
+        node.mark_dropped(dead.clone());
+
+        // Drive the daemon's 2-second reconnect sweep across a 60s window. The
+        // dead peer's dial always fails, so each *due* sweep records a failure
+        // and grows the backoff. We tally only the dials that actually fire --
+        // a fixed-2s cadence would dial on every sweep.
+        let base = Instant::now();
+        let sweep = Duration::from_secs(2);
+        let window = Duration::from_secs(60);
+
+        let mut sweeps = 0u32;
+        let mut dials = 0u32;
+        let mut elapsed = Duration::ZERO;
+        while elapsed <= window {
+            let now = base + elapsed;
+            sweeps += 1;
+            for peer in node.due_dropped_peers(now) {
+                dials += 1;
+                node.dropped_peers
+                    .get_mut(&peer)
+                    .expect("due peer is tracked")
+                    .record_failure(now);
+            }
+            elapsed += sweep;
+        }
+
+        assert!(
+            sweeps >= 30,
+            "sanity: a 2s sweep over 60s runs ~31 times, got {sweeps}"
+        );
+        // Backoff (2,4,8,16,32s) lands 5 dials before the window closes;
+        // a fixed-2s redial would have fired on all ~31 sweeps.
+        assert!(
+            dials <= 6,
+            "growing backoff must throttle a dead peer to a handful of dials \
+         over 60s (fixed-2s would be {sweeps}); got {dials}"
+        );
+        // The peer is never forgotten, it stays available to heal if it
+        // ever returns (unlike a give-up policy).
+        assert!(
+            node.dropped_peers.contains_key(&dead),
+            "a dead peer is throttled, not evicted"
+        );
+    }
+
+    #[test]
+    fn due_dropped_peers_skips_self() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let now = Instant::now();
+
+        // The local node's own name is never a dial candidate, even if it
+        // somehow lands in the dropped set (a node does not dial itself).
+        node.mark_dropped(node_name("dream@localhost"));
+        assert!(
+            node.due_dropped_peers(now).is_empty(),
+            "a node never dials itself"
+        );
+
+        // A tracked peer that is not in the pool and is due gets dialed.
+        node.mark_dropped(node_name("peer@localhost"));
+        assert_eq!(
+            node.due_dropped_peers(now),
+            vec![node_name("peer@localhost")],
+            "a tracked, not-yet-reconnected peer is due"
+        );
+
+        let excluded = [node_name("peer@localhost")];
+        assert!(
+            node.due_dropped_peers_excluding(now, &excluded).is_empty(),
+            "scheduler-owned cleanup can fence a due automatic reconnect"
+        );
+    }
+
+    #[test]
+    fn backoff_constants_are_ordered() {
+        assert!(
+            RECONNECT_BACKOFF_BASE < RECONNECT_BACKOFF_CAP,
+            "base interval must be below the cap"
+        );
+    }
 }

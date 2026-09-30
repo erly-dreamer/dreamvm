@@ -2129,6 +2129,9 @@ dependencies = [
 name = "dreamvm-nif-derive"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-gc",
+ "dreamvm-nif",
+ "dreamvm-term",
  "heck",
  "proc-macro-crate",
  "proc-macro2",

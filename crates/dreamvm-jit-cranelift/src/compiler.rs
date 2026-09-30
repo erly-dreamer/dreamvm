@@ -62,25 +62,25 @@ use dreamvm_native_code::{
     NativeGuardKind, NativeHelper, NativeMachineSourceRange, NativeRejectionDiagnostic,
     NativeRejectionPhase, NativeRejectionReason, NativeSemanticDecision, NativeSourceId,
     NativeSourceLocation, NativeSourceSite, NativeTypeFact, NativeTypeFactId, ObjectFormat,
-    PersistentArtifactError, PersistentArtifactKey, RuntimeIdentity,
-    StaticArtifactProvider, SyntheticSourceKind, TargetSpec, UnsupportedTarget,
+    PersistentArtifactError, PersistentArtifactKey, RuntimeIdentity, StaticArtifactProvider,
+    SyntheticSourceKind, TargetSpec, UnsupportedTarget,
 };
 
+use crate::legacy_layout::LegacyRecursionSite;
 use dreamvm_bif_erlang::BifTable;
 #[cfg(any(test, feature = "test-observability"))]
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_interp::{CostModel, StandardCost};
-use crate::legacy_layout::LegacyRecursionSite;
 #[cfg(feature = "test-observability")]
 use dreamvm_ir::CompilerExecutionIr;
 use dreamvm_ir::{
     BsMatchCommand, BsStartMode, DreamModule, FunctionIr, Instruction, Label, ModuleAtomIndex,
     ModuleValue, Operand, OperandRole, Register, TypeFactKind,
 };
+use dreamvm_term::AtomIndex;
 use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
 };
-use dreamvm_term::AtomIndex;
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -92,7 +92,9 @@ use crate::code_observation::{
     JitNativePublicationKind, PendingNativePublicationSite, build_current_native_packet,
     capture_current_native_definition,
 };
-use crate::context::{MATERIAL_LITERAL_FLAG, MaterialBindingError, MaterialOperand, MaterialRef, MaterializationStore};
+use crate::context::{
+    MATERIAL_LITERAL_FLAG, MaterialBindingError, MaterialOperand, MaterialRef, MaterializationStore,
+};
 use crate::legacy_layout::{
     CODE_CTX_LOCAL_CONTEXTS_OFFSET, CODE_CTX_MATERIALS_OFFSET, CODE_CTX_RUNTIME_OFFSET,
     CODE_CTX_SLOTS_OFFSET, DISPATCH_SLOT_TARGET_OFFSET, NATIVE_TARGET_CODE_CTX_OFFSET,
@@ -745,8 +747,6 @@ fn dispatch_key_for_ext(
         .ok_or(JitError::ForeignAtomLocus)?;
     Ok(dispatch_key(target_module, target_function, dest.arity))
 }
-
-
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExtRawFixnumOp {
@@ -5610,25 +5610,32 @@ impl ExtCallCtx {
             .iter()
             .position(|candidate| candidate == key)
     }
-
-
 }
 
 /// Byte offset of `JitFrame.fcalls`, for the S3b backedge reduction check to
 /// load/store it directly from generated code (no per-iteration shim call).
 /// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
 /// is ever reordered.
-const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, fcalls) as i32;
-const CONT_STACK_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_stack) as i32;
-const CONT_LEN_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_len) as i32;
-const CONT_CAP_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_cap) as i32;
-const ENTRY_LABEL_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, entry_label) as i32;
-const NATIVE_YIELD_ALLOWED_OFFSET: i32 =
-    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_yield_allowed) as i32;
+const FCALLS_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, fcalls) as i32;
+const CONT_STACK_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_stack) as i32;
+const CONT_LEN_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_len) as i32;
+const CONT_CAP_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_cap) as i32;
+const ENTRY_LABEL_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, entry_label) as i32;
+const NATIVE_YIELD_ALLOWED_OFFSET: i32 = std::mem::offset_of!(
+    crate::legacy_layout::LegacyFrameLayout,
+    native_yield_allowed
+) as i32;
 const NATIVE_RESUME_LABEL_OFFSET: i32 =
     std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_label) as i32;
-const NATIVE_RESUME_CONT_ID_OFFSET: i32 =
-    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_cont_id) as i32;
+const NATIVE_RESUME_CONT_ID_OFFSET: i32 = std::mem::offset_of!(
+    crate::legacy_layout::LegacyFrameLayout,
+    native_resume_cont_id
+) as i32;
 const NATIVE_RESUME_X0_OFFSET: i32 =
     std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_x0) as i32;
 const NATIVE_RESUME_Y0_OFFSET: i32 =
@@ -6384,15 +6391,20 @@ fn emit_materialize_typed_y_frame(
 /// the Tier-2 fixnum fast path to load an operand's tagged word inline (no shim).
 /// `#[repr(C)]` on the frame + `#[repr(transparent)]` on `Term` make the resulting
 /// `load.i64` at an 8-byte stride a sound read of the tagged word.
-const X_REGS_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, x_regs) as i32;
+const X_REGS_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, x_regs) as i32;
 
 /// Byte offsets of `JitFrame.y_regs` / `JitFrame.y_len`, for the Tier-2 fixnum
 /// fast path's inline Y-operand load (`Y(i)` = `y_regs[y_len-1-i]`, the same
 /// top-relative convention the shims and the interpreter share).
-const Y_REGS_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_regs) as i32;
-const Y_LEN_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_len) as i32;
-const Y_CAP_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_cap) as i32;
-const STACK_WORDS_OFFSET: i32 = std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, stack_words) as i32;
+const Y_REGS_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_regs) as i32;
+const Y_LEN_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_len) as i32;
+const Y_CAP_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_cap) as i32;
+const STACK_WORDS_OFFSET: i32 =
+    std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, stack_words) as i32;
 const FAST_STACK_LIMIT_OFFSET: i32 =
     std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, fast_stack_limit) as i32;
 
@@ -7443,7 +7455,12 @@ fn summarize_ext_raw_fixnum(
                     return None;
                 }
                 let op = inspection_integer_opcode(bif_table, *bif)?;
-                if !matches!(op, InspectionIntegerOpcode::Add | InspectionIntegerOpcode::Sub | InspectionIntegerOpcode::Mul) {
+                if !matches!(
+                    op,
+                    InspectionIntegerOpcode::Add
+                        | InspectionIntegerOpcode::Sub
+                        | InspectionIntegerOpcode::Mul
+                ) {
                     return None;
                 }
                 let a_x = fixnum_x_operand(a)?;
@@ -7528,7 +7545,10 @@ fn list_filter_rem_ne_zero_plan(
             },
         ) if zero.as_small() == Some(0)
             && *rem_fail == *ne_fail
-            && matches!(inspection_integer_opcode(bif_table, *bif), Some(InspectionIntegerOpcode::Rem)) =>
+            && matches!(
+                inspection_integer_opcode(bif_table, *bif),
+                Some(InspectionIntegerOpcode::Rem)
+            ) =>
         {
             (*fail, *ne_fail)
         }
@@ -8334,7 +8354,6 @@ fn emit_instrs(
             .as_ref()
             .map(|r| r.cache_guarded_x_operands)
             .unwrap_or(false);
-
     }
     let inline_immediate_y_frame = loop_lattice_on
         || rec
@@ -13441,8 +13460,12 @@ fn emit_helper_call(
     );
     let ordinal = usize::try_from(helper.ordinal().get()).expect("helper ordinal fits usize");
     let byte_offset = ordinal
-        .checked_mul(std::mem::size_of::<crate::legacy_layout::LegacyHelperBindingLayout>())
-        .and_then(|offset| offset.checked_add(crate::legacy_layout::LegacyHelperBindingLayout::ADDRESS_OFFSET))
+        .checked_mul(std::mem::size_of::<
+            crate::legacy_layout::LegacyHelperBindingLayout,
+        >())
+        .and_then(|offset| {
+            offset.checked_add(crate::legacy_layout::LegacyHelperBindingLayout::ADDRESS_OFFSET)
+        })
         .and_then(|offset| i32::try_from(offset).ok())
         .expect("runtime-helper address offset fits i32");
     let address = builder.ins().load(
@@ -14132,7 +14155,14 @@ fn fixnum_arith_write(
 ) -> bool {
     matches!(dst, Register::X(_))
         && inspection_integer_opcode(bif_table, bif)
-            .map(|op| matches!(op, InspectionIntegerOpcode::Add | InspectionIntegerOpcode::Sub | InspectionIntegerOpcode::Mul))
+            .map(|op| {
+                matches!(
+                    op,
+                    InspectionIntegerOpcode::Add
+                        | InspectionIntegerOpcode::Sub
+                        | InspectionIntegerOpcode::Mul
+                )
+            })
             .unwrap_or(false)
         && classify_fixnum_operand(a).is_some()
         && classify_fixnum_operand(b).is_some()
@@ -16190,19 +16220,14 @@ mod tests {
         Fingerprint, ObjectFormat, RuntimeIdentity, TEXT_ARTIFACT_UNAVAILABLE_COSTS, TargetSpec,
     };
     use dreamvm_term::VmIdentityDomain;
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[cfg(target_pointer_width = "64")]
     use dreamvm_term::VmIdentityRuntimeOwner;
-
-
-
 
     fn test_bif(bif_table: &BifTable, name: &str) -> dreamvm_term::BifRef {
         bif_table
             .lookup("erlang", name, 2)
             .unwrap_or_else(|| panic!("erlang:{name}/2 must be registered"))
     }
-
-
 
     fn lit(value: i64) -> Box<ModuleValue> {
         Box::new(ModuleValue::Small(value))
@@ -16270,7 +16295,7 @@ mod tests {
         DreamModule::with_defaults(atom_image, module, function_irs, lowered, offsets)
     }
 
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+    #[cfg(not(target_pointer_width = "64"))]
     fn activate_test_module(module: DreamModule) -> Arc<ActivatedExecutionModule> {
         let atoms = Arc::new(AtomTable::default());
         let mut code_server = CodeServer::new(VmIdentityDomain::new(), atoms);
@@ -16279,7 +16304,7 @@ mod tests {
             .expect("synthetic module activates")
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[cfg(target_pointer_width = "64")]
     fn activate_test_module(module: DreamModule) -> Arc<ActivatedExecutionModule> {
         let vm = VmIdentityDomain::new();
         let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
@@ -18442,7 +18467,8 @@ mod tests {
             diagnostic_isa().expect("test target ISA"),
             "artifact-inspection-test",
             default_libcall_names(),
-        ).expect("test object builder");
+        )
+        .expect("test object builder");
         ObjectModule::new(builder)
     }
 
@@ -19776,9 +19802,6 @@ mod tests {
         )
     }
 
-
-
-
     #[test]
     fn artifact_scc_and_fused_roles_are_distinct_inside_one_namespace() {
         let namespace = NativeSymbolNamespace(ArtifactKeyDigest::new([0x45; 32]));
@@ -20173,18 +20196,6 @@ mod tests {
         );
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
     /// S3d TRANSITIVE PURITY GATE (the ratified soundness invariant): a region
     /// only forms if EVERY function in the native-call/inline tree is pure
     /// (JIT-able Tier-1 ops only). An impure op ANYWHERE -- even two callees deep
@@ -20495,5 +20506,4 @@ mod tests {
             "a trimming region must stay interpreter-only (Y renumbering unmodelled)"
         );
     }
-
 }
