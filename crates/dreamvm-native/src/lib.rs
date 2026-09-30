@@ -233,10 +233,16 @@ pub mod codec {
     //! conversion failure. Most protocol types should derive [`Encode`] and
     //! [`Decode`]. The selected codec installs values through a destination
     //! owned recipe and decodes from an exact owned result.
+    //! A manual [`Encode`] implementation stages its value through
+    //! [`SelectedEncodeContext`] and returns a [`BuiltTerm`] or a typed
+    //! [`RegionSetTermBuildRejection`]. The context keeps destination ownership
+    //! inside the runtime.
     //!
     pub use dreamvm_nif::selected_traits::{Decode, Encode};
+    pub use dreamvm_nif::SelectedEncodeContext;
     pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
+    pub use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 }
 
 pub mod messaging {
@@ -312,7 +318,9 @@ pub mod bif {
     //! shape above with an explicit BEAM arity.
     //!
     pub use dreamvm_bif_macro::{bif, bif_module};
-    pub use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+    pub use dreamvm_bif_traits::{
+        BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermIntegerSignMagnitude,
+    };
     pub use dreamvm_code_server::register_nif_interception;
     pub use dreamvm_resources::cancel::CancelToken;
 }
