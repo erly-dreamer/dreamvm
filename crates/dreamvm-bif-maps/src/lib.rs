@@ -11,6 +11,7 @@
 
 mod access;
 mod iteration;
+mod next;
 mod snapshot;
 
 /// Retain lexical map providers in the final binary.
@@ -24,6 +25,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         access::maps_remove_selected_shim as *const (),
         iteration::maps_keys_selected_shim as *const (),
         iteration::maps_values_selected_shim as *const (),
+        next::map_next_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }

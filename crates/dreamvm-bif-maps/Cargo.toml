@@ -13,6 +13,7 @@ term-heap-kernel-migration = [
 ]
 
 [dependencies]
+erly-symbols = { workspace = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }

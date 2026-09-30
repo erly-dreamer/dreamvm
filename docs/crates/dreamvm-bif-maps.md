@@ -36,6 +36,24 @@ root inventory, and list construction belong to `dreamvm-term`,
 `dreamvm-gc`, the interpreter, and scheduler. This crate does not
 inspect raw heap words or reproduce their algorithms.
 
+The selected `erts_internal:map_next/3` producer serves the loaded OTP
+`maps:iterator` and `maps:next` functions. A zero path builds the complete
+`{Key, Value, Next}` chain in bounded resident slices. Ordered iterators retain
+their key list and use the existing bounded exact comparison to find each
+association. An improper key list or a missing key raises `badarg`. List mode
+prepends the associations to the supplied list tail. All intermediate lists,
+keys, values, and output tuples stay in the existing yielding root slab;
+snapshot advancement and result construction retain their current atomic
+retry contracts.
+
+Small-map integer paths follow OTP's validation and whole-map result. Direct
+nonzero paths for large maps encode OTP's private HAMT geometry and are not
+yet admitted by the selected producer. They fail as a framework invariant
+rather than being silently interpreted as representation ordinals. The
+loaded `maps` iterator path does not produce them because the selected
+continuation returns the complete chain. Resolving that internal direct-call
+boundary remains required before accepting complete map iterator parity.
+
 ## Semantics and verification
 
 The pinned OTP `maps` implementation is the behavior authority.
