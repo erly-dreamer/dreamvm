@@ -309,11 +309,13 @@ impl ResidentEtsSetTable {
             retry_object,
             ..
         } = mutation;
-        if let Some(replacement) = replacement {
-            current.version = replacement;
+        let retired = replacement.map(|replacement| {
+            let retired = core::mem::replace(&mut current.version, replacement);
             current.generation = next_generation;
-        }
-        drop((retry_key, retry_object));
+            retired
+        });
+        drop(current);
+        drop((retired, retry_key, retry_object));
         Ok(ResidentEtsSetCommitOutcome {
             generation: next_generation,
             kind,
@@ -735,8 +737,10 @@ impl ResidentEtsHashTable {
         let ResidentEtsHashPreparedTableMutation {
             replacement, kind, ..
         } = mutation;
-        current.version = replacement;
+        let retired = core::mem::replace(&mut current.version, replacement);
         current.generation = next_generation;
+        drop(current);
+        drop(retired);
         Ok(ResidentEtsHashCommitOutcome {
             generation: next_generation,
             kind,
@@ -790,6 +794,101 @@ mod tests {
         table
             .commit(mutation)
             .unwrap_or_else(|_| panic!("hash object publishes"));
+    }
+
+    #[test]
+    fn hash_publication_retires_resources_after_unlocking() {
+        use dreamvm_term::{
+            ErasedResource, PreparedTermBuildPlan, RegionSetFragmentInstallVHeapBase,
+            RegionSetOwner, ResourceRef, TermBuildRootMap, VmIdentityRuntimeOwner,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct Reenter {
+            table: std::sync::Weak<ResidentEtsHashTable>,
+            retired: Arc<AtomicBool>,
+        }
+        impl ErasedResource for Reenter {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let table = self.table.upgrade().expect("table remains alive");
+                let snapshot = table
+                    .try_snapshot()
+                    .expect("retirement releases publication lock");
+                assert_eq!(snapshot.object_count(), 0);
+                self.retired.store(true, Ordering::SeqCst);
+            }
+        }
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let table = Arc::new(ResidentEtsHashTable::new(TableId(19), vm));
+        let retired = Arc::new(AtomicBool::new(false));
+        let resource = ResourceRef::from_erased(
+            Arc::new(Reenter {
+                table: Arc::downgrade(&table),
+                retired: retired.clone(),
+            }),
+            "PublicationReentry",
+        );
+        let atoms = dreamvm_atom_table::AtomTable::new(16);
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let root = builder.resource(resource)?;
+            builder.select_result(root)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let mut heap = RegionSetOwner::new_empty(&lease).unwrap();
+        let root = heap
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let object = heap
+            .detach_term(&lease, root.exported_root)
+            .unwrap()
+            .into_owned()
+            .unwrap();
+        drop(heap);
+        let insert = table
+            .snapshot()
+            .query(23)
+            .unwrap()
+            .prepare_missing_insert(small(1), vec![object], 0)
+            .unwrap_or_else(|_| panic!("resource insertion prepares"));
+        table
+            .commit(insert)
+            .unwrap_or_else(|_| panic!("resource insertion publishes"));
+        let remove = table
+            .snapshot()
+            .query(23)
+            .unwrap()
+            .select(0)
+            .unwrap()
+            .prepare_remove()
+            .unwrap_or_else(|_| panic!("resource removal prepares"));
+        table
+            .commit(remove)
+            .unwrap_or_else(|_| panic!("resource removal publishes"));
+        assert!(retired.load(Ordering::SeqCst));
     }
 
     #[test]

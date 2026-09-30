@@ -964,8 +964,10 @@ impl ResidentEtsOrderedTable {
             });
         };
         let kind = mutation.prepared.kind;
-        publication.version = mutation.prepared.version;
+        let retired = core::mem::replace(&mut publication.version, mutation.prepared.version);
         publication.generation = generation;
+        drop(publication);
+        drop(retired);
         Ok(ResidentEtsOrderedCommitOutcome { generation, kind })
     }
 }

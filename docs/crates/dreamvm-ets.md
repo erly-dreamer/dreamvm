@@ -16,7 +16,10 @@ publication generations and removes all directory indexes together.
 Hash tables use the selected term-owned persistent hash store. Ordered sets use
 immutable ordered versions. Mutations prepare an unpublished version; the
 scheduler imports a result into the caller's process heap before committing
-that version. A refusal preserves the source and route for retry. Owner exit
+that version. Publication swaps the prepared version under the table lock,
+then releases that lock before retiring the previous version or unused source
+owners, so resource destructors can reenter table observations. A refusal
+preserves the source and route for retry. Owner exit
 removes unheired tables and returns typed heir transfers for scheduler
 publication. The isolated boot `ac_tab` seed is prepared and published through
 this same resident registry. The isolated logger seed likewise publishes its
