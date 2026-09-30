@@ -6675,70 +6675,52 @@ mod tests {
     /// PendingSpawn, not Taskless, so frame work must remain parked.
     #[test]
     fn wake_for_signal_preserves_pending_spawn_introspection() {
-        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+        use dreamvm_resources::cross_sched::{IntrospectItems, ResidentIntrospectReplyAck, ResidentIntrospectResult};
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-        let module = sched.atom_table().intern("erlang").unwrap();
-        let function = sched.atom_table().intern("node").unwrap();
-        let child = sched
-            .test_admit_pending_beam(
-                SpawnOpts::default(),
-                dreamvm_process::SpawnIntent::Mfa {
-                    module,
-                    function,
-                    args: Vec::new(),
-                },
-            )
-            .expect("pending BEAM child admission");
-
-        let reply = IntrospectReply::new();
-        let req_ref = sched
-            .vm_identity_domain()
-            .mint_ref([9_003, 0, 0])
-            .expect("valid pending-spawn introspection ref");
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+            .expect("real factorial fixture");
+        let module_ir = dreamvm_ir::lower(&repr, &BifTable::new()).expect("lower factorial fixture");
+        sched.activate_portable_module(Arc::new(module_ir)).expect("activate factorial");
+        let module = sched.atom_table().intern("factorial").unwrap();
+        let function = sched.atom_table().intern("fact").unwrap();
+        let child = sched.test_admit_pending_beam(
+            SpawnOpts::default(), dreamvm_process::SpawnIntent::Mfa {
+                module, function, args: vec![OwnedTerm::portable_small(0).unwrap()],
+            },
+        ).expect("pending BEAM child admission");
+        let requester = sched.test_admit_resident(SpawnOpts::default());
+        let (ack, mut wait) = ResidentIntrospectReplyAck::channel();
+        let reply = sched.kernel.state().prepare_resident_delivery_route(&requester)
+            .expect("requester route").expect("live requester")
+            .prepare_introspect_reply(ack).expect("prepared reply fence");
         assert!(sched.test_with_resident_ops(|residents| {
-            residents.push_pending_introspect(
-                &child,
-                dreamvm_process::PendingIntrospect {
-                    requester: child.clone(),
-                    req_ref,
-                    items: IntrospectItems::CurrentFunction,
-                    reply: reply.clone(),
-                },
-            )
+            residents.push_pending_introspect(&child, dreamvm_process::PendingIntrospect {
+                items: IntrospectItems::CurrentFunction, reply, observed_status: None,
+            })
         }));
-
         sched.wake_for_signal(child.clone());
-
-        assert!(
-            reply.take().is_none(),
-            "wake_for_signal must classify PendingSpawn before Taskless"
-        );
-        assert!(
-            sched
-                .test_with_resident(&child, |process| !process.pending_introspect_is_empty())
-                .unwrap_or(false),
-            "the child must retain its pending frame request"
-        );
-
-        // An idle drive consumes the indexed intent. The joined activation
-        // installs the Task and makes this same scheduler turn dispatchable.
-        let result = sched.run_one();
-        assert!(
-            matches!(result, RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &child),
-            "the activated child must run normally: {result:?}"
-        );
-        let result = reply
-            .take()
-            .expect("the task-backed child serves pending introspection");
-        assert!(
-            !matches!(
-                result.view(),
-                ReprView::Tuple(items)
-                    if matches!(items.get(1).map(Term::view), Some(ReprView::Atom(atom)) if atom.atom().as_str() == "undefined")
-            ),
-            "task-backed current_function must not use the frameless fallback: {result:?}"
-        );
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(std::pin::Pin::new(&mut wait).poll(&mut context), Poll::Pending),
+            "PendingSpawn wake cannot publish a frameless result");
+        assert!(sched.test_with_resident(&child, |process| !process.pending_introspect_is_empty())
+            .unwrap_or(false), "pending child retains its frame request");
+        let mut snapshot = None;
+        for _ in 0..16 {
+            let _ = sched.run_one();
+            if let Poll::Ready(result) = std::pin::Pin::new(&mut wait).poll(&mut context) {
+                snapshot = Some(result);
+                break;
+            }
+        }
+        let Some(ResidentIntrospectResult::Term(snapshot)) = snapshot else {
+            panic!("activated task must publish a frame snapshot");
+        };
+        let snapshot = snapshot.into_owned().unwrap();
+        assert!(snapshot.as_portable_atom().is_none(),
+            "current_function must contain the task MFA, not undefined");
     }
 
     #[test]
