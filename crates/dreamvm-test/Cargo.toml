@@ -11,7 +11,6 @@ description = "Test BEAM modules and native services inside an embedded DREAM VM
 default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
     "dreamvm/term-heap-kernel-migration",
-    "dreamvm-code-server/term-heap-kernel-migration",
     "dreamvm-test-harness/term-heap-kernel-migration",
     "dreamvm-node/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",

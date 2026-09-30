@@ -15,6 +15,9 @@ The crate covers the stateful core of OTP's `code_server` and
 the real OTP application controller from BEAM code; ADR 0012 retired the former
 Rust application-controller path.
 
+The canonical activated module and literal authority is unconditional. There is
+no migration selector or alternate owning-term registry path.
+
 ## Ownership and concurrency
 
 Each scheduler environment owns one `CodeServer` and one `CodePath`. They are

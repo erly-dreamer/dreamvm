@@ -9,7 +9,6 @@ description = "Erlang logger, error_logger, and SASL integration for Rust tracin
 [features]
 default = []
 term-heap-kernel-migration = [
-    "dreamvm-code-server/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
 ]
 

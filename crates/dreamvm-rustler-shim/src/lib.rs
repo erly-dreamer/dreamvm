@@ -2036,7 +2036,7 @@ pub mod __private {
     /// Exact process-environment types emitted by normal Rustler NIF glue.
     #[doc(hidden)]
     pub mod bif_traits {
-        
+
         pub use dreamvm_bif_traits::{
             BifArgs, BifCostFn, BifCostModel, BifRegistration, NativeCall, NativeOutcome,
             ExceptionSpec, NativeCallInstallRejection,
@@ -2084,7 +2084,7 @@ pub mod __private {
 
     /// Exact process registration vocabulary emitted by `#[bif]`.
     #[doc(hidden)]
-    
+
     pub mod process {
         pub use dreamvm_process::__dreamvm_selected_process_bif;
         pub use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};

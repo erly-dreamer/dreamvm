@@ -6,13 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "BEAM code paths, module loading, versioning, purge, and boot scripts for DREAM"
 
-[features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-    "dreamvm-process/term-heap-kernel-migration",
-    "dreamvm-resources/term-heap-kernel-migration",
-]
-
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-term = { path = "../dreamvm-term" }
@@ -23,9 +16,9 @@ dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-native-code = { path = "../dreamvm-native-code" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-boot-image = { path = "../dreamvm-boot-image" }
-dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-process = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
-dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Release-artifact parsers (ADR 0010): .boot via erly-boot-script (migration

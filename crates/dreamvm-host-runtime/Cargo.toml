@@ -31,7 +31,6 @@ beam = [
     "dreamvm-sched/beam",
     "dreamvm/term-heap-kernel-migration",
     "dreamvm-bif-os-mon/term-heap-kernel-migration",
-    "dreamvm-code-server/term-heap-kernel-migration",
     "dreamvm-ets/term-heap-kernel-migration",
     "dreamvm-logging/term-heap-kernel-migration",
 ]
