@@ -1320,7 +1320,6 @@ mod daemon_cmd;
 mod doctor_cmd;
 // `dreamvm run` result pretty-printing: format the returned term through the VM's
 // real `io_lib:format` so wide results line-wrap byte-identically to `erl`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod result_format;
 // HTTP health probe server for k8s deployments (#77).
 // Shared with `daemon_cmd` via the module path `crate::health_probe`.
@@ -1780,7 +1779,6 @@ fn initialize_runtime_support() {
 
     // Arm the optional per-ref alias-reply timeline capture.
     dreamvm_resources::alias_trace::init_from_env();
-
 }
 
 /// Run the command-line application with an immutable runtime payload.
@@ -2137,172 +2135,141 @@ fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
 // Term argument parser
 // ---------------------------------------------------------------------------
 
-/// Parse a CLI string argument as a `dreamvm::Term`.
+/// Parse one CLI argument into a portable semantic value for scheduler entry.
 ///
-/// Supported forms:
-/// - Integers: `20`, `-1`, `0`
-/// - Atoms: `ok`, `error`, `'My Atom'`
-/// - Lists: `[1,2,3]`, `[]`
-/// - Tuples: `{ok,42}`
-///
-/// `atom_table` is the shared table for this parse session; atoms minted
-/// across multiple calls are interned into the same table so they share
-/// identity. Callers create one `AtomTable` per command invocation and pass
-/// it through the entire argument-parse loop.
-///
-/// Returns an error string on parse failure.
-fn parse_term_arg(
-    s: &str,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) -> Result<dreamvm::Term, String> {
-    let s = s.trim();
-    // Try integer first.
-    if let Ok(n) = s.parse::<i64>() {
-        return Ok(dreamvm::Term::from(n));
+/// Integers, atoms, proper lists, and tuples retain the command's accepted
+/// syntax. Compound input uses an explicit work stack rather than recursive
+/// parser calls. The destination VM admits atoms when it builds the entry.
+fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
+    use erly_etf::Term;
+    enum Work<'a> {
+        Parse(&'a str),
+        Finish { tuple: bool, start: usize },
     }
-    // Nil / empty list.
-    if s == "[]" {
-        return Ok(dreamvm::Term::nil());
+    let resource_error = || "cannot allocate CLI argument parser storage".to_owned();
+    let mut work = Vec::new();
+    work.try_reserve(1).map_err(|_| resource_error())?;
+    work.push(Work::Parse(input));
+    let mut values = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Finish { tuple, start } => {
+                let mut elements = Vec::new();
+                elements
+                    .try_reserve_exact(values.len() - start)
+                    .map_err(|_| resource_error())?;
+                elements.extend(values.drain(start..));
+                let value = if tuple {
+                    Term::Tuple(elements)
+                } else if elements.is_empty() {
+                    Term::Nil
+                } else {
+                    Term::List {
+                        elements,
+                        tail: Box::new(Term::Nil),
+                    }
+                };
+                values.try_reserve(1).map_err(|_| resource_error())?;
+                values.push(value);
+            }
+            Work::Parse(source) => {
+                let source = source.trim();
+                let value = if let Ok(number) = source.parse::<i64>() {
+                    if let Ok(byte) = u8::try_from(number) {
+                        Term::SmallInteger(byte)
+                    } else if let Ok(integer) = i32::try_from(number) {
+                        Term::Integer(integer)
+                    } else {
+                        Term::BigInt(number.into())
+                    }
+                } else if (source.starts_with('[') && source.ends_with(']'))
+                    || (source.starts_with('{') && source.ends_with('}'))
+                {
+                    let elements = split_elements(&source[1..source.len() - 1])?;
+                    work.try_reserve(elements.len().checked_add(1).ok_or_else(resource_error)?)
+                        .map_err(|_| resource_error())?;
+                    work.push(Work::Finish {
+                        tuple: source.starts_with('{'),
+                        start: values.len(),
+                    });
+                    for element in elements.into_iter().rev() {
+                        work.push(Work::Parse(element));
+                    }
+                    continue;
+                } else {
+                    let name = if source.starts_with('\'')
+                        && source.ends_with('\'')
+                        && source.len() >= 2
+                    {
+                        &source[1..source.len() - 1]
+                    } else if source
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_lowercase() || c == '_')
+                        && source
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '@')
+                    {
+                        source
+                    } else {
+                        return Err(format!(
+                            "cannot parse {source:?} as a Term; supported: integers, atoms, lists, tuples"
+                        ));
+                    };
+                    Term::Atom(
+                        erly_symbols::Atom::from_utf8(name.as_bytes())
+                            .map_err(|error| format!("invalid atom {name:?}: {error}"))?,
+                    )
+                };
+                values.try_reserve(1).map_err(|_| resource_error())?;
+                values.push(value);
+            }
+        }
     }
-    // List: `[elem, ...]`
-    if s.starts_with('[') && s.ends_with(']') {
-        let inner = &s[1..s.len() - 1];
-        return parse_list(inner, atom_table);
-    }
-    // Tuple: `{elem, ...}`
-    if s.starts_with('{') && s.ends_with('}') {
-        let inner = &s[1..s.len() - 1];
-        return parse_tuple(inner, atom_table);
-    }
-    // Quoted atom: `'...'`
-    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
-        let name = &s[1..s.len() - 1];
-        return make_atom_term(name, atom_table);
-    }
-    // Unquoted atom: starts with lowercase letter or underscore.
-    if s.chars()
-        .next()
-        .map(|c| c.is_lowercase() || c == '_')
-        .unwrap_or(false)
-        && s.chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '@')
-    {
-        return make_atom_term(s, atom_table);
-    }
-    Err(format!(
-        "cannot parse {s:?} as a Term; supported: integers, atoms, lists, tuples"
-    ))
+    values
+        .pop()
+        .ok_or_else(|| "CLI argument parser produced no value".to_owned())
 }
 
-/// Build an atom `Term` from a name string, interning into the shared table.
-///
-/// Callers pass the same `AtomTable` across the entire parse session so that
-/// atoms minted in separate `parse_term_arg` calls share a common index
-/// space. The atoms are re-interned by the `Vm` into its own canonical table
-/// on invocation; the CLI-side table just needs to be consistent within one
-/// command run.
-fn make_atom_term(
-    name: &str,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) -> Result<dreamvm::Term, String> {
-    let idx = atom_table
-        .intern(name)
-        .map_err(|e| format!("atom table cap exceeded for atom {name:?}: {e}"))?;
-    Ok(dreamvm::Term::atom_indexed(idx))
-}
-
-/// Split a comma-separated element string respecting brackets/braces and
-/// quoted atoms.
-///
-/// Commas inside `'quoted atoms'` are literal atom-name characters, not
-/// element separators, so the splitter must skip them. OTP's term reader
-/// treats a single-quoted region as opaque until the closing quote (with `\'`
-/// as an escaped quote inside the atom). Tracking only bracket depth would
-/// split `{'a,b'}` into `'a` and `b'`, rejecting a valid two-character atom
-/// literal.
-fn split_elements(s: &str) -> Vec<String> {
-    let mut elems = Vec::new();
-    let mut depth = 0i32;
+/// Split compound elements while preserving commas inside quoted atoms.
+fn split_elements(source: &str) -> Result<Vec<&str>, String> {
+    let mut elements = Vec::new();
+    let mut depth = 0i64;
     let mut start = 0;
     let mut in_quote = false;
     let mut prev_backslash = false;
-    for (i, c) in s.char_indices() {
+    for (index, ch) in source.char_indices() {
         if in_quote {
-            // Inside a quoted atom: only an unescaped `'` closes it; brackets
-            // and commas are literal atom-name characters.
-            if c == '\'' && !prev_backslash {
+            if ch == '\'' && !prev_backslash {
                 in_quote = false;
             }
-            prev_backslash = c == '\\' && !prev_backslash;
+            prev_backslash = ch == '\\' && !prev_backslash;
             continue;
         }
-        match c {
+        match ch {
             '\'' => in_quote = true,
             '[' | '{' | '(' => depth += 1,
             ']' | '}' | ')' => depth -= 1,
             ',' if depth == 0 => {
-                elems.push(s[start..i].to_string());
-                start = i + 1;
+                elements
+                    .try_reserve(1)
+                    .map_err(|_| "cannot allocate CLI argument elements")?;
+                elements.push(&source[start..index]);
+                start = index + 1;
             }
             _ => {}
         }
         prev_backslash = false;
     }
-    // Last element.
-    let tail = s[start..].trim();
+    let tail = source[start..].trim();
     if !tail.is_empty() {
-        elems.push(tail.to_string());
+        elements
+            .try_reserve(1)
+            .map_err(|_| "cannot allocate CLI argument elements")?;
+        elements.push(tail);
     }
-    elems
+    Ok(elements)
 }
-
-/// Parse `inner` as the contents of `[inner]` into a list `Term`.
-fn parse_list(
-    inner: &str,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) -> Result<dreamvm::Term, String> {
-    let inner = inner.trim();
-    if inner.is_empty() {
-        return Ok(dreamvm::Term::nil());
-    }
-    let elems = split_elements(inner);
-    // Build a proper list from back to front.
-    let mut tail = dreamvm::Term::nil();
-    for elem_str in elems.into_iter().rev() {
-        let head = parse_term_arg(&elem_str, atom_table)?;
-        tail = dreamvm::Term::cons(head, tail);
-    }
-    Ok(tail)
-}
-
-/// Parse `inner` as the contents of `{inner}` into a tuple `Term`.
-fn parse_tuple(
-    inner: &str,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) -> Result<dreamvm::Term, String> {
-    let inner = inner.trim();
-    if inner.is_empty() {
-        return Ok(dreamvm::Term::tuple(Vec::new()));
-    }
-    let elems = split_elements(inner);
-    let terms: Result<Vec<_>, _> = elems
-        .iter()
-        .map(|s| parse_term_arg(s, atom_table))
-        .collect();
-    Ok(dreamvm::Term::tuple(terms?))
-}
-
-// ---------------------------------------------------------------------------
-// Term display (now handled by `impl Display for Term` in dreamvm-term)
-// ---------------------------------------------------------------------------
-
-// The hand-rolled `format_term` / `format_atom_name` / `format_list` trio
-// was removed at v0.4 G2-prep when `impl Display for Term` landed in
-// `dreamvm-term`. `dreamvm::Term` now directly implements `Display` using
-// OTP's `~p` term *grammar* (atom quoting, list / tuple / string rendering);
-// callers use `{result}`. It is flat single-line output -- it does not
-// reproduce `~p`'s column-80 line-wrap + structure indentation, which is the
-// io_lib_pretty pretty-printer, not part of the term grammar.
 
 // ---------------------------------------------------------------------------
 // cmd_run
@@ -2495,16 +2462,14 @@ fn cmd_run(
         }
     };
 
-    // 2. Parse arguments.
-    //
-    // One AtomTable for the entire parse loop: atoms minted in separate
-    // parse_term_arg calls share the same index space.  The Vm re-interns
-    // them into its own canonical table on invocation; this table is ephemeral
-    // to the command run.
-    let arg_atom_table = dreamvm_atom_table::AtomTable::default();
-    let mut args: Vec<dreamvm::Term> = Vec::with_capacity(raw_args.len());
+    // Parse portable sources; the scheduler owns destination construction.
+    let mut args = Vec::new();
+    if args.try_reserve_exact(raw_args.len()).is_err() {
+        eprintln!("error: cannot allocate CLI arguments");
+        return ExitCode::from(EXIT_USAGE);
+    }
     for raw in raw_args {
-        match parse_term_arg(raw, &arg_atom_table) {
+        match parse_term_arg(raw) {
             Ok(term) => args.push(term),
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -2514,7 +2479,7 @@ fn cmd_run(
     }
 
     // 3. Arity consistency check.
-    if args.len() as u32 != arity {
+    if u32::try_from(args.len()).ok() != Some(arity) {
         eprintln!(
             "error: MFA specifies arity {arity} but {} argument(s) provided",
             args.len()
@@ -2617,49 +2582,22 @@ fn cmd_run(
     // use spawn/send/receive. The v0.1 `Vm::call()` synchronous path is still
     // available for embedding use but is not appropriate for the CLI's general
     // run subcommand, which must support process-bearing modules.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    let run_result = {
-        let mut portable_args = Vec::with_capacity(args.len());
-        for arg in &args {
-            match dreamvm_etf::dream_to_etf(arg) {
-                Ok(portable) => portable_args.push(portable),
-                Err(error) => {
-                    eprintln!("error: cannot prepare argument for the selected runtime: {error}");
-                    return ExitCode::from(EXIT_USAGE);
-                }
-            }
-        }
-        vm.run_scheduled_etf(&module, &function, &portable_args)
-    };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let run_result = vm.run_scheduled(&module, &function, &args);
+    let run_result = vm.run_scheduled_etf(&module, &function, &args);
 
     match run_result {
         Ok(result) => {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                // Match `erl -noshell -eval 'io:format("~p~n",[T])'`: drive the
-                // VM's real `io_lib:format` so a wide result line-wraps
-                // (io_lib_pretty) byte-identically to C BEAM. The rendered string
-                // already carries the trailing `~n`, so it is written raw. If
-                // io_lib is unavailable (no embedded OTP) or the format call
-                // fails, fall back to the flat single-line `Display`, the prior
-                // behaviour.
-                match result_format::pretty_format_result(
-                    &mut vm,
-                    &result,
-                    code_sources.bundle.otp_archive(),
-                ) {
-                    Some(rendered) => print!("{rendered}"),
-                    None => println!("{result}"),
-                }
-                ExitCode::from(EXIT_SUCCESS)
-            }
             #[cfg(feature = "term-heap-kernel-migration")]
             {
                 match dreamvm_etf::owned_to_etf(result) {
                     Ok(result) => {
-                        println!("{}", erly_dialect::Dialect::Erlang.term(&result));
+                        let fallback = format!("{}", erly_dialect::Dialect::Erlang.term(&result));
+                        if let Some(rendered) = result_format::pretty_format_result(
+                            &mut vm, result, code_sources.bundle.otp_archive(),
+                        ) {
+                            print!("{rendered}");
+                        } else {
+                            println!("{fallback}");
+                        }
                         ExitCode::from(EXIT_SUCCESS)
                     }
                     Err(error) => {
@@ -2909,10 +2847,6 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    // The library body routes construction through `Term::*`; the remaining
-    // `ReprView` sites are test-only match patterns. Keep the import scoped to
-    // tests so the module's production surface stays representation-free.
-    use dreamvm_term::ReprView;
 
     #[test]
     fn compiled_runtime_uses_raw_archives_for_every_profile() {
@@ -4306,64 +4240,64 @@ mod unit_tests {
         assert_eq!(elixir_post_of(&flags), vec!["+elixirc", "foo.ex"]);
     }
 
-    // -- arg parser (pre-existing tests) --
+    // Argument parser contracts.
+    use erly_etf::Term;
 
-    use dreamvm::Term;
-    use dreamvm_atom_table::AtomTable;
-
-    /// Convenience: parse a single term arg with a one-off table.
-    ///
-    /// Tests that exercise a single term in isolation can use this; tests that
-    /// verify cross-call atom sharing must create their own shared table and
-    /// call `parse_term_arg` directly.
     fn parse_one(s: &str) -> Result<Term, String> {
-        parse_term_arg(s, &AtomTable::default())
+        parse_term_arg(s)
     }
 
     #[test]
     fn parse_integer_positive() {
         let t = parse_one("42").unwrap();
-        assert_eq!(t, Term::from(42i64));
+        assert_eq!(t, Term::SmallInteger(42));
     }
 
     #[test]
     fn parse_integer_negative() {
         let t = parse_one("-1").unwrap();
-        assert_eq!(t, Term::from(-1i64));
+        assert_eq!(t, Term::Integer(-1));
     }
 
     #[test]
     fn parse_integer_zero() {
         let t = parse_one("0").unwrap();
-        assert_eq!(t, Term::from(0i64));
+        assert_eq!(t, Term::SmallInteger(0));
     }
 
     #[test]
     fn parse_nil() {
         let t = parse_one("[]").unwrap();
-        assert_eq!(t, Term::nil());
+        assert_eq!(t, Term::Nil);
     }
 
     #[test]
     fn parse_list_of_integers() {
         let t = parse_one("[1,2,3]").unwrap();
-        let expected = Term::cons(
-            Term::from(1i64),
-            Term::cons(Term::from(2i64), Term::cons(Term::from(3i64), Term::nil())),
-        );
+        let expected = Term::List {
+            elements: vec![
+                Term::SmallInteger(1),
+                Term::SmallInteger(2),
+                Term::SmallInteger(3),
+            ],
+            tail: Box::new(Term::Nil),
+        };
         assert_eq!(t, expected);
     }
 
     #[test]
     fn parse_empty_tuple() {
         let t = parse_one("{}").unwrap();
-        assert_eq!(t, Term::tuple(Vec::new()));
+        assert_eq!(t, Term::Tuple(Vec::new()));
     }
 
     #[test]
     fn parse_tuple_with_elements() {
         let t = parse_one("{1,2}").unwrap();
-        assert_eq!(t, Term::tuple(vec![Term::from(1i64), Term::from(2i64)]));
+        assert_eq!(
+            t,
+            Term::Tuple(vec![Term::SmallInteger(1), Term::SmallInteger(2)])
+        );
     }
 
     /// Regression: a comma inside a quoted atom is part of the atom name, not
@@ -4374,24 +4308,23 @@ mod unit_tests {
     /// which fail to parse as terms, so the whole literal was rejected.
     #[test]
     fn parse_tuple_with_quoted_atom_containing_comma() {
-        let table = AtomTable::default();
-        let t = parse_term_arg("{'a,b'}", &table).unwrap();
-        let expected_atom = table.intern("a,b").unwrap();
-        assert_eq!(t, Term::tuple(vec![Term::atom_indexed(expected_atom)]));
+        let t = parse_term_arg("{'a,b'}").unwrap();
+        let expected_atom = erly_symbols::Atom::from_utf8(b"a,b").unwrap();
+        assert_eq!(t, Term::Tuple(vec![Term::Atom(expected_atom)]));
     }
 
     /// A quoted atom holding a comma sits correctly alongside other elements:
     /// `['a,b', ok]` is a two-element list, not three fragments.
     #[test]
     fn parse_list_with_quoted_atom_containing_comma() {
-        let table = AtomTable::default();
-        let t = parse_term_arg("['a,b', ok]", &table).unwrap();
-        let comma_atom = table.intern("a,b").unwrap();
-        let ok_atom = table.intern("ok").unwrap();
-        let expected = Term::cons(
-            Term::atom_indexed(comma_atom),
-            Term::cons(Term::atom_indexed(ok_atom), Term::nil()),
-        );
+        let t = parse_term_arg("['a,b', ok]").unwrap();
+        let expected = Term::List {
+            elements: vec![
+                Term::Atom(erly_symbols::Atom::from_utf8(b"a,b").unwrap()),
+                Term::Atom(erly_symbols::Atom::known("ok")),
+            ],
+            tail: Box::new(Term::Nil),
+        };
         assert_eq!(t, expected);
     }
 
@@ -4421,34 +4354,18 @@ mod unit_tests {
     #[test]
     fn parse_unquoted_atom_ok() {
         let t = parse_one("ok").unwrap();
-        assert!(matches!(t.view(), ReprView::Atom(_)));
+        assert!(matches!(t, Term::Atom(_)));
     }
 
     #[test]
     fn parse_quoted_atom() {
         let t = parse_one("'My Atom'").unwrap();
-        assert!(matches!(t.view(), ReprView::Atom(_)));
+        assert!(matches!(t, Term::Atom(_)));
     }
 
-    /// Regression: atoms minted across separate `parse_term_arg` calls on a
-    /// shared table must produce the same `AtomIndex` for the same name.
-    ///
-    /// Before the fix, `make_atom_term` created a fresh `AtomTable` on every
-    /// call, so the index for `ok` in call A was from a different table than
-    /// the index for `ok` in call B -- they appeared unequal even though they
-    /// represented the same atom.  With the shared-table fix, both calls hit
-    /// the same intern map and return an identical index.
     #[test]
-    fn shared_atom_table_atoms_equal_across_calls() {
-        let table = AtomTable::default();
-        let ok_a = parse_term_arg("ok", &table).unwrap();
-        let ok_b = parse_term_arg("ok", &table).unwrap();
-        // Same atom name through the same table: indices must be identical.
-        assert_eq!(
-            ok_a, ok_b,
-            "atom `ok` minted in two parse_term_arg calls must have the same index \
-             when both calls share the same AtomTable"
-        );
+    fn atoms_equal_across_calls() {
+        assert_eq!(parse_term_arg("ok").unwrap(), parse_term_arg("ok").unwrap());
     }
 
     #[test]

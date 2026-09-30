@@ -88,7 +88,9 @@ ETF semantic values using an explicit parser work stack. The existing selected
 scheduled entry validates and builds those sources under the destination VM's
 identity domain before process publication. The CLI owns no temporary VM term
 or atom-index space, and result formatting consumes the returned canonical
-`OwnedTerm` through the existing ETF conversion boundary.
+`OwnedTerm` through the existing ETF conversion boundary. With an embedded
+OTP archive, formatting executes the actual `io_lib:format/2` through the
+same semantic scheduled entry, preserving OTP line wrapping.
 
 `inspect ir` lowers directly to DREAM's portable module image. It resolves
 function names through that image's canonical atom coordinates and creates no
