@@ -71,7 +71,12 @@ installation publishes no partial register or exception holder.
 `return_list`, `raise_owned`, and `raise_build` are small consuming adapters to
 those terminals. They retain no process word, heap capability, or alternate
 completion state. The context's terminal latch records an attempted failure
-before installation and a committed return or raise afterward.
+before installation and a committed return or raise afterward. Completed
+asynchronous work can travel through `resume::with_reductions`. Its scalar
+charge accumulates in the same context and is consumed by the scheduler for
+the exact resumed process, including installation refusal or recipe unwind.
+Future polling carries no thread-local process cost.
+
 
 `YieldingBifStart` admits a scalar or host-owned `YieldingBifSeed` and binds
 its declared source values to opaque `YieldingRootId` values. The interpreter

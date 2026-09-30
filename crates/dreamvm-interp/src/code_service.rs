@@ -55,6 +55,21 @@ pub const RELEASE_INSTALL_CONTINUE: &str = "continue";
 #[doc(hidden)]
 pub const LOAD_BINARY_PURGE_REQUIRED_MARKER: &str = "$dreamvm_load_binary_purge_required";
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn charge_load_binary_completion(outcome: TrapCompletion, reductions: u32) -> TrapCompletion {
+    let TrapCompletion::Resume(recipe) = outcome;
+    TrapCompletion::Resume(dreamvm_error::resume::with_reductions(recipe, reductions))
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn charge_load_binary_completion(
+    outcome: LoadBinaryPurgeCompletion,
+    reductions: u32,
+) -> LoadBinaryPurgeCompletion {
+    dreamvm_error::extra_reductions::charge_extra_reductions(reductions);
+    outcome
+}
+
 const LOAD_BINARY_PREPARING: u8 = 0;
 const LOAD_BINARY_NEEDS_PURGE: u8 = 1;
 const LOAD_BINARY_CONTINUE: u8 = 2;
@@ -321,8 +336,7 @@ impl LoadBinaryPurgeClient {
                 }
                 notified.await;
             };
-            dreamvm_error::extra_reductions::charge_extra_reductions(reductions);
-            load_binary_trap_completion(outcome)
+            load_binary_trap_completion(charge_load_binary_completion(outcome, reductions))
         })
     }
 
@@ -352,8 +366,9 @@ impl LoadBinaryPurgeClient {
                     inner
                         .decision
                         .store(LOAD_BINARY_FINAL_DELIVERED, Ordering::Release);
-                    dreamvm_error::extra_reductions::charge_extra_reductions(reductions);
-                    return load_binary_trap_completion(outcome);
+                    return load_binary_trap_completion(charge_load_binary_completion(
+                        outcome, reductions,
+                    ));
                 }
                 if inner.decision.load(Ordering::Acquire) == LOAD_BINARY_NEEDS_PURGE {
                     return load_binary_purge_required_completion();
@@ -761,12 +776,17 @@ mod tests {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn settle_selected_return(completion: TrapCompletion, destination: &mut SelectedDestination) {
+    fn settle_selected_return(
+        completion: TrapCompletion,
+        destination: &mut SelectedDestination,
+    ) -> u32 {
         let TrapCompletion::Resume(recipe) = completion;
         let mut context = ResumeContext::new(destination);
         let disposition = recipe.resume(&mut context).expect("destination settlement");
         assert!(disposition.returned());
+        let reductions = context.take_reductions();
         assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        reductions
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -814,7 +834,10 @@ mod tests {
         );
 
         let mut destination = SelectedDestination::default();
-        settle_selected_return(client.completion_future().await, &mut destination);
+        assert_eq!(
+            settle_selected_return(client.completion_future().await, &mut destination),
+            5,
+        );
         assert_eq!(destination.built_returns, 1);
     }
 

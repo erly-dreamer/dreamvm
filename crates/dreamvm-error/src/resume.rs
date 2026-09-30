@@ -3,6 +3,34 @@
 use crate::{Class, OwnedException, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_term::{BuiltTerm, DetachedTerm, OwnedTerm, RegionSetTermBuildRejection, TermBuilder};
 
+struct ChargedRecipe {
+    recipe: Box<dyn ResumeRecipe + Send>,
+    reductions: u32,
+}
+
+impl ResumeRecipe for ChargedRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let Self { recipe, reductions } = *self;
+        context.charge_reductions(reductions);
+        recipe.resume(context)
+    }
+}
+
+/// Carry completed asynchronous work to its exact destination process.
+///
+/// The charge belongs to the existing resume context, including failed or
+/// unwinding publication. Polling the future never charges a scheduler thread.
+#[must_use]
+pub fn with_reductions(
+    recipe: Box<dyn ResumeRecipe + Send>,
+    reductions: u32,
+) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(ChargedRecipe { recipe, reductions })
+}
+
 struct DestinationBuildRecipe<Build>(Build);
 
 impl<Build> ResumeRecipe for DestinationBuildRecipe<Build>
@@ -237,6 +265,35 @@ mod tests {
             OwnedTermCohort::new(vec![OwnedTerm::portable_nil()]).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn completed_work_charge_survives_refusal_and_is_consumed_once() {
+        let mut destination = Destination {
+            reject: true,
+            ..Destination::default()
+        };
+        let mut context = ResumeContext::new(&mut destination);
+        let recipe = with_reductions(
+            with_reductions(return_owned(OwnedTerm::portable_nil()), u32::MAX),
+            17,
+        );
+        assert!(recipe.resume(&mut context).is_err());
+        assert_eq!(context.take_reductions(), u32::MAX);
+        assert_eq!(context.take_reductions(), 0);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
+
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+        let recipe = with_reductions(return_build(|_| panic!("resume invariant")), 23);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                recipe.resume(&mut context)
+            }))
+            .is_err()
+        );
+        assert_eq!(context.take_reductions(), 23);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
     }
 
     #[test]

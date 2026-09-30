@@ -29,7 +29,7 @@
 //!   `cput_i2e` reshaper) which folds it into the nested
 //!   `[{node,[{processor,[{core,[{thread,{logical,N}}]}]}]}]` form (levels with
 //!   a single degenerate group are elided; the processor level is always kept).
-//!   [`CpuTopology::to_term`] reproduces `cput_i2e` directly.
+//!   [`CpuTopology::prepare_term_plan`] reproduces `cput_i2e` directly.
 //!
 //! - The spread order (`erl_cpu_topology.c::write_schedulers_bind_change`)
 //!   copies the detected records, calls `cpu_bind_order_sort(_, _, order, 1)`
@@ -41,7 +41,7 @@
 
 use std::cmp::Ordering;
 
-use dreamvm_term::Term;
+use dreamvm_term::{BuiltTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection, TermBuilder};
 
 /// One logical CPU's coordinates. Mirrors OTP's `erts_cpu_topology_t`
 /// (`erts/include/internal/erl_misc_utils.h`). `-1` marks an undefined level
@@ -224,15 +224,20 @@ impl CpuTopology {
     /// levels elided exactly as `erlang:format_cpu_topology/1` (`cput_i2e`)
     /// does. Returns the atom `undefined` for an empty topology (OTP's
     /// `cput_i2e(undefined)`).
-    pub fn to_term(&self) -> Term {
-        if self.coords.is_empty() {
-            return atom("undefined");
-        }
-        match i2e(&self.coords, true, LVL_NODE) {
-            I2e::Leaf(t) => t,
-            I2e::List(elems) => list_from(elems),
-        }
+    ///
+    /// # Errors
+    /// Returns a build capacity refusal before destination publication.
+    pub fn prepare_term_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let result = if self.coords.is_empty() {
+                builder.atom(erly_symbols::Atom::known("undefined"))?
+            } else {
+                i2e(&self.coords, true, LVL_NODE, builder)?.into_value(builder)?
+            };
+            builder.select_result(result)
+        })
     }
+
 }
 
 // ---------------------------------------------------------------------------
@@ -448,16 +453,22 @@ const LVL_LOGICAL: usize = 5;
 
 /// A `cput_i2e` result is either the `{logical, LID}` leaf or a list of
 /// `{tag, children}` tuples.
-enum I2e {
-    Leaf(Term),
-    List(Vec<Term>),
+enum I2e<'build> {
+    Leaf(BuiltTerm<'build>),
+    List(Vec<BuiltTerm<'build>>),
 }
 
-impl I2e {
-    fn into_term(self) -> Term {
+impl<'build> I2e<'build> {
+    fn into_value(self, builder: &mut TermBuilder<'build>) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match self {
-            I2e::Leaf(t) => t,
-            I2e::List(elems) => list_from(elems),
+            Self::Leaf(value) => Ok(value),
+            Self::List(values) => {
+                let mut list = builder.nil()?;
+                for value in values.into_iter().rev() {
+                    list = builder.cons(value, list)?;
+                }
+                Ok(list)
+            }
         }
     }
 }
@@ -488,51 +499,52 @@ fn level_tag(lvl: usize) -> &'static str {
 /// Port of `cput_i2e/4` + `/6` (`erts/preloaded/src/erlang.erl`). `recs` is a
 /// contiguous slice in canonical order; `frst` marks the first group at this
 /// level within its parent.
-fn i2e(recs: &[CpuCoord], frst: bool, lvl: usize) -> I2e {
+fn i2e<'build>(
+    recs: &[CpuCoord], frst: bool, lvl: usize, builder: &mut TermBuilder<'build>,
+) -> Result<I2e<'build>, RegionSetTermBuildRejection> {
     if recs.is_empty() {
-        return I2e::List(Vec::new());
+        return Ok(I2e::List(Vec::new()));
     }
     if lvl == LVL_LOGICAL {
-        return I2e::Leaf(tuple(vec![
-            atom("logical"),
-            Term::from(recs[0].logical as i64),
-        ]));
+        let tag = builder.atom(erly_symbols::Atom::known("logical"))?;
+        let id = builder.small(recs[0].logical as i64)?;
+        return Ok(I2e::Leaf(builder.tuple(&[tag, id])?));
     }
-
     let v = level_field(&recs[0], lvl);
-    // Leading run whose level id equals `v` (records are pre-sorted, so equal
-    // ids are contiguous) -> `SameV`; the remainder -> `Is`.
     let k = recs.partition_point(|c| level_field(c, lvl) == v);
     let same_v = &recs[..k];
     let rest = &recs[k..];
-
-    // Terminal clauses of cput_i2e/6, in OTP's clause order.
-    if v == -1 && frst && rest.is_empty() {
-        // {-1, true, []}: elide this level.
-        i2e(same_v, true, lvl + 1)
-    } else if frst && rest.is_empty() && lvl != LVL_PROCESSOR && lvl != LVL_PROCESSOR_NODE {
-        // {_V, true, []} for a non-processor level: elide.
-        i2e(same_v, true, lvl + 1)
+    if (v == -1 && frst && rest.is_empty())
+        || (frst && rest.is_empty() && lvl != LVL_PROCESSOR && lvl != LVL_PROCESSOR_NODE)
+    {
+        i2e(same_v, true, lvl + 1, builder)
     } else if v == -1 && lvl == LVL_NODE {
-        // {-1, _, Is} at the node level: emit the deeper form for this run and
-        // continue at the node level for the rest (list append).
-        let mut out = match i2e(same_v, true, LVL_PROCESSOR) {
-            I2e::List(elems) => elems,
-            I2e::Leaf(t) => vec![t],
+        let mut out = match i2e(same_v, true, LVL_PROCESSOR, builder)? {
+            I2e::List(values) => values,
+            I2e::Leaf(value) => {
+                let mut values = Vec::new();
+                values.try_reserve_exact(1).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                values.push(value);
+                values
+            }
         };
-        if let I2e::List(mut more) = i2e(rest, false, LVL_NODE) {
+        if let I2e::List(mut more) = i2e(rest, false, LVL_NODE, builder)? {
+            out.try_reserve(more.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
             out.append(&mut more);
         }
-        I2e::List(out)
+        Ok(I2e::List(out))
     } else {
-        // General: [{tag, children} | rest-at-this-level].
-        let child = i2e(same_v, true, lvl + 1).into_term();
-        let head = tuple(vec![atom(level_tag(lvl)), child]);
-        let mut out = vec![head];
-        if let I2e::List(mut more) = i2e(rest, false, lvl) {
+        let child = i2e(same_v, true, lvl + 1, builder)?.into_value(builder)?;
+        let tag = builder.atom(erly_symbols::Atom::known(level_tag(lvl)))?;
+        let head = builder.tuple(&[tag, child])?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(1).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        out.push(head);
+        if let I2e::List(mut more) = i2e(rest, false, lvl, builder)? {
+            out.try_reserve(more.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
             out.append(&mut more);
         }
-        I2e::List(out)
+        Ok(I2e::List(out))
     }
 }
 
@@ -664,26 +676,6 @@ fn read_int(path: &str) -> Option<i32> {
         .trim()
         .parse::<i32>()
         .ok()
-}
-
-// ---------------------------------------------------------------------------
-// Term helpers (mirrors the closures in runtime_system_info).
-// ---------------------------------------------------------------------------
-
-fn atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static atom"))
-}
-
-fn tuple(elems: Vec<Term>) -> Term {
-    Term::tuple(elems)
-}
-
-fn list_from(elems: Vec<Term>) -> Term {
-    let mut acc = Term::nil();
-    for e in elems.into_iter().rev() {
-        acc = Term::cons(e, acc);
-    }
-    acc
 }
 
 #[cfg(test)]
@@ -858,95 +850,6 @@ mod tests {
         let canonical: Vec<u32> = topo.coords().iter().map(|c| c.logical as u32).collect();
         assert_eq!(topo.spread_order("unbound"), canonical);
         assert_eq!(topo.spread_order("not_a_bind_type"), canonical);
-    }
-
-    // -- cpu_topology term shape: differential vs live OTP 29.0.5 ---------
-
-    /// Render a topology term to a normalized `{tag,...}` string for comparison
-    /// against the OTP probe's `io:format("~p")` output.
-    fn render(t: &Term) -> String {
-        use dreamvm_term::ReprView;
-        match t.view() {
-            ReprView::Nil => "[]".to_string(),
-            ReprView::Atom(a) => a.atom().as_str().to_string(),
-            ReprView::Int(n) => n.to_string(),
-            ReprView::Cons(_, _) => {
-                let mut parts = Vec::new();
-                let mut cur = t.clone();
-                loop {
-                    let next = match cur.view() {
-                        ReprView::Cons(head, tail) => {
-                            parts.push(render(head));
-                            tail.clone()
-                        }
-                        ReprView::Nil => break,
-                        _ => {
-                            parts.push(format!("|{}", render(&cur)));
-                            break;
-                        }
-                    };
-                    cur = next;
-                }
-                format!("[{}]", parts.join(","))
-            }
-            ReprView::Tuple(elems) => {
-                let parts: Vec<String> = elems.iter().map(render).collect();
-                format!("{{{}}}", parts.join(","))
-            }
-            other => format!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn to_term_matches_otp_smt_shape() {
-        // OTP 29.0.5 on the CI host (16c x 2t, single node -> node elided):
-        //   [{processor,[{core,[{thread,{logical,0}},{thread,{logical,16}}]},...]}]
-        let topo = synthetic_smt(2);
-        assert_eq!(
-            render(&topo.to_term()),
-            "[{processor,[{core,[{thread,{logical,0}},{thread,{logical,2}}]},\
-             {core,[{thread,{logical,1}},{thread,{logical,3}}]}]}]"
-        );
-    }
-
-    #[test]
-    fn to_term_matches_otp_two_node_shape() {
-        // OTP 29.0.5 `+sct` probe of the synthetic two-node topology:
-        //   [{node,[{processor,[{core,[{thread,{logical,0}},{thread,{logical,1}}]},
-        //                       {core,[{thread,{logical,2}},{thread,{logical,3}}]}]}]},
-        //    {node,[{processor,[{core,[...4,5...]},{core,[...6,7...]}]}]}]
-        let topo = synthetic_two_node();
-        assert_eq!(
-            render(&topo.to_term()),
-            "[{node,[{processor,[{core,[{thread,{logical,0}},{thread,{logical,1}}]},\
-             {core,[{thread,{logical,2}},{thread,{logical,3}}]}]}]},\
-             {node,[{processor,[{core,[{thread,{logical,4}},{thread,{logical,5}}]},\
-             {core,[{thread,{logical,6}},{thread,{logical,7}}]}]}]}]"
-        );
-    }
-
-    #[test]
-    fn to_term_elides_single_core_and_thread() {
-        // A degenerate 1-proc / 1-core / 1-thread box: node/core/thread all
-        // collapse; only the always-kept processor level wraps the leaf.
-        let topo = CpuTopology::from_coords(
-            vec![CpuCoord {
-                node: -1,
-                processor: 0,
-                processor_node: -1,
-                core: 0,
-                thread: 0,
-                logical: 0,
-            }],
-            0,
-        );
-        assert_eq!(render(&topo.to_term()), "[{processor,{logical,0}}]");
-    }
-
-    #[test]
-    fn empty_topology_is_undefined() {
-        let topo = CpuTopology::from_coords(Vec::new(), 0);
-        assert_eq!(render(&topo.to_term()), "undefined");
     }
 
     // -- sysfs probe on the live host (skips in a container) --------------

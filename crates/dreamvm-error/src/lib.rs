@@ -960,6 +960,7 @@ pub trait ResumeDestination {
 pub struct ResumeContext<'resume> {
     destination: &'resume mut dyn ResumeDestination,
     terminal: ResumeContextTerminal,
+    reductions: u32,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -1009,8 +1010,24 @@ impl<'resume> ResumeContext<'resume> {
         Self {
             destination,
             terminal: ResumeContextTerminal::Unattempted,
+            reductions: 0,
             _thread_bound: core::marker::PhantomData,
         }
+    }
+
+    /// Retain completed work for the exact process that resumes this recipe.
+    ///
+    /// The scheduler consumes this charge even when later publication fails or
+    /// recipe code unwinds. Charges saturate rather than wrap.
+    #[doc(hidden)]
+    pub fn charge_reductions(&mut self, reductions: u32) {
+        self.reductions = self.reductions.saturating_add(reductions);
+    }
+
+    /// Consume the completed-work charge before inspecting the terminal latch.
+    #[doc(hidden)]
+    pub fn take_reductions(&mut self) -> u32 {
+        core::mem::take(&mut self.reductions)
     }
 
     fn begin_attempt(&mut self) -> Result<(), ResumeFailure> {

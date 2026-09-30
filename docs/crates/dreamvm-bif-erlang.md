@@ -1595,6 +1595,10 @@ detach through one existing ordered cohort under the complete running root
 inventory. The existing sequential event recipe carries a closed receive or
 print target, uses nil for print, and retains its exact reset stamp through
 retry and final publication. No alternate token or renderer is introduced.
+Primitive source, projection, and cohort rejections remain typed until owner
+settlement. Only storage, allocation, and checked resource exhaustion produce
+`system_limit`; stale owner, malformed graph, and cardinality failures retain
+the runtime invariant failure path. Both outcomes precede counter mutation.
 
 The selected `system_flag/2` provider validates lexical values and sends one
 rootless `SelectedSystemFlag` request to the active scheduler. The canonical

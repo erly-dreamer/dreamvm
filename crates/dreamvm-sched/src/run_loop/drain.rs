@@ -16250,21 +16250,6 @@ impl Scheduler {
         pid: &DreamPid,
         completion: TrapCompletion,
     ) -> SelectedTrapCompletionSettlement {
-        let extra_reductions = dreamvm_error::extra_reductions::take_extra_reductions();
-        if extra_reductions != 0 {
-            let scaled = extra_reductions
-                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
-                .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
-                .unwrap_or(0) as u64;
-            self.env
-                .vm_registries
-                .runtime_metrics
-                .add_reductions(scaled);
-            self.kernel.with_resident_mut(pid, |process| {
-                process.reductions = process.reductions.saturating_add(scaled);
-            });
-        }
-
         let module_activation_wake = self
             .kernel
             .with_beam_task(pid, |task| {
@@ -16280,7 +16265,23 @@ impl Scheduler {
         let mut context = ResumeContext::new(&mut destination);
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recipe.resume(&mut context)));
+        let extra_reductions = context.take_reductions();
         let terminal = context.into_terminal();
+        drop(destination);
+        if extra_reductions != 0 {
+            let scaled = extra_reductions
+                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                .unwrap_or(0) as u64;
+            self.env
+                .vm_registries
+                .runtime_metrics
+                .add_reductions(scaled);
+            self.kernel.with_resident_mut(pid, |process| {
+                process.reductions = process.reductions.saturating_add(scaled);
+            });
+        }
+
         let mut retry = None;
 
         match outcome {

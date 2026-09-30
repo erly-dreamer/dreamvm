@@ -4024,9 +4024,13 @@ enum SelectedOwnerExitSuspendRelease {
     },
 }
 
+/// Why an exact selected publication route could not be admitted.
 #[cfg(feature = "term-heap-kernel-migration")]
-enum SelectedOwnerExitRoutePrepareError {
+#[doc(hidden)]
+pub enum SelectedOwnerExitRoutePrepareError {
+    /// The prepublication route batch could not reserve its storage.
     Storage,
+    /// The directory, home, or ingress no longer satisfies its route contract.
     Unavailable,
 }
 
@@ -6411,6 +6415,37 @@ impl ProcessState {
                 | crate::PidMigrationError::StaleGeneration,
             ) => Ok(None),
             Err(_) => Err(()),
+        }
+    }
+
+    /// Prepare a print event route while retaining storage and route-contract failures.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_seq_trace_print_route(
+        &self,
+        target: &Pid,
+    ) -> Result<Option<PreparedResidentDeliveryRoute>, SelectedOwnerExitRoutePrepareError> {
+        match self.pid_directory.resolve_route(target) {
+            Err(crate::PidMigrationError::RoutesDisabled) => {
+                Ok(self.pid_directory.live_set().contains(target).then(|| {
+                    PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::OwnerLocal(
+                        target.clone(),
+                    ))
+                }))
+            }
+            Ok(_) => self
+                .prepare_selected_owner_exit_publication_route(target, false)
+                .map(|route| {
+                    route.map(|route| {
+                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
+                    })
+                }),
+            Err(
+                crate::PidMigrationError::ForeignPid
+                | crate::PidMigrationError::NotLive
+                | crate::PidMigrationError::StaleGeneration,
+            ) => Ok(None),
+            Err(_) => Err(SelectedOwnerExitRoutePrepareError::Unavailable),
         }
     }
 

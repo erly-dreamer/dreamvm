@@ -319,6 +319,13 @@ impl SystemFlagState {
             .expect("system flag setter lock poisoned")
     }
 
+    /// Observe the canonical topology under the same lock used by its setter.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn read_cpu_topology<R>(&self, read: impl FnOnce(&dreamvm_term::OwnedTerm) -> R) -> R {
+        let current = self.cpu_topology.lock().expect("CPU topology lock poisoned");
+        read(&current)
+    }
+
     /// Install the exact previous topology before replacing its retained owner.
     /// A failed result leaves the topology unchanged. The displaced value is
     /// returned for retirement after the topology lock has been released.

@@ -5855,17 +5855,21 @@ impl Process {
     }
 
     /// Pin the current token label and copy its scalar metadata under this heap.
+    /// Source qualification and pin projection retain distinct typed rejections.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn selected_seq_trace_snapshot(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<
-        Option<(
-            dreamvm_term::RegionSetPinnedTerm,
-            crate::inbox::ResidentSeqTraceMetadata,
-        )>,
-        (),
+        Result<
+            Option<(
+                dreamvm_term::RegionSetPinnedTerm,
+                crate::inbox::ResidentSeqTraceMetadata,
+            )>,
+            dreamvm_term::RegionSetTermProjectionRejection,
+        >,
+        dreamvm_term::RegionSetTermRefRejection,
     > {
         let Some(token) = self
             .flags
@@ -5873,16 +5877,12 @@ impl Process {
             .as_ref()
             .filter(|token| token.is_current())
         else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
         let (label, metadata) = token.fanout_parts();
-        let label = scope
-            .with_term_ref(label, |value| {
-                dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
-            })
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
-        Ok(Some((label, metadata)))
+        scope.with_term_ref(label, |value| {
+            dreamvm_gc::ProcessTermScope::pin_term_ref(&value).map(|label| Some((label, metadata)))
+        })
     }
 
     /// Admit the cold counter holder and prepare a fresh exact-VM token snapshot.

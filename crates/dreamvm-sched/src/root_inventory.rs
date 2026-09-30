@@ -3941,7 +3941,10 @@ impl<'roots> RunningRootInventory<'roots> {
         argument: usize,
         prepared: &dreamvm_process::PreparedResidentSeqTraceSend,
     ) -> Result<
-        (dreamvm_term::OwnedTerm, dreamvm_term::OwnedTerm),
+        Result<
+            (dreamvm_term::OwnedTerm, dreamvm_term::OwnedTerm),
+            dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        >,
         dreamvm_interp::ResidentStatelessBifFailure,
     > {
         let Self { scope, plan } = self;

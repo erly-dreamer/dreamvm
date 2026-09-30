@@ -30446,18 +30446,68 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifFailure as Failure, ResidentStatelessBifInvocation,
             ResidentStatelessBifStagedTerminal,
         };
+        fn projection_failure(
+            rejection: dreamvm_term::RegionSetTermProjectionRejection,
+        ) -> Failure {
+            match rejection {
+                dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                    Failure::HolderAllocation
+                }
+                _ => Failure::ForeignOperand,
+            }
+        }
+        fn detach_failure(rejection: dreamvm_gc::ProcessOwnedTermCohortDetachFailure) -> Failure {
+            use dreamvm_gc::ProcessOwnedTermCohortDetachFailure as Detach;
+            use dreamvm_term::{
+                FragmentBuildRejection as Build, OwnedTermPublicationRejection as Publication,
+                RegionSetFragmentDetachRejection as Fragment,
+                SharedRootPublicationRejection as Roots,
+                StructuralFragmentSealRejection as Structural,
+            };
+            match rejection {
+                Detach::Scratch
+                | Detach::Cohort(dreamvm_term::OwnedTermCohortRejection::Storage)
+                | Detach::Projection {
+                    rejection: dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+                    ..
+                }
+                | Detach::Fragment(Fragment::AllocationFailure | Fragment::Capacity)
+                | Detach::Fragment(Fragment::Structural(
+                    Structural::TemporaryAllocation | Structural::CounterOverflow,
+                ))
+                | Detach::Fragment(Fragment::Fragment(
+                    Build::ManifestStorage | Build::GenerationExhausted | Build::AccountingOverflow,
+                ))
+                | Detach::Fragment(Fragment::Fragment(Build::ManifestDomain(
+                    dreamvm_term::external_manifest::ManifestDomainError::GenerationExhausted,
+                )))
+                | Detach::Publication(Publication::Roots(
+                    Roots::Storage | Roots::AccountingOverflow,
+                )) => Failure::HolderAllocation,
+                Detach::Source { .. }
+                | Detach::Projection { .. }
+                | Detach::PortableImmediate { .. } => Failure::ForeignOperand,
+                _ => Failure::Dispatch,
+            }
+        }
         let admitted = (|| -> Result<_, Failure> {
             let snapshot = self
                 .process()
                 .selected_seq_trace_snapshot(heap_scope)
-                .map_err(|_| Failure::TerminalInstall)?;
+                .map_err(|_| Failure::ForeignOperand)?
+                .map_err(projection_failure)?;
             let Some((label, _)) = snapshot else {
                 return Ok(None);
             };
             if let Some(index) = match_label_argument {
-                if !task.interp.exact_equal_direct_process_bif_pinned_argument(
-                    &call, heap_scope, &label, index,
-                )? {
+                if !task
+                    .interp
+                    .exact_equal_direct_process_bif_pinned_argument(
+                        &call, heap_scope, &label, index,
+                    )?
+                    .map_err(|_| Failure::ForeignOperand)?
+                    .map_err(projection_failure)?
+                {
                     return Ok(None);
                 }
             }
@@ -30466,7 +30516,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             let metadata = prepared.selected_metadata();
             let tracer = if metadata.selected_flag(dreamvm_process::SeqTraceFlag::Print) {
-                let vm = self.vm_registries.ok_or(Failure::TerminalInstall)?;
+                let vm = self.vm_registries.ok_or(Failure::HolderAllocation)?;
                 vm.system_seq_tracer
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -30478,8 +30528,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(route) = self
                     .context
                     .state
-                    .prepare_resident_delivery_route(&tracer)
-                    .map_err(|_| Failure::TerminalInstall)?
+                    .prepare_selected_seq_trace_print_route(&tracer)
+                    .map_err(|rejection| match rejection {
+                        dreamvm_process::SelectedOwnerExitRoutePrepareError::Storage => {
+                            Failure::HolderAllocation
+                        }
+                        dreamvm_process::SelectedOwnerExitRoutePrepareError::Unavailable => {
+                            Failure::Dispatch
+                        }
+                    })?
                 {
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     let plan =
@@ -30500,7 +30557,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 )
                             },
                         )
-                        .map_err(|_| Failure::RootInventory)??;
+                        .map_err(|_| Failure::RootInventory)??
+                        .map_err(detach_failure)?;
                     let sender = self.process().pid.clone();
                     let recipe = dreamvm_bif_erlang::seq_trace::prepare_selected_print_event(
                         &sender,
@@ -30514,7 +30572,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         Some((_, recipe)) => Some(
                             route
                                 .prepare_seq_trace_receive(recipe)
-                                .map_err(|_| Failure::TerminalInstall)?,
+                                .map_err(|_| Failure::HolderAllocation)?,
                         ),
                         None => None,
                     }
@@ -30533,7 +30591,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })();
         let admitted = match admitted {
             Ok(admitted) => admitted,
-            Err(_) => {
+            Err(Failure::HolderAllocation) => {
                 return self.settle_running_direct_process_bif(
                     task,
                     heap_scope,
@@ -30550,6 +30608,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     None,
                 );
             }
+            Err(failure) => return Err(failure),
         };
         let result = erly_symbols::Atom::known(if admitted.is_some() { "true" } else { "false" });
         task.interp
@@ -30599,9 +30658,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::process_bif::{
             SelectedSeqTraceItem as Item, SelectedSeqTraceOperation as Operation,
         };
-        if let Operation::Print { match_label_argument, message_argument } = operation {
-            return self.settle_running_selected_seq_trace_print(task, heap_scope, process_table,
-                port_table, call, match_label_argument, message_argument);
+        if let Operation::Print {
+            match_label_argument,
+            message_argument,
+        } = operation
+        {
+            return self.settle_running_selected_seq_trace_print(
+                task,
+                heap_scope,
+                process_table,
+                port_table,
+                call,
+                match_label_argument,
+                message_argument,
+            );
         }
         fn bool_value<'build>(
             builder: &mut dreamvm_term::TermBuilder<'build>,
@@ -30613,10 +30683,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 "false"
             }))
         }
-        let snapshot = self
+        let snapshot = match self
             .process()
             .selected_seq_trace_snapshot(heap_scope)
-            .map_err(|_| Failure::TerminalInstall)?;
+            .map_err(|_| Failure::ForeignOperand)?
+        {
+            Ok(snapshot) => snapshot,
+            Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation) => {
+                return self.settle_running_direct_process_bif(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                        terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                            spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    },
+                    None,
+                );
+            }
+            Err(_) => return Err(Failure::ForeignOperand),
+        };
         if matches!(operation, Operation::Info(Item::Spawn)) && snapshot.is_some() {
             return self.settle_running_direct_process_bif(
                 task,
@@ -30643,12 +30734,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(default) => default,
                 Err(()) => {
                     return self.settle_running_direct_process_bif(
-                        task, heap_scope, process_table, port_table, call,
+                        task,
+                        heap_scope,
+                        process_table,
+                        port_table,
+                        call,
                         dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
-                            terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
-                                spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit, value: None,
-                            }, retained_pins: Vec::new(),
-                        }, None,
+                            terminal:
+                                dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                    spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                                    value: None,
+                                },
+                            retained_pins: Vec::new(),
+                        },
+                        None,
                     );
                 }
             };
@@ -30706,7 +30805,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .as_ref()
                 .map_or((0, 0), |metadata| metadata.selected_serial_pair());
             let prior = match operation {
-                Operation::Print { .. } => unreachable!("print settles through its event admission"),
+                Operation::Print { .. } => {
+                    unreachable!("print settles through its event admission")
+                }
                 Operation::SetFlag(flag, _) => bool_value(
                     builder,
                     prior_metadata
@@ -30885,9 +30986,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         call: dreamvm_interp::ResidentProcessBifCall,
-        query: dreamvm_process::process_bif::SelectedSystemInfoBuildQuery,
+        query: dreamvm_process::process_bif::SelectedSystemInfoQuery,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
-        use dreamvm_process::process_bif::SelectedSystemInfoBuildQuery as Query;
+        use dreamvm_process::process_bif::SelectedSystemInfoQuery as Query;
+        if let Query::CpuTopology(query) = query {
+            return self.settle_running_selected_cpu_topology(task, heap_scope, call, query);
+        }
         // Resolve in the interpreter crate, whose assertions may differ from
         // this crate's assertions under a custom Cargo profile.
         let capability = match query {
@@ -30895,10 +30999,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::EmulatorFlavor => "emu",
             Query::DebugCompiled => if dreamvm_interp::compiled_emulator_type() == "debug" { "true" } else { "false" },
             Query::LockChecking => "false",
+            Query::CpuTopology(_) => unreachable!("CPU topology settles through its owner"),
         };
         let atom = erly_symbols::Atom::known(capability);
         task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
         task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
+    /// Read one topology snapshot and install it before advancing the caller.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_cpu_topology(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        query: dreamvm_process::process_bif::SelectedCpuTopologyQuery,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_process::process_bif::SelectedCpuTopologyQuery as Query;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        let defined = vm.system_flags.read_cpu_topology(|value| {
+            if matches!(query, Query::Detected)
+                || (matches!(query, Query::Used) && value.as_atom().is_some_and(|atom| atom.as_str() == "undefined"))
+            {
+                None
+            } else {
+                Some(value.clone())
+            }
+        });
+        let built = match defined {
+            Some(value) => self.build_running_owned_value(task, heap_scope, value)?,
+            None => {
+                let plan = dreamvm_interp::prepare_detected_cpu_topology().map_err(|_| Failure::TerminalInstall)?;
+                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?
+            }
+        };
+        report_running_resident_stateless_build_retirement(built.retirement_incident, "cpu-topology-read");
+        task.interp.finish_direct_process_bif_return_build(call, built.built)?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
@@ -31428,7 +31566,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
                     retained_pins,
                 },
-                Some(dreamvm_process::SelectedProcessBifEffect::SystemInfoBuild(query)),
+                Some(dreamvm_process::SelectedProcessBifEffect::SystemInfo(query)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
                 return self.settle_running_selected_system_info_build(task, heap_scope, call, query);
             }
@@ -34523,18 +34661,36 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
     ) -> Result<PreparedRunningProcessBifContainment, dreamvm_interp::ResidentStatelessBifFailure>
     {
+        fn seat_failure(
+            rejection: ResidentSeatError,
+        ) -> dreamvm_interp::ResidentStatelessBifFailure {
+            use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+            match rejection {
+                ResidentSeatError::Allocation
+                | ResidentSeatError::SlotCoordinateExhausted
+                | ResidentSeatError::SlotGenerationExhausted
+                | ResidentSeatError::ResidentGenerationExhausted
+                | ResidentSeatError::LeaseGenerationExhausted
+                | ResidentSeatError::AttachmentGenerationExhausted => Failure::HolderAllocation,
+                _ => Failure::TerminalInstall,
+            }
+        }
         let pid = self.process().pid.clone();
         let retry = self
             .context
             .residents
             .prepare_pending_pid(&pid, PendingResidentKind::OwnerExit)
-            .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?;
+            .map_err(seat_failure)?;
         let terminal = {
             let ResidentAccess::Current(resident) = &mut self.context.residents else {
                 return Err(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall);
             };
-            prepare_active_resident_terminal(resident, self.hosts, self.fibers)
-                .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall)?
+            prepare_active_resident_terminal(resident, self.hosts, self.fibers).map_err(
+                |rejection| match rejection {
+                    ResidentTerminalPrepareError::Resident(rejection) => seat_failure(rejection),
+                    _ => dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
+                },
+            )?
         };
         Ok(PreparedRunningProcessBifContainment { retry, terminal })
     }
@@ -34866,7 +35022,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | dreamvm_process::SelectedProcessBifEffect::SelfGc { .. }
             | dreamvm_process::SelectedProcessBifEffect::ProcessFlag(_)
             | dreamvm_process::SelectedProcessBifEffect::SystemFlag(_)
-            | dreamvm_process::SelectedProcessBifEffect::SystemInfoBuild(_)
+            | dreamvm_process::SelectedProcessBifEffect::SystemInfo(_)
             | dreamvm_process::SelectedProcessBifEffect::SeqTrace(_)
             | dreamvm_process::SelectedProcessBifEffect::LinkAttempt { .. }
             | dreamvm_process::SelectedProcessBifEffect::UnlinkAttempt { .. } => {
@@ -64500,6 +64656,7 @@ impl ProcessKernel {
                 let resumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     recipe.resume(&mut context)
                 }));
+                let reductions = context.take_reductions();
                 let terminal = context.into_terminal();
                 let reason = match terminal {
                     dreamvm_error::ResumeContextTerminal::Returned
@@ -64515,6 +64672,12 @@ impl ProcessKernel {
                 } else {
                     reason
                 };
+                drop(destination);
+                let scaled = reductions
+                    .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                    .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                    .unwrap_or(0) as u64;
+                process.reductions = process.reductions.saturating_add(scaled);
                 let incident = resumed.err();
                 (reason, incident)
             },

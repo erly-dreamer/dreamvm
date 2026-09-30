@@ -1,10 +1,8 @@
 //! Code-loading and module-introspection BIF handlers.
 //!
 //! Covers the `erlang:*` BIFs that interact with the code server and module
-//! metadata: `module_loaded`, `check_process_code`, `get_module_info`,
+//! metadata: `module_loaded`, `check_process_code`,
 //! `finish_loading`, `finish_after_on_load`, `load_nif`, and `check_old_code`.
-//!
-//! `module_info_answer` lives in `dispatch::runtime_module_info`.
 
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Exception;
@@ -13,9 +11,6 @@ use dreamvm_term::Ref;
 use dreamvm_term::{Pid, ReprView, Term};
 
 use crate::{ModuleActivationRetryOperation, ProcessBifCtx, RuntimeBifResult};
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use super::runtime_module_info::module_info_answer;
 
 /// The real `load_nif/2` caller projected to Rustler's narrow load-callback
 /// process capability.
@@ -135,7 +130,7 @@ pub(crate) struct CodeLoadingCaller<'a> {
 
 /// Dispatch the code-loading and module-introspection arms of `erlang:*`.
 ///
-/// Handles: `check_process_code`, `module_loaded`, `get_module_info`,
+/// Handles: `check_process_code`, `module_loaded`,
 /// `finish_loading`, `finish_after_on_load`, `load_nif`, `check_old_code`.
 ///
 /// Returns `Some(result)` when the call is handled, `None` to fall through
@@ -289,107 +284,6 @@ fn dispatch_code_loading_bif_complete(
                 acc = Term::cons(Term::atom(name), acc);
             }
             Some(Ok(acc))
-        }
-
-        // erlang:get_module_info(Module) -> [Info]
-        // erlang:get_module_info(Module, Key) -> Value
-        //
-        // OTP: `erts/emulator/beam/erl_module.c::get_module_info_2` (and /1
-        // via beam_bif_load). The auto-generated `Mod:module_info/{0,1}`
-        // bodies that the compiler bakes into every BEAM module call
-        // `erlang:get_module_info(?MODULE, Key)`; the BIF reads the
-        // module's static metadata from the code-index entry.
-        //
-        // DREAM at v0.5 carries less metadata in `DreamModule` than C
-        // BEAM keeps in its module entry -- no attributes, no compile
-        // info, no md5 yet -- so we answer with what we have (module +
-        // exports from the loaded `DreamModule`) and return placeholders
-        // for the rest (`md5` -> 16 zero bytes; `attributes` / `compile`
-        // / `nifs` -> empty list; `native` -> `false`). Plumbing the
-        // attributes through the loader is a follow-up iter that lands
-        // when a real boot consumer reads them (e.g. behaviour
-        // resolution); the placeholder shape is enough to unblock
-        // `beam_lib:module_info/1`, which calls in here during the
-        // kernel boot's code_server start sequence.
-        //
-        // Unknown Key in /2 raises `badarg` (BEAM-compat). Unloaded
-        // module in /1 or /2 raises `badarg` (same).
-        ("get_module_info", 1) | ("get_module_info", 2) => {
-            let m_atom = match args[0].view() {
-                ReprView::Atom(a) => a.atom().clone(),
-                _ => return Some(Err(Exception::badarg_no_interner())),
-            };
-            // An ERTS preloaded module (`erlang`, `init`, `prim_file`, ...) is
-            // loaded in OTP from a STRIPPED image baked into the emulator at
-            // build time: `get_module_info(Mod, attributes)` and
-            // `(Mod, compile)` are `[]`, but `exports` / `module` are real
-            // (verified OTP 29.0.5). DREAM either dispatches these natively with
-            // no `DreamModule` at all (`erlang`) or has a real `DreamModule` in
-            // the dispatch table (`init`, loaded from disk during boot) whose
-            // on-disk `.beam` still carries the attribute / compile chunks.
-            // Either way OTP's contract is the stripped shape, so handle the
-            // preloaded case uniformly: resolve an activated module from the
-            // dispatch table or current generation and blank attributes plus
-            // compile before answering. A missing owner returns to the
-            // scheduler autoload lane.
-            //
-            // This is also why the gap matters: a consumer that branches on
-            // `module_loaded/1` (now `true` for preloaded modules, matching OTP)
-            // and then calls `get_module_info` must not get `badarg`. `xref`
-            // with `{builtins, true}` does exactly this -- `xref:get_module_attrs`
-            // reads the `ignore_xref` attribute of `erlang` -- and a `badarg`
-            // crashes the xref gen_server mid-query.
-            let is_preloaded = ctx
-                .code_server
-                .as_deref()
-                .map(|mu| mu.lock().unwrap())
-                .as_deref()
-                .is_some_and(|cs| cs.is_preloaded(&m_atom));
-
-            // Resolve an activated execution owner: dispatch table first, then
-            // the code-server current generation. A native preloaded module
-            // without either owner must enter the scheduler autoload lane; a
-            // transient raw DreamModule cannot satisfy execution ownership.
-            let module_arc = ctx
-                .module_table
-                .as_ref()
-                .and_then(|mt| {
-                    ctx.atom_table
-                        .intern(m_atom.as_str())
-                        .ok()
-                        .and_then(|idx| mt.get(&idx).cloned())
-                })
-                .or_else(|| {
-                    ctx.code_server
-                        .as_deref()
-                        .map(|mu| mu.lock().unwrap())
-                        .as_deref()
-                        .and_then(|cs| cs.acquire_current_for_dispatch(&m_atom))
-                });
-
-            if let Some(module_arc) = module_arc {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                return Some(module_info_answer(
-                    &m_atom,
-                    module_arc.as_ref(),
-                    is_preloaded,
-                    arity,
-                    args.get(1),
-                ));
-                #[cfg(feature = "term-heap-kernel-migration")]
-                {
-                    let _ = module_arc;
-                    unreachable!(
-                        "selected module-info dispatch is intercepted before the Term-only adapter"
-                    );
-                }
-            }
-
-            if is_preloaded && let Ok(module) = ctx.atom_table.intern(m_atom.as_str()) {
-                *module_load = Some(module);
-            }
-
-            Some(Err(Exception::badarg_no_interner()))
         }
 
         // Raw finish_loading and successful finish_after_on_load are trapped
@@ -664,8 +558,6 @@ fn dispatch_code_loading_bif_complete(
         _ => None,
     }
 }
-
-// module_info_answer lives in dispatch::runtime_module_info (imported above).
 
 /// Decode a flat charlist `Term` into a Rust `String`.
 ///

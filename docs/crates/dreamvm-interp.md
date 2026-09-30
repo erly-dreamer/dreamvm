@@ -860,7 +860,10 @@ retained `load_binary` purge handshake carry the same one-shot
 recipe. The interpreter stores that recipe unchanged until the exact parked
 resident builds the return or exception, including nested native-import and
 module-list results. No `Term` or `OffHeapTerm` conversion crosses the selected
-reply boundary.
+reply boundary. Completed purge work carries its scalar reduction charge in
+the same recipe. The scheduler charges the resumed process after the guarded
+recipe call, including failed installation or unwind, without thread-local
+polling state.
 For a valid `code:load_binary/3` call, the selected interpreter projects the
 module and advisory filename from the caller's exact resident roots, copies
 the binary into host-owned bytes, and submits that typed request to the

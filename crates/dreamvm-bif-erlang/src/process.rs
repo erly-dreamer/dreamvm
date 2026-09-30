@@ -310,7 +310,7 @@ fn bif_system_info_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    use dreamvm_process::process_bif::SelectedSystemInfoBuildQuery as Query;
+    use dreamvm_process::process_bif::{SelectedSystemInfoQuery as Query, SelectedCpuTopologyQuery as Cpu};
     if process.current_pid() != Some(caller) {
         return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
     }
@@ -321,17 +321,38 @@ fn bif_system_info_selected<'call>(
             "emu_flavor" => Query::EmulatorFlavor,
             "debug_compiled" => Query::DebugCompiled,
             "lock_checking" => Query::LockChecking,
+            "cpu_topology" => Query::CpuTopology(Cpu::Used),
+            "defined_cpu_topology" => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
             // The generic and VM-owned reader is unfinished. This producer is
             // extended in place when that authority is closed; no raw fallback.
             _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
         },
         Ok(Ok(None)) => {
-            let exception = match args.with_term_ref(0, |value| value.tuple_arity()) {
-                Ok(Ok(Some(_))) => ExceptionSpec::RustPanic,
-                Ok(Ok(None)) => ExceptionSpec::Badarg,
-                _ => ExceptionSpec::RustPanic,
-            };
-            return selected_process_observation_raise(call, exception);
+            let parsed = args.with_term_ref(0, |value| {
+                let Some(arity) = value.tuple_arity()? else { return Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(Err(ExceptionSpec::Badarg)); };
+                if arity == 0 { return Ok(Err(ExceptionSpec::Badarg)); }
+                let head = value.with_tuple_element(0, |head| head.as_atom())?;
+                if !matches!(head, Some(Ok(Some(ref atom))) if atom.as_str() == "cpu_topology") {
+                    return Ok(Err(ExceptionSpec::RustPanic));
+                }
+                if arity != 2 { return Ok(Err(ExceptionSpec::Badarg)); }
+                let selector = value.with_tuple_element(1, |selector| selector.as_atom())?;
+                Ok(match selector {
+                    Some(Ok(Some(atom))) => match atom.as_str() {
+                        "used" => Ok(Query::CpuTopology(Cpu::Used)),
+                        "detected" => Ok(Query::CpuTopology(Cpu::Detected)),
+                        "defined" => Ok(Query::CpuTopology(Cpu::Defined)),
+                        _ => Err(ExceptionSpec::Badarg),
+                    },
+                    Some(Ok(None)) => Err(ExceptionSpec::Badarg),
+                    _ => Err(ExceptionSpec::RustPanic),
+                })
+            });
+            match parsed {
+                Ok(Ok(Ok(query))) => query,
+                Ok(Ok(Err(exception))) => return selected_process_observation_raise(call, exception),
+                _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+            }
         }
         _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
@@ -339,7 +360,7 @@ fn bif_system_info_selected<'call>(
         selected_process_observation_raise(call, ExceptionSpec::SystemLimit)
     });
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-        process.select_system_info_build(query)
+        process.select_system_info(query)
             .expect("one selected process BIF installs at most one effect");
     }
     outcome

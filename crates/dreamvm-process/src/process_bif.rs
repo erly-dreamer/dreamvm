@@ -333,10 +333,22 @@ impl SelectedDistSpawnTicket {
     }
 }
 
-/// A build capability read from the interpreter that executes the caller.
+/// Select which canonical CPU topology the caller reads.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
-pub enum SelectedSystemInfoBuildQuery {
+pub enum SelectedCpuTopologyQuery {
+    /// User-defined topology when present, otherwise the detected hierarchy.
+    Used,
+    /// The host hierarchy, ignoring any VM override.
+    Detected,
+    /// The user-defined topology, or `undefined` when no override exists.
+    Defined,
+}
+
+/// A system-information observation settled by the running owner.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedSystemInfoQuery {
     /// Runtime build variant, such as `debug` or `opt`.
     BuildType,
     /// Emulator build variant, matching the runtime build variant.
@@ -347,6 +359,8 @@ pub enum SelectedSystemInfoBuildQuery {
     DebugCompiled,
     /// Whether an ERTS-compatible lock-order checker is compiled in.
     LockChecking,
+    /// Read the selected CPU topology from its canonical owner.
+    CpuTopology(SelectedCpuTopologyQuery),
 }
 
 /// One purpose-bound post-call effect selected by a lexical process BIF.
@@ -370,7 +384,7 @@ pub enum SelectedProcessBifEffect {
     /// Apply one VM system flag after its exact prior value is installed.
     SystemFlag(SelectedSystemFlag),
     /// Return one static interpreter build capability.
-    SystemInfoBuild(SelectedSystemInfoBuildQuery),
+    SystemInfo(SelectedSystemInfoQuery),
     /// Read or replace the caller's canonical sequential-trace token.
     SeqTrace(SelectedSeqTraceOperation),
     /// Publish or deactivate one process alias after its exact return installs.
@@ -1517,11 +1531,11 @@ impl<'resident> ProcessBifContext<'resident> {
 
     /// Stage one static build capability observation.
     #[doc(hidden)]
-    pub fn select_system_info_build(&mut self, query: SelectedSystemInfoBuildQuery) -> Result<(), ()> {
+    pub fn select_system_info(&mut self, query: SelectedSystemInfoQuery) -> Result<(), ()> {
         if self.effect.is_some() {
             return Err(());
         }
-        self.effect = Some(SelectedProcessBifEffect::SystemInfoBuild(query));
+        self.effect = Some(SelectedProcessBifEffect::SystemInfo(query));
         Ok(())
     }
 
@@ -1955,7 +1969,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::SystemFlag(_)
-                    | SelectedProcessBifEffect::SystemInfoBuild(_)
+                    | SelectedProcessBifEffect::SystemInfo(_)
                     | SelectedProcessBifEffect::SeqTrace(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)

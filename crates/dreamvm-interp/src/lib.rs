@@ -257,6 +257,9 @@ pub fn warm_host_system_info() {
 /// checks cannot drift from `erlang:system_info(emu_type)` under custom Cargo
 /// profiles.
 pub use dispatch::runtime_system_info::compiled_emulator_type;
+/// Prepare the cached detected CPU topology for a rooted destination build.
+#[doc(hidden)]
+pub use dispatch::runtime_system_info::prepare_detected_cpu_topology;
 
 #[doc(hidden)]
 pub use code_service::{
@@ -21974,8 +21977,7 @@ fn maybe_arm_halt_drain(
     }
 }
 
-// module_info_answer, extract_prepared_code_bytes, and the code-loading BIF
-// arms live in dispatch::runtime_code_loading.
+// Code-loading BIF arms live in dispatch::runtime_code_loading.
 
 /// A `Term` rendered as a UTF-8 string when it is an atom, a binary, or a
 /// string-shaped charlist. Used for `.app` `vsn`/`description` values, which
@@ -39459,11 +39461,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         pinned: &dreamvm_term::RegionSetPinnedTerm,
         index: usize,
-    ) -> Result<bool, ResidentStatelessBifFailure> {
+    ) -> Result<
+        Result<
+            Result<bool, dreamvm_term::RegionSetTermProjectionRejection>,
+            dreamvm_term::RegionSetTermRefRejection,
+        >,
+        ResidentStatelessBifFailure,
+    > {
         let word = self.direct_process_bif_argument_word(call, index)?;
-        scope.with_pinned_term_ref_pair(pinned, word, |left, right| left.exact_equal(&right))
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+        Ok(scope.with_pinned_term_ref_pair(pinned, word, |left, right| left.exact_equal(&right)))
     }
 
     /// Detach print message and prepared label in their exact ordered source cohort.
@@ -39477,12 +39483,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         process: &dreamvm_process::Process,
         prepared: &dreamvm_process::PreparedResidentSeqTraceSend,
         argument: usize,
-    ) -> Result<(dreamvm_term::OwnedTerm, dreamvm_term::OwnedTerm), ResidentStatelessBifFailure>
-    {
+    ) -> Result<
+        Result<
+            (dreamvm_term::OwnedTerm, dreamvm_term::OwnedTerm),
+            dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        >,
+        ResidentStatelessBifFailure,
+    > {
         let message = self.direct_process_bif_argument_word(call, argument)?;
-        let cohort = process
-            .detach_selected_seq_trace_print_roles(prepared, scope, lease, message)
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let cohort =
+            match process.detach_selected_seq_trace_print_roles(prepared, scope, lease, message) {
+                Ok(cohort) => cohort,
+                Err(rejection) => return Ok(Err(rejection)),
+            };
         let mut roles = cohort.into_terms();
         let message = roles
             .next()
@@ -39491,7 +39504,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .next()
             .expect("print cohort retains its arbitrary label");
         debug_assert!(roles.next().is_none());
-        Ok((message, label))
+        Ok(Ok((message, label)))
     }
 
     /// Detach one tuple child from the direct call's existing X prefix.
@@ -90650,225 +90663,6 @@ mod tests {
             PathBuf::from("/home/user/proj/ebin"),
         ]);
         assert_eq!(derive_otp_root_from_code_path(&cp), None);
-    }
-
-    // -----------------------------------------------------------------------
-    // module_info_answer -- pure helper covering get_module_info/{1,2}'s
-    // answer-shape logic (the dispatcher wrapper does only the lookup).
-    //
-    // Pins:
-    // - /1 returns the OTP-ordered proplist.
-    // - /2 returns the per-key value.
-    // - exports vs functions are distinct: exports is the ExpT subset,
-    //   functions is everything in DreamModule.functions.
-    // - md5 comes through as the 16-byte binary.
-    // - attributes is the lowered Attr term when set; [] when None.
-    // - unknown Key on /2 raises badarg.
-    // - Key must be an atom; non-atom Key raises badarg.
-    // -----------------------------------------------------------------------
-
-    fn make_module_for_info(
-        atom_table: &Arc<AtomTable>,
-    ) -> (Arc<ActivatedExecutionModule>, erly_symbols::Atom) {
-        let bif_table = BifTable::new();
-        let module = load_module(
-            dreamvm_test_fixtures::fixture_bytes("factorial"),
-            atom_table,
-            &bif_table,
-        );
-        let module_atom = module.module().module_name().clone();
-        (module, module_atom)
-    }
-
-    #[test]
-    fn module_info_returns_full_proplist_on_arity_1() {
-        let atom_table = Arc::new(make_atom_table());
-        let (module, module_atom) = make_module_for_info(&atom_table);
-
-        let result = dispatch::runtime_module_info::module_info_answer(
-            &module_atom,
-            &module,
-            false,
-            1,
-            None,
-        )
-        .unwrap();
-        // /1 returns a proper list; flatten and check each pair's key.
-        let mut keys: Vec<String> = Vec::new();
-        let mut cur = &result;
-        while let ReprView::Cons(cell_h, cell_t) = cur.view() {
-            if let ReprView::Tuple(elems) = cell_h.view()
-                && let ReprView::Atom(a) = elems[0].view()
-            {
-                keys.push(a.atom().as_str().to_string());
-            }
-            cur = cell_t;
-        }
-        assert_eq!(
-            keys,
-            vec!["module", "exports", "attributes", "compile", "md5"],
-            "OTP canonical key order must be preserved"
-        );
-    }
-
-    #[test]
-    fn module_info_exports_lists_only_exported_functions() {
-        let atom_table = Arc::new(make_atom_table());
-        let (module, module_atom) = make_module_for_info(&atom_table);
-
-        let key = Term::atom(erly_symbols::Atom::from_utf8(b"exports").unwrap());
-        let result = dispatch::runtime_module_info::module_info_answer(
-            &module_atom,
-            &module,
-            false,
-            2,
-            Some(&key),
-        )
-        .unwrap();
-        let mut exports = Vec::new();
-        let mut cursor = &result;
-        while let ReprView::Cons(head, tail) = cursor.view() {
-            let ReprView::Tuple(fields) = head.view() else {
-                panic!("exports entry must be a tuple, got {head:?}");
-            };
-            let [name, arity] = fields else {
-                panic!("exports entry must have arity two, got {fields:?}");
-            };
-            let ReprView::Atom(name) = name.view() else {
-                panic!("exports name must be an atom");
-            };
-            let ReprView::Int(arity) = arity.view() else {
-                panic!("exports arity must be a small integer");
-            };
-            exports.push((name.atom().as_str().to_owned(), arity));
-            cursor = tail;
-        }
-        assert!(matches!(cursor.view(), ReprView::Nil));
-        assert_eq!(
-            exports,
-            vec![
-                ("fact".to_owned(), 1),
-                ("module_info".to_owned(), 0),
-                ("module_info".to_owned(), 1),
-            ],
-            "exports must preserve the fixture's OTP export-table order"
-        );
-    }
-
-    #[test]
-    fn module_info_functions_lists_all_functions() {
-        let atom_table = Arc::new(make_atom_table());
-        let (module, module_atom) = make_module_for_info(&atom_table);
-
-        let key = Term::atom(erly_symbols::Atom::from_utf8(b"functions").unwrap());
-        let result = dispatch::runtime_module_info::module_info_answer(
-            &module_atom,
-            &module,
-            false,
-            2,
-            Some(&key),
-        )
-        .unwrap();
-        // The source function and compiler-generated module_info entries appear.
-        let mut names: Vec<String> = Vec::new();
-        let mut cur = &result;
-        while let ReprView::Cons(cell_h, cell_t) = cur.view() {
-            if let ReprView::Tuple(elems) = cell_h.view()
-                && let ReprView::Atom(a) = elems[0].view()
-            {
-                names.push(a.atom().as_str().to_string());
-            }
-            cur = cell_t;
-        }
-        assert_eq!(names, vec!["fact", "module_info", "module_info"]);
-    }
-
-    #[test]
-    fn module_info_md5_returns_binary() {
-        let atom_table = Arc::new(make_atom_table());
-        let (module, module_atom) = make_module_for_info(&atom_table);
-
-        let key = Term::atom(erly_symbols::Atom::from_utf8(b"md5").unwrap());
-        let result = dispatch::runtime_module_info::module_info_answer(
-            &module_atom,
-            &module,
-            false,
-            2,
-            Some(&key),
-        )
-        .unwrap();
-        assert_eq!(result, Term::binary(module.module().metadata.md5.to_vec()));
-    }
-
-    #[test]
-    fn module_info_attributes_returns_lowered_term() {
-        let atom_table = Arc::new(make_atom_table());
-        let (module, module_atom) = make_module_for_info(&atom_table);
-
-        let key = Term::atom(erly_symbols::Atom::from_utf8(b"attributes").unwrap());
-        let result = dispatch::runtime_module_info::module_info_answer(
-            &module_atom,
-            &module,
-            false,
-            2,
-            Some(&key),
-        )
-        .unwrap();
-        // The lowered attributes term: [{vsn, [1]}].
-        assert!(matches!(result.view(), ReprView::Cons(_, _)));
-    }
-
-    #[test]
-    fn module_info_stripped_image_hides_attributes_without_cloning_module() {
-        let atom_table = Arc::new(make_atom_table());
-        let (module, module_atom) = make_module_for_info(&atom_table);
-        let key = Term::atom(erly_symbols::Atom::from_utf8(b"attributes").unwrap());
-
-        let result = dispatch::runtime_module_info::module_info_answer(
-            &module_atom,
-            &module,
-            true,
-            2,
-            Some(&key),
-        )
-        .unwrap();
-
-        assert!(matches!(result.view(), ReprView::Nil));
-        assert!(module.module().metadata.attributes.is_some());
-    }
-
-    #[test]
-    fn module_info_unknown_key_raises_badarg() {
-        let atom_table = Arc::new(make_atom_table());
-        let (module, module_atom) = make_module_for_info(&atom_table);
-
-        let key = Term::atom(erly_symbols::Atom::from_utf8(b"made_up_key").unwrap());
-        let err = dispatch::runtime_module_info::module_info_answer(
-            &module_atom,
-            &module,
-            false,
-            2,
-            Some(&key),
-        )
-        .unwrap_err();
-        assert_eq!(err.class, dreamvm_error::Class::Error);
-    }
-
-    #[test]
-    fn module_info_non_atom_key_raises_badarg() {
-        let atom_table = Arc::new(make_atom_table());
-        let (module, module_atom) = make_module_for_info(&atom_table);
-
-        let key = Term::from(42i64);
-        let err = dispatch::runtime_module_info::module_info_answer(
-            &module_atom,
-            &module,
-            false,
-            2,
-            Some(&key),
-        )
-        .unwrap_err();
-        assert_eq!(err.class, dreamvm_error::Class::Error);
     }
 
     fn lower_test_module(bytes: &[u8], bif_table: &BifTable) -> DreamModule {

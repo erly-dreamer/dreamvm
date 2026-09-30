@@ -435,7 +435,7 @@ pub use table::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use table::{
-    PendingOwnedDistSend, PreparedDistNameMonitorBindFailure, PreparedDistRelationshipNoproc,
+    SelectedOwnerExitRoutePrepareError, PendingOwnedDistSend, PreparedDistNameMonitorBindFailure, PreparedDistRelationshipNoproc,
     PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
     PreparedResidentCallTraceFailure, PreparedResidentDeliveryRoute,
     PreparedResidentExitTraceFailure, PreparedResidentPortExit, PreparedResidentPortExitCommit,
