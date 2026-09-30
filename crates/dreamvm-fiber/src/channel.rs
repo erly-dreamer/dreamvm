@@ -13,12 +13,11 @@ use std::cell::RefCell;
 
 use dreamvm_messaging::{ReplyScope, Sig};
 use dreamvm_nif::ExceptionClass;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_nif::SelectedEncodeRecipe;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{OffHeapTerm, Term};
+
 use dreamvm_term::{Pid, Ref};
 use erly_symbols::{Atom, NodeName};
 
@@ -29,7 +28,7 @@ use erly_symbols::{Atom, NodeName};
 /// instead.
 #[doc(hidden)]
 #[derive(Debug)]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub enum MultiCallCompletion {
     /// Scheduler-private placeholder for one pre-reserved result slot.
     #[doc(hidden)]
@@ -56,8 +55,8 @@ pub enum Resume {
     /// `take_matching` removed from the inbox, already detached (the fiber
     /// tier spawns with `message_queue_data = off_heap`).
     Message(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] Term,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
+
+         OwnedTerm,
     ),
     /// A deadline-bearing await expired with no match.
     TimedOut,
@@ -88,24 +87,20 @@ pub enum Resume {
     NodeSnapshot(Vec<NodeName>),
     /// A crash-isolated BEAM eval returned normally.
     EvalReturn(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] Term,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
+
+         OwnedTerm,
     ),
     /// A crash-isolated BEAM eval raised, preserving its exception parts.
     EvalRaised {
         /// Whether the runner raised an `error`, `exit`, or `throw`.
         class: ExceptionClass,
-        /// The unmodified exception reason.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        reason: Term,
+
         /// Exact canonical owned exception reason.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         reason: OwnedTerm,
-        /// The captured stacktrace, or `[]` when none was available.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        stacktrace: Term,
+
         /// Exact canonical owned stacktrace.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         stacktrace: OwnedTerm,
     },
     /// The eval deadline elapsed and the transient runner was cancelled.
@@ -119,15 +114,15 @@ pub enum Resume {
     /// (`noproc`) or died mid-call (a `DOWN` reason). The verb maps this to
     /// `CallError`.
     CallFailed(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] Term,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
+
+         OwnedTerm,
     ),
     /// The runtime does not provide the routing mechanism required by the call
     /// destination (for example, a remote name in a native-only process kernel).
     CallUnroutable,
     /// A `multi_call` scatter/gather finished with one result per input server,
     /// in input order.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     MultiCallDone {
         /// The server and its complete scheduler-side result. Duplicate input
         /// pids retain distinct entries.
@@ -136,44 +131,7 @@ pub enum Resume {
 }
 
 impl Resume {
-    /// Visit every raw term retained by a pending scheduler-to-fiber resume.
-    ///
-    /// This is an exhaustive ownership tripwire, not a claim that an arbitrary
-    /// `Resume` is detached. The public enum accepts ordinary [`Term`] values,
-    /// so an owner that retains one across process collection must either walk
-    /// these slots or prove that no such owner is resident.
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn visit_term_roots_mut(&mut self, mut visit: impl FnMut(&mut Term)) {
-        match self {
-            Self::Message(term) | Self::EvalReturn(term) | Self::CallFailed(term) => visit(term),
-            Self::EvalRaised {
-                class: _class,
-                reason,
-                stacktrace,
-            } => {
-                visit(reason);
-                visit(stacktrace);
-            }
-            Self::Start
-            | Self::StartupReleased
-            | Self::TimedOut
-            | Self::TimerFired
-            | Self::EffectDone
-            | Self::EffectUnroutable
-            | Self::EffectNoProcess
-            | Self::EffectRemoteUnsupported
-            | Self::EffectSignalUnsupported
-            | Self::Demonitored(_)
-            | Self::TimerArmed(_)
-            | Self::TimerAccess(_)
-            | Self::NodeSnapshot(_)
-            | Self::EvalTimedOut
-            | Self::EvalUnavailable
-            | Self::SelfPid(_)
-            | Self::CallUnroutable => {}
-        }
-    }
+
 }
 
 /// When an armed timer should fire.
@@ -214,7 +172,7 @@ pub enum Desire {
     StartupTerminal,
     /// Yield one source-free selected decode slice. The exact session remains
     /// on the coroutine stack and no resident process state is touched.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     DecodeYield,
     /// Park on the mailbox until any message arrives (head of queue).
     MailboxAny {
@@ -258,11 +216,9 @@ pub enum Desire {
         module: Atom,
         /// Target function.
         function: Atom,
-        /// Detached arguments retained across the suspension.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        args: Vec<OffHeapTerm>,
+
         /// Destination-owned argument recipes retained across the suspension.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         args: Vec<SelectedEncodeRecipe>,
         /// Relative deadline in monotonic milliseconds.
         deadline_ms: u64,
@@ -273,25 +229,20 @@ pub enum Desire {
     /// `&mut Scheduler`, then resumes with [`Resume::EffectDone`]. Both terms
     /// are already encoded by the verb.
     Send {
-        /// The destination: a pid, process alias, registered-name atom, or
-        /// `{Name, Node}` term.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        dest: Term,
+
         /// Canonical selected destination.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         dest: dreamvm_messaging::Dest,
-        /// The already-encoded message term.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        msg: Term,
+
         /// Destination-owned message recipe.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         msg: SelectedEncodeRecipe,
     },
     /// Resolve `module:whereis_name(name)` inside BEAM, then send `msg` to the
     /// returned pid. The scheduler parks the fiber until the callback runner
     /// exits and resumes it with [`Resume::EffectDone`] or
     /// [`Resume::EffectUnroutable`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     ResolveSend {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
@@ -315,11 +266,9 @@ pub enum Desire {
     Exit {
         /// The process receiving the signal.
         target: Pid,
-        /// The already-encoded exit reason.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        reason: Term,
+
         /// Destination-owned exit-reason recipe.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         reason: SelectedEncodeRecipe,
     },
     /// Establish a process monitor under an already-minted ref.
@@ -345,19 +294,15 @@ pub enum Desire {
     /// code on a sibling scheduler would look in the wrong wheel and report the
     /// timer already gone.
     ArmTimer {
-        /// Local pid or registered-name destination.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        dest: Term,
+
         /// Canonical selected timer destination.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         dest: dreamvm_messaging::Dest,
         /// When the timer should fire.
         when: TimerDeadline,
-        /// Already-encoded message.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        msg: Term,
+
         /// Destination-owned timer payload recipe.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         msg: SelectedEncodeRecipe,
         /// Whether to deliver `{timeout, Ref, Msg}` instead of bare `Msg`.
         wrapped: bool,
@@ -377,24 +322,20 @@ pub enum Desire {
     /// reply), [`Resume::CallFailed`] (the server died / is not monitorable), or
     /// [`Resume::TimedOut`].
     GenCall {
-        /// The server: a pid, registered-name atom, or local `{Name, Node}` term.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        server: Term,
+
         /// Canonical selected server destination.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         server: dreamvm_messaging::Dest,
-        /// The already-encoded request term (the `Req` of the envelope).
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        req: Term,
+
         /// Destination-owned request recipe.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         req: SelectedEncodeRecipe,
         /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
         deadline_ms: Option<u64>,
     },
     /// Resolve `module:whereis_name(name)` inside BEAM, then start the ordinary
     /// monitored gen_call against the returned pid.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     ResolveGenCall {
         /// `global` or the module from a `{via, Module, Name}` destination.
         module: Atom,
@@ -410,7 +351,7 @@ pub enum Desire {
     /// gen_call wire-out) and gather all replies scheduler-side under one shared
     /// `deadline_ms`. Resolves to [`Resume::MultiCallDone`]. The gather rides the
     /// same selective mailbox machinery as `GenCall`, over the whole ref set.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     MultiCall {
         /// Canonical selected server destinations.
         servers: Vec<dreamvm_messaging::Dest>,
@@ -538,37 +479,4 @@ pub fn record_desire(desire: Desire) {
         );
         state.desire = Some(desire);
     });
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn install_take_resume_record_desire_round_trip() {
-        install(Resume::Start);
-        assert!(matches!(take_resume(), Resume::Start));
-        record_desire(Desire::SleepMs(5));
-        let desire = take_down();
-        assert!(matches!(desire, Some(Desire::SleepMs(5))));
-        // The slot is empty again: a fresh install succeeds.
-        install(Resume::TimerFired);
-        assert!(matches!(take_resume(), Resume::TimerFired));
-        assert!(take_down().is_none(), "no desire recorded => None");
-    }
-
-    #[test]
-    fn a_completed_poll_leaves_no_desire() {
-        install(Resume::Message(Term::int(1)));
-        let _ = take_resume();
-        // The body completed without parking: no desire.
-        assert!(take_down().is_none());
-    }
-
-    #[test]
-    #[should_panic(expected = "already installed")]
-    fn nested_install_is_a_loud_bug() {
-        install(Resume::Start);
-        install(Resume::Start);
-    }
 }

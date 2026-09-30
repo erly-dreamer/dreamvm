@@ -52,8 +52,8 @@
 //!
 //! - [`Fiber`]: the body's handle for mailbox receives and VM effects.
 //! - [`FiberFuture`] and [`FiberBuild`]: the trap future the scheduler polls
-//!   and its construction controls. The default configuration also exposes
-//!   `FiberOutcome` for its compatibility terminal.
+//!   and its construction controls. Completion transfers a consuming recipe
+//!   to the scheduler-owned destination.
 //! - [`Desire`], [`Resume`]: the per-poll request and result protocol between a
 //!   suspending method and the scheduler.
 //! - [`fiber_bootstrap`]: the synthetic entry BIF that turns a deposited
@@ -105,15 +105,12 @@ pub mod handle;
 pub mod registry;
 
 pub use channel::{Desire, Resume, TimerDeadline};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use future::FiberOutcome;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use future::selected_normal_completion;
 pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, TestCoroutine};
 pub use handle::{
     CallError, EvalError, Fiber, MultiCallOutcome, RecvTimeout, Timeout, UnroutableDest,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use handle::{exit_outcome, normal_result_term};
+
 pub use registry::{deposit_pending_fiber, fiber_bootstrap, take_pending_fiber};

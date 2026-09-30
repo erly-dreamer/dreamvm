@@ -13,7 +13,6 @@ term-heap-kernel-migration = [
     "dreamvm-bif-erlang/term-heap-kernel-migration",
     "dreamvm-bif-pg/term-heap-kernel-migration",
     "dreamvm-distribution/term-heap-kernel-migration",
-    "dreamvm-fiber/term-heap-kernel-migration",
     "dreamvm-node-substrate/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",

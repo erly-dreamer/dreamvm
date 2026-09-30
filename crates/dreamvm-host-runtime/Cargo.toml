@@ -91,7 +91,7 @@ dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kern
 dreamvm-sched = { path = "../dreamvm-sched", default-features = false, features = ["term-heap-kernel-migration"] }
 # The fiber tier (v0.8 D3): the Fiber handle + FiberFuture::from_body the
 # ProcessSpec::fiber factory wraps a body into.
-dreamvm-fiber = { path = "../dreamvm-fiber", features = ["term-heap-kernel-migration"] }
+dreamvm-fiber = { path = "../dreamvm-fiber" }
 # ADR 0015 C4 code-host install: `install_code_host` snapshots the loaded
 # module set (LoadedFilename / source_path) from the Scheduler's CodeServer to
 # build the host's read-only `get_object_code` / `all_loaded` answer table.

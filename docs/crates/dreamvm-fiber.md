@@ -40,7 +40,7 @@ stays `TrapWaiting` while its coroutine is alive. Completion returns through
 the ordinary bytecode `Return` path, so normal and abnormal exits use the same
 process teardown as BEAM code.
 
-In the selected term-kernel composition, the hidden bootstrap is a canonical
+In the ordinary runtime, the hidden bootstrap is a canonical
 `NativeCall`/`BifArgs` registration. Direct and pending-child startup each
 install the one-shot scalar token while holding the exact unpublished or
 resident process heap scope, then publish only the complete interpreter task.
@@ -62,7 +62,7 @@ Store. On the next poll, the scheduler supplies the result and the method
 continues. The coroutine never holds a borrowed `Process` or scheduler
 reference across a suspension.
 
-Under the selected term-kernel composition, the coroutine's host-facing body
+In the ordinary runtime, the coroutine's host-facing body
 result is already a `TrapCompletion`. `FiberFuture` returns that completion
 directly instead of projecting it through `Term` or `Exception`. Normal and
 bounded Rust-panic completions use small rootless recipes. A selected
@@ -81,7 +81,7 @@ Messages delivered to the body are detached values. This keeps a suspended
 coroutine from retaining a borrow into a process heap that may move or collect.
 Fiber processes also use off-heap message queues for the same ownership reason.
 
-Under the selected term-kernel composition, a resumed message is one canonical
+In the ordinary runtime, a resumed message is one canonical
 `OwnedTerm`. The fiber advances one bounded messaging decode session and yields
 `Desire::DecodeYield` between work slices without rereading or rebuilding the
 source. Outgoing send, call, timer, eval, import, and exit desires retain only
@@ -152,7 +152,7 @@ scheduler and still find the wheel that holds the timer.
 
 `send` uses the resident owner's normal routing. Remote pids become distributed
 pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.
-In the selected composition, encoding failure is reported before the desire is
+In the ordinary runtime, encoding failure is reported before the desire is
 published and returns the source value to the fiber boundary. Once published,
 the move-only recipe stays with the parked effect until the scheduler either
 commits the common send transaction or settles a typed failure.
@@ -161,7 +161,7 @@ demonitor paths as BEAM code. A remote registered name stays a name target on
 `MONITOR_P`, `REG_SEND`, and `DEMONITOR_P`; DREAM does not invent a pid for it.
 `multi_call` returns one ordered outcome per input pid, including duplicates,
 and retains the exact server-down reason, timeout, unroutable destination, or
-reply-decoding error for each slot. In the selected composition, a request
+reply-decoding error for each slot. In the ordinary runtime, a request
 recipe rejection produces `CallError::EncodingUnavailable` for every slot
 before the multi-call desire becomes visible.
 A peer disconnect or remote process exit returns `CallError::ServerDown` with
@@ -175,7 +175,7 @@ continues the ordinary send or monitored gen_call path against the returned
 pid. A native-only runtime reports those destinations as unroutable because it
 has no BEAM engine.
 
-In the selected composition, the source fiber builds the resolver name and
+In the ordinary runtime, the source fiber builds the resolver name and
 message or request under its complete running root inventory, one source per
 scheduler pass. A fresh private child imports only the canonical name owner
 into `X0`; the payload remains in the scheduler's one-shot result route. A pid
@@ -184,11 +184,6 @@ transaction. A non-pid return, raised callback, missing module, or missing
 function settles the purpose-specific unroutable result without publishing a
 message. Exiting the fiber retires the route and resolver child together, so a
 late callback cannot replay the retained payload or resume the body.
-
-The nonselected `global` and `via` send/call branches now return explicit
-unroutable errors. Their old detached-term resolver owner was removed; the
-remaining nonselected fiber send/call surface awaits the coordinated feature
-tree deletion.
 
 `eval` runs the MFA in a transient BEAM process and parks the fiber until it
 returns, raises, or reaches its deadline. Raised exceptions retain their class,
@@ -245,8 +240,7 @@ OS thread uses `Node::reply_blocking`.
 
 ## Lifecycle and failure behavior
 
-The default body returns `Result<(), ExitReason>`. The selected body returns
-`Result<(), SelectedNativeExitSource>` and requires `Send + 'static` for typed
+The body returns `Result<(), SelectedNativeExitSource>` and requires `Send + 'static` for typed
 reason payloads that cross the body-to-scheduler boundary. `Ok(())` exits
 normally. After bounded source preparation and resident construction succeed,
 an error becomes the exact process exit reason. If either step fails, the

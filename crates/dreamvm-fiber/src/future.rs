@@ -38,18 +38,13 @@ use std::thread::ThreadId;
 
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe, TrapCompletion,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_nif::OwnedTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedBinaryBytes;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 use dreamvm_term::VmIdentityDomain;
 
 use crate::channel;
@@ -61,40 +56,22 @@ use crate::handle::Fiber;
 /// overrides it.
 pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-/// Pre-initialization panic callback carrying the default detached reason.
-pub type FiberPreAckFault = Box<dyn FnOnce(OwnedTerm) + Send>;
-
-#[cfg(feature = "term-heap-kernel-migration")]
 /// Pre-initialization panic callback carrying bounded reason bytes for later
 /// destination construction.
 pub type FiberPreAckFault = Box<dyn FnOnce(Vec<u8>) + Send>;
 
-/// The result produced when a fiber body finishes.
-///
-/// `Ok(term)` is the normal trap result. `Err(exception)` becomes the
-/// process's abnormal exit.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub type FiberOutcome = Result<Term, Exception>;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) type FiberFutureOutput = FiberOutcome;
-
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) type FiberFutureOutput = TrapCompletion;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum FiberResumeResult {
     ReturnNormal,
     RaiseRustPanic(Vec<u8>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct FiberResumeRecipe {
     result: FiberResumeResult,
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests {
     use super::*;
     use crate::channel::{self, Resume};
@@ -191,7 +168,6 @@ mod selected_tests {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl FiberResumeRecipe {
     fn rust_panic(message: String) -> Self {
         Self {
@@ -200,7 +176,6 @@ impl FiberResumeRecipe {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for FiberResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -226,7 +201,7 @@ impl ResumeRecipe for FiberResumeRecipe {
 }
 
 /// Construct the selected normal fiber terminal without a resident word.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn selected_normal_completion() -> TrapCompletion {
     TrapCompletion::Resume(Box::new(FiberResumeRecipe {
@@ -234,13 +209,6 @@ pub fn selected_normal_completion() -> TrapCompletion {
     }))
 }
 
-/// The coroutine shape: resume/yield payloads travel over the ambient
-/// per-poll channel (`crate::channel`), so the corosensei generics stay
-/// unit; the yield is just "I parked; the desire is in the channel".
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type FiberCoroutine = Coroutine<(), (), FiberOutcome>;
-
-#[cfg(feature = "term-heap-kernel-migration")]
 type FiberCoroutine = Coroutine<(), (), TrapCompletion>;
 
 /// A raw coroutine body for scheduler integration tests.
@@ -255,17 +223,9 @@ type FiberCoroutine = Coroutine<(), (), TrapCompletion>;
 pub struct TestCoroutine(FiberCoroutine);
 
 impl TestCoroutine {
-    /// Build a raw test coroutine whose pre-poll captures are thread-safe.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn new<F>(body: F) -> Self
-    where
-        F: FnOnce(&corosensei::Yielder<(), ()>, ()) -> FiberOutcome + Send + 'static,
-    {
-        Self(Coroutine::new(body))
-    }
 
     /// Build a selected raw test coroutine returning one direct terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn new<F>(body: F) -> Self
     where
         F: FnOnce(&corosensei::Yielder<(), ()>, ()) -> TrapCompletion + Send + 'static,
@@ -360,67 +320,13 @@ impl FiberFuture {
         }
     }
 
-    /// Wrap a fiber body (`FnOnce(&mut Fiber) -> FiberOutcome`) as the trap
-    /// future: build its coroutine on a `stack_bytes` stack, and on the first
-    /// resume construct the [`Fiber`] handle (carrying the init-ack hook) and
-    /// run the body. This confines `corosensei` to the crate: the host tier
-    /// hands in a plain body closure and never names the coroutine.
-    ///
-    /// The body itself maps its `Result<(), ExitReason>` onto a [`FiberOutcome`]
-    /// (host-side, since `ExitReason` is above this layer): `Ok` -> a normal
-    /// result term, `Err`/verb-error -> the exit exception. A panic inside the
-    /// body is caught by [`poll`](Future::poll) as `{rust_panic, Msg}`, and
-    /// invokes the configured pre-ack fault hook if initialization has not yet
-    /// been acknowledged.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` only if the coroutine stack allocation fails.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn from_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
-    where
-        F: FnOnce(&mut Fiber) -> FiberOutcome + Send + 'static,
-    {
-        let FiberBuild {
-            label,
-            stack_bytes,
-            on_init_ack,
-            on_pre_ack_fault,
-        } = build;
-        let stack = DefaultStack::new(stack_bytes)?;
-        let resource_owner = Arc::new(OnceLock::new());
-        let body_resource_owner = Arc::clone(&resource_owner);
-        let identity_domain = Arc::new(OnceLock::new());
-        let body_identity_domain = Arc::clone(&identity_domain);
-        let coroutine = Coroutine::with_stack(stack, move |yielder, ()| -> FiberOutcome {
-            // The first resume carries `Resume::Start` (no verb parked yet):
-            // consume it, then run the body with a Fiber over this yielder.
-            let _ = channel::take_resume();
-            let mut fiber = Fiber::new(
-                yielder,
-                on_init_ack,
-                body_resource_owner,
-                body_identity_domain,
-            );
-            body(&mut fiber)
-        });
-        Ok(Self {
-            coroutine: Some(coroutine),
-            pinned_to: None,
-            label,
-            on_pre_ack_fault,
-            resource_owner,
-            identity_domain,
-        })
-    }
-
     /// Wrap a selected fiber body which returns its scheduler terminal
     /// directly, without a compatibility term or exception projection.
     ///
     /// # Errors
     ///
     /// Returns `Err` only if the coroutine stack allocation fails.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn from_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
     where
         F: FnOnce(&mut Fiber) -> TrapCompletion + Send + 'static,
@@ -536,11 +442,7 @@ impl Future for FiberFuture {
         match resumed {
             Ok(CoroutineResult::Yield(())) => Poll::Pending,
             Ok(CoroutineResult::Return(outcome)) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    Poll::Ready(outcome)
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 {
                     Poll::Ready(outcome)
                 }
@@ -553,15 +455,7 @@ impl Future for FiberFuture {
                     .unwrap_or_else(|| "non-string panic payload".to_owned());
                 // Keep the bounded `{rust_panic, Message}` reason bare so links
                 // and monitors observe the same exit shape as other Rust homes.
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    let reason = OwnedTerm::from_raw(&dreamvm_resources::rust_panic_reason(&msg));
-                    if let Some(fault) = this.on_pre_ack_fault.take() {
-                        fault(reason.clone());
-                    }
-                    Poll::Ready(Err(Exception::exit(reason.into_raw())))
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 {
                     if let Some(fault) = this.on_pre_ack_fault.take() {
                         fault(msg.as_bytes().to_vec());
@@ -590,267 +484,5 @@ impl Drop for FiberFuture {
         {
             std::mem::forget(coroutine);
         }
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-    use crate::channel::{self, Desire, Resume};
-    use dreamvm_nif::{Bytes, Decode};
-    use futures_util::task::noop_waker_ref;
-
-    #[derive(Debug, PartialEq, Eq, Decode)]
-    #[term(tuple)]
-    struct RustPanic {
-        message: Bytes,
-    }
-
-    fn poll_once(
-        fut: &mut FiberFuture,
-        resume: Resume,
-    ) -> (Poll<FiberFutureOutput>, Option<Desire>) {
-        channel::install(resume);
-        let mut cx = Context::from_waker(noop_waker_ref());
-        // SAFETY-free pin: the future lives on this stack for the whole test.
-        let polled = Pin::new(fut).poll(&mut cx);
-        let desire = channel::take_down();
-        (polled, desire)
-    }
-
-    /// A body that parks once (writing a sleep desire) then completes with a
-    /// term -- the yield/desire/resume round trip over the ambient channel.
-    #[test]
-    fn parks_with_a_desire_then_completes() {
-        let coroutine = TestCoroutine::new(|yielder, ()| {
-            let first = channel::take_resume();
-            assert!(matches!(first, Resume::Start));
-            channel::record_desire(Desire::SleepMs(1));
-            yielder.suspend(());
-            let second = channel::take_resume();
-            assert!(matches!(second, Resume::TimerFired));
-            Ok(Term::int(42))
-        });
-        let mut fut = FiberFuture::new(coroutine, "test_fiber".into());
-
-        let (p1, d1) = poll_once(&mut fut, Resume::Start);
-        assert!(matches!(p1, Poll::Pending));
-        assert!(matches!(d1, Some(Desire::SleepMs(1))));
-
-        let (p2, d2) = poll_once(&mut fut, Resume::TimerFired);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        match p2 {
-            Poll::Ready(Ok(t)) => assert_eq!(t, Term::int(42)),
-            other => panic!("expected Ready(Ok(42)), got {other:?}"),
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let Poll::Ready(completion) = p2 else {
-                panic!("expected a ready selected completion");
-            };
-            let (terminal, returns, raises) = settle(completion);
-            assert_eq!(terminal, dreamvm_error::ResumeContextTerminal::Returned);
-            assert_eq!((returns, raises), (1, 0));
-        }
-        assert!(d2.is_none());
-    }
-
-    /// A body panic is caught AT the poll and becomes the bounded
-    /// {rust_panic, Msg} exception -- never an unwind into the caller.
-    #[test]
-    fn a_body_panic_is_caught_as_rust_panic() {
-        let coroutine = TestCoroutine::new(|_yielder, ()| {
-            let _ = channel::take_resume();
-            panic!("smoke me a kipper");
-        });
-        let mut fut = FiberFuture::new(coroutine, "panicky".into());
-
-        let (polled, desire) = poll_once(&mut fut, Resume::Start);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        match polled {
-            Poll::Ready(Err(exc)) => {
-                let rendered = format!("{exc:?}");
-                assert!(
-                    rendered.contains("rust_panic"),
-                    "expected a rust_panic-shaped exception, got {rendered}"
-                );
-            }
-            other => panic!("expected Ready(Err(rust_panic)), got {other:?}"),
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let Poll::Ready(completion) = polled else {
-                panic!("expected a ready selected panic completion");
-            };
-            let (terminal, returns, raises) = settle(completion);
-            assert_eq!(terminal, dreamvm_error::ResumeContextTerminal::Raised);
-            assert_eq!((returns, raises), (0, 1));
-        }
-        assert!(desire.is_none());
-    }
-
-    #[test]
-    fn a_body_panic_sends_the_structured_reason_to_the_pre_ack_hook() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let build = FiberBuild {
-            label: "panicky_init".to_owned(),
-            stack_bytes: DEFAULT_STACK_BYTES,
-            on_init_ack: None,
-            on_pre_ack_fault: Some(Box::new(move |reason| {
-                tx.send(reason).expect("capture pre-ack reason");
-            })),
-        };
-        let mut fut = FiberFuture::from_body(build, |_fiber| -> FiberOutcome {
-            panic!("smoke me another kipper");
-        })
-        .expect("fiber stack");
-
-        let (polled, desire) = poll_once(&mut fut, Resume::Start);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert!(matches!(polled, Poll::Ready(Err(_))));
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert!(matches!(polled, Poll::Ready(TrapCompletion::Resume(_))));
-        assert!(desire.is_none());
-
-        let reason = rx.recv().expect("pre-ack hook fired");
-        assert_eq!(
-            reason.decode::<RustPanic>(),
-            Ok(RustPanic {
-                message: Bytes::from(b"smoke me another kipper".to_vec())
-            })
-        );
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_atom_exit_uses_one_owned_exception_publication() {
-        let coroutine = TestCoroutine::new(|_yielder, ()| {
-            let _ = channel::take_resume();
-            Err(Exception::exit(Term::atom(erly_symbols::Atom::known(
-                "shutdown",
-            ))))
-        });
-        let mut future = FiberFuture::new(coroutine, "selected_atom_exit".into());
-
-        let (polled, desire) = poll_once(&mut future, Resume::Start);
-        let Poll::Ready(completion) = polled else {
-            panic!("selected atom exit must complete");
-        };
-        let (terminal, returns, raises) = settle(completion);
-        assert_eq!(terminal, dreamvm_error::ResumeContextTerminal::Raised);
-        assert_eq!((returns, raises), (0, 1));
-        assert!(desire.is_none());
-    }
-
-    /// Dropping a suspended fiber force-unwinds its stack: destructors run.
-    #[test]
-    fn dropping_a_suspended_fiber_runs_destructors() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static DROPS: AtomicUsize = AtomicUsize::new(0);
-        struct Probe;
-        impl Drop for Probe {
-            fn drop(&mut self) {
-                DROPS.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let coroutine = TestCoroutine::new(|yielder, ()| {
-            let _probe = Probe;
-            let _ = channel::take_resume();
-            channel::record_desire(Desire::MailboxAny { deadline_ms: None });
-            yielder.suspend(());
-            unreachable!("the test drops the fiber while suspended");
-        });
-        let mut fut = FiberFuture::new(coroutine, "dropped_while_parked".into());
-        let (polled, _) = poll_once(&mut fut, Resume::Start);
-        assert!(matches!(polled, Poll::Pending));
-
-        drop(fut);
-        assert_eq!(
-            DROPS.load(Ordering::SeqCst),
-            1,
-            "the suspended stack's destructors must run on drop"
-        );
-    }
-
-    /// `FiberFuture: Send` is a safe public capability. If a caller moves a
-    /// suspended fiber anyway, its wrong-thread drop must contain the lifecycle
-    /// violation without touching thread-affine coroutine state.
-    #[test]
-    fn wrong_thread_drop_leaks_instead_of_unwinding_the_suspended_stack() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct Probe(Arc<AtomicUsize>);
-        impl Drop for Probe {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let probe_drops = Arc::clone(&drops);
-        let coroutine = TestCoroutine::new(move |yielder, ()| {
-            let _probe = Probe(probe_drops);
-            let _ = channel::take_resume();
-            channel::record_desire(Desire::MailboxAny { deadline_ms: None });
-            yielder.suspend(());
-            unreachable!("the test drops the fiber from another thread");
-        });
-        let mut fut = FiberFuture::new(coroutine, "moved_after_poll".into());
-        let (polled, _) = poll_once(&mut fut, Resume::Start);
-        assert!(matches!(polled, Poll::Pending));
-
-        std::thread::spawn(move || drop(fut))
-            .join()
-            .expect("wrong-thread containment must not panic");
-        assert_eq!(
-            drops.load(Ordering::SeqCst),
-            0,
-            "wrong-thread drop must not run destructors on the coroutine stack"
-        );
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn settle(completion: TrapCompletion) -> (dreamvm_error::ResumeContextTerminal, usize, usize) {
-        #[derive(Default)]
-        struct Destination {
-            returns: usize,
-            raises: usize,
-        }
-
-        impl dreamvm_error::ResumeDestination for Destination {
-            fn install_return_term(
-                &mut self,
-                _plan: dreamvm_term::PreparedTermBuildPlan,
-            ) -> Result<(), ResumeFailure> {
-                self.returns += 1;
-                Ok(())
-            }
-
-            fn install_raise_term(
-                &mut self,
-                _class: Class,
-                _plan: dreamvm_term::PreparedTermBuildPlan,
-            ) -> Result<(), ResumeFailure> {
-                self.raises += 1;
-                Ok(())
-            }
-
-            fn install_raise_owned_exception(
-                &mut self,
-                _exception: OwnedException,
-            ) -> Result<(), ResumeFailure> {
-                self.raises += 1;
-                Ok(())
-            }
-        }
-
-        let TrapCompletion::Resume(recipe) = completion;
-        let mut destination = Destination::default();
-        let mut context = ResumeContext::new(&mut destination);
-        let _ = recipe.resume(&mut context).expect("fiber recipe commits");
-        let terminal = context.into_terminal();
-        (terminal, destination.returns, destination.raises)
     }
 }
