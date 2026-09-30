@@ -17,7 +17,7 @@ use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, 
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Class as ExceptionClass;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_error::{BifCostMetadata, BifVisibility};
+use dreamvm_bif_traits::{BifCostMetadata, BifVisibility};
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::{DistSendTarget, ExitReason, ProcessStatus, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]

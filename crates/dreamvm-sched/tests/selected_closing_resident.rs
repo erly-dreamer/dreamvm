@@ -16,7 +16,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
 };
-use dreamvm_error::BifVisibility;
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{
@@ -275,7 +275,7 @@ fn selected_scheduler() -> Scheduler {
             arity,
             cost_model: BifCostModel::Constant(1),
             func: fixture_bif,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
             capability: None,
             visibility: BifVisibility::Public,
             native_impl: env!("CARGO_PKG_NAME"),

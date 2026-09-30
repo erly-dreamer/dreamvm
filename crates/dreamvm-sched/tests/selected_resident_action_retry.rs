@@ -15,7 +15,7 @@ use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
     NifCallTermDocument,
 };
-use dreamvm_error::BifVisibility;
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{
@@ -42,7 +42,7 @@ fn resident_action_retry_retains_one_exact_front_until_next_run() {
             arity,
             cost_model: BifCostModel::Constant(1),
             func: fixture_bif,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
             capability: None,
             visibility: BifVisibility::Public,
             native_impl: env!("CARGO_PKG_NAME"),
@@ -221,7 +221,7 @@ fn rust_host_action_retry_retains_rooted_front_until_exact_inventory_install() {
             arity,
             cost_model: BifCostModel::Constant(1),
             func: fixture_bif,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
             capability: None,
             visibility: BifVisibility::Public,
             native_impl: env!("CARGO_PKG_NAME"),

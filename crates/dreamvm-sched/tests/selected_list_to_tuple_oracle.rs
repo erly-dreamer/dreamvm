@@ -8,7 +8,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
-use dreamvm_error::BifVisibility;
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
@@ -48,7 +48,7 @@ fn fixture_bif_table() -> BifTable {
             arity,
             cost_model: BifCostModel::Constant(1),
             func: unexpected_fixture_bif,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
             capability: None,
             visibility: BifVisibility::Public,
             native_impl: env!("CARGO_PKG_NAME"),
