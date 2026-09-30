@@ -2018,9 +2018,6 @@ pub mod __private {
     /// Exact process-environment types emitted by normal Rustler NIF glue.
     #[doc(hidden)]
     pub mod bif_traits {
-        pub use dreamvm_bif_traits::{
-            __dreamvm_legacy_stateless_bif, __dreamvm_selected_stateless_bif,
-        };
         #[cfg(feature = "term-heap-kernel-migration")]
         pub use dreamvm_bif_traits::{
             BifArgs, BifCostFn, BifCostModel, BifRegistration, NativeCall, NativeOutcome,
