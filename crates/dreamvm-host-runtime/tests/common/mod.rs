@@ -29,7 +29,10 @@ pub(crate) fn scheduler_on_node(
     bif_table: BifTable,
     node: Option<&str>,
 ) -> Scheduler {
-    scheduler_on_node_creation(atom_table, bif_table, node.map(|node| (node, 0)))
+    let reservation = node.map(|node| {
+        NodeIdentityReservation::select(NodeName::parse(node).expect("test node name is valid"), 0)
+    });
+    scheduler_with_reservation(atom_table, bif_table, reservation)
 }
 
 #[allow(dead_code)]
@@ -38,22 +41,32 @@ pub(crate) fn scheduler_on_node_creation(
     bif_table: BifTable,
     node: Option<(&str, u32)>,
 ) -> Scheduler {
+    let reservation = node.map(|(node, creation)| {
+        NodeIdentityReservation::exact(
+            NodeName::parse(node).expect("test node name is valid"),
+            creation,
+        )
+        .expect("explicit test node identity is not already live")
+    });
+    scheduler_with_reservation(atom_table, bif_table, reservation)
+}
+
+fn scheduler_with_reservation(
+    atom_table: AtomTable,
+    bif_table: BifTable,
+    reservation: Option<NodeIdentityReservation>,
+) -> Scheduler {
     let scheduler = Scheduler::new(atom_table, bif_table);
-    let Some((node, creation)) = node else {
+    let Some(mut reservation) = reservation else {
         return scheduler;
     };
     let domain = scheduler.vm_identity_domain();
     let incarnation = domain
         .begin_distribution_incarnation()
         .expect("test scheduler reserves its distribution incarnation");
-    let mut reservation = NodeIdentityReservation::exact(
-        NodeName::parse(node).expect("test node name is valid"),
-        creation,
-    )
-    .expect("test node identity is not already live");
     domain
         .activate_distribution(&incarnation, &mut reservation)
-        .expect("test scheduler activates its named identity");
+        .expect("test scheduler activates its reserved named identity");
     scheduler
 }
 

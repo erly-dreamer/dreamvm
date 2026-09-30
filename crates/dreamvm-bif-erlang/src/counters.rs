@@ -1028,7 +1028,7 @@ mod selected_test_support {
                 })?;
             self.owner
                 .with_term_ref(&self.lease, word, |value| {
-                    value.bounded_structural_len(dreamvm_error::BIF_COST_LIST_CELL_LIMIT)
+                    value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT)
                 })
                 .map_err(BifArgAccessRejection::Resident)?
                 .map_err(|_| BifArgAccessRejection::BackendInvariant)

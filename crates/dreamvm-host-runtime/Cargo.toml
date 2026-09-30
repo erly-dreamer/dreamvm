@@ -137,6 +137,8 @@ thiserror = { workspace = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Integration tests inspect owned mailbox results without exposing production internals.
+dreamvm-sched = { path = "../dreamvm-sched", default-features = false, features = ["test-observability"] }
 dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Multi-thread runtime so block_on inside spawn() does not deadlock the single
@@ -145,8 +147,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # C3 round-trip test: a real on-disk sandbox root for the file_server_2 host
 # (no mocking; the host runs std::fs against a TempDir).
 tempfile = { workspace = true }
-# The C3/boot round-trip tests drive the REAL scheduler. `dreamvm-sched` is now
-# a normal dependency (see `install_file_server_2`), so it is not repeated here.
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # ADR 0015 C7 round-trip test: parse + lower the .beam bytes the code host
 # served and run the loaded module, proving the served bytes are runnable

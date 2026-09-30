@@ -42192,6 +42192,21 @@ impl ProcessKernel {
         TEST_SELECTED_MAP_SIZE_BADMAP_ATTEMPTS.with(|attempts| attempts.replace(0))
     }
 
+    /// Observe one owned mailbox message through the existing resident transaction.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_take_mailbox_message(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<Option<OwnedTerm>, SelectedFileDeviceMailboxTakeFailure> {
+        FileDeviceServiceContext {
+            state: &mut self.state,
+            residents: &mut self.residents,
+            _scope: std::marker::PhantomData,
+        }
+        .take_mailbox_message(pid)
+        .map(|message| message.map(|(term, _)| term))
+    }
+
     /// Force the next callback-complete counters build to retain its exact
     /// portable terminal for one inventory retry.
     #[cfg(all(feature = "beam", feature = "test-observability"))]

@@ -20,18 +20,15 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, HandleCall, NoMessage, SchedulerRuntime, ShutdownOutcome, TypedAction,
-    TypedCallReply, TypedGenServer, calls, spawn_registered_typed_gen_server,
-    spawn_typed_gen_server,
+    CallError, HandleCall, NoMessage, SchedulerRuntime, ServiceSpec, ShutdownOutcome, TypedAction,
+    TypedCallReply, TypedGenServer, calls, spawn_typed_gen_server,
 };
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, Inspect, OwnedTerm, TermBuilder, TermRef};
+use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{ExitReason, ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
-use dreamvm_term::{
-    AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term as DreamTerm,
-};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
 use erly_symbols::{Atom, Ref as ErlRef};
 use tokio::runtime::Runtime;
 
@@ -41,8 +38,47 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-fn atom_term(s: &str) -> DreamTerm {
-    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+fn test_ref(scheduler: &Scheduler, words: &[u32]) -> ErlRef {
+    let wire = scheduler.vm_identity_domain().wire_identity();
+    ErlRef::new(wire.atom().clone(), wire.creation(), words)
+        .expect("reference uses this VM incarnation")
+}
+
+fn atom_term(s: &str) -> EtfTerm {
+    EtfTerm::Atom(atom(s))
+}
+use erly_etf::Term as EtfTerm;
+trait EtfScalars {
+    fn as_int(&self) -> Option<i64>;
+    fn as_atom(&self) -> Option<&Atom>;
+}
+impl EtfScalars for EtfTerm {
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            Self::SmallInteger(value) => Some(i64::from(*value)),
+            Self::Integer(value) => Some(i64::from(*value)),
+            _ => None,
+        }
+    }
+    fn as_atom(&self) -> Option<&Atom> {
+        match self {
+            Self::Atom(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+fn integer(value: i64) -> EtfTerm {
+    match u8::try_from(value) {
+        Ok(value) => EtfTerm::SmallInteger(value),
+        Err(_) => EtfTerm::Integer(i32::try_from(value).expect("test integer fits")),
+    }
+}
+fn admit_owned(scheduler: &Scheduler, source: EtfTerm) -> OwnedTerm {
+    scheduler
+        .prepare_selected_direct_entry(AtomIndex::pack(atom("test_source"), 0, 0), &[source])
+        .expect("admit current canonical source")
+        .args
+        .remove(0)
 }
 
 /// A multi-thread runtime so the drive task makes progress while the test thread
@@ -106,46 +142,23 @@ struct Ping;
 
 #[derive(Encode, Decode, Request, Debug)]
 #[term(tuple)]
-#[reply(OwnedTerm)]
+#[reply(Atom)]
 struct UnknownCall {
     value: i64,
 }
 
-/// A transparent request used to prove owned binary backing survives the
-/// complete off-VM call, mailbox, typed callback, and reply route.
-struct EchoOwned(OwnedTerm);
-
-impl Encode for EchoOwned {
-    fn encode(&self, builder: &mut TermBuilder) {
-        self.0.encode(builder);
-    }
-
-    fn encode_owned(self, builder: &mut TermBuilder) {
-        self.0.encode_owned(builder);
-    }
-}
-
-impl Decode for EchoOwned {
-    fn decode(term: TermRef<'_>) -> Result<Self, dreamvm_nif::ConvError> {
-        <OwnedTerm as Decode>::decode(term).map(Self)
-    }
-}
-
-impl Request for EchoOwned {
-    type Reply = OwnedTerm;
-}
-
+/// An owned foreign call is returned without decoding or rebuilding its payload.
 struct EchoOwnedService;
-
 impl TypedGenServer for EchoOwnedService {
-    type Calls = EchoOwned;
+    type Calls = NoMessage;
     type Cast = NoMessage;
     type Info = NoMessage;
-}
-
-impl HandleCall<EchoOwned> for EchoOwnedService {
-    fn handle_call(&mut self, request: EchoOwned, _: &mut SvcCtx<'_>) -> TypedCallReply<OwnedTerm> {
-        TypedCallReply::Reply(request.0)
+    fn handle_foreign_call(
+        &mut self,
+        request: OwnedTerm,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<OwnedTerm> {
+        TypedCallReply::Reply(request)
     }
 }
 
@@ -167,6 +180,18 @@ impl TypedGenServer for DefaultForeignPolicy {
 /// `erly_etf::Term` in the callback bodies. State is the running foreign tally.
 struct Calc {
     foreign_count: i64,
+    unsupported_reply: OwnedTerm,
+}
+fn spawn_calc(
+    sched: &mut Scheduler,
+    name: Atom,
+    runtime: &tokio::runtime::Handle,
+) -> Result<DreamPid, erly_genserver_core::GenServerError<dreamvm_node_substrate::SubstrateError>> {
+    let service = Calc {
+        foreign_count: 0,
+        unsupported_reply: admit_owned(sched, atom_term("unsupported_call")),
+    };
+    spawn_typed_gen_server(sched, name, service, runtime)
 }
 
 impl TypedGenServer for Calc {
@@ -176,19 +201,19 @@ impl TypedGenServer for Calc {
 
     fn handle_foreign_call(
         &mut self,
-        _term: TermRef<'_>,
+        _term: OwnedTerm,
         _: &mut SvcCtx<'_>,
     ) -> TypedCallReply<OwnedTerm> {
         self.foreign_count += 1;
-        TypedCallReply::Reply(OwnedTerm::encode_owned(atom("unsupported_call")))
+        TypedCallReply::Reply(self.unsupported_reply.clone())
     }
 
-    fn handle_foreign_cast(&mut self, _term: TermRef<'_>, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_foreign_cast(&mut self, _term: OwnedTerm, _: &mut SvcCtx<'_>) -> TypedAction {
         self.foreign_count += 1;
         TypedAction::Continue
     }
 
-    fn handle_foreign_info(&mut self, _term: TermRef<'_>, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_foreign_info(&mut self, _term: OwnedTerm, _: &mut SvcCtx<'_>) -> TypedAction {
         self.foreign_count += 1;
         TypedAction::Continue
     }
@@ -250,6 +275,7 @@ struct PendingDeferred;
 struct StopDeferred;
 
 struct DeferredLifecycle {
+    stop_reason: OwnedTerm,
     pending: Option<PendingProbe>,
     termination_observer: Option<DreamPid>,
 }
@@ -309,7 +335,7 @@ impl HandleCall<PendingDeferred> for DeferredLifecycle {
 
 impl HandleCall<StopDeferred> for DeferredLifecycle {
     fn handle_call(&mut self, _request: StopDeferred, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
-        TypedCallReply::stop_no_reply(atom("stop_requested"))
+        TypedCallReply::stop_no_reply(self.stop_reason.clone())
     }
 }
 
@@ -423,22 +449,42 @@ impl TypedGenServer for TerminationPanic {
 }
 
 // ===========================================================================
-// A service whose state renders for get_state (Inspect + inspect_state).
+// A service whose canonical state map renders for get_state.
 // ===========================================================================
 
-/// A session state that derives `Inspect`: `hits` renders, `token` is redacted
-/// (a secret an introspection tool must never surface).
-#[derive(Encode, Inspect, Clone)]
+/// The scalar state used by the service callback.
 struct SessionState {
     hits: i64,
-    #[inspect(redact)]
-    token: i64,
 }
 
-/// A typed service that OPTS IN to `dreamvm_native:get_state` by overriding
-/// `inspect_state` to render its `Inspect` state.
+/// A typed service exposing an immutable canonical state map.
 struct Session {
     state: SessionState,
+    rendered: OwnedTerm,
+}
+
+impl Session {
+    fn new(scheduler: &Scheduler, hits: i64) -> Self {
+        let state = erly_etf::Term::Map(vec![
+            (
+                erly_etf::Term::Atom(atom("hits")),
+                erly_etf::Term::Integer(
+                    i32::try_from(hits).expect("test state fits an ETF integer"),
+                ),
+            ),
+            (
+                erly_etf::Term::Atom(atom("token")),
+                erly_etf::Term::Atom(atom("$redacted")),
+            ),
+        ]);
+        let mut entry = scheduler
+            .prepare_selected_direct_entry(AtomIndex::pack(atom("session_state"), 0, 0), &[state])
+            .expect("admit state through the scheduler's canonical term owner");
+        Self {
+            state: SessionState { hits },
+            rendered: entry.args.remove(0),
+        }
+    }
 }
 
 impl TypedGenServer for Session {
@@ -454,9 +500,9 @@ impl TypedGenServer for Session {
         TypedAction::Continue
     }
 
-    // The one-line opt-in: render the derived-Inspect state for get_state.
-    fn inspect_state(&self) -> Option<&dyn Inspect> {
-        Some(&self.state)
+    // Return the same immutable state admitted by this VM.
+    fn inspect_state(&self) -> Option<OwnedTerm> {
+        Some(self.rendered.clone())
     }
 }
 
@@ -466,145 +512,141 @@ impl HandleCall<Add> for Session {
     }
 }
 
-/// Enqueue `{system, {Caller, Tag}, get_state}` -- the exact wire term
-/// `sys:get_state` (and `dreamvm_native:get_state`) put on the target's mailbox.
+/// Send the exact `sys:get_state` envelope through scheduler ingress.
 fn send_sys_get_state(sched: &mut Scheduler, server: &DreamPid, caller: &DreamPid, tag: &ErlRef) {
-    let tag = common::local_ref(sched, tag.clone());
-    let envelope = DreamTerm::tuple(vec![
-        atom_term("system"),
-        DreamTerm::tuple(vec![
-            DreamTerm::pid(caller.clone()),
-            DreamTerm::reference(tag),
+    send_message(
+        sched,
+        server,
+        EtfTerm::Tuple(vec![
+            atom_term("system"),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Pid(caller.to_erly()),
+                EtfTerm::Reference(tag.clone()),
+            ]),
+            atom_term("get_state"),
         ]),
-        atom_term("get_state"),
-    ]);
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.send(server, envelope)),
-        "the sys get_state message must enqueue into the server's mailbox"
     );
 }
-
-// ===========================================================================
-// harness (raw-wire path -- the Elixir-caller stand-in)
-// ===========================================================================
-
 fn whereis(sched: &Scheduler, name: &str) -> DreamPid {
     match sched
         .process_services()
         .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
     {
-        Some(RegName::Pid(p)) => p,
-        other => panic!("{name} must resolve to a pid, got {other:?}"),
+        Some(RegName::Pid(pid)) => pid,
+        other => panic!("{name} must resolve to pid: {other:?}"),
     }
 }
-
-/// A fresh caller parked `Waiting` so a reply wakes it.
 fn spawn_caller(sched: &mut Scheduler) -> DreamPid {
     let caller = sched.test_admit_resident(SpawnOpts::default());
     sched
         .test_with_resident_mut_rescheduled(&caller, |process| {
-            process.status = ProcessStatus::Waiting;
+            process.status = ProcessStatus::Waiting
         })
-        .expect("caller remains resident");
+        .expect("caller resident");
     caller
 }
-
-/// Enqueue `{'$gen_call', {Caller, Mref}, Request}` -- the exact wire term
-/// `gen_server:call` emits for a local caller.
 fn send_gen_call(
     sched: &mut Scheduler,
     server: &DreamPid,
     caller: &DreamPid,
-    mref: &ErlRef,
-    request: DreamTerm,
+    tag: &ErlRef,
+    request: EtfTerm,
 ) {
-    let mref = common::local_ref(sched, mref.clone());
-    let envelope = DreamTerm::tuple(vec![
-        atom_term("$gen_call"),
-        DreamTerm::tuple(vec![
-            DreamTerm::pid(caller.clone()),
-            DreamTerm::reference(mref),
+    send_message(
+        sched,
+        server,
+        EtfTerm::Tuple(vec![
+            atom_term("$gen_call"),
+            EtfTerm::Tuple(vec![
+                EtfTerm::Pid(caller.to_erly()),
+                EtfTerm::Reference(tag.clone()),
+            ]),
+            request,
         ]),
-        request,
-    ]);
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.send(server, envelope)),
-        "gen_call must enqueue into the server's mailbox"
     );
 }
-
-fn send_message(sched: &mut Scheduler, server: &DreamPid, message: DreamTerm) {
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.send(server, message)),
-        "the message must enqueue into the server's mailbox"
-    );
+fn send_message(sched: &mut Scheduler, server: &DreamPid, message: EtfTerm) {
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+        &message,
+        sched.vm_identity_domain(),
+    )
+    .expect("classify wire source");
+    sched
+        .host_op_sender()
+        .send_selected_host_source(
+            server.clone(),
+            dreamvm_node_substrate::SendDest::LocalPid(server.clone()),
+            source,
+        )
+        .expect("enqueue exact source");
 }
-
-/// Poll `run_one` until the caller's mailbox holds the `{Mref, Reply}` reply,
-/// returning the `Reply` element; or `None` after `tries` slots (no reply).
+fn pop_owned_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<OwnedTerm> {
+    match sched.test_take_mailbox_message(pid) {
+        Ok(message) => message,
+        Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+        )) => {
+            // The exact mailbox candidate remains owned by its continuation.
+            // Each caller's bounded run_one loop settles it before retrying.
+            None
+        }
+        Err(error) => panic!("exact resident mailbox take failed: {error:?}"),
+    }
+}
+fn pop_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<EtfTerm> {
+    pop_owned_message(sched, pid)
+        .map(|source| dreamvm_etf::owned_to_etf(source).expect("project wire observation"))
+}
 fn poll_reply(
     sched: &mut Scheduler,
     caller: &DreamPid,
-    mref: &ErlRef,
+    tag: &ErlRef,
     tries: usize,
-) -> Option<DreamTerm> {
+) -> Option<EtfTerm> {
     for _ in 0..tries {
         let _ = sched.run_one();
-        let received = sched
-            .test_with_resident_mut_preserving_membership(caller, |process| {
-                process.inbox.try_receive(|term| {
-                    matches!(term.view(), ReprView::Tuple(parts) if parts.len() == 2
-                        && matches!(parts[0].view(), ReprView::Ref(reference) if reference.to_erly() == *mref))
-                })
-            })
-            .expect("caller alive");
-        if let dreamvm_mailbox::RecvResult::Consumed(msg) = received {
-            let ReprView::Tuple(pair) = msg.view() else {
-                unreachable!("matched a 2-tuple")
-            };
-            return Some(pair[1].clone());
+        if let Some(EtfTerm::Tuple(ref mut pair)) = pop_message(sched, caller) {
+            assert_eq!(pair.len(), 2);
+            assert_eq!(pair[0], EtfTerm::Reference(tag.clone()), "exact reply tag");
+            return Some(pair.remove(1));
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     None
 }
-
-fn pop_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<DreamTerm> {
-    sched
-        .test_with_resident_mut_preserving_membership(pid, |process| {
-            match process.inbox.try_receive(|_| true) {
-                dreamvm_mailbox::RecvResult::Consumed(message) => Some(message),
-                _ => None,
-            }
-        })
-        .flatten()
+fn add_request(a: i64, b: i64) -> EtfTerm {
+    EtfTerm::Tuple(vec![atom_term("add"), integer(a), integer(b)])
 }
-
-/// The `{add, A, B}` request term a hand-written Elixir/Erlang caller would send
-/// (the tagged tuple `#[term(tuple)]` `Add` encodes to). Built by hand -- NOT
-/// via the codec -- so this genuinely stands in for a non-Rust caller.
-fn add_request(a: i64, b: i64) -> DreamTerm {
-    DreamTerm::tuple(vec![
-        atom_term("add"),
-        DreamTerm::from(a),
-        DreamTerm::from(b),
-    ])
+fn foreign_count_request() -> EtfTerm {
+    EtfTerm::Tuple(vec![atom_term("get_foreign_count")])
 }
-
-fn foreign_count_request() -> DreamTerm {
-    DreamTerm::tuple(vec![atom_term("get_foreign_count")])
-}
-
-/// Extract the `Sum` and `ForeignSoFar` from a `{Sum, Foreign}` reply tuple.
-fn sum_and_foreign(reply: &DreamTerm) -> (i64, i64) {
-    let ReprView::Tuple(p) = reply.view() else {
-        panic!("expected a 2-tuple reply, got {:?}", reply.view())
+fn assert_state_map(state: &EtfTerm, hits: i64) {
+    let EtfTerm::Map(entries) = state else {
+        panic!("expected state map: {state:?}")
     };
-    let int = |t: &DreamTerm| match t.view() {
-        ReprView::Int(n) => n,
-        other => panic!("expected an int, got {other:?}"),
+    assert_eq!(entries.len(), 2);
+    let field = |name: &str| {
+        &entries
+            .iter()
+            .find(|(key, _)| key == &atom_term(name))
+            .expect("state field")
+            .1
     };
-    (int(&p[0]), int(&p[1]))
+    assert_eq!(field("hits"), &integer(hits));
+    assert_eq!(
+        field("token"),
+        &atom_term("$redacted"),
+        "secret never surfaces"
+    );
+}
+fn sum_and_foreign(reply: &EtfTerm) -> (i64, i64) {
+    let EtfTerm::Tuple(parts) = reply else {
+        panic!("expected tuple: {reply:?}")
+    };
+    (
+        parts[0].as_int().expect("sum"),
+        parts[1].as_int().expect("foreign count"),
+    )
 }
 
 // ===========================================================================
@@ -627,13 +669,13 @@ fn started_runs_before_first_mailbox_and_its_effects_keep_fifo_order() {
     // It must never observe the pre-start sentinel. The exact nonnegative
     // value depends on how far the scheduler has applied the queued effects.
     let caller = spawn_caller(&mut sched);
-    let first_ref = ErlRef::new(atom(NODE), 0, &[9_000, 0, 0]).expect("ref");
+    let first_ref = test_ref(&sched, &[9_000, 0, 0]);
     send_gen_call(
         &mut sched,
         &pid,
         &caller,
         &first_ref,
-        DreamTerm::tuple(vec![atom_term("ping")]),
+        EtfTerm::Tuple(vec![atom_term("ping")]),
     );
     let first_reply = poll_reply(&mut sched, &caller, &first_ref, 400).expect("typed reply");
     assert!(matches!(first_reply.as_int(), Some(0 | 1 | 12)));
@@ -643,13 +685,13 @@ fn started_runs_before_first_mailbox_and_its_effects_keep_fifo_order() {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    let mref = ErlRef::new(atom(NODE), 0, &[9_001, 0, 0]).expect("ref");
+    let mref = test_ref(&sched, &[9_001, 0, 0]);
     send_gen_call(
         &mut sched,
         &pid,
         &caller,
         &mref,
-        DreamTerm::tuple(vec![atom_term("ping")]),
+        EtfTerm::Tuple(vec![atom_term("ping")]),
     );
     let reply = poll_reply(&mut sched, &caller, &mref, 400).expect("typed reply");
     assert_eq!(reply.as_int(), Some(12));
@@ -689,7 +731,7 @@ fn termination_effects_finish_before_down_is_published() {
         .clone()
         .expect("started callback publishes its timer ref");
 
-    let monitor = ErlRef::new(atom(NODE), 0, &[91_000, 0, 0]).expect("monitor ref");
+    let monitor = test_ref(&sched, &[91_000, 0, 0]);
     let monitor_identity = common::local_ref(&sched, monitor.clone());
     assert!(
         sched
@@ -732,10 +774,10 @@ fn termination_effects_finish_before_down_is_published() {
     );
     assert_eq!(observed[0].as_int(), Some(7), "cleanup send precedes DOWN");
     assert!(
-        matches!(observed[1].view(), ReprView::Tuple(fields)
+        matches!(&observed[1], EtfTerm::Tuple(fields)
             if fields.len() == 5
-                && fields[0].as_atom().is_some_and(|atom| atom.atom().as_str() == "DOWN")
-                && matches!(fields[1].view(), ReprView::Ref(reference) if reference.to_erly() == monitor)),
+                && fields[0].as_atom().is_some_and(|atom| atom.as_str() == "DOWN")
+                && matches!(&fields[1], EtfTerm::Reference(reference) if reference == &monitor)),
         "the monitor notification follows the cleanup message: {observed:?}"
     );
     assert!(
@@ -790,22 +832,21 @@ fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping(
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let default_pid = spawn_typed_gen_server(
-        &mut sched,
-        atom("default_typed_exit"),
-        Calc { foreign_count: 0 },
-        rt.handle(),
-    )
-    .expect("spawn default-policy typed server");
+    let default_pid = spawn_calc(&mut sched, atom("default_typed_exit"), rt.handle())
+        .expect("spawn default-policy typed server");
     let default_peer = sched.test_admit_resident(SpawnOpts::default());
     assert!(
         sched.test_with_resident_ops(|residents| residents.link(&default_pid, &default_peer)),
         "default-policy typed server and peer must link"
     );
-    sched.terminate_process(
-        &default_peer,
-        ExitReason::Abnormal(atom_term("peer_failed")),
-    );
+    sched
+        .host_op_sender()
+        .send_selected_native_exit_source(
+            default_peer.clone(),
+            dreamvm_node_substrate::SelectedNativeExitSource::from_typed(atom("peer_failed")),
+        )
+        .expect("enqueue peer exit source");
+    let _ = sched.run_one();
 
     // Signal delivery marks a hosted server Exiting synchronously, but its
     // Tokio-owned terminate callback queues the final removal. Yield between
@@ -833,10 +874,14 @@ fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping(
         sched.test_with_resident_ops(|residents| residents.link(&trapping_pid, &trapping_peer)),
         "trapping typed server and peer must link"
     );
-    sched.terminate_process(
-        &trapping_peer,
-        ExitReason::Abnormal(atom_term("peer_failed")),
-    );
+    sched
+        .host_op_sender()
+        .send_selected_native_exit_source(
+            trapping_peer.clone(),
+            dreamvm_node_substrate::SelectedNativeExitSource::from_typed(atom("peer_failed")),
+        )
+        .expect("enqueue peer exit source");
+    let _ = sched.run_one();
 
     let deadline = Instant::now() + Duration::from_secs(1);
     while sched
@@ -864,13 +909,7 @@ fn raw_wire_gen_call_reaches_the_typed_service() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let pid = spawn_typed_gen_server(
-        &mut sched,
-        atom("calc"),
-        Calc { foreign_count: 0 },
-        rt.handle(),
-    )
-    .expect("spawn calc");
+    let pid = spawn_calc(&mut sched, atom("calc"), rt.handle()).expect("spawn calc");
     assert_eq!(
         pid,
         whereis(&sched, "calc"),
@@ -878,7 +917,7 @@ fn raw_wire_gen_call_reaches_the_typed_service() {
     );
 
     let caller = spawn_caller(&mut sched);
-    let mref = ErlRef::new(atom(NODE), 0, &[1, 0, 0]).expect("ref");
+    let mref = test_ref(&sched, &[1, 0, 0]);
     send_gen_call(&mut sched, &pid, &caller, &mref, add_request(20, 22));
 
     let reply = poll_reply(&mut sched, &caller, &mref, 400).expect("a reply reaches the caller");
@@ -890,7 +929,7 @@ fn raw_wire_gen_call_reaches_the_typed_service() {
     assert_eq!(foreign, 0, "no foreign message seen yet");
 
     let count_caller = spawn_caller(&mut sched);
-    let count_ref = ErlRef::new(atom(NODE), 0, &[2, 0, 0]).expect("ref");
+    let count_ref = test_ref(&sched, &[2, 0, 0]);
     send_gen_call(
         &mut sched,
         &pid,
@@ -901,7 +940,7 @@ fn raw_wire_gen_call_reaches_the_typed_service() {
     let count = poll_reply(&mut sched, &count_caller, &count_ref, 400)
         .expect("the second request type reaches the same service");
     assert!(
-        matches!(count.view(), ReprView::Int(0)),
+        count.as_int() == Some(0),
         "the second route keeps its distinct integer reply"
     );
 
@@ -925,13 +964,13 @@ fn typed_deferred_reply_keeps_the_service_responsive() {
     .expect("spawn deferred calc");
 
     let slow_caller = spawn_caller(&mut sched);
-    let slow_ref = ErlRef::new(atom(NODE), 0, &[30, 0, 0]).expect("ref");
+    let slow_ref = test_ref(&sched, &[30, 0, 0]);
     send_gen_call(
         &mut sched,
         &pid,
         &slow_caller,
         &slow_ref,
-        DreamTerm::tuple(vec![atom_term("deferred_add"), DreamTerm::from(41_i64)]),
+        EtfTerm::Tuple(vec![atom_term("deferred_add"), integer(41)]),
     );
     assert!(
         poll_reply(&mut sched, &slow_caller, &slow_ref, 20).is_none(),
@@ -939,22 +978,22 @@ fn typed_deferred_reply_keeps_the_service_responsive() {
     );
 
     let ping_caller = spawn_caller(&mut sched);
-    let ping_ref = ErlRef::new(atom(NODE), 0, &[31, 0, 0]).expect("ref");
+    let ping_ref = test_ref(&sched, &[31, 0, 0]);
     send_gen_call(
         &mut sched,
         &pid,
         &ping_caller,
         &ping_ref,
-        DreamTerm::tuple(vec![atom_term("ping")]),
+        EtfTerm::Tuple(vec![atom_term("ping")]),
     );
     let ping = poll_reply(&mut sched, &ping_caller, &ping_ref, 400)
         .expect("the service handles another call while the first reply waits");
-    assert!(matches!(ping.view(), ReprView::Int(7)));
+    assert!(ping.as_int() == Some(7));
 
     release_tx.send(()).expect("release deferred reply");
     let reply = poll_reply(&mut sched, &slow_caller, &slow_ref, 400)
         .expect("the completed future replies through the original call tag");
-    assert!(matches!(reply.view(), ReprView::Int(42)));
+    assert!(reply.as_int() == Some(42));
 
     drop(rt);
 }
@@ -963,17 +1002,19 @@ fn typed_deferred_reply_keeps_the_service_responsive() {
 async fn typed_deferred_reply_panic_exits_the_service_with_rust_panic() {
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let observer = spawn_caller(&mut sched);
+    let stop_reason = admit_owned(&sched, atom_term("stop_requested"));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("panicking_deferred"),
         DeferredLifecycle {
+            stop_reason,
             pending: None,
             termination_observer: Some(observer.clone()),
         },
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn deferred lifecycle service");
-    let monitor = ErlRef::new(atom(NODE), 0, &[95_500, 0, 0]).expect("monitor ref");
+    let monitor = test_ref(&sched, &[95_500, 0, 0]);
     let monitor_identity = common::local_ref(&sched, monitor.clone());
     assert!(
         sched
@@ -984,13 +1025,13 @@ async fn typed_deferred_reply_panic_exits_the_service_with_rust_panic() {
         "observer installs a live monitor before the deferred reply starts"
     );
     let caller = spawn_caller(&mut sched);
-    let call_ref = ErlRef::new(atom(NODE), 0, &[95_501, 0, 0]).expect("call ref");
+    let call_ref = test_ref(&sched, &[95_501, 0, 0]);
     send_gen_call(
         &mut sched,
         &pid,
         &caller,
         &call_ref,
-        DreamTerm::tuple(vec![atom_term("panic_deferred")]),
+        EtfTerm::Tuple(vec![atom_term("panic_deferred")]),
     );
 
     let mut observed = Vec::new();
@@ -1015,23 +1056,19 @@ async fn typed_deferred_reply_panic_exits_the_service_with_rust_panic() {
         Some(88),
         "the live host terminal callback runs once and its cleanup precedes DOWN"
     );
-    let ReprView::Tuple(fields) = observed[1].view() else {
+    let EtfTerm::Tuple(fields) = &observed[1] else {
         panic!("the second observer message is DOWN: {observed:?}")
     };
     assert_eq!(fields.len(), 5);
-    assert!(matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN"));
-    assert!(matches!(fields[1].view(), ReprView::Ref(reference) if reference.to_erly() == monitor));
-    assert!(matches!(fields[3].view(), ReprView::Pid(found) if found == &pid));
-    let ReprView::Tuple(reason) = fields[4].view() else {
+    assert!(matches!(&fields[0], EtfTerm::Atom(atom) if atom.as_str() == "DOWN"));
+    assert!(matches!(&fields[1], EtfTerm::Reference(reference) if reference == &monitor));
+    assert!(matches!(&fields[3], EtfTerm::Pid(found) if found == &pid.to_erly()));
+    let EtfTerm::Tuple(reason) = &fields[4] else {
         panic!("deferred reply panic retains a structured reason: {observed:?}")
     };
     assert_eq!(reason.len(), 2);
-    assert!(
-        matches!(reason[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "rust_panic")
-    );
-    assert!(
-        matches!(reason[1].view(), ReprView::Binary(message) if message == b"deferred reply failed")
-    );
+    assert!(matches!(&reason[0], EtfTerm::Atom(atom) if atom.as_str() == "rust_panic"));
+    assert!(matches!(&reason[1], EtfTerm::Binary(message) if message == b"deferred reply failed"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1039,10 +1076,12 @@ async fn stopping_typed_service_cancels_its_pending_deferred_reply() {
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let stop_reason = admit_owned(&sched, atom_term("stop_requested"));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("stopped_deferred"),
         DeferredLifecycle {
+            stop_reason,
             pending: Some(PendingProbe {
                 started: started_tx,
                 dropped: dropped_tx,
@@ -1073,8 +1112,8 @@ async fn stopping_typed_service_cancels_its_pending_deferred_reply() {
             panic!("service stop must close every monitored call, got {result:?}");
         };
         assert_eq!(
-            reason.decode::<Atom>().expect("atom reason").as_str(),
-            "stop_requested"
+            dreamvm_etf::owned_to_etf(reason).expect("atom reason"),
+            atom_term("stop_requested")
         );
     }
     dropped_rx
@@ -1087,10 +1126,12 @@ async fn vm_shutdown_cancels_pending_deferred_reply_on_borrowed_runtime() {
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let stop_reason = admit_owned(&sched, atom_term("stop_requested"));
     let pid = spawn_typed_gen_server(
         &mut sched,
         atom("shutdown_deferred"),
         DeferredLifecycle {
+            stop_reason,
             pending: Some(PendingProbe {
                 started: started_tx,
                 dropped: dropped_tx,
@@ -1174,33 +1215,24 @@ fn foreign_call_override_replies_without_crashing() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let pid = spawn_typed_gen_server(
-        &mut sched,
-        atom("calc"),
-        Calc { foreign_count: 0 },
-        rt.handle(),
-    )
-    .expect("spawn calc");
+    let pid = spawn_calc(&mut sched, atom("calc"), rt.handle()).expect("spawn calc");
 
     // A call whose payload decodes as no protocol (`{bogus, "nope"}`).
-    let garbage = DreamTerm::tuple(vec![
-        atom_term("bogus"),
-        DreamTerm::binary(b"nope".to_vec()),
-    ]);
+    let garbage = EtfTerm::Tuple(vec![atom_term("bogus"), EtfTerm::Binary(b"nope".to_vec())]);
     let bad_caller = spawn_caller(&mut sched);
-    let bad_mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("ref");
+    let bad_mref = test_ref(&sched, &[7, 0, 0]);
     send_gen_call(&mut sched, &pid, &bad_caller, &bad_mref, garbage);
 
     let foreign_reply = poll_reply(&mut sched, &bad_caller, &bad_mref, 400)
         .expect("the foreign-call override answers promptly");
     assert_eq!(
-        foreign_reply.as_atom().map(|atom| atom.atom().as_str()),
+        foreign_reply.as_atom().map(Atom::as_str),
         Some("unsupported_call")
     );
 
     // The service survived and the foreign-call mutation is retained.
     let good_caller = spawn_caller(&mut sched);
-    let good_mref = ErlRef::new(atom(NODE), 0, &[8, 0, 0]).expect("ref");
+    let good_mref = test_ref(&sched, &[8, 0, 0]);
     send_gen_call(
         &mut sched,
         &pid,
@@ -1224,23 +1256,17 @@ fn foreign_call_override_replies_without_crashing() {
 fn foreign_casts_and_info_messages_preserve_updated_state() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let pid = spawn_typed_gen_server(
-        &mut sched,
-        atom("calc"),
-        Calc { foreign_count: 0 },
-        rt.handle(),
-    )
-    .expect("spawn calc");
+    let pid = spawn_calc(&mut sched, atom("calc"), rt.handle()).expect("spawn calc");
 
     send_message(
         &mut sched,
         &pid,
-        DreamTerm::tuple(vec![atom_term("$gen_cast"), atom_term("bogus")]),
+        EtfTerm::Tuple(vec![atom_term("$gen_cast"), atom_term("bogus")]),
     );
     send_message(&mut sched, &pid, atom_term("also_bogus"));
 
     let caller = spawn_caller(&mut sched);
-    let mref = ErlRef::new(atom(NODE), 0, &[10, 0, 0]).expect("ref");
+    let mref = test_ref(&sched, &[10, 0, 0]);
     send_gen_call(&mut sched, &pid, &caller, &mref, add_request(2, 3));
     let reply = poll_reply(&mut sched, &caller, &mref, 400).expect("the service still replies");
     let (sum, foreign_count) = sum_and_foreign(&reply);
@@ -1277,18 +1303,24 @@ fn default_foreign_call_stops_with_the_exact_bad_call_request() {
     let Err(CallError::ServerDown(reason)) = result else {
         panic!("unknown typed call must stop promptly, got {result:?}");
     };
-    let (tag, request): (Atom, UnknownCall) = reason.decode().expect("{bad_call, Request} reason");
-    assert_eq!(tag.as_str(), "bad_call");
+    let projected = dreamvm_etf::owned_to_etf(reason.clone()).expect("project bad-call reason");
     assert_eq!(
-        request.value, 41,
-        "the undecodable request is preserved exactly"
+        projected,
+        EtfTerm::Tuple(vec![
+            atom_term("bad_call"),
+            EtfTerm::Tuple(vec![atom_term("unknown_call"), integer(41)])
+        ]),
+        "exact undecodable request"
     );
     let terminated_reason = terminated
         .lock()
         .expect("termination probe lock")
         .clone()
         .expect("terminate receives the reason before the process exits");
-    assert_eq!(terminated_reason, reason);
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(terminated_reason).expect("termination reason"),
+        projected
+    );
 
     drop(vm);
     drop(rt);
@@ -1298,89 +1330,140 @@ fn default_foreign_call_stops_with_the_exact_bad_call_request() {
 fn owned_binary_keeps_one_arc_backing_across_the_typed_call_path() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    spawn_typed_gen_server(
+    let pid = spawn_typed_gen_server(
         &mut sched,
         atom("echo_owned"),
         EchoOwnedService,
         rt.handle(),
     )
-    .expect("spawn owned-term echo");
-    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
-
-    let request = OwnedTerm::from_raw(&DreamTerm::binary(vec![0x5a; 256 * 1024]));
-    let request_bytes = request
-        .borrow()
-        .raw()
-        .as_binary()
-        .expect("request is a binary");
-    let request_ptr = request_bytes.as_ptr();
-    let reply: OwnedTerm = vm
-        .node()
-        .call_blocking(
-            atom("echo_owned"),
-            EchoOwned(request),
-            Duration::from_secs(2),
+    .expect("spawn owned echo");
+    let caller = spawn_caller(&mut sched);
+    let tag = test_ref(&sched, &[90_001, 0, 0]);
+    let request = admit_owned(&sched, EtfTerm::Binary(vec![0x5a; 256 * 1024]));
+    let request_backing = binary_backing(&request);
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed((
+        atom("$gen_call"),
+        (caller.clone(), common::local_ref(&sched, tag.clone())),
+        request,
+    ));
+    sched
+        .host_op_sender()
+        .send_selected_host_source(
+            caller.clone(),
+            dreamvm_node_substrate::SendDest::LocalPid(pid),
+            source,
         )
-        .expect("owned echo reply");
-    let reply_bytes = reply.borrow().raw().as_binary().expect("reply is a binary");
-
+        .expect("enqueue owned call");
+    let mut reply = None;
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        if let Some(message) = pop_owned_message(&mut sched, &caller) {
+            reply = Some(message);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reply = reply.expect("owned echo reply");
     assert_eq!(
-        reply_bytes.as_ptr(),
-        request_ptr,
-        "the shared Arc<[u8]> backing must not be reallocated"
+        binary_backing(&reply),
+        request_backing,
+        "same retained binary lease across mailbox/callback/reply"
     );
-    assert_eq!(reply_bytes.len(), 256 * 1024);
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(reply).expect("observe reply"),
+        EtfTerm::Tuple(vec![
+            EtfTerm::Reference(tag),
+            EtfTerm::Binary(vec![0x5a; 256 * 1024])
+        ])
+    );
+}
 
-    drop(vm);
-    drop(rt);
+fn binary_backing(source: &OwnedTerm) -> (usize, usize) {
+    use dreamvm_term::{
+        OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
+        OwnedTermVisitCursorProgress,
+    };
+    struct Probe(Option<(usize, usize)>);
+    impl OwnedTermBoundedVisitor for Probe {
+        type Error = ();
+        fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), ()> {
+            if let OwnedTermBoundedVisitEvent::BeginBinary { refc_info, .. } = event {
+                let info = refc_info.expect("large binary retains a lease");
+                assert!(
+                    self.0.replace((info.id, info.size)).is_none(),
+                    "one binary in source"
+                );
+            }
+            Ok(())
+        }
+    }
+    let mut probe = Probe(None);
+    let mut cursor = OwnedTermVisitCursor::new(source.clone());
+    loop {
+        match cursor
+            .resume(&mut probe, 64)
+            .expect("bounded owned projection")
+        {
+            OwnedTermVisitCursorProgress::Pending { .. } => {}
+            OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                cursor
+                    .reserve_work_capacity(required)
+                    .expect("projection workspace");
+            }
+            OwnedTermVisitCursorProgress::Ready { .. } => break,
+        }
+    }
+    probe.0.expect("binary lease observed")
 }
 
 #[test]
 fn beam_constructor_failures_leave_the_name_available_for_retry() {
     let rt = runtime();
-    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let name = atom("calc");
-    let name_index = AtomIndex::pack(name.clone(), 0, 0);
-
-    let failed = spawn_registered_typed_gen_server::<Calc, Vec<i64>, Atom, _>(
-        &mut sched,
-        name.clone(),
-        OffHeapTerm::detach(&DreamTerm::nil()),
-        rt.handle(),
-        |_| Err(atom("bad_init")),
+    let unsupported_reply = admit_owned(&sched, atom_term("unsupported_call"));
+    let vm =
+        SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone()).expect("runtime starts");
+    let failed = vm.node().spawn_service_blocking(
+        ServiceSpec::typed(|| Err::<Calc, Atom>(atom("bad_init"))).registered(name.clone()),
     );
-    assert!(failed.is_err());
-    assert!(sched.process_services().whereis_name(&name_index).is_none());
-
-    let panicked = spawn_registered_typed_gen_server::<Calc, Vec<i64>, Atom, _>(
-        &mut sched,
-        name.clone(),
-        OffHeapTerm::detach(&DreamTerm::nil()),
-        rt.handle(),
-        |_| -> Result<Calc, Atom> { panic!("constructor exploded") },
+    assert!(
+        matches!(
+            failed,
+            Err(dreamvm_host_runtime::SpawnError::InitFailed { .. })
+        ),
+        "constructor error must be preserved: {failed:?}"
     );
-    assert!(panicked.is_err());
-    assert!(sched.process_services().whereis_name(&name_index).is_none());
-
-    spawn_typed_gen_server(&mut sched, name, Calc { foreign_count: 0 }, rt.handle())
-        .expect("the same name can be used after both failed starts");
-
-    drop(rt);
+    let panicked = vm.node().spawn_service_blocking(
+        ServiceSpec::typed(|| -> Result<Calc, Atom> { panic!("constructor exploded") })
+            .registered(name.clone()),
+    );
+    let Err(dreamvm_host_runtime::SpawnError::InitFailed { reason }) = panicked else {
+        panic!("typed constructor panic preserves an init reason: {panicked:?}")
+    };
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(reason).expect("constructor panic reason"),
+        EtfTerm::Tuple(vec![
+            atom_term("rust_panic"),
+            EtfTerm::Binary(b"constructor exploded".to_vec())
+        ])
+    );
+    vm.node()
+        .spawn_service_blocking(
+            ServiceSpec::typed(move || Calc {
+                foreign_count: 0,
+                unsupported_reply: unsupported_reply.clone(),
+            })
+            .registered(name),
+        )
+        .expect("same name usable after both failed starts");
 }
 
-/// (a) A native `Node::call` speaks the SAME `Add` type the service is written
-/// against -- one protocol definition, caller-side and server-side, end to end.
 #[test]
 fn native_node_call_speaks_the_same_protocol() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    spawn_typed_gen_server(
-        &mut sched,
-        atom("calc"),
-        Calc { foreign_count: 0 },
-        rt.handle(),
-    )
-    .expect("spawn calc");
+    spawn_calc(&mut sched, atom("calc"), rt.handle()).expect("spawn calc");
 
     let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
@@ -1426,62 +1509,31 @@ fn native_node_call_speaks_the_same_protocol() {
 }
 
 /// A `sys:get_state`-shaped round trip against a native typed gen_server
-/// returns `{ok, State}` where State is the `Inspect`-rendered map -- rendered
-/// WHERE the state lives (synchronously in the drive task's handle_sys), with
-/// the `#[inspect(redact)]` field replaced by `'$redacted'`. This is the
-/// transport `dreamvm_native:get_state/1` rides.
+/// returns `{ok, State}` using the same system-message transport as
+/// `dreamvm_native:get_state/1`. The service retains a canonical map admitted
+/// by its scheduler, with the secret token represented only as `'$redacted'`.
+/// The drive task's `inspect_state` hook returns that immutable owner.
 #[test]
 fn sys_get_state_returns_the_inspect_rendered_state() {
     let rt = runtime();
     let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-    let pid = spawn_typed_gen_server(
-        &mut sched,
-        atom("session"),
-        Session {
-            state: SessionState {
-                hits: 3,
-                token: 999,
-            },
-        },
-        rt.handle(),
-    )
-    .expect("spawn session");
+    let session = Session::new(&sched, 3);
+    let pid = spawn_typed_gen_server(&mut sched, atom("session"), session, rt.handle())
+        .expect("spawn session");
 
     let caller = spawn_caller(&mut sched);
-    let tag = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("ref");
+    let tag = test_ref(&sched, &[9, 0, 0]);
     send_sys_get_state(&mut sched, &pid, &caller, &tag);
 
     let reply = poll_reply(&mut sched, &caller, &tag, 400).expect("a get_state reply arrives");
 
-    // reply = {ok, #{hits => 3, token => '$redacted'}}
-    let ReprView::Tuple(ok_pair) = reply.view() else {
-        panic!("expected {{ok, Map}}, got {:?}", reply.view())
+    let EtfTerm::Tuple(ok_pair) = &reply else {
+        panic!("expected system acknowledgement")
     };
     assert_eq!(ok_pair.len(), 2);
-    assert!(
-        matches!(ok_pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-        "the sys reply is OTP-verbatim {{ok, State}}"
-    );
-    let map = &ok_pair[1];
-    let get = |key: &str| match map.view() {
-        ReprView::Map(sm) => sm
-            .as_slice()
-            .iter()
-            .find(|(k, _)| matches!(k.view(), ReprView::Atom(a) if a.atom().as_str() == key))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| panic!("key {key} not in rendered state")),
-        other => panic!("expected a map, got {other:?}"),
-    };
-    assert_eq!(
-        get("hits"),
-        DreamTerm::from(3_i64),
-        "a plain field renders its value"
-    );
-    assert!(
-        matches!(get("token").view(), ReprView::Atom(a) if a.atom().as_str() == "$redacted"),
-        "a #[inspect(redact)] field never surfaces its value"
-    );
+    assert_eq!(ok_pair[0], atom_term("ok"));
+    assert_state_map(&ok_pair[1], 3);
 
     drop(rt);
 }
@@ -1501,18 +1553,9 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
     let mut sched = common::scheduler_on_node(AtomTable::default(), bifs, Some(NODE));
     load_get_state_probe(&mut sched);
 
-    let pid = spawn_typed_gen_server(
-        &mut sched,
-        atom("session"),
-        Session {
-            state: SessionState {
-                hits: 3,
-                token: 999,
-            },
-        },
-        rt.handle(),
-    )
-    .expect("spawn session");
+    let session = Session::new(&sched, 3);
+    let pid = spawn_typed_gen_server(&mut sched, atom("session"), session, rt.handle())
+        .expect("spawn session");
 
     let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
         .expect("scheduler runtime starts");
@@ -1522,28 +1565,17 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
         .expect("spawned process PID belongs to this VM");
     let state: dreamvm_nif::OwnedTerm = vm
         .node()
-        .eval_blocking(
+        .eval_selected_sources_blocking(
             "native_get_state_probe",
             "get_state",
-            &[process],
+            vec![dreamvm_nif::SelectedEncodeSource::from_owned(process)],
             Duration::from_secs(2),
         )
         .expect("get_state succeeds");
-    let raw = state.borrow().raw();
-    let ReprView::Map(map) = raw.view() else {
-        panic!("expected rendered state map, got {:?}", raw.view())
-    };
-    let field = |name: &str| {
-        map.as_slice()
-            .iter()
-            .find(|(key, _)| {
-                matches!(key.view(), ReprView::Atom(atom) if atom.atom().as_str() == name)
-            })
-            .map(|(_, value)| value.clone())
-            .unwrap_or_else(|| panic!("missing {name}"))
-    };
-    assert_eq!(field("hits"), DreamTerm::from(3_i64));
-    assert!(matches!(field("token").view(), ReprView::Atom(a) if a.atom().as_str() == "$redacted"));
+    assert_state_map(
+        &dreamvm_etf::owned_to_etf(state).expect("project state map"),
+        3,
+    );
 }
 
 #[test]

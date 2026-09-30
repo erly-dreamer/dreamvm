@@ -3993,6 +3993,20 @@ impl Scheduler {
         self.kernel.channel_alias_count_for_runtime_observation()
     }
 
+    /// Take one immutable mailbox message through its exact resident heap scope.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_take_mailbox_message(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<
+        Option<dreamvm_term::OwnedTerm>,
+        crate::process_kernel::SelectedFileDeviceMailboxTakeFailure,
+    > {
+        self.claim_test_resident_home();
+        self.kernel.test_take_mailbox_message(pid)
+    }
+
     /// Run one storage-independent resident operation for an integration test.
     ///
     /// This is test instrumentation, not runtime resident authority. The
