@@ -923,6 +923,50 @@ impl DreamSubstrateTx {
             })
     }
 
+    /// Prepare an ETF hosted-exit source before its terminal completion.
+    #[doc(hidden)]
+    pub async fn prepare_hosted_exit_etf(
+        &mut self,
+        pid: Pid,
+        reason: &EtfTerm,
+    ) -> Result<dreamvm_term::OwnedTerm, SubstrateError> {
+        let source = SelectedHostedExitSource::from_etf(reason, &self.identity_domain)
+            .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
+        self.prepare_hosted_exit_source(pid, source).await
+    }
+
+    /// Prepare the exact owned hosted-exit source before completion.
+    #[doc(hidden)]
+    pub async fn prepare_hosted_exit_owned(
+        &mut self,
+        pid: Pid,
+        reason: dreamvm_term::OwnedTerm,
+    ) -> Result<dreamvm_term::OwnedTerm, SubstrateError> {
+        self.prepare_hosted_exit_source(pid, SelectedHostedExitSource::from_owned(reason))
+            .await
+    }
+
+    async fn prepare_hosted_exit_source(
+        &mut self,
+        pid: Pid,
+        source: SelectedHostedExitSource,
+    ) -> Result<dreamvm_term::OwnedTerm, SubstrateError> {
+        let pid = self.import_source_erased_pid(pid);
+        let (ack, reply) = SelectedHostedExitAck::channel();
+        self.tx
+            .send_hosted_exit_source(pid, source, Some(ack))
+            .map_err(|source| {
+                drop(source);
+                SubstrateError::ChannelClosed
+            })?;
+        match reply.await {
+            Ok(SelectedHostedExitBuildOutcome::Ready(reason)) => Ok(reason),
+            Ok(SelectedHostedExitBuildOutcome::Rejected) | Err(_) => {
+                Err(SubstrateError::ChannelClosed)
+            }
+        }
+    }
+
     /// Build and park one typed selected hosted-exit reason, returning the
     /// exact canonical owner used by the termination callback.
 

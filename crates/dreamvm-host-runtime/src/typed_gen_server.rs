@@ -1108,7 +1108,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
         async move { serve_typed_owned::<T>(tx, timer, pid, state, delivery).await }
     }
 
-    fn stop_continue(
+    async fn stop_continue(
         _tx: &mut DreamSubstrateTx,
         _pid: &DreamPid,
         _reason: EtfTerm,

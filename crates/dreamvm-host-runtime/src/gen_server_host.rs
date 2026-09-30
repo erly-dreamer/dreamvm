@@ -610,7 +610,7 @@ pub(crate) trait HostedDriver: Send + 'static {
         pid: &DreamPid,
         reason: EtfTerm,
         state: Self::State,
-    );
+    ) -> impl Future<Output = ()> + Send;
 
     fn terminate_from_vm_exit(
         tx: &mut DreamSubstrateTx,
@@ -911,25 +911,25 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         state: Self::State,
         delivery: dreamvm_messaging::OpenGenServerDelivery,
     ) -> impl Future<Output = Served<Self::State>> + Send {
-        async move { serve_one_facade_owned::<G>(tx, timer, pid, atom_table, state, delivery) }
+        async move { serve_one_facade_owned::<G>(tx, timer, pid, atom_table, state, delivery).await }
     }
 
-    fn stop_continue(
+    async fn stop_continue(
         tx: &mut DreamSubstrateTx,
         pid: &DreamPid,
         reason: EtfTerm,
         state: Self::State,
     ) {
-        let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
+        let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
         let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut context = raw::Context::new(&state.reply_router);
             G::terminate(reason.clone(), state.inner, &mut context);
         }));
-        if fenced {
-            complete_hosted_exit_etf(tx, pid, reason);
-        }
         if let Err(payload) = termination {
             std::panic::resume_unwind(payload);
+        }
+        if fenced {
+            complete_hosted_exit_etf(tx, pid, reason);
         }
     }
 
@@ -1888,7 +1888,7 @@ async fn drive_inner<D: HostedDriver>(
                 return;
             }
             ContinueControl::Stop { reason, state } => {
-                D::stop_continue(&mut tx, &pid, reason, state);
+                D::stop_continue(&mut tx, &pid, reason, state).await;
                 return;
             }
         }
@@ -1907,37 +1907,26 @@ async fn drive_inner<D: HostedDriver>(
     while let Some(event) = inbound_rx.recv().await {
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-
-                {
-                    let Some(delivery) =
-                        classify_owned_gen_server_message(dream_term.into_inner()).await
-                    else {
-                        continue;
-                    };
-                    let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
-                        continue;
-                    };
-                    match D::serve_one_owned(
-                        &mut tx,
-                        &mut timer,
-                        &pid,
-                        &atom_table,
-                        state,
-                        delivery,
-                    )
+                let Some(delivery) =
+                    classify_owned_gen_server_message(dream_term.into_inner()).await
+                else {
+                    continue;
+                };
+                let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
+                    continue;
+                };
+                match D::serve_one_owned(&mut tx, &mut timer, &pid, &atom_table, state, delivery)
                     .await
-                    {
-                        Served::Continue(next) | Served::Hibernate(next) => state = next,
-                        Served::SubstrateClosed(state) => {
-                            D::shutdown(&mut tx, &pid, state);
-                            return;
-                        }
-                        Served::Stopped => return,
+                {
+                    Served::Continue(next) | Served::Hibernate(next) => state = next,
+                    Served::SubstrateClosed(state) => {
+                        D::shutdown(&mut tx, &pid, state);
+                        return;
                     }
+                    Served::Stopped => return,
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-
                 {
                     let termination =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2012,7 +2001,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                 return;
             }
             ContinueControl::Stop { reason, state } => {
-                D::stop_continue(&mut tx, &pid, reason, state);
+                D::stop_continue(&mut tx, &pid, reason, state).await;
                 return;
             }
         }
@@ -2041,8 +2030,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                     match D::resume(dormant) {
                         Ok(next_state) => state = next_state,
                         Err(reason) => {
-
-                            if begin_selected_hosted_exit(&mut tx, &pid, reason) {
+                            if begin_selected_hosted_exit(&mut tx, &pid, reason).await {
                                 complete_hosted_exit_owned(&mut tx, &pid);
                             }
                             return;
@@ -2069,7 +2057,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                                 // exactly what could not be rebuilt. Exit with the
                                 // author's reason and let the supervisor restart.
 
-                                if begin_selected_hosted_exit(&mut tx, &pid, reason) {
+                                if begin_selected_hosted_exit(&mut tx, &pid, reason).await {
                                     complete_hosted_exit_owned(&mut tx, &pid);
                                 }
                                 return;
@@ -2084,41 +2072,30 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
         let Some(event) = next else { break };
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-
-                {
-                    let Some(delivery) =
-                        classify_owned_gen_server_message(dream_term.into_inner()).await
-                    else {
-                        continue;
-                    };
-                    let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
-                        continue;
-                    };
-                    match D::serve_one_owned(
-                        &mut tx,
-                        &mut timer,
-                        &pid,
-                        &atom_table,
-                        state,
-                        delivery,
-                    )
+                let Some(delivery) =
+                    classify_owned_gen_server_message(dream_term.into_inner()).await
+                else {
+                    continue;
+                };
+                let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
+                    continue;
+                };
+                match D::serve_one_owned(&mut tx, &mut timer, &pid, &atom_table, state, delivery)
                     .await
-                    {
-                        Served::Continue(nxt) => state = nxt,
-                        Served::Hibernate(nxt) => {
-                            state = nxt;
-                            hibernate_now = true;
-                        }
-                        Served::SubstrateClosed(state) => {
-                            D::shutdown(&mut tx, &pid, state);
-                            return;
-                        }
-                        Served::Stopped => return,
+                {
+                    Served::Continue(nxt) => state = nxt,
+                    Served::Hibernate(nxt) => {
+                        state = nxt;
+                        hibernate_now = true;
                     }
+                    Served::SubstrateClosed(state) => {
+                        D::shutdown(&mut tx, &pid, state);
+                        return;
+                    }
+                    Served::Stopped => return,
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-
                 {
                     let termination =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2146,7 +2123,7 @@ pub(crate) enum Served<S> {
     Stopped,
 }
 
-fn serve_one_facade_owned<G: RawGenServer>(
+async fn serve_one_facade_owned<G: RawGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
     pid: &DreamPid,
@@ -2178,11 +2155,13 @@ fn serve_one_facade_owned<G: RawGenServer>(
                 state.reply_router,
                 reply,
             )
+            .await
         }
         OpenGenServerDelivery::Cast(msg) => {
             let msg = dreamvm_etf::owned_to_etf(msg)
                 .expect("a classified selected cast payload is valid ETF");
             apply_selected_facade_event::<G>(tx, timer, pid, state, SubstrateEvent::Cast { msg })
+                .await
         }
         OpenGenServerDelivery::System {
             request,
@@ -2217,11 +2196,13 @@ fn serve_one_facade_owned<G: RawGenServer>(
                     message,
                 },
             )
+            .await
         }
         OpenGenServerDelivery::Info(msg) => {
             let msg = dreamvm_etf::owned_to_etf(msg)
                 .expect("a classified selected info payload is valid ETF");
             apply_selected_facade_event::<G>(tx, timer, pid, state, SubstrateEvent::Message(msg))
+                .await
         }
         OpenGenServerDelivery::Timeout { message, .. } => {
             drop(message);
@@ -2230,7 +2211,7 @@ fn serve_one_facade_owned<G: RawGenServer>(
     }
 }
 
-fn apply_selected_facade_event<G: RawGenServer>(
+async fn apply_selected_facade_event<G: RawGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
     pid: &DreamPid,
@@ -2249,15 +2230,15 @@ fn apply_selected_facade_event<G: RawGenServer>(
         },
         ApplyResult::Hibernate(next) => Served::Hibernate(next),
         ApplyResult::Stop { reason, state } => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
+            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
             let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 <FacadeAdapter<G> as GenServer>::terminate(reason.clone(), state);
             }));
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reason);
-            }
             if let Err(payload) = termination {
                 std::panic::resume_unwind(payload);
+            }
+            if fenced {
+                complete_hosted_exit_etf(tx, pid, reason);
             }
             Served::Stopped
         }
@@ -2267,23 +2248,23 @@ fn apply_selected_facade_event<G: RawGenServer>(
             reason,
             state,
         } => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
+            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
             let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 <FacadeAdapter<G> as GenServer>::terminate(reason.clone(), state);
             }));
             let _ = tx.reply_gen_call(&envelope, reply_term);
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reason);
-            }
             if let Err(payload) = termination {
                 std::panic::resume_unwind(payload);
+            }
+            if fenced {
+                complete_hosted_exit_etf(tx, pid, reason);
             }
             Served::Stopped
         }
     }
 }
 
-fn apply_selected_facade_call_reply<G: RawGenServer>(
+async fn apply_selected_facade_call_reply<G: RawGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
     pid: &DreamPid,
@@ -2302,7 +2283,8 @@ fn apply_selected_facade_call_reply<G: RawGenServer>(
                     error,
                     reply.state,
                     reply_router,
-                );
+                )
+                .await;
             }
             Served::Continue(FacadeState {
                 inner: reply.state,
@@ -2319,7 +2301,8 @@ fn apply_selected_facade_call_reply<G: RawGenServer>(
                     error,
                     reply.state,
                     reply_router,
-                );
+                )
+                .await;
             }
             let state = FacadeState {
                 inner: reply.state,
@@ -2340,7 +2323,8 @@ fn apply_selected_facade_call_reply<G: RawGenServer>(
                     error,
                     reply.state,
                     reply_router,
-                );
+                )
+                .await;
             }
             Served::Hibernate(FacadeState {
                 inner: reply.state,
@@ -2366,7 +2350,7 @@ fn apply_selected_facade_call_reply<G: RawGenServer>(
             reply_router,
         }),
         raw::CallReply::Stop(reply) => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reply.reason.clone());
+            let fenced = begin_hosted_exit_etf(tx, pid, reply.reason.clone()).await;
             let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut context = raw::Context::new(&reply_router);
                 G::terminate(reply.reason.clone(), reply.state, &mut context);
@@ -2379,25 +2363,25 @@ fn apply_selected_facade_call_reply<G: RawGenServer>(
                     "raw gen_server stop reply could not be converted; callback stop reason wins"
                 );
             }
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reply.reason);
-            }
             if let Err(payload) = termination {
                 std::panic::resume_unwind(payload);
+            }
+            if fenced {
+                complete_hosted_exit_etf(tx, pid, reply.reason);
             }
             Served::Stopped
         }
         raw::CallReply::StopNoReply { reason, state } => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
+            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
             let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut context = raw::Context::new(&reply_router);
                 G::terminate(reason.clone(), state, &mut context);
             }));
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reason);
-            }
             if let Err(payload) = termination {
                 std::panic::resume_unwind(payload);
+            }
+            if fenced {
+                complete_hosted_exit_etf(tx, pid, reason);
             }
             Served::Stopped
         }
@@ -2418,7 +2402,7 @@ fn queue_facade_reply(
     }
 }
 
-fn stop_for_term_conversion<G: RawGenServer>(
+async fn stop_for_term_conversion<G: RawGenServer>(
     tx: &mut DreamSubstrateTx,
     pid: &DreamPid,
     reason_tag: &'static str,
@@ -2433,22 +2417,26 @@ fn stop_for_term_conversion<G: RawGenServer>(
             EtfTerm::Binary(error.to_string().into_bytes()),
         ]),
     };
-    let fenced = begin_hosted_exit_etf(tx, pid, callback_reason.clone());
+    let fenced = begin_hosted_exit_etf(tx, pid, callback_reason.clone()).await;
     let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut context = raw::Context::new(&reply_router);
         G::terminate(callback_reason.clone(), state, &mut context);
     }));
-    if fenced {
-        complete_hosted_exit_etf(tx, pid, callback_reason);
-    }
     if let Err(payload) = termination {
         std::panic::resume_unwind(payload);
+    }
+    if fenced {
+        complete_hosted_exit_etf(tx, pid, callback_reason);
     }
     Served::Stopped
 }
 
-fn begin_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: EtfTerm) -> bool {
-    if tx.begin_hosted_exit_etf(pid.to_erly(), reason).is_err() {
+async fn begin_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: EtfTerm) -> bool {
+    if tx
+        .prepare_hosted_exit_etf(pid.to_erly(), &reason)
+        .await
+        .is_err()
+    {
         tx.terminate_local(&pid.to_erly());
         false
     } else {
@@ -2461,15 +2449,17 @@ fn complete_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: E
     complete_hosted_exit_owned(tx, pid);
 }
 
-fn begin_selected_hosted_exit(
+async fn begin_selected_hosted_exit(
     tx: &mut DreamSubstrateTx,
     pid: &DreamPid,
     reason: SelectedHostedExitReason,
 ) -> bool {
     let result = match reason {
-        SelectedHostedExitReason::Etf(reason) => tx.begin_hosted_exit_etf(pid.to_erly(), reason),
+        SelectedHostedExitReason::Etf(reason) => {
+            tx.prepare_hosted_exit_etf(pid.to_erly(), &reason).await
+        }
         SelectedHostedExitReason::Owned(reason) => {
-            tx.begin_hosted_exit_owned(pid.to_erly(), reason)
+            tx.prepare_hosted_exit_owned(pid.to_erly(), reason).await
         }
     };
     if result.is_err() {
