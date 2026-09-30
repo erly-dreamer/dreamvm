@@ -21392,7 +21392,8 @@ impl RegionSetOwner {
         }
 
         // Ordinary result builders use the selected audited cons writer when
-        // its complete plan fits vacant capacity. No root moves on this path.
+        // its complete plan fits vacant capacity. Capacity misses reuse the
+        // existing complete-root growth transaction.
         if plan.nodes.len() <= 64
             && plan.cold_descriptors == 0
             && plan.young_binary_words == 0
@@ -21400,14 +21401,22 @@ impl RegionSetOwner {
                 .nodes
                 .iter()
                 .all(|node| matches!(node, TermBuildNode::Cons { .. }))
-            && let Some(commit) = self.try_install_prepared_cons_build(
+        {
+            if let Some(commit) = self.try_install_prepared_cons_build(
                 lease,
                 &existing_roots,
                 &plan,
                 binary_vheap_base,
-            )?
-        {
-            return Ok(commit);
+            )? {
+                return Ok(commit);
+            }
+            // The complete admitted cohort also serves the existing moving
+            // cons writer. Its growth leaves spare capacity for later builds.
+            return self
+                .install_prepared_cons_build_growing(
+                    lease, existing_roots, &plan, binary_vheap_base,
+                )
+                .map(|(commit, _work)| commit);
         }
 
         let prepared = self.prepare_term_build_candidate(
@@ -23173,7 +23182,17 @@ impl RegionSetOwner {
         let record_bytes = DescriptorRecordKind::ALL.iter()
             .map(|kind| kind.layout().size().saturating_add(kind.layout().align()))
             .max().unwrap_or(0);
-        let added = plan.direct_words.saturating_mul(16)
+        let cons_growth_words = if plan.is_bounded_cons_build()
+            && source.descriptor.young_len.checked_add(plan.direct_words)
+                .is_some_and(|needed| needed > source.descriptor.young_capacity)
+        {
+            Self::cons_build_growth_capacity(source.descriptor, plan.direct_words)?
+                .saturating_sub(source.descriptor.young_capacity)
+        } else {
+            0
+        };
+        let added = cons_growth_words.saturating_mul(16)
+            .saturating_add(plan.direct_words.saturating_mul(16))
             .saturating_add(plan.cold_descriptors.saturating_mul(
                 record_bytes.saturating_add(size_of::<ColdDescriptorSlot>())))
             .saturating_add(existing_root_count.saturating_mul(8))
@@ -67936,7 +67955,7 @@ mod tests {
         let old = owner
             .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
             .unwrap();
-        let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+        let make_plan = || PreparedTermBuildPlan::build(2, |builder, roots| {
             let head = builder.existing(roots.get(0).unwrap())?;
             let mut tail = builder.existing(roots.get(1).unwrap())?;
             for _ in 0..8 {
@@ -67945,7 +67964,14 @@ mod tests {
             builder.select_result(tail)
         })
         .unwrap();
+        let plan = make_plan();
         assert!(plan.is_bounded_cons_build());
+        let appended_plan = make_plan()
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                0, 2,
+            )
+            .unwrap();
         let plan = plan
             .prepare_same_vm_process_term_build_with_transient_pins(
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
@@ -67966,10 +67992,11 @@ mod tests {
         // The slow caller supplies its complete collector prefix. This case
         // uses the same roots as the selected cohort, as ordinary source pins
         // would be appended and rebound by the GC facade.
-        let (grown, work) = owner
-            .install_prepared_cons_build_growing(&domain.lease, Box::new([young, old]), &plan, base)
+        let grown = owner
+            .install_prepared_term_build(
+                &domain.lease, Box::new([young, old]), base, plan,
+            )
             .unwrap();
-        assert!(work > 0);
         let rewritten = grown.rewritten_existing_roots.unwrap();
         let identity = owner.root_scan_identity(&domain.lease).unwrap();
         assert!(owner.shallow_validate_root_word(&identity, young).is_err());
@@ -67982,7 +68009,7 @@ mod tests {
                 &domain.lease,
                 Box::new([rewritten[0], first, preserved_old]),
                 base,
-                plan,
+                appended_plan,
             )
             .unwrap();
         assert!(appended.rewritten_existing_roots.is_none());

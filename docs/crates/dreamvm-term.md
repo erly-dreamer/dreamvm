@@ -22,6 +22,11 @@ root admission or candidate allocation. Flat maps reserve their child boxes and
 record bytes in the same unpublished candidate as enclosing tuples and conses;
 no live owner grows before a later fallible map append.
 
+Ordinary bounded cons builds use the existing nonmoving writer and, on a
+capacity miss, its complete-root growth transaction. The same admitted root
+cohort is rewritten, and growth leaves capacity for subsequent cons builds.
+The precharge includes the enlarged destination before owner withdrawal.
+
 Map selection validates the complete exported result cohort, including resident
 pins. Binary heap import accounting scans only newly imported result roots;
 resident selections retain their existing generation and base accounting.
