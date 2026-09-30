@@ -1,6 +1,6 @@
 use dreamvm_ir::{BsFieldFlags, BsMatchCommand, DreamModule, ModuleValue, Register};
 use dreamvm_native_code::{ArtifactManifestError, ArtifactMaterial, ArtifactMaterialKind};
-use dreamvm_term::Term;
+use erly_etf::Term;
 
 use crate::context::MaterialOperand;
 
@@ -10,14 +10,6 @@ const MATERIAL_HEADER_LEN: usize = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ArtifactMaterialEncodingError {
-    #[error(
-        "material kind {kind:?} contains a term that cannot be encoded as portable ETF: {source}"
-    )]
-    TermEtf {
-        kind: ArtifactMaterialKind,
-        #[source]
-        source: dreamvm_etf::EtfError,
-    },
     #[error("material kind {kind:?} contains too many elements: {count}")]
     TooManyElements {
         kind: ArtifactMaterialKind,
@@ -124,7 +116,7 @@ pub enum StaticArtifactMaterialDecodeError {
         kind: ArtifactMaterialKind,
         /// ETF decoder failure.
         #[source]
-        source: dreamvm_etf::EtfError,
+        source: erly_etf::DecodeError,
     },
     /// An ETF field contains bytes after its first complete term.
     #[error(
@@ -336,21 +328,81 @@ fn decode_term(
     kind: ArtifactMaterialKind,
     bytes: &[u8],
 ) -> Result<Term, StaticArtifactMaterialDecodeError> {
-    let (term, consumed) = dreamvm_etf::binary_to_term_used(bytes)
-        .map_err(|source| StaticArtifactMaterialDecodeError::TermEtf { kind, source })?;
-    if consumed != bytes.len() {
-        return Err(StaticArtifactMaterialDecodeError::TrailingTermBytes {
-            kind,
-            consumed,
-            encoded: bytes.len(),
-        });
+    let term = erly_etf::decode_with_prefix(bytes).map_err(|source| match source {
+        erly_etf::DecodeError::TrailingBytes(remaining) => {
+            StaticArtifactMaterialDecodeError::TrailingTermBytes {
+                kind,
+                consumed: bytes.len() - remaining,
+                encoded: bytes.len(),
+            }
+        }
+        source => StaticArtifactMaterialDecodeError::TermEtf { kind, source },
+    })?;
+    if !material_scalar_encodings_are_canonical(&term) {
+        return Err(StaticArtifactMaterialDecodeError::NonCanonicalTermEtf { kind });
     }
-    let canonical = dreamvm_etf::term_to_binary(&term)
-        .map_err(|source| StaticArtifactMaterialDecodeError::TermEtf { kind, source })?;
+    let canonical = erly_etf::encode_with_prefix(&term);
     if canonical != bytes {
         return Err(StaticArtifactMaterialDecodeError::NonCanonicalTermEtf { kind });
     }
     Ok(term)
+}
+
+// The wire format distinguishes INTEGER_EXT and SMALL_INTEGER_EXT. Artifact
+// identity uses OTP's minimum integer tag and zero bitstring padding,
+// including inside compound values.
+// The shared ETF codec remains the only byte encoder and decoder.
+fn material_scalar_encodings_are_canonical(root: &Term) -> bool {
+    let mut pending = vec![root];
+    while let Some(term) = pending.pop() {
+        match term {
+            Term::Integer(value) if u8::try_from(*value).is_ok() => return false,
+            Term::BigInt(value) => {
+                if value.digits.is_empty()
+                    || value.digits.last() == Some(&0)
+                    || erly_etf::term_to_i64(term)
+                        .and_then(|value| i32::try_from(value).ok())
+                        .is_some()
+                {
+                    return false;
+                }
+            }
+            Term::BitBinary(value) => {
+                let bits = value.bits_in_last_byte();
+                if !(1..8).contains(&bits)
+                    || value.bytes().last().is_some_and(|last| last & ((1u8 << (8 - bits)) - 1) != 0)
+                {
+                    return false;
+                }
+            }
+            Term::Tuple(values) => pending.extend(values),
+            Term::List { elements, tail } => {
+                pending.extend(elements);
+                pending.push(tail);
+            }
+            Term::Map(pairs) => {
+                for (key, value) in pairs {
+                    pending.push(key);
+                    pending.push(value);
+                }
+            }
+            Term::NativeRecord(record) => {
+                pending.extend(record.fields.iter().map(|(_, value)| value))
+            }
+            Term::NewFun(fun) => pending.extend(&fun.free_vars),
+            Term::SmallInteger(_)
+            | Term::Integer(_)
+            | Term::Float(_)
+            | Term::Atom(_)
+            | Term::Nil
+            | Term::Binary(_)
+            | Term::Pid(_)
+            | Term::Port(_)
+            | Term::Reference(_)
+            | Term::Export(_) => {}
+        }
+    }
+    true
 }
 
 fn decode_bs_command(
@@ -782,11 +834,10 @@ fn encode_utf_command(bytes: &mut Vec<u8>, tag: u8, live: u32, flags: BsFieldFla
 }
 
 fn encode_term(
-    kind: ArtifactMaterialKind,
+    _kind: ArtifactMaterialKind,
     value: &Term,
 ) -> Result<Vec<u8>, ArtifactMaterialEncodingError> {
-    dreamvm_etf::term_to_binary(value)
-        .map_err(|source| ArtifactMaterialEncodingError::TermEtf { kind, source })
+    Ok(erly_etf::encode_with_prefix(value))
 }
 
 #[cfg(test)]
@@ -798,7 +849,7 @@ mod tests {
     };
     use dreamvm_loader::parse_beam;
     use dreamvm_native_code::{ArtifactMaterial, ArtifactMaterialKind};
-    use dreamvm_term::Term;
+    use erly_etf::Term;
 
     use crate::context::{MaterialOperand, MaterializationStore};
 
@@ -853,7 +904,7 @@ mod tests {
 
     #[test]
     fn literal_blob_has_canonical_typed_envelope_and_etf_payload() {
-        let value = Term::tuple(vec![Term::from(7_i64), Term::from(255_i64)]);
+        let value = Term::Tuple(vec![Term::SmallInteger(7), Term::SmallInteger(255)]);
         let material =
             SerializedArtifactMaterial::literal_etf(&value).expect("portable literal ETF");
         let bytes = material.bytes();
@@ -870,7 +921,7 @@ mod tests {
             (bytes.len() - MATERIAL_HEADER_LEN) as u64
         );
         assert_eq!(
-            dreamvm_etf::binary_to_term(&bytes[MATERIAL_HEADER_LEN..])
+            erly_etf::decode_with_prefix(&bytes[MATERIAL_HEADER_LEN..])
                 .expect("canonical ETF payload"),
             value
         );
@@ -888,8 +939,11 @@ mod tests {
     #[test]
     fn select_cases_preserve_dense_etf_keys_and_exact_labels() {
         let cases = vec![
-            (Term::from(7_i64), 14),
-            (Term::tuple(vec![Term::from(1_i64), Term::from(2_i64)]), 22),
+            (Term::SmallInteger(7), 14),
+            (
+                Term::Tuple(vec![Term::SmallInteger(1), Term::SmallInteger(2)]),
+                22,
+            ),
         ];
         let material =
             SerializedArtifactMaterial::select_cases(&cases).expect("portable select cases");
@@ -907,7 +961,7 @@ mod tests {
                 u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap()) as usize;
             cursor += 8;
             assert_eq!(
-                dreamvm_etf::binary_to_term(&bytes[cursor..cursor + etf_len])
+                erly_etf::decode_with_prefix(&bytes[cursor..cursor + etf_len])
                     .expect("case key ETF"),
                 *expected_value
             );
@@ -1013,7 +1067,7 @@ mod tests {
     #[test]
     fn operand_encoding_preserves_immediates_and_literal_ordinals() {
         let mut store = MaterializationStore::default();
-        let literal = store.pin_literal(Term::from(99_i64));
+        let literal = store.pin_literal(Term::SmallInteger(99));
         store.pin_encodings(vec![
             MaterialOperand::immediate(u64::MAX),
             MaterialOperand::literal(literal),
@@ -1052,7 +1106,7 @@ mod tests {
     #[test]
     fn operand_encoding_rejects_a_reference_to_nonliteral_material() {
         let mut store = MaterializationStore::default();
-        let cases = store.pin_cases(vec![(Term::from(1_i64), 2)]);
+        let cases = store.pin_cases(vec![(Term::SmallInteger(1), 2)]);
         store.pin_encodings(vec![MaterialOperand::literal(cases)]);
 
         assert!(matches!(
@@ -1208,8 +1262,8 @@ mod tests {
 
     #[test]
     fn material_decoder_rejects_noncanonical_envelopes_and_payloads() {
-        let material =
-            SerializedArtifactMaterial::literal_etf(&Term::from(7_i64)).expect("portable literal");
+        let material = SerializedArtifactMaterial::literal_etf(&Term::SmallInteger(7))
+            .expect("portable literal");
 
         let mut damaged = material.bytes().to_vec();
         damaged[0] = b'X';

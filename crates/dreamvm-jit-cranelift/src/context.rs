@@ -4,7 +4,7 @@
 //! no runtime context, helper address table, or callable generation binding.
 
 use dreamvm_ir::{BsMatchCommand, DreamModule, ModuleValue};
-use dreamvm_term::Term;
+use erly_etf::Term;
 
 use crate::artifact_material::{ArtifactMaterialEncodingError, SerializedArtifactMaterial};
 
@@ -192,11 +192,6 @@ impl MaterializationStore {
         );
         addresses.extend(self.cases.iter().map(|value| value.as_ptr() as usize));
         addresses.extend(self.encodings.iter().map(|value| value.as_ptr() as usize));
-        addresses.extend(
-            self.projected_encodings
-                .iter()
-                .map(|value| value.as_ptr() as usize),
-        );
         addresses.extend(self.bs_commands.iter().map(|value| value.as_ptr() as usize));
         addresses
     }

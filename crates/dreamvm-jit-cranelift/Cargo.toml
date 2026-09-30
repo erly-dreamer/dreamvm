@@ -24,6 +24,7 @@ dreamvm-loader = { path = "../dreamvm-loader" }
 # Layer 5 (downward from this layer-8 crate).
 dreamvm-resources = { path = "../dreamvm-resources" }
 erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 cranelift-codegen = { workspace = true }
 cranelift-frontend = { workspace = true }
 cranelift-module = { workspace = true }

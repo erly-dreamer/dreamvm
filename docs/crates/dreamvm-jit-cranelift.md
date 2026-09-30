@@ -39,7 +39,11 @@ Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
 Pointer-free object lowering describes the historical owning-term ABI through
-private scalar layout records. Address-shaped fields are machine-word positions,
+private scalar layout records. Literal and select materials are external ETF
+artifacts rather than owning VM terms. Canonical integer tags and one-term
+framing remain part of artifact identity; compound module values retain their
+portable image coordinates. Integer opcode classification reads the canonical
+BIF registration metadata and carries no runtime evaluator. Address-shaped fields are machine-word positions,
 not pointers, process roots, runtime helpers, or callable bindings. Inspection
 retains historical product and helper identities so stale objects remain
 recognizable; it does not grant generated execution on the selected runtime.

@@ -66,7 +66,8 @@ use dreamvm_native_code::{
     StaticArtifactProvider, SyntheticSourceKind, TargetSpec, UnsupportedTarget,
 };
 
-use dreamvm_bif_erlang::{BifTable, IntFastOp};
+use dreamvm_bif_erlang::BifTable;
+#[cfg(any(test, feature = "test-observability"))]
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_interp::{CostModel, StandardCost};
 use crate::legacy_layout::LegacyRecursionSite;
@@ -79,7 +80,8 @@ use dreamvm_ir::{
 use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
 };
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::AtomIndex;
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 use crate::artifact_material::{ArtifactMaterialEncodingError, SerializedArtifactMaterial};
@@ -748,7 +750,7 @@ fn dispatch_key_for_ext(
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExtRawFixnumOp {
-    op: IntFastOp,
+    op: InspectionIntegerOpcode,
     a_x: usize,
     b_x: usize,
     dst_x: usize,
@@ -5140,18 +5142,93 @@ impl State {
     }
 }
 
+/// Artifact lowering classification only; this carries no runtime evaluator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectionIntegerOpcode {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Eq,
+    ExactEq,
+    Ne,
+    ExactNe,
+    Band,
+    Bor,
+    Bxor,
+}
+
+fn inspection_integer_opcode(
+    table: &BifTable,
+    bif: dreamvm_term::BifRef,
+) -> Option<InspectionIntegerOpcode> {
+    if bif.index() as usize >= table.inventory_len() {
+        return None;
+    }
+    let entry = table.entry_view(bif)?;
+    if entry.module != "erlang" || entry.arity != 2 {
+        return None;
+    }
+    use InspectionIntegerOpcode as Op;
+    Some(match entry.function {
+        "+" => Op::Add,
+        "-" => Op::Sub,
+        "*" => Op::Mul,
+        "div" => Op::Div,
+        "rem" => Op::Rem,
+        "<" => Op::Lt,
+        ">" => Op::Gt,
+        "=<" => Op::Le,
+        ">=" => Op::Ge,
+        "==" => Op::Eq,
+        "=:=" => Op::ExactEq,
+        "/=" => Op::Ne,
+        "=/=" => Op::ExactNe,
+        "band" => Op::Band,
+        "bor" => Op::Bor,
+        "bxor" => Op::Bxor,
+        _ => return None,
+    })
+}
+
+fn portable_material_integer(value: i64) -> Term {
+    if let Ok(value) = u8::try_from(value) {
+        return Term::SmallInteger(value);
+    }
+    if let Ok(value) = i32::try_from(value) {
+        return Term::Integer(value);
+    }
+    let mut digits = value.unsigned_abs().to_le_bytes().to_vec();
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    Term::BigInt(erly_etf::BigInt {
+        sign: if value < 0 {
+            erly_etf::Sign::Negative
+        } else {
+            erly_etf::Sign::Positive
+        },
+        digits,
+    })
+}
+
 /// Project only the process-independent scalar subset used by JIT materials.
 /// Compound image values stay as portable coordinates until publication.
 fn inline_module_value(module: &DreamModule, value: &ModuleValue) -> Result<Term, JitError> {
     Ok(match value {
-        ModuleValue::Small(value) => Term::int(*value),
-        ModuleValue::Atom(atom) => Term::atom(
+        ModuleValue::Small(value) => portable_material_integer(*value),
+        ModuleValue::Atom(atom) => Term::Atom(
             module
                 .atom(*atom)
                 .ok_or(JitError::ForeignAtomLocus)?
                 .clone(),
         ),
-        ModuleValue::Nil => Term::nil(),
+        ModuleValue::Nil => Term::Nil,
         ModuleValue::Image(_) => {
             return Err(JitError::MaterialBinding(
                 MaterialBindingError::ResidentAuthorityUnavailable,
@@ -5319,7 +5396,7 @@ fn encode_cmp_operand(
             // This branch is dead in correct compilations. Return a sentinel
             // that encodes a nil literal so codegen is well-formed even if
             // somehow reached; the function should have been rejected earlier.
-            MaterialOperand::literal(state.pin_literal(Term::nil()))
+            MaterialOperand::literal(state.pin_literal(Term::Nil))
         }
         Operand::Literal(value) => MaterialOperand::literal(state.pin_module_value(module, value)?),
     })
@@ -6550,8 +6627,6 @@ fn lower_body(
     maybe_dump_clif(module, func_ir, func_id, &ctx.func);
     #[cfg(test)]
     assert_material_addresses_are_not_embedded(&ctx.func, &state.materials);
-    #[cfg(test)]
-
     Ok((state, ctx))
 }
 
@@ -6796,8 +6871,6 @@ fn lower_main_wrapper(
     let status = builder.inst_results(call)[0];
     builder.ins().return_(&[status]);
     builder.finalize();
-
-    #[cfg(test)]
 
     ctx
 }
@@ -7369,8 +7442,8 @@ fn summarize_ext_raw_fixnum(
                 if raw.is_some() {
                     return None;
                 }
-                let op = bif_table.int_fast_op(*bif)?;
-                if !matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul) {
+                let op = inspection_integer_opcode(bif_table, *bif)?;
+                if !matches!(op, InspectionIntegerOpcode::Add | InspectionIntegerOpcode::Sub | InspectionIntegerOpcode::Mul) {
                     return None;
                 }
                 let a_x = fixnum_x_operand(a)?;
@@ -7455,7 +7528,7 @@ fn list_filter_rem_ne_zero_plan(
             },
         ) if zero.as_small() == Some(0)
             && *rem_fail == *ne_fail
-            && matches!(bif_table.int_fast_op(*bif), Some(IntFastOp::Rem)) =>
+            && matches!(inspection_integer_opcode(bif_table, *bif), Some(InspectionIntegerOpcode::Rem)) =>
         {
             (*fail, *ne_fail)
         }
@@ -7720,8 +7793,8 @@ fn fused_non_tail_typed_hot_admitted(
                 | Instruction::Bif2 { bif, a, b, dst, .. } => {
                     if !matches!(*dst, Register::X(0) | Register::X(1))
                         || !matches!(
-                            bif_table.int_fast_op(*bif),
-                            Some(IntFastOp::Add | IntFastOp::Sub)
+                            inspection_integer_opcode(bif_table, *bif),
+                            Some(InspectionIntegerOpcode::Add | InspectionIntegerOpcode::Sub)
                         )
                         || !typed_hot_arith_operand(a)
                         || !typed_hot_arith_operand(b)
@@ -9017,7 +9090,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let nil_ptr = state.pin_literal(Term::nil());
+                let nil_ptr = state.pin_literal(Term::Nil);
                 let np = load_material_address(builder, ctx_ptr, nil_ptr);
                 for &yi in regs {
                     let d = builder.ins().iconst(I64, yi as i64);
@@ -9063,15 +9136,15 @@ fn emit_instrs(
                 // lattice is active (self-tail loop body), the result is kept
                 // raw across the op boundary instead of being re-boxed.
                 if let Register::X(dst_x) = dst
-                    && let Some(op) = bif_table.int_fast_op(*bif)
+                    && let Some(op) = inspection_integer_opcode(bif_table, *bif)
                     && matches!(
                         op,
-                        IntFastOp::Add
-                            | IntFastOp::Sub
-                            | IntFastOp::Mul
-                            | IntFastOp::Band
-                            | IntFastOp::Bor
-                            | IntFastOp::Bxor
+                        InspectionIntegerOpcode::Add
+                            | InspectionIntegerOpcode::Sub
+                            | InspectionIntegerOpcode::Mul
+                            | InspectionIntegerOpcode::Band
+                            | InspectionIntegerOpcode::Bor
+                            | InspectionIntegerOpcode::Bxor
                     )
                     && let (Some(fa), Some(fb)) =
                         (classify_fixnum_operand(a), classify_fixnum_operand(b))
@@ -9082,11 +9155,11 @@ fn emit_instrs(
                         FixnumOperand::LitValue(_) => false,
                     });
                     let overflow_guard = match op {
-                        IntFastOp::Add => lattice.active,
-                        IntFastOp::Sub => {
+                        InspectionIntegerOpcode::Add => lattice.active,
+                        InspectionIntegerOpcode::Sub => {
                             lattice.active && !sub_literal_cannot_overflow(&lattice, &fa, &fb)
                         }
-                        IntFastOp::Mul => true,
+                        InspectionIntegerOpcode::Mul => true,
                         _ => false,
                     };
                     let mut diagnostic_machine_sources = None;
@@ -9129,7 +9202,7 @@ fn emit_instrs(
                     continue;
                 }
                 if let Register::X(dst_x) = dst
-                    && let Some(op) = bif_table.int_fast_op(*bif)
+                    && let Some(op) = inspection_integer_opcode(bif_table, *bif)
                     && let Some(cc) = fixnum_cmp_cc(op)
                     && let (Some(fa), Some(fb)) =
                         (classify_fixnum_operand(a), classify_fixnum_operand(b))
@@ -10727,7 +10800,7 @@ fn emit_instrs(
                     .atom(*tag)
                     .expect("tagged-tuple atom locus belongs to the module image")
                     .clone();
-                let tag_e = MaterialOperand::literal(state.pin_literal(Term::atom(tag)));
+                let tag_e = MaterialOperand::literal(state.pin_literal(Term::Atom(tag)));
                 let tv = emit_material_operand(builder, ctx_ptr, tag_e);
                 let ret = call_helper!(
                     builder,
@@ -10761,7 +10834,7 @@ fn emit_instrs(
                 let sv = emit_material_operand(builder, ctx_ptr, src_e);
                 let case_pairs: Vec<(Term, u32)> = cases
                     .iter()
-                    .map(|(a, l)| (Term::int(*a as i64), l.0))
+                    .map(|(a, l)| (portable_material_integer(i64::from(*a)), l.0))
                     .collect();
                 let cases_len = cases.len();
                 let cptr = state.pin_cases(case_pairs);
@@ -14058,9 +14131,8 @@ fn fixnum_arith_write(
     bif_table: &BifTable,
 ) -> bool {
     matches!(dst, Register::X(_))
-        && bif_table
-            .int_fast_op(bif)
-            .map(|op| matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul))
+        && inspection_integer_opcode(bif_table, bif)
+            .map(|op| matches!(op, InspectionIntegerOpcode::Add | InspectionIntegerOpcode::Sub | InspectionIntegerOpcode::Mul))
             .unwrap_or(false)
         && classify_fixnum_operand(a).is_some()
         && classify_fixnum_operand(b).is_some()
@@ -14576,9 +14648,8 @@ struct DiagnosticMachineSources {
 ///
 /// A non-integer literal (a float, atom, ...) returns `None`:
 /// `+`/`-` on it is not integer arithmetic, so the generic BIF must run. A
-/// fixnum literal is resolved to its value at compile time via [`Term::as_int`],
-/// which is `Some` exactly for the i61 fixnum representation (a bignum in i64
-/// range cannot exist under the demote invariant).
+/// A fixnum literal is resolved from its portable module scalar coordinate.
+/// Compound image coordinates stay unavailable to this scalar fast path.
 fn classify_fixnum_operand(op: &Operand) -> Option<FixnumOperand> {
     match op {
         Operand::Register(Register::X(i)) => Some(FixnumOperand::XReg(*i as usize)),
@@ -14714,12 +14785,12 @@ fn sub_literal_cannot_overflow(
 
 fn arith_result_lower_bound(
     lattice: &UnboxedLattice,
-    op: IntFastOp,
+    op: InspectionIntegerOpcode,
     a: &FixnumOperand,
     b: &FixnumOperand,
 ) -> Option<i64> {
     match op {
-        IntFastOp::Sub => {
+        InspectionIntegerOpcode::Sub => {
             let FixnumOperand::LitValue(rhs) = b else {
                 return None;
             };
@@ -14800,7 +14871,7 @@ fn record_cmp_success_lower_bound(
 /// can overflow `i64` even for two i61 values, so it always deopts on overflow.
 /// When the lattice is INACTIVE, `emit_store_int` writes an in-range fixnum
 /// directly over an old fixnum slot and falls back to `shim_store_int` for
-/// bignum promotion or heap-slot replacement, matching `IntFastOp::eval`. When
+/// bignum promotion or heap-slot replacement, matching `InspectionIntegerOpcode::eval`. When
 /// the lattice is ACTIVE, the raw result is recorded in the lattice and the box
 /// is DEFERRED to the backedge flush (or a non-lattice read), so a chained
 /// fixnum-arith op reads it with no load/guard/extract. On return the builder is
@@ -14813,7 +14884,7 @@ fn emit_fixnum_arith(
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
     deopt_block: Block,
-    op: IntFastOp,
+    op: InspectionIntegerOpcode,
     a: &FixnumOperand,
     b: &FixnumOperand,
     dst_x: usize,
@@ -14861,7 +14932,7 @@ fn emit_fixnum_arith(
         // across the S3b backedge, so an operand may have grown beyond i61 over
         // iterations; detect signed i64 overflow and deopt so the interpreter
         // builds the bignum (mirrors the Mul overflow-deopt below).
-        IntFastOp::Add => {
+        InspectionIntegerOpcode::Add => {
             if lattice.active {
                 // Signed i64 overflow via the hardware flag: `sadd_overflow`
                 // returns (sum, of) where `of` is set on signed over/underflow,
@@ -14885,7 +14956,7 @@ fn emit_fixnum_arith(
                 builder.ins().iadd(va, vb)
             }
         }
-        IntFastOp::Sub => {
+        InspectionIntegerOpcode::Sub => {
             if lattice.active && !sub_literal_cannot_overflow(lattice, a, b) {
                 // Signed i64 overflow via the hardware flag: `ssub_overflow`
                 // returns (diff, of) set on signed over/underflow (`sub` + `seto`
@@ -14910,12 +14981,12 @@ fn emit_fixnum_arith(
         // The product of two i61 values CAN exceed i64. Detect that with the
         // high half (`smulhi`): the low 64 bits are a faithful product iff the
         // high 64 bits equal the sign-extension of the low bits. On overflow,
-        // DEOPT -- the interpreter's `IntFastOp::eval` `Mul` takes its `None`
+        // DEOPT -- the interpreter's `InspectionIntegerOpcode::eval` `Mul` takes its `None`
         // (checked_mul overflow) branch and builds the full bignum. On no
         // overflow the i64 product goes to `store_int`, which boxes it as a
         // fixnum or (for an i61 < p <= i64 product) a bignum, matching eval's
         // `Some` branch (`Term::from(i64)`).
-        IntFastOp::Mul => {
+        InspectionIntegerOpcode::Mul => {
             let lo = builder.ins().imul(va, vb);
             let hi = builder.ins().smulhi(va, vb);
             let sign = builder.ins().sshr_imm(lo, 63);
@@ -14941,13 +15012,13 @@ fn emit_fixnum_arith(
         // lattice is active an operand may sit in (i61, i64] (a prior op that did
         // not overflow i64); `va op vb` on i64 is still the exact two's-complement
         // result and `emit_store_int`/the flush promotes it to a bignum if it
-        // exceeds fixnum range -- byte-identical to `IntFastOp::eval`'s
+        // exceeds fixnum range -- byte-identical to `InspectionIntegerOpcode::eval`'s
         // `Term::from(a & b)` (which likewise never overflows i64). This is why
-        // the interpreter's IntFastOp added band/bor/bxor but deliberately left
+        // the interpreter's InspectionIntegerOpcode added band/bor/bxor but deliberately left
         // bsl/bsr out (a shift CAN grow without bound).
-        IntFastOp::Band => builder.ins().band(va, vb),
-        IntFastOp::Bor => builder.ins().bor(va, vb),
-        IntFastOp::Bxor => builder.ins().bxor(va, vb),
+        InspectionIntegerOpcode::Band => builder.ins().band(va, vb),
+        InspectionIntegerOpcode::Bor => builder.ins().bor(va, vb),
+        InspectionIntegerOpcode::Bxor => builder.ins().bxor(va, vb),
         // The caller gates on Add/Sub/Mul/Band/Bor/Bxor; no other op reaches here.
         _ => unreachable!("emit_fixnum_arith: op must be Add/Sub/Mul/Band/Bor/Bxor"),
     };
@@ -14963,14 +15034,14 @@ fn emit_fixnum_arith(
     }
 }
 
-fn fixnum_cmp_cc(op: IntFastOp) -> Option<IntCC> {
+fn fixnum_cmp_cc(op: InspectionIntegerOpcode) -> Option<IntCC> {
     match op {
-        IntFastOp::Lt => Some(IntCC::SignedLessThan),
-        IntFastOp::Gt => Some(IntCC::SignedGreaterThan),
-        IntFastOp::Le => Some(IntCC::SignedLessThanOrEqual),
-        IntFastOp::Ge => Some(IntCC::SignedGreaterThanOrEqual),
-        IntFastOp::Eq | IntFastOp::ExactEq => Some(IntCC::Equal),
-        IntFastOp::Ne | IntFastOp::ExactNe => Some(IntCC::NotEqual),
+        InspectionIntegerOpcode::Lt => Some(IntCC::SignedLessThan),
+        InspectionIntegerOpcode::Gt => Some(IntCC::SignedGreaterThan),
+        InspectionIntegerOpcode::Le => Some(IntCC::SignedLessThanOrEqual),
+        InspectionIntegerOpcode::Ge => Some(IntCC::SignedGreaterThanOrEqual),
+        InspectionIntegerOpcode::Eq | InspectionIntegerOpcode::ExactEq => Some(IntCC::Equal),
+        InspectionIntegerOpcode::Ne | InspectionIntegerOpcode::ExactNe => Some(IntCC::NotEqual),
         _ => None,
     }
 }
@@ -16633,7 +16704,6 @@ mod tests {
     const AOT_DETERMINISM_CHILD_OUTPUT: &str = "DREAM_AOT_DETERMINISM_CHILD_OUTPUT";
     const AOT_DETERMINISM_FIXTURE: &str = "DREAM_AOT_DETERMINISM_FIXTURE";
     const AOT_DETERMINISM_REVERSE_ROOTS: &str = "DREAM_AOT_DETERMINISM_REVERSE_ROOTS";
-    const AOT_DETERMINISM_JIT_NAMESPACES: &str = "DREAM_AOT_DETERMINISM_JIT_NAMESPACES";
     const AOT_DETERMINISM_ALLOCATIONS: &str = "DREAM_AOT_DETERMINISM_ALLOCATIONS";
     const AOT_DETERMINISM_WARM_EMITTER: &str = "DREAM_AOT_DETERMINISM_WARM_EMITTER";
     const AOT_DETERMINISM_RUNTIME_PROFILE: &str = "DREAM_AOT_DETERMINISM_RUNTIME_PROFILE";
@@ -16674,7 +16744,6 @@ mod tests {
         output: &Path,
         cwd: &Path,
         reverse_roots: bool,
-        jit_namespaces: usize,
         allocations: usize,
         warm_emitter: bool,
         runtime_profile: &str,
@@ -16691,7 +16760,6 @@ mod tests {
                 AOT_DETERMINISM_REVERSE_ROOTS,
                 if reverse_roots { "1" } else { "0" },
             )
-            .env(AOT_DETERMINISM_JIT_NAMESPACES, jit_namespaces.to_string())
             .env(AOT_DETERMINISM_ALLOCATIONS, allocations.to_string())
             .env(
                 AOT_DETERMINISM_WARM_EMITTER,
@@ -16719,10 +16787,6 @@ mod tests {
             PathBuf::from(std::env::var_os(AOT_DETERMINISM_FIXTURE).expect("child fixture path"));
         let reverse_roots =
             std::env::var(AOT_DETERMINISM_REVERSE_ROOTS).expect("child root-order setting") == "1";
-        let jit_namespaces = std::env::var(AOT_DETERMINISM_JIT_NAMESPACES)
-            .expect("child JIT namespace count")
-            .parse::<usize>()
-            .expect("JIT namespace count");
         let allocations = std::env::var(AOT_DETERMINISM_ALLOCATIONS)
             .expect("child allocation count")
             .parse::<usize>()
@@ -16738,12 +16802,6 @@ mod tests {
                     .into_boxed_slice()
             })
             .collect::<Vec<_>>();
-        for _ in 0..jit_namespaces {
-            std::hint::black_box(
-                JitSymbolNamespace::fresh()
-                    .function_name(NativeFunctionIdentity::new(2, NativeFunctionRole::Entry)),
-            );
-        }
         std::hint::black_box(&retained_allocations);
 
         let bif_table = BifTable::new();
@@ -16841,7 +16899,6 @@ mod tests {
             &first_root,
             false,
             0,
-            0,
             false,
             "determinism",
         );
@@ -16851,13 +16908,12 @@ mod tests {
             &second_root,
             true,
             4096,
-            4096,
             true,
             "determinism",
         );
         assert_eq!(
             first, second,
-            "paths, timestamps, root traversal, allocation pointers, JIT namespaces, \
+            "paths, timestamps, root traversal, allocation pointers, \
              JIT policy environment, prior production emission, and fresh-process state \
              must not affect the production product"
         );
@@ -16868,7 +16924,6 @@ mod tests {
             &changed_key_output,
             &second_root,
             true,
-            8192,
             8192,
             true,
             "determinism-changed",
@@ -16902,7 +16957,6 @@ mod tests {
             &first_root,
             false,
             0,
-            0,
             false,
             "rejection-determinism",
         );
@@ -16911,7 +16965,6 @@ mod tests {
             &second_root.join("output"),
             &second_root,
             false,
-            4096,
             4096,
             true,
             "rejection-determinism",
@@ -19727,8 +19780,8 @@ mod tests {
 
 
     #[test]
-    fn jit_scc_and_fused_roles_are_distinct_inside_one_batch_namespace() {
-        let namespace = JitSymbolNamespace::fresh();
+    fn artifact_scc_and_fused_roles_are_distinct_inside_one_namespace() {
+        let namespace = NativeSymbolNamespace(ArtifactKeyDigest::new([0x45; 32]));
         let entry = 17;
         let roles = [
             NativeFunctionRole::Entry,
@@ -19978,7 +20031,7 @@ mod tests {
         let raw = summarize_ext_raw_fixnum(&instrs, &bif_table)
             .expect("simple add leaf should get a raw ext summary");
 
-        assert!(matches!(raw.op, IntFastOp::Add));
+        assert!(matches!(raw.op, InspectionIntegerOpcode::Add));
         assert_eq!(raw.a_x, 0);
         assert_eq!(raw.b_x, 1);
         assert_eq!(raw.dst_x, 0);
@@ -20120,139 +20173,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cache_key_is_stable_for_one_exact_activated_identity() {
-        let (image, [module_name, function_name]) = portable_atom_image(["my_mod", "my_func"]);
-        let module = DreamModule::with_defaults(
-            image,
-            module_name,
-            Vec::new(),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
-        );
-        let owner = activate_test_module(module);
-        let function = activated_function(&owner, function_name);
-
-        let key_a = cache_key(owner.module(), &function, 2);
-        let key_b = cache_key(owner.module(), &function, 2);
-
-        assert_eq!(key_a, key_b);
-
-        let mut map: HashMap<CacheKey, &'static str> = HashMap::new();
-        map.insert(cache_key(owner.module(), &function, 2), "compiled");
-        assert_eq!(
-            map.get(&cache_key(owner.module(), &function, 2)).copied(),
-            Some("compiled"),
-            "one activated identity must hit the same cache entry"
-        );
-        assert!(
-            !map.contains_key(&cache_key(owner.module(), &function, 3)),
-            "different arity must not collide"
-        );
-    }
-
-    /// The same `{function, arity}` in two different modules must produce
-    /// distinct cache keys: a compiled body or interpreter-only mark from one
-    /// module must never satisfy a lookup for a different module.
-    #[test]
-    fn cache_key_distinguishes_modules() {
-        let (image_a, [mod_a, func_a]) = portable_atom_image(["mod_a", "foo"]);
-        let (image_b, [mod_b, func_b]) = portable_atom_image(["mod_b", "foo"]);
-        let module_a = DreamModule::with_defaults(
-            image_a,
-            mod_a,
-            Vec::new(),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
-        );
-        let module_b = DreamModule::with_defaults(
-            image_b,
-            mod_b,
-            Vec::new(),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
-        );
-        let owner_a = activate_test_module(module_a);
-        let owner_b = activate_test_module(module_b);
-        let func_a = activated_function(&owner_a, func_a);
-        let func_b = activated_function(&owner_b, func_b);
-
-        assert_ne!(
-            cache_key(owner_a.module(), &func_a, 1),
-            cache_key(owner_b.module(), &func_b, 1),
-            "same function/arity in different modules must not collide"
-        );
-    }
-
-    /// Different atom names must not share a cache entry even if their packed
-    /// representations happen to collide (index and generation are the same).
-    #[test]
-    fn cache_key_distinguishes_different_atoms() {
-        let (image, [module_locus, foo_locus, bar_locus]) =
-            portable_atom_image(["m", "foo", "bar"]);
-        let module = DreamModule::with_defaults(
-            image,
-            module_locus,
-            Vec::new(),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
-        );
-        let owner = activate_test_module(module);
-        let idx_foo = activated_function(&owner, foo_locus);
-        let idx_bar = activated_function(&owner, bar_locus);
-
-        assert_ne!(
-            cache_key(owner.module(), &idx_foo, 1),
-            cache_key(owner.module(), &idx_bar, 1),
-            "different atoms must produce different cache keys"
-        );
-    }
-
-    #[test]
-    fn cache_key_distinguishes_synthetic_generations_but_preserves_one_owner() {
-        let first = activate_test_module(empty_test_module("synthetic_generation_target"));
-        let second = activate_test_module(empty_test_module("synthetic_generation_target"));
-        let function_atom = "version".parse::<Atom>().expect("valid function atom");
-        let function = AtomTable::default()
-            .intern(function_atom.as_str())
-            .expect("test function atom activates");
-
-        assert_eq!(
-            cache_key(first.module(), &function, 0),
-            cache_key(first.module(), &function, 0)
-        );
-        assert_ne!(
-            cache_key(first.module(), &function, 0),
-            cache_key(second.module(), &function, 0)
-        );
-    }
-
-    #[test]
-    fn raw_beam_cache_identity_is_exact_and_same_bytes_are_reusable() {
-        let atoms = AtomTable::default();
-        let bif = BifTable::new();
-        let lower_fixture = |name| {
-            let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
-                .unwrap_or_else(|error| panic!("parse {name}: {error}"));
-            lower(&repr, &bif).unwrap_or_else(|error| panic!("lower {name}: {error}"))
-        };
-
-        let first = lower_fixture("delete_reload_target");
-        let same_bytes = lower_fixture("delete_reload_target");
-        let changed = lower_fixture("delete_reload_target_v2");
-        let version = atoms.intern("version").expect("intern version");
-
-        assert_eq!(
-            cache_key(&first, &version, 0),
-            cache_key(&same_bytes, &version, 0),
-            "independent module objects lowered from identical complete raw bytes may share code",
-        );
-        assert_ne!(
-            cache_key(&first, &version, 0),
-            cache_key(&changed, &version, 0),
-            "different complete raw BEAM inputs must not share native code",
-        );
-    }
 
 
 
