@@ -14,7 +14,7 @@
 //! `kernel_sup`'s `on_load` child made every `dreamvm erl` boot log
 //! "Supervisor received unexpected message: {'DOWN', ...}".
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

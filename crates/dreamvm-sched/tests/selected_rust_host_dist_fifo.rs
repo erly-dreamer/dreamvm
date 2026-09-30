@@ -1,10 +1,6 @@
 //! Causal retry evidence for selected distribution delivery to a Rust host.
 
-#![cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#![cfg(all (feature = "beam" , feature = "test-observability"))]
 
 use std::sync::{Arc, Mutex};
 

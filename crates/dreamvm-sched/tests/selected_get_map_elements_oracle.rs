@@ -2,43 +2,40 @@
 
 use std::process::Command;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Arc;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, lower};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::SpawnOpts;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_term::BifResolver;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_test_harness::Harness;
+
 use erly_etf::{BigInt as EtfBigInt, BitBinary as EtfBitBinary, Sign as EtfSign, Term as EtfTerm};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 const FIXTURE: &str = "map_ops_test";
 const SEQUENTIAL_FIXTURE: &str = "get_map_elements_sequential";
 const BITSTRING_BADARG_FIXTURE: &str = "bitstring_badarg";
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-const NATIVE_RECORD_FIXTURE: &str = "native_records";
+
 const OTP_MAX_BIGNUM_BITS: usize = 65_535 * 64;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -534,30 +531,9 @@ fn etf_max_bignum_minus_one() -> EtfTerm {
     value
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn expected_is_record_small_boundary_badarg(size: EtfTerm) -> EtfTerm {
-    let subject = EtfTerm::Tuple(vec![etf_atom("selected_record")]);
-    EtfTerm::Tuple(vec![
-        etf_atom("error"),
-        etf_atom("badarg"),
-        EtfTerm::Tuple(vec![
-            etf_atom("erlang"),
-            etf_atom("is_record"),
-            etf_list(vec![subject, etf_atom("selected_record"), size]),
-            etf_atom("erl_erts_errors"),
-        ]),
-    ])
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn expected_is_record_small_boundary_rows() -> EtfTerm {
-    etf_list(vec![
-        etf_ok(etf_atom("false")),
-        etf_ok(etf_atom("false")),
-        expected_is_record_small_boundary_badarg(etf_power_of_two(59, false)),
-        expected_is_record_small_boundary_badarg(etf_negative_power_of_two_plus_low(59, 1)),
-    ])
-}
+
+
 
 fn expected_is_record_two_badarg(subject: EtfTerm, tag: EtfTerm) -> EtfTerm {
     EtfTerm::Tuple(vec![
@@ -1520,166 +1496,7 @@ fn expected_binary_part_rows() -> EtfTerm {
     ])
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn binary_part_case_inputs() -> Vec<(&'static str, Vec<EtfTerm>)> {
-    let subject = binary_part_subject();
-    let compound = binary_part_compound_nonbinary();
-    let p59 = etf_power_of_two(59, false);
-    let p80 = etf_power_of_two(80, false);
-    let u64_max = etf_power_of_two_minus_one(64);
-    let n80 = etf_power_of_two(80, true);
-    let i64_min = etf_power_of_two(63, true);
-    vec![
-        (
-            "erlang_binary_part_3_result",
-            vec![subject.clone(), etf_integer(1), etf_integer(3)],
-        ),
-        (
-            "erlang_binary_part_3_result",
-            vec![subject.clone(), etf_integer(6), etf_integer(0)],
-        ),
-        (
-            "erlang_binary_part_3_result",
-            vec![subject.clone(), etf_integer(4), etf_integer(-2)],
-        ),
-        (
-            "erlang_binary_part_2_result",
-            vec![
-                subject.clone(),
-                EtfTerm::Tuple(vec![etf_integer(1), etf_integer(3)]),
-            ],
-        ),
-        (
-            "erlang_binary_part_2_result",
-            vec![
-                subject.clone(),
-                EtfTerm::Tuple(vec![etf_integer(4), etf_integer(-2)]),
-            ],
-        ),
-        (
-            "binary_part_3_result",
-            vec![subject.clone(), etf_integer(1), etf_integer(3)],
-        ),
-        (
-            "binary_part_3_result",
-            vec![subject.clone(), etf_integer(6), etf_integer(0)],
-        ),
-        (
-            "binary_part_2_result",
-            vec![
-                subject.clone(),
-                EtfTerm::Tuple(vec![etf_integer(4), etf_integer(-2)]),
-            ],
-        ),
-        (
-            "erlang_binary_part_3_result",
-            vec![compound.clone(), etf_integer(0), etf_integer(1)],
-        ),
-        (
-            "erlang_binary_part_3_result",
-            vec![subject.clone(), etf_integer(-1), etf_integer(1)],
-        ),
-        (
-            "erlang_binary_part_3_result",
-            vec![subject.clone(), p80.clone(), etf_integer(0)],
-        ),
-        (
-            "erlang_binary_part_3_result",
-            vec![subject.clone(), u64_max.clone(), etf_integer(1)],
-        ),
-        (
-            "erlang_binary_part_3_result",
-            vec![subject.clone(), etf_integer(0), n80],
-        ),
-        (
-            "erlang_binary_part_3_result",
-            vec![subject.clone(), etf_integer(0), i64_min.clone()],
-        ),
-        (
-            "erlang_binary_part_3_result",
-            vec![is_binary_partial(3), etf_integer(0), etf_integer(0)],
-        ),
-        (
-            "erlang_binary_part_2_result",
-            vec![subject.clone(), etf_atom("not_a_range")],
-        ),
-        (
-            "erlang_binary_part_2_result",
-            vec![
-                subject.clone(),
-                EtfTerm::Tuple(vec![etf_integer(1), etf_integer(2), etf_integer(3)]),
-            ],
-        ),
-        (
-            "erlang_binary_part_2_result",
-            vec![
-                subject.clone(),
-                EtfTerm::Tuple(vec![p59.clone(), etf_integer(0)]),
-            ],
-        ),
-        (
-            "binary_part_3_result",
-            vec![compound, etf_integer(0), etf_integer(1)],
-        ),
-        (
-            "binary_part_3_result",
-            vec![subject.clone(), p80, etf_integer(0)],
-        ),
-        (
-            "binary_part_3_result",
-            vec![subject.clone(), u64_max, etf_integer(1)],
-        ),
-        (
-            "binary_part_3_result",
-            vec![subject.clone(), etf_integer(0), i64_min],
-        ),
-        (
-            "binary_part_2_result",
-            vec![subject.clone(), etf_atom("not_a_range")],
-        ),
-        (
-            "binary_part_2_result",
-            vec![
-                subject.clone(),
-                EtfTerm::Tuple(vec![etf_integer(1), etf_integer(2), etf_integer(3)]),
-            ],
-        ),
-        (
-            "binary_part_2_result",
-            vec![subject.clone(), EtfTerm::Tuple(vec![p59, etf_integer(0)])],
-        ),
-        (
-            "erlang_binary_part_3_guard",
-            vec![
-                subject.clone(),
-                etf_integer(1),
-                etf_integer(2),
-                EtfTerm::Binary(vec![1, 2]),
-            ],
-        ),
-        (
-            "erlang_binary_part_3_guard",
-            vec![
-                subject.clone(),
-                etf_power_of_two(80, false),
-                etf_integer(0),
-                EtfTerm::Binary(vec![]),
-            ],
-        ),
-        (
-            "erlang_binary_part_2_guard",
-            vec![
-                subject.clone(),
-                EtfTerm::Tuple(vec![etf_integer(4), etf_integer(-2)]),
-                EtfTerm::Binary(vec![2, 3]),
-            ],
-        ),
-        (
-            "erlang_binary_part_2_guard",
-            vec![subject, etf_atom("not_a_range"), EtfTerm::Binary(vec![])],
-        ),
-    ]
-}
+
 
 fn expected_binary_part_unaligned_thresholds() -> EtfTerm {
     EtfTerm::Tuple(vec![
@@ -1705,13 +1522,7 @@ fn expected_is_binary_rows() -> EtfTerm {
     ])
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn expected_is_function_invalid_guard_rows() -> EtfTerm {
-    etf_list(vec![
-        etf_ok(etf_atom("not_callable")),
-        etf_ok(etf_atom("not_callable")),
-    ])
-}
+
 
 fn expected_is_function_badarg(value: EtfTerm, arity: EtfTerm) -> EtfTerm {
     EtfTerm::Tuple(vec![
@@ -3504,22 +3315,16 @@ fn expected_map_get_rows() -> EtfTerm {
     etf_list(rows)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom(name: &str) -> Term {
-    Term::atom(Atom::known(name))
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::known(name))
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn integer(value: i64) -> Term {
-    Term::int(value)
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn integer(value: i64) -> EtfTerm {
     match value {
         0..=255 => EtfTerm::SmallInteger(value as u8),
@@ -3527,26 +3332,16 @@ fn integer(value: i64) -> EtfTerm {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn flat_map() -> Term {
-    Term::map_from_pairs(vec![(integer(1), integer(10)), (integer(2), integer(20))])
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn flat_map() -> EtfTerm {
     EtfTerm::Map(vec![(integer(1), integer(10)), (integer(2), integer(20))])
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn hamt_map() -> Term {
-    Term::map_from_pairs(
-        (0..40)
-            .map(|value| (integer(value), integer(value * 10)))
-            .collect(),
-    )
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn hamt_map() -> EtfTerm {
     EtfTerm::Map(
         (0..40)
@@ -3555,18 +3350,9 @@ fn hamt_map() -> EtfTerm {
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn mixed_map() -> Term {
-    Term::map_from_pairs(vec![
-        (integer(1), integer(10)),
-        (
-            atom("activated_key"),
-            Term::tuple2(atom("literal"), atom("value")),
-        ),
-    ])
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn mixed_map() -> EtfTerm {
     EtfTerm::Map(vec![
         (integer(1), integer(10)),
@@ -3577,7 +3363,7 @@ fn mixed_map() -> EtfTerm {
     ])
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn compound_non_map() -> EtfTerm {
     EtfTerm::Tuple(vec![
         atom("not_a_map"),
@@ -3585,7 +3371,7 @@ fn compound_non_map() -> EtfTerm {
     ])
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn compound_non_bitstring() -> EtfTerm {
     EtfTerm::Tuple(vec![
         atom("not_a_bitstring"),
@@ -3593,7 +3379,7 @@ fn compound_non_bitstring() -> EtfTerm {
     ])
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn positive_big_index() -> EtfTerm {
     EtfTerm::BigInt(EtfBigInt {
         sign: EtfSign::Positive,
@@ -3601,7 +3387,7 @@ fn positive_big_index() -> EtfTerm {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn expected_map_size_badmap() -> Vec<Token> {
     vec![
         Token::BeginTuple(3),
@@ -3632,7 +3418,7 @@ fn expected_map_size_badmap() -> Vec<Token> {
     ]
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn expected_element_badarg(mut index: Vec<Token>, mut tuple: Vec<Token>) -> Vec<Token> {
     let mut expected = vec![
         Token::BeginTuple(3),
@@ -3652,7 +3438,7 @@ fn expected_element_badarg(mut index: Vec<Token>, mut tuple: Vec<Token>) -> Vec<
     expected
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn expected_byte_size_badarg() -> Vec<Token> {
     vec![
         Token::BeginTuple(3),
@@ -3674,7 +3460,7 @@ fn expected_byte_size_badarg() -> Vec<Token> {
     ]
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn expected_ok(mut value: Vec<Token>) -> Vec<Token> {
     let mut expected = vec![Token::BeginTuple(2), Token::Atom("ok".to_owned())];
     expected.append(&mut value);
@@ -3844,7 +3630,7 @@ fn run_tuple_size_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn run_map_size_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -3879,7 +3665,7 @@ fn run_map_size_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn run_element_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -3918,7 +3704,7 @@ fn run_element_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn run_byte_size_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -4683,39 +4469,7 @@ fn run_list_to_atom_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_is_function_invalid_guard_pinned_otp() -> Option<EtfTerm> {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
-        .ok()?
-        .root()
-        .to_path_buf();
-    let erl = otp.join("bin/erl");
-    erl.is_file().then_some(())?;
-    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
-    let fixture_stem = fixture.with_extension("");
-    let eval = format!(
-        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
-         Compound = {{not_function,{{nested,42}}}}, P59 = 1 bsl 59, \
-         Result = [map_ops_test:is_function_arity_guard_probe(Compound,P59), \
-                   map_ops_test:is_function_arity_guard_probe(Compound,not_an_arity)], \
-         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
-        fixture_stem.display(),
-    );
-    let output = Command::new(erl)
-        .args(["-noshell", "-eval"])
-        .arg(eval)
-        .output()
-        .expect("run pinned OTP invalid is_function/2 guard oracle");
-    assert!(
-        output.status.success(),
-        "OTP invalid is_function/2 guard oracle failed: {}",
-        String::from_utf8_lossy(&output.stderr),
-    );
-    Some(
-        erly_etf::decode_with_prefix(&output.stdout)
-            .expect("OTP invalid is_function/2 guard oracle emits one ETF list"),
-    )
-}
+
 
 fn run_is_function_arity_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -6273,45 +6027,9 @@ fn run_map_get_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_default(harness: &mut Harness, fixture: &str, function: &str, args: &[Term]) -> Term {
-    harness
-        .run_scheduled(fixture, function, args)
-        .result
-        .unwrap_or_else(|error| panic!("{function} raised: {error:?}"))
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_is_record_small_boundaries_pinned_otp() -> Option<EtfTerm> {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
-        .ok()?
-        .root()
-        .to_path_buf();
-    let erl = otp.join("bin/erl");
-    erl.is_file().then_some(())?;
-    let fixture = dreamvm_test_fixtures::fixture_path(NATIVE_RECORD_FIXTURE);
-    let fixture_stem = fixture.with_extension("");
-    let eval = format!(
-        "{{module,native_records}} = code:load_abs(\"{}\"), \
-         Result = native_records:is_record_small_boundaries(), \
-         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
-        fixture_stem.display(),
-    );
-    let output = Command::new(erl)
-        .args(["-noshell", "-eval"])
-        .arg(eval)
-        .output()
-        .expect("run pinned OTP is_record/3 small-boundary oracle");
-    assert!(
-        output.status.success(),
-        "OTP is_record/3 small-boundary oracle failed: {}",
-        String::from_utf8_lossy(&output.stderr),
-    );
-    Some(
-        erly_etf::decode_with_prefix(&output.stdout)
-            .expect("OTP is_record/3 small-boundary oracle emits one ETF list"),
-    )
-}
+
+
 
 fn assert_pinned_erl_eval_is_record_routes(erl: &std::path::Path) {
     let eval = "{beam_file,erl_eval,_,_,_,Functions} = beam_disasm:file(code:which(erl_eval)), \
@@ -6366,2721 +6084,111 @@ fn run_is_record_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_record_three_rejects_dream_inline_values_outside_otp_small_range() {
-    let repr =
-        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(NATIVE_RECORD_FIXTURE))
-            .expect("parse native_records fixture");
-    let bif_table = BifTable::new();
-    let is_record = bif_table
-        .resolve_bif(&Atom::known("erlang"), &Atom::known("is_record"), 3)
-        .expect("default erlang:is_record/3 provider");
-    let module = lower(&repr, &bif_table).expect("lower native_records fixture");
-    assert!(
-        function_body(&module, "capture_is_record_size", 1)
-            .iter()
-            .any(|instruction| matches!(
-                instruction,
-                Instruction::CallExt { arity: 3, dest }
-                    if dest.arity == 3
-                        && dest.bif_ref() == Some(is_record)
-                        && module.atom(dest.module).is_some_and(|atom| atom.as_str() == "erlang")
-                        && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "is_record")
-            )),
-        "the real fixture must retain its dynamic erlang:is_record/3 CallExt route",
-    );
-
-    let expected = expected_is_record_small_boundary_rows();
-    let pinned = run_is_record_small_boundaries_pinned_otp()
-        .expect("the pinned OTP is required for the is_record/3 boundary control");
-    assert_eq!(pinned, expected);
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(NATIVE_RECORD_FIXTURE)
-        .expect("native_records fixture must load");
-    let actual = run_default(
-        &mut harness,
-        NATIVE_RECORD_FIXTURE,
-        "is_record_small_boundaries",
-        &[],
-    );
-    let actual = dreamvm_etf::dream_to_etf(&actual)
-        .expect("default is_record/3 boundary result is ETF-portable");
-    assert_eq!(actual, pinned);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_record_two_and_three_match_pinned_otp_for_tuple_native_and_badarg_routes() {
-    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
-        .expect("parse map_ops_test fixture");
-    let bif_table = BifTable::new();
-    let module = lower(&repr, &bif_table).expect("lower map_ops_test fixture");
-    assert_is_record_fixture_routes(&module, &bif_table);
-
-    let expected = expected_is_record_rows();
-    let pinned = run_is_record_pinned_otp()
-        .expect("the pinned OTP is required for the is_record/2,3 oracle");
-    assert_eq!(pinned, expected);
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = run_default(&mut harness, FIXTURE, "is_record_cases", &[]);
-    let actual =
-        dreamvm_etf::dream_to_etf(&actual).expect("default is_record/2,3 result is ETF-portable");
-    assert_eq!(actual, pinned);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_binary_part_live_match_context_pinned_otp() -> Option<EtfTerm> {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
-        .ok()?
-        .root()
-        .to_path_buf();
-    let erl = otp.join("bin/erl");
-    erl.is_file().then_some(())?;
-    let fixture = dreamvm_test_fixtures::fixture_path(BITSTRING_BADARG_FIXTURE);
-    let fixture_stem = fixture.with_extension("");
-    let eval = format!(
-        "{{module,bitstring_badarg}} = code:load_abs(\"{}\"), \
-         Result = bitstring_badarg:binary_part_live_match_context(<<16#1fff:13>>), \
-         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
-        fixture_stem.display(),
-    );
-    let output = Command::new(erl)
-        .args(["-noshell", "-eval"])
-        .arg(eval)
-        .output()
-        .expect("run pinned OTP live match-context binary_part oracle");
-    assert!(
-        output.status.success(),
-        "OTP live match-context binary_part oracle failed: {}",
-        String::from_utf8_lossy(&output.stderr),
-    );
-    Some(
-        erly_etf::decode_with_prefix(&output.stdout)
-            .expect("OTP live match-context binary_part oracle emits one ETF binary"),
-    )
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_binary_part_live_match_context_matches_pinned_otp() {
-    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
-        BITSTRING_BADARG_FIXTURE,
-    ))
-    .expect("parse bitstring_badarg fixture");
-    let bif_table = BifTable::new();
-    let binary_part = bif_table
-        .resolve_bif(&Atom::known("erlang"), &Atom::known("binary_part"), 3)
-        .expect("default erlang:binary_part/3 provider");
-    let module = lower(&repr, &bif_table).expect("lower bitstring_badarg fixture");
-    let body = function_body(&module, "binary_part_live_match_context", 1);
-    assert!(
-        body.iter()
-            .any(|instruction| matches!(instruction, Instruction::BsMatch { .. })),
-        "the fixture must advance one live binary match context",
-    );
-    let mut binary_part_sites =
-        body.iter()
-            .enumerate()
-            .filter_map(|(index, instruction)| match instruction {
-                Instruction::GcBif3 { bif, fail, a, .. }
-                    if *bif == binary_part && *fail == dreamvm_ir::Label::NO_FAIL =>
-                {
-                    Some((index, a))
-                }
-                _ => None,
-            });
-    let (binary_part_index, binary_part_subject) = binary_part_sites
-        .next()
-        .expect("the fixture must contain one exception-route binary_part/3 gc_bif3");
-    assert!(
-        binary_part_sites.next().is_none(),
-        "the fixture must contain exactly one binary_part/3 gc_bif3",
-    );
-    let matchable_tail = body[..binary_part_index]
-        .iter()
-        .rev()
-        .find_map(|instruction| match instruction {
-            Instruction::BsMatch { commands, .. } => {
-                commands.iter().rev().find_map(|command| match command {
-                    dreamvm_ir::BsMatchCommand::GetTail { dst, .. } => Some(*dst),
-                    _ => None,
-                })
-            }
-            _ => None,
-        })
-        .expect("the fixture must bind its matchable tail through bs_match get_tail");
-    assert_eq!(
-        binary_part_subject,
-        &dreamvm_ir::Operand::Register(matchable_tail),
-        "binary_part/3 must consume the matchable tail produced by bs_match",
-    );
-    assert!(
-        !body[..binary_part_index]
-            .iter()
-            .any(|instruction| matches!(instruction, Instruction::BsGetTail { .. })),
-        "the success path must not materialize the match-context tail before binary_part/3",
-    );
-
-    let expected = EtfTerm::Binary(vec![u8::MAX]);
-    let pinned = run_binary_part_live_match_context_pinned_otp()
-        .expect("the pinned OTP is required for the binary_part control");
-    assert_eq!(pinned, expected);
-
-    let input = dreamvm_etf::etf_to_dream_unindexed(&is_binary_partial(13))
-        .expect("the 13-bit input is a DREAM term");
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(BITSTRING_BADARG_FIXTURE)
-        .expect("bitstring_badarg fixture must load");
-    let actual = run_default(
-        &mut harness,
-        BITSTRING_BADARG_FIXTURE,
-        "binary_part_live_match_context",
-        &[input],
-    );
-    let actual = dreamvm_etf::dream_to_etf(&actual)
-        .expect("default live match-context binary_part result is ETF-portable");
-    assert_eq!(actual, pinned);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_binary_part_four_mfas_match_pinned_otp_for_ranges_errors_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("binary_part argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, fixture: &str, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, fixture, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default binary_part result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    harness
-        .load_fixture(BITSTRING_BADARG_FIXTURE)
-        .expect("bitstring_badarg fixture must load");
-    let actual = etf_list(
-        binary_part_case_inputs()
-            .into_iter()
-            .map(|(function, args)| run(&mut harness, FIXTURE, function, &args))
-            .collect(),
-    );
-    let expected = expected_binary_part_rows();
-    assert_eq!(actual, expected);
-
-    let thresholds = run(
-        &mut harness,
-        FIXTURE,
-        "binary_part_unaligned_thresholds",
-        &[is_binary_partial(533)],
-    );
-    assert_eq!(thresholds, expected_binary_part_unaligned_thresholds());
-    let live = run(
-        &mut harness,
-        BITSTRING_BADARG_FIXTURE,
-        "binary_part_live_match_context",
-        &[is_binary_partial(13)],
-    );
-    assert_eq!(live, EtfTerm::Binary(vec![u8::MAX]));
-
-    let Some((pinned_rows, pinned_thresholds, pinned_live)) = run_binary_part_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; four-MFA binary_part oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned_rows, expected);
-    assert_eq!(pinned_thresholds, thresholds);
-    assert_eq!(pinned_live, live);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_get_map_elements_matches_pinned_otp() {
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    harness
-        .load_fixture(SEQUENTIAL_FIXTURE)
-        .expect("sequential map fixture must load");
-    assert_eq!(
-        run_default(
-            &mut harness,
-            FIXTURE,
-            "get_pair",
-            &[flat_map(), Term::int(1), Term::int(2)],
-        ),
-        Term::tuple2(Term::int(10), Term::int(20)),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            FIXTURE,
-            "get_pair",
-            &[hamt_map(), Term::int(0), Term::int(39)],
-        ),
-        Term::tuple2(Term::int(0), Term::int(390)),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            FIXTURE,
-            "get_dynamic_literal",
-            &[mixed_map(), Term::int(1)],
-        ),
-        Term::tuple2(Term::int(10), Term::tuple2(atom("literal"), atom("value")),),
-    );
-    assert_eq!(
-        run_default(&mut harness, FIXTURE, "get_from_literal", &[Term::int(1)]),
-        Term::tuple2(atom("literal"), atom("value")),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            FIXTURE,
-            "get_pair_guarded",
-            &[hamt_map(), Term::int(0), Term::int(99), atom("sentinel")],
-        ),
-        Term::tuple2(atom("absent"), atom("sentinel")),
-    );
-    let sequential =
-        Term::map_from_pairs(vec![(atom("a"), Term::int(10)), (atom("b"), Term::int(20))]);
-    assert_eq!(
-        run_default(
-            &mut harness,
-            SEQUENTIAL_FIXTURE,
-            "success",
-            std::slice::from_ref(&sequential),
-        ),
-        Term::tuple2(Term::int(10), Term::int(20)),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            SEQUENTIAL_FIXTURE,
-            "partial_miss",
-            &[sequential.clone(), atom("sentinel")],
-        ),
-        Term::int(10),
-    );
-    assert_eq!(
-        run_default(&mut harness, SEQUENTIAL_FIXTURE, "xy_alias", &[sequential],),
-        Term::tuple2(Term::int(10), Term::int(20)),
-    );
-
-    let Some(output) = run_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; get_map_elements oracle excluded precisely");
-        return;
-    };
-    assert_eq!(
-        output,
-        "{10,20}\n{0,390}\n{10,{literal,value}}\n{literal,value}\n{absent,sentinel}\n{10,20}\n10\n{10,20}\n",
-    );
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("hd argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default hd result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let improper = hd_improper_list();
-    let head = hd_compound_head();
-    let nonlist = compound_non_integer();
-    let actual = etf_list(vec![
-        run(
-            &mut harness,
-            "hd_result",
-            &[etf_list(vec![etf_atom("first"), etf_atom("second")])],
-        ),
-        run(&mut harness, "hd_result", std::slice::from_ref(&improper)),
-        run(&mut harness, "hd_result", &[EtfTerm::Nil]),
-        run(&mut harness, "hd_result", std::slice::from_ref(&nonlist)),
-        run(&mut harness, "hd_guard", &[improper, head]),
-        run(
-            &mut harness,
-            "hd_guard",
-            &[EtfTerm::Nil, etf_atom("missing")],
-        ),
-        run(&mut harness, "hd_guard", &[nonlist, etf_atom("missing")]),
-    ]);
-
-    let expected = expected_hd_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_hd_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; hd oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_tl_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("tl argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default tl result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let compound_tail = tl_compound_tail();
-    let compound_improper = tl_improper(compound_tail.clone());
-    let noncons = compound_non_integer();
-    let actual = etf_list(vec![
-        run(
-            &mut harness,
-            "tl_result",
-            &[etf_list(vec![
-                etf_atom("first"),
-                etf_atom("second"),
-                etf_atom("third"),
-            ])],
-        ),
-        run(
-            &mut harness,
-            "tl_result",
-            &[etf_list(vec![etf_atom("only")])],
-        ),
-        run(
-            &mut harness,
-            "tl_result",
-            &[tl_improper(etf_atom("tail_atom"))],
-        ),
-        run(
-            &mut harness,
-            "tl_result",
-            std::slice::from_ref(&compound_improper),
-        ),
-        run(
-            &mut harness,
-            "tl_result",
-            &[tl_improper(etf_power_of_two(100, false))],
-        ),
-        run(&mut harness, "tl_result", &[EtfTerm::Nil]),
-        run(&mut harness, "tl_result", std::slice::from_ref(&noncons)),
-        run(
-            &mut harness,
-            "tl_guard",
-            &[compound_improper, compound_tail],
-        ),
-        run(
-            &mut harness,
-            "tl_guard",
-            &[EtfTerm::Nil, etf_atom("missing")],
-        ),
-        run(&mut harness, "tl_guard", &[noncons, etf_atom("missing")]),
-    ]);
-
-    let expected = expected_tl_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_tl_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; tl oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_tuple_size_matches_pinned_otp_for_tuple_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("tuple_size argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default tuple_size result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let nested = tuple_size_nested_tuple();
-    let non_tuple = tuple_size_compound_non_tuple();
-    let actual = etf_list(vec![
-        run(&mut harness, "tuple_size_result", &[EtfTerm::Tuple(vec![])]),
-        run(
-            &mut harness,
-            "tuple_size_result",
-            &[EtfTerm::Tuple(vec![etf_atom("one")])],
-        ),
-        run(
-            &mut harness,
-            "tuple_size_result",
-            std::slice::from_ref(&nested),
-        ),
-        run(
-            &mut harness,
-            "tuple_size_result",
-            std::slice::from_ref(&non_tuple),
-        ),
-        run(&mut harness, "tuple_size_guard", &[nested, etf_integer(3)]),
-        run(
-            &mut harness,
-            "tuple_size_guard",
-            &[non_tuple, etf_integer(0)],
-        ),
-    ]);
-    let expected = expected_tuple_size_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_tuple_size_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; tuple_size oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_not_matches_pinned_otp_for_booleans_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("not argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default not result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let compound = compound_non_integer();
-    let mut actual = [
-        etf_atom("true"),
-        etf_atom("false"),
-        etf_atom("ok"),
-        etf_atom("undefined"),
-        etf_atom("TRUE"),
-        compound.clone(),
-        etf_integer(42),
-    ]
-    .into_iter()
-    .map(|argument| run(&mut harness, "not_result", &[argument]))
-    .collect::<Vec<_>>();
-    actual.push(run(
-        &mut harness,
-        "not_guard",
-        &[etf_atom("true"), etf_atom("false")],
-    ));
-    actual.push(run(
-        &mut harness,
-        "not_guard",
-        &[etf_atom("false"), etf_atom("true")],
-    ));
-    actual.push(run(
-        &mut harness,
-        "not_guard",
-        &[etf_atom("ok"), etf_atom("false")],
-    ));
-    actual.push(run(
-        &mut harness,
-        "not_guard",
-        &[compound, etf_atom("false")],
-    ));
-
-    let expected = expected_not_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_not_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; not oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_and_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("and argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default and result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = and_expression_cases()
-        .into_iter()
-        .map(|(left, right)| run(&mut harness, "and_result", &[left, right]))
-        .collect::<Vec<_>>();
-    actual.extend(
-        and_guard_cases()
-            .into_iter()
-            .map(|(left, right, expected)| {
-                run(&mut harness, "and_guard", &[left, right, expected])
-            }),
-    );
-
-    let expected = expected_and_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_and_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; and oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_or_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("or argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default or result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = or_expression_cases()
-        .into_iter()
-        .map(|(left, right)| run(&mut harness, "or_result", &[left, right]))
-        .collect::<Vec<_>>();
-    actual.extend(
-        or_guard_cases()
-            .into_iter()
-            .map(|(left, right, expected)| run(&mut harness, "or_guard", &[left, right, expected])),
-    );
-
-    let expected = expected_or_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_or_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; or oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_list_matches_pinned_otp_for_nil_cons_and_guard_routes() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_list argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_list result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = is_list_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "is_list_result", argument))
-        .collect::<Vec<_>>();
-    actual.extend(
-        is_list_guard_cases()
-            .into_iter()
-            .map(|(argument, _)| run(&mut harness, "is_list_guard", argument)),
-    );
-
-    let expected = expected_is_list_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_is_list_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_list oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_integer argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_integer result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = is_integer_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "is_integer_result", argument))
-        .collect::<Vec<_>>();
-    actual.extend(
-        is_integer_guard_cases()
-            .into_iter()
-            .map(|argument| run(&mut harness, "is_integer_guard", argument)),
-    );
-
-    let expected = expected_is_integer_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_is_integer_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_integer oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_number argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_number result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = is_number_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "is_number_result", argument))
-        .collect::<Vec<_>>();
-    actual.extend(
-        is_number_guard_cases()
-            .into_iter()
-            .map(|(argument, _)| run(&mut harness, "is_number_guard", argument)),
-    );
-
-    let expected = expected_is_number_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_is_number_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_number oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_tuple_matches_pinned_otp_for_tuple_native_record_identity_and_guard_routes() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_tuple argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_tuple result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = is_tuple_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "is_tuple_result", argument))
-        .collect::<Vec<_>>();
-    actual.push(
-        dreamvm_etf::dream_to_etf(&run_default(
-            &mut harness,
-            FIXTURE,
-            "is_tuple_native_record_result",
-            &[],
-        ))
-        .expect("default native-record observation is ETF-portable"),
-    );
-    for function in ["is_tuple_fun_result", "is_tuple_pid_result"] {
-        actual.push(
-            dreamvm_etf::dream_to_etf(&run_default(&mut harness, FIXTURE, function, &[]))
-                .expect("default identity observation is ETF-portable"),
-        );
-    }
-    actual.extend(
-        is_tuple_guard_cases()
-            .into_iter()
-            .map(|(argument, _)| run(&mut harness, "is_tuple_guard", argument)),
-    );
-
-    let expected = expected_is_tuple_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_is_tuple_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_tuple oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_repeat_create() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("list_to_atom argument is a DREAM term")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = list_to_atom_invocations()
-        .into_iter()
-        .map(|(function, argument)| {
-            let value = run_default(&mut harness, FIXTURE, function, &[to_dream(&argument)]);
-            dreamvm_etf::dream_to_etf(&value).expect("default list_to_atom result is ETF-portable")
-        })
-        .collect::<Vec<_>>();
-
-    let expected = expected_list_to_atom_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_list_to_atom_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; list_to_atom oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_binary argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_binary result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let compound = compound_non_integer();
-    let actual = etf_list(vec![
-        run(&mut harness, "is_binary_result", EtfTerm::Binary(vec![])),
-        run(
-            &mut harness,
-            "is_binary_result",
-            EtfTerm::Binary(vec![1, 2, 3]),
-        ),
-        run(
-            &mut harness,
-            "is_binary_zero_sub_binary",
-            EtfTerm::Binary(vec![0]),
-        ),
-        run(
-            &mut harness,
-            "is_binary_unaligned_sub_binary",
-            EtfTerm::Binary(vec![0xd5, 0xa6]),
-        ),
-        run(
-            &mut harness,
-            "is_binary_bitstring_result",
-            is_binary_partial(3),
-        ),
-        run(
-            &mut harness,
-            "is_binary_bitstring_result",
-            is_binary_partial(9),
-        ),
-        run(&mut harness, "is_binary_result", compound.clone()),
-        run(&mut harness, "is_binary_guard", EtfTerm::Binary(vec![1, 2])),
-        run(&mut harness, "is_binary_guard", is_binary_partial(3)),
-        run(&mut harness, "is_binary_guard", compound),
-    ]);
-
-    let expected = expected_is_binary_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_is_binary_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_binary oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bit_size_matches_pinned_otp_for_bitstrings_contexts_badarg_and_guard() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("bit_size argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("default bit_size result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let invalid = compound_non_integer();
-    let partial3 = is_binary_partial(3);
-    let partial9 = is_binary_partial(9);
-    let actual = etf_list(vec![
-        run(&mut harness, "bit_size_result", EtfTerm::Binary(vec![])),
-        run(
-            &mut harness,
-            "bit_size_result",
-            EtfTerm::Binary(vec![1, 2, 3]),
-        ),
-        run(
-            &mut harness,
-            "bit_size_sub_binary",
-            EtfTerm::Binary(vec![0]),
-        ),
-        run(
-            &mut harness,
-            "bit_size_sub_binary",
-            EtfTerm::Binary(vec![0, 1, 2, 3]),
-        ),
-        run(
-            &mut harness,
-            "bit_size_tail_3",
-            EtfTerm::Binary(vec![0b1010_0000]),
-        ),
-        run(
-            &mut harness,
-            "bit_size_tail_9",
-            EtfTerm::Binary(vec![0b1100_1000, 0xff]),
-        ),
-        run(&mut harness, "bit_size_result", partial3),
-        run(&mut harness, "bit_size_result", partial9.clone()),
-        run(&mut harness, "bit_size_result", invalid.clone()),
-        run(&mut harness, "bit_size_guard", partial9),
-        run(&mut harness, "bit_size_guard", invalid),
-    ]);
-
-    let expected = expected_bit_size_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_bit_size_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; bit_size oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_function_arity_invalid_guards_match_pinned_otp_fail_labels() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value)
-            .expect("is_function/2 guard argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, arity: EtfTerm) -> EtfTerm {
-        let value = run_default(
-            harness,
-            FIXTURE,
-            "is_function_arity_guard_probe",
-            &[to_dream(&compound_non_integer()), to_dream(&arity)],
-        );
-        dreamvm_etf::dream_to_etf(&value)
-            .expect("default invalid is_function/2 guard result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = etf_list(vec![
-        run(&mut harness, etf_power_of_two(59, false)),
-        run(&mut harness, etf_atom("not_an_arity")),
-    ]);
-    let expected = expected_is_function_invalid_guard_rows();
-    let pinned = run_is_function_invalid_guard_pinned_otp()
-        .expect("the pinned OTP is required for the is_function/2 red-first oracle");
-    assert_eq!(pinned, expected);
-    assert_eq!(actual, pinned);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_function_arity_matches_pinned_otp_for_funs_validation_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_function/2 argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_function/2 result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let compound = compound_non_integer();
-    let actual = etf_list(vec![
-        run(&mut harness, "is_function_local_result", &[etf_integer(1)]),
-        run(&mut harness, "is_function_local_result", &[etf_integer(0)]),
-        run(
-            &mut harness,
-            "is_function_external_result",
-            &[etf_integer(1)],
-        ),
-        run(
-            &mut harness,
-            "is_function_external_result",
-            &[etf_integer(0)],
-        ),
-        run(
-            &mut harness,
-            "is_function_local_result",
-            &[etf_integer(256)],
-        ),
-        run(
-            &mut harness,
-            "is_function_external_result",
-            &[etf_power_of_two(59, false)],
-        ),
-        run(
-            &mut harness,
-            "is_function_local_result",
-            &[etf_power_of_two(80, false)],
-        ),
-        run(
-            &mut harness,
-            "is_function_arity_result",
-            &[compound.clone(), etf_integer(1)],
-        ),
-        run(
-            &mut harness,
-            "is_function_arity_result",
-            &[compound.clone(), etf_integer(-1)],
-        ),
-        run(
-            &mut harness,
-            "is_function_arity_result",
-            &[compound.clone(), etf_negative_power_of_two_plus_low(59, 1)],
-        ),
-        run(
-            &mut harness,
-            "is_function_arity_result",
-            &[compound.clone(), etf_power_of_two(80, true)],
-        ),
-        run(
-            &mut harness,
-            "is_function_arity_result",
-            &[compound.clone(), etf_atom("not_an_arity")],
-        ),
-        run(&mut harness, "is_function_local_guard", &[etf_integer(1)]),
-        run(&mut harness, "is_function_local_guard", &[etf_integer(0)]),
-        run(
-            &mut harness,
-            "is_function_external_guard",
-            &[etf_integer(1)],
-        ),
-        run(
-            &mut harness,
-            "is_function_external_guard",
-            &[etf_integer(0)],
-        ),
-        run(
-            &mut harness,
-            "is_function_arity_guard_probe",
-            &[compound.clone(), etf_power_of_two(59, false)],
-        ),
-        run(
-            &mut harness,
-            "is_function_arity_guard_probe",
-            &[compound.clone(), etf_atom("not_an_arity")],
-        ),
-        run(&mut harness, "is_function_local_fixed_guard", &[]),
-        run(&mut harness, "is_function_arity_fixed_guard", &[compound]),
-    ]);
-
-    let expected = expected_is_function_arity_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_is_function_arity_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_function/2 oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_integer_range_matches_pinned_otp_for_bounds_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_integer/3 argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_integer/3 result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = is_integer_range_cases()
-        .into_iter()
-        .map(|(value, lower, upper, _)| {
-            run(
-                &mut harness,
-                "is_integer_range_result",
-                &[value, lower, upper],
-            )
-        })
-        .collect::<Vec<_>>();
-    actual.extend(
-        is_integer_range_badarg_cases()
-            .into_iter()
-            .map(|(value, lower, upper)| {
-                run(
-                    &mut harness,
-                    "is_integer_range_result",
-                    &[value, lower, upper],
-                )
-            }),
-    );
-    actual.extend(
-        is_integer_range_guard_cases()
-            .into_iter()
-            .map(|(value, lower, upper, _)| {
-                run(
-                    &mut harness,
-                    "is_integer_range_guard",
-                    &[value, lower, upper],
-                )
-            }),
-    );
-
-    let expected = expected_is_integer_range_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_is_integer_range_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_integer/3 oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_atom_matches_pinned_otp_for_value_and_guard_routes() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_atom argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_atom result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = is_atom_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "is_atom_result", argument))
-        .collect::<Vec<_>>();
-    actual.extend(
-        is_atom_guard_cases()
-            .into_iter()
-            .map(|(argument, _)| run(&mut harness, "is_atom_guard", argument)),
-    );
-
-    let expected = expected_is_atom_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_is_atom_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_atom oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_boolean_matches_pinned_otp_for_value_and_guard_routes() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_boolean argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_boolean result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = is_boolean_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "is_boolean_result", argument))
-        .collect::<Vec<_>>();
-    actual.extend(
-        is_boolean_guard_cases()
-            .into_iter()
-            .map(|(argument, _)| run(&mut harness, "is_boolean_guard", argument)),
-    );
-
-    let expected = expected_is_boolean_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_is_boolean_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_boolean oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_abs_matches_pinned_otp_for_numeric_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("abs argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default abs result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = abs_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "abs_result", &[argument]))
-        .collect::<Vec<_>>();
-    for (index, argument) in [(10, "+0.0"), (11, "-0.0")] {
-        assert_eq!(
-            actual.get(index),
-            Some(&etf_ok(etf_float(0.0))),
-            "abs({argument}) must return the bit-exact positive-zero float",
-        );
-    }
-    let invalid = compound_non_integer();
-    actual.push(run(
-        &mut harness,
-        "abs_result",
-        std::slice::from_ref(&invalid),
-    ));
-    actual.push(run(
-        &mut harness,
-        "abs_guard",
-        &[etf_power_of_two(100, true), etf_power_of_two(100, false)],
-    ));
-    actual.push(run(&mut harness, "abs_guard", &[invalid, etf_integer(0)]));
-
-    let expected = expected_abs_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_abs_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; abs oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum abs argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, "abs_result", &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum abs result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = etf_list(vec![
-        run(&mut harness, etf_max_bignum(false)),
-        run(&mut harness, etf_max_bignum(true)),
-    ]);
-    let expected = expected_abs_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_abs_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width abs oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_float_matches_pinned_otp_for_identity_rounding_overflow_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("float argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default float result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = float_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "float_result", &[argument]))
-        .collect::<Vec<_>>();
-    let compound = compound_non_integer();
-    actual.push(run(
-        &mut harness,
-        "float_result",
-        &[etf_power_of_two(1024, false)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "float_result",
-        &[etf_power_of_two(1024, true)],
-    ));
-    actual.push(run(&mut harness, "float_result", &[etf_atom("not_number")]));
-    actual.push(run(
-        &mut harness,
-        "float_result",
-        std::slice::from_ref(&compound),
-    ));
-    actual.push(run(
-        &mut harness,
-        "float_guard",
-        &[
-            etf_float_limb_rounding_integer(false),
-            etf_float(f64::from_bits(0x4730_0000_0000_0000)),
-        ],
-    ));
-    actual.push(run(
-        &mut harness,
-        "float_guard",
-        &[etf_float(-0.0), etf_float(-0.0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "float_guard",
-        &[etf_power_of_two(1024, false), etf_float(0.0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "float_guard",
-        &[compound, etf_float(0.0)],
-    ));
-    assert_ok_float_bits(&actual[1], -0.0, "default float(-0.0)");
-
-    let expected = expected_float_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_float_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; float oracle excluded precisely");
-        return;
-    };
-    assert_ok_float_bits(&etf_list_rows(&pinned)[1], -0.0, "pinned OTP float(-0.0)");
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_floor_matches_pinned_otp_for_numbers_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("floor argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default floor result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = floor_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "floor_result", &[argument]))
-        .collect::<Vec<_>>();
-    let invalid = compound_non_integer();
-    actual.push(run(
-        &mut harness,
-        "floor_result",
-        std::slice::from_ref(&invalid),
-    ));
-    actual.push(run(
-        &mut harness,
-        "floor_guard",
-        &[etf_float(-1.5), etf_integer(-2)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "floor_guard",
-        &[etf_power_of_two(100, false), etf_power_of_two(100, false)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "floor_guard",
-        &[etf_float(-0.500_000_000_000_000_1), etf_integer(-1)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "floor_guard",
-        &[etf_float(1.5), etf_integer(2)],
-    ));
-    actual.push(run(&mut harness, "floor_guard", &[invalid, etf_integer(0)]));
-
-    let expected = expected_floor_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_floor_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; floor oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_floor_preserves_maximum_bignum_identity() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum floor argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, "floor_result", &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum floor result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = etf_list(vec![
-        run(&mut harness, etf_max_bignum(false)),
-        run(&mut harness, etf_max_bignum(true)),
-    ]);
-    let expected = expected_floor_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_floor_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width floor oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_trunc_matches_pinned_otp_for_numbers_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("trunc argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default trunc result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = trunc_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "trunc_result", &[argument]))
-        .collect::<Vec<_>>();
-    let invalid = compound_non_integer();
-    actual.push(run(
-        &mut harness,
-        "trunc_result",
-        std::slice::from_ref(&invalid),
-    ));
-    actual.push(run(
-        &mut harness,
-        "trunc_guard",
-        &[etf_float(-1.5), etf_integer(-1)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "trunc_guard",
-        &[etf_power_of_two(100, false), etf_power_of_two(100, false)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "trunc_guard",
-        &[etf_float(0.999_999_999_999_999_9), etf_integer(0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "trunc_guard",
-        &[etf_float(-1.5), etf_integer(-2)],
-    ));
-    actual.push(run(&mut harness, "trunc_guard", &[invalid, etf_integer(0)]));
-
-    let expected = expected_trunc_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_trunc_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; trunc oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_trunc_preserves_maximum_bignum_identity() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum trunc argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, "trunc_result", &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum trunc result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = etf_list(vec![
-        run(&mut harness, etf_max_bignum(false)),
-        run(&mut harness, etf_max_bignum(true)),
-    ]);
-    let expected = expected_trunc_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_trunc_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width trunc oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_round_matches_pinned_otp_for_numbers_badarg_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("round argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default round result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = round_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "round_result", &[argument]))
-        .collect::<Vec<_>>();
-    let invalid = compound_non_integer();
-    actual.push(run(
-        &mut harness,
-        "round_result",
-        std::slice::from_ref(&invalid),
-    ));
-    actual.push(run(
-        &mut harness,
-        "round_guard",
-        &[etf_float(-1.5), etf_integer(-2)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "round_guard",
-        &[etf_power_of_two(100, false), etf_power_of_two(100, false)],
-    ));
-    actual.push(run(&mut harness, "round_guard", &[invalid, etf_integer(0)]));
-
-    let expected = expected_round_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_round_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; round oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_round_preserves_maximum_bignum_identity() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum round argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, "round_result", &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum round result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = etf_list(vec![
-        run(&mut harness, etf_max_bignum(false)),
-        run(&mut harness, etf_max_bignum(true)),
-    ]);
-    let expected = expected_round_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_round_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width round oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_unary_minus_matches_pinned_otp_for_numeric_badarith_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("unary minus argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default unary minus result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = neg_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "neg_result", &[argument]))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        actual.get(13),
-        Some(&etf_ok(etf_float(-0.0))),
-        "unary minus must flip positive zero's IEEE sign bit",
-    );
-    assert_eq!(
-        actual.get(14),
-        Some(&etf_ok(etf_float(0.0))),
-        "unary minus must clear negative zero's IEEE sign bit",
-    );
-    let invalid = compound_non_integer();
-    actual.push(run(
-        &mut harness,
-        "neg_result",
-        std::slice::from_ref(&invalid),
-    ));
-    actual.push(run(
-        &mut harness,
-        "neg_guard",
-        &[etf_power_of_two(100, true), etf_power_of_two(100, false)],
-    ));
-    actual.push(run(&mut harness, "neg_guard", &[invalid, etf_integer(0)]));
-
-    let expected = expected_neg_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_neg_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; unary minus oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_unary_minus_matches_pinned_otp_at_the_maximum_bignum_boundary() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value)
-            .expect("maximum unary minus argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, argument: EtfTerm) -> EtfTerm {
-        let value = run_default(harness, FIXTURE, "neg_result", &[to_dream(&argument)]);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum unary minus result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = etf_list(vec![
-        run(&mut harness, etf_max_bignum(false)),
-        run(&mut harness, etf_max_bignum(true)),
-    ]);
-    let expected = expected_neg_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_neg_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width unary minus oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bnot_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("bnot argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default bnot result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = bnot_expression_cases()
-        .into_iter()
-        .map(|(argument, _)| run(&mut harness, "bnot_result", &[argument]))
-        .collect::<Vec<_>>();
-    let invalid = compound_non_integer();
-    actual.push(run(
-        &mut harness,
-        "bnot_result",
-        std::slice::from_ref(&invalid),
-    ));
-    actual.push(run(&mut harness, "bnot_result", &[etf_float(1.0)]));
-    actual.push(run(
-        &mut harness,
-        "bnot_guard",
-        &[etf_power_of_two(100, true), etf_power_of_two_minus_one(100)],
-    ));
-    actual.push(run(&mut harness, "bnot_guard", &[invalid, etf_integer(0)]));
-
-    let expected = expected_bnot_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_bnot_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; bnot oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bnot_matches_pinned_otp_at_the_maximum_bignum_boundary() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum bnot argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum bnot result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let max = etf_max_bignum(false);
-    let actual = etf_list(vec![
-        run(&mut harness, "bnot_max_result", std::slice::from_ref(&max)),
-        run(&mut harness, "bnot_max_result", &[etf_max_bignum(true)]),
-        run(&mut harness, "bnot_guard", &[max, etf_integer(0)]),
-    ]);
-    let expected = expected_bnot_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_bnot_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width bnot oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_band_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("band argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default band result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = band_expression_cases()
-        .into_iter()
-        .map(|(left, right, _)| run(&mut harness, "band_result", &[left, right]))
-        .collect::<Vec<_>>();
-    let invalid = compound_non_integer();
-    actual.push(run(
-        &mut harness,
-        "band_result",
-        &[invalid.clone(), etf_integer(7)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "band_result",
-        &[etf_integer(7), invalid.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "band_result",
-        &[
-            EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).expect("finite fixture float")),
-            etf_integer(7),
-        ],
-    ));
-    actual.push(run(
-        &mut harness,
-        "band_guard",
-        &[
-            etf_power_of_two(100, true),
-            etf_power_of_two_plus_low(100, 255),
-            etf_power_of_two(100, false),
-        ],
-    ));
-    actual.push(run(
-        &mut harness,
-        "band_guard",
-        &[invalid, etf_integer(7), etf_integer(0)],
-    ));
-
-    let expected = etf_list(expected_band_rows());
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_band_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; band oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("bor argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default bor result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = bor_expression_cases()
-        .into_iter()
-        .map(|(left, right, _)| run(&mut harness, "bor_result", &[left, right]))
-        .collect::<Vec<_>>();
-    let invalid = compound_non_integer();
-    let float = etf_float(1.0);
-    actual.push(run(
-        &mut harness,
-        "bor_result",
-        &[invalid.clone(), etf_integer(7)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bor_result",
-        &[etf_integer(7), invalid.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bor_result",
-        &[float.clone(), etf_integer(7)],
-    ));
-    actual.push(run(&mut harness, "bor_result", &[etf_integer(7), float]));
-    actual.push(run(
-        &mut harness,
-        "bor_guard",
-        &[
-            etf_power_of_two(100, false),
-            etf_integer(255),
-            etf_power_of_two_plus_low(100, 255),
-        ],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bor_guard",
-        &[invalid, etf_integer(7), etf_integer(0)],
-    ));
-
-    let expected = expected_bor_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_bor_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; bor oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum bor argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, left: EtfTerm, right: EtfTerm) -> EtfTerm {
-        let value = run_default(
-            harness,
-            FIXTURE,
-            "bor_result",
-            &[to_dream(&left), to_dream(&right)],
-        );
-        dreamvm_etf::dream_to_etf(&value).expect("maximum bor result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = etf_list(vec![
-        run(&mut harness, etf_max_bignum(false), etf_integer(0)),
-        run(&mut harness, etf_max_bignum(true), etf_integer(0)),
-        run(&mut harness, etf_max_bignum(false), etf_integer(-1)),
-    ]);
-    let expected = expected_bor_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_bor_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width bor oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bsl_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("bsl argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default bsl result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = bsl_expression_cases()
-        .into_iter()
-        .map(|(left, right, _)| run(&mut harness, "bsl_result", &[left, right]))
-        .collect::<Vec<_>>();
-    let huge_positive = etf_power_of_two(100, false);
-    let otp_boxed = etf_power_of_two(59, false);
-    let invalid = compound_non_integer();
-    let float = etf_float(1.0);
-    actual.push(run(
-        &mut harness,
-        "bsl_result",
-        &[etf_integer(1), otp_boxed],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsl_result",
-        &[etf_integer(1), huge_positive.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsl_result",
-        &[invalid.clone(), huge_positive],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsl_result",
-        &[invalid.clone(), etf_integer(7)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsl_result",
-        &[etf_integer(7), invalid.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsl_result",
-        &[float.clone(), etf_integer(7)],
-    ));
-    actual.push(run(&mut harness, "bsl_result", &[etf_integer(7), float]));
-    actual.push(run(
-        &mut harness,
-        "bsl_guard",
-        &[
-            etf_power_of_two(100, true),
-            etf_integer(-50),
-            etf_power_of_two(50, true),
-        ],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsl_guard",
-        &[invalid, etf_integer(7), etf_integer(0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsl_guard",
-        &[
-            etf_integer(1),
-            etf_integer(OTP_MAX_BIGNUM_BITS as i32),
-            etf_integer(0),
-        ],
-    ));
-
-    let expected = expected_bsl_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_bsl_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; bsl oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bsl_rejects_results_beyond_the_otp_bignum_width() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value)
-            .expect("bsl width-limit argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, left: EtfTerm, right: EtfTerm) -> EtfTerm {
-        let value = run_default(
-            harness,
-            FIXTURE,
-            "bsl_max_result",
-            &[to_dream(&left), to_dream(&right)],
-        );
-        dreamvm_etf::dream_to_etf(&value).expect("bsl width-limit result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = etf_list(vec![
-        run(
-            &mut harness,
-            etf_integer(1),
-            etf_integer(OTP_MAX_BIGNUM_BITS as i32),
-        ),
-        run(&mut harness, etf_max_bignum(false), etf_integer(1)),
-        run(
-            &mut harness,
-            etf_integer(3),
-            etf_integer((OTP_MAX_BIGNUM_BITS - 1) as i32),
-        ),
-    ]);
-    let expected = expected_bsl_width_limit_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_bsl_width_limit_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; bsl width-limit oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bsl_matches_pinned_otp_at_the_maximum_bignum_boundary() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value)
-            .expect("maximum-width bsl argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum-width bsl result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let max_count = etf_integer(OTP_MAX_BIGNUM_BITS as i32);
-    let accepted_count = etf_integer((OTP_MAX_BIGNUM_BITS - 1) as i32);
-    let actual = etf_list(vec![
-        run(
-            &mut harness,
-            "bsl_result",
-            &[etf_integer(1), accepted_count.clone()],
-        ),
-        run(
-            &mut harness,
-            "bsl_result",
-            &[etf_max_bignum(false), etf_integer(0)],
-        ),
-        run(
-            &mut harness,
-            "bsl_result",
-            &[etf_integer(-1), accepted_count],
-        ),
-        run(
-            &mut harness,
-            "bsl_max_result",
-            &[etf_integer(-1), max_count.clone()],
-        ),
-        run(
-            &mut harness,
-            "bsl_guard",
-            &[etf_integer(1), max_count, etf_integer(0)],
-        ),
-    ]);
-    let expected = expected_bsl_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_bsl_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width bsl oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bsr_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("bsr argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default bsr result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = bsr_expression_cases()
-        .into_iter()
-        .map(|(left, right, _)| run(&mut harness, "bsr_result", &[left, right]))
-        .collect::<Vec<_>>();
-    let huge_negative = etf_power_of_two(100, true);
-    let otp_boxed_negative = etf_negative_power_of_two_plus_low(59, 1);
-    let invalid = compound_non_integer();
-    let float = etf_float(1.0);
-    actual.push(run(
-        &mut harness,
-        "bsr_result",
-        &[etf_integer(1), otp_boxed_negative.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsr_result",
-        &[etf_integer(1), huge_negative.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsr_result",
-        &[invalid.clone(), otp_boxed_negative],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsr_result",
-        &[etf_integer(7), invalid.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsr_result",
-        &[float.clone(), etf_integer(7)],
-    ));
-    actual.push(run(&mut harness, "bsr_result", &[etf_integer(7), float]));
-    actual.push(run(
-        &mut harness,
-        "bsr_guard",
-        &[
-            etf_power_of_two(100, true),
-            etf_integer(50),
-            etf_power_of_two(50, true),
-        ],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsr_guard",
-        &[invalid, etf_integer(7), etf_integer(0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bsr_guard",
-        &[etf_integer(1), huge_negative, etf_integer(0)],
-    ));
-
-    let expected = expected_bsr_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_bsr_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; bsr oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bsr_matches_pinned_otp_at_the_maximum_bignum_boundary() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value)
-            .expect("maximum-width bsr argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum-width bsr result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let accepted_count = etf_integer(-((OTP_MAX_BIGNUM_BITS - 1) as i32));
-    let actual = etf_list(vec![
-        run(
-            &mut harness,
-            "bsr_result",
-            &[etf_integer(1), accepted_count.clone()],
-        ),
-        run(
-            &mut harness,
-            "bsr_result",
-            &[etf_integer(-1), accepted_count.clone()],
-        ),
-        run(
-            &mut harness,
-            "bsr_result",
-            &[etf_max_bignum(false), etf_integer(0)],
-        ),
-        run(
-            &mut harness,
-            "bsr_max_result",
-            &[etf_integer(1), etf_integer(-(OTP_MAX_BIGNUM_BITS as i32))],
-        ),
-        run(
-            &mut harness,
-            "bsr_max_result",
-            &[etf_integer(3), accepted_count],
-        ),
-        run(
-            &mut harness,
-            "bsr_max_result",
-            &[etf_max_bignum(false), etf_integer(-1)],
-        ),
-        run(
-            &mut harness,
-            "bsr_guard",
-            &[
-                etf_integer(1),
-                etf_integer(-(OTP_MAX_BIGNUM_BITS as i32)),
-                etf_integer(0),
-            ],
-        ),
-    ]);
-    let expected = expected_bsr_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_bsr_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width bsr oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bxor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("bxor argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default bxor result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = bxor_expression_cases()
-        .into_iter()
-        .map(|(left, right, _)| run(&mut harness, "bxor_result", &[left, right]))
-        .collect::<Vec<_>>();
-    let invalid = compound_non_integer();
-    actual.push(run(
-        &mut harness,
-        "bxor_result",
-        &[invalid.clone(), etf_integer(7)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bxor_result",
-        &[etf_integer(7), invalid.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bxor_result",
-        &[
-            EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).expect("finite fixture float")),
-            etf_integer(7),
-        ],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bxor_guard",
-        &[
-            etf_power_of_two(100, true),
-            etf_power_of_two(100, false),
-            etf_power_of_two(101, true),
-        ],
-    ));
-    actual.push(run(
-        &mut harness,
-        "bxor_guard",
-        &[invalid, etf_integer(7), etf_integer(0)],
-    ));
-
-    let expected = etf_list(expected_bxor_rows());
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_bxor_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; bxor oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bxor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum bxor argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum bxor result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let actual = etf_list(vec![
-        run(
-            &mut harness,
-            "bxor_max_result",
-            &[etf_max_bignum(false), etf_integer(-1)],
-        ),
-        run(
-            &mut harness,
-            "bxor_result",
-            &[etf_max_bignum(true), etf_integer(-1)],
-        ),
-        run(
-            &mut harness,
-            "bxor_guard",
-            &[etf_max_bignum(false), etf_integer(-1), etf_integer(0)],
-        ),
-    ]);
-    let expected = expected_bxor_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_bxor_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width bxor oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_div_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("div argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default div result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = div_expression_cases()
-        .into_iter()
-        .map(|(left, right, _)| run(&mut harness, "div_result", &[left, right]))
-        .collect::<Vec<_>>();
-    let invalid = compound_non_integer();
-    let float = etf_float(1.0);
-    actual.push(run(
-        &mut harness,
-        "div_result",
-        &[invalid.clone(), etf_integer(2)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "div_result",
-        &[etf_integer(7), invalid.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "div_result",
-        &[float.clone(), etf_integer(2)],
-    ));
-    actual.push(run(&mut harness, "div_result", &[etf_integer(7), float]));
-    actual.push(run(
-        &mut harness,
-        "div_result",
-        &[etf_integer(7), etf_integer(0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "div_guard",
-        &[etf_integer(-7), etf_integer(2), etf_integer(-3)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "div_guard",
-        &[etf_integer(7), etf_integer(0), etf_integer(0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "div_guard",
-        &[invalid, etf_integer(2), etf_integer(0)],
-    ));
-
-    let expected = expected_div_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_div_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; div oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_div_matches_pinned_otp_at_the_maximum_bignum_boundary() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum div argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum div result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let max = etf_max_bignum(false);
-    let negative_max = etf_max_bignum(true);
-    let actual = etf_list(vec![
-        run(&mut harness, "div_result", &[max.clone(), etf_integer(1)]),
-        run(&mut harness, "div_result", &[max.clone(), etf_integer(-1)]),
-        run(
-            &mut harness,
-            "div_result",
-            &[negative_max.clone(), etf_integer(1)],
-        ),
-        run(&mut harness, "div_result", &[negative_max, etf_integer(-1)]),
-        run(&mut harness, "div_result", &[max.clone(), max.clone()]),
-        run(&mut harness, "div_max_result", &[max, etf_integer(0)]),
-    ]);
-    let expected = expected_div_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_div_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width div oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_rem_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("rem argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default rem result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = rem_expression_cases()
-        .into_iter()
-        .map(|(left, right, _)| run(&mut harness, "rem_result", &[left, right]))
-        .collect::<Vec<_>>();
-    let invalid = compound_non_integer();
-    let float = etf_float(1.0);
-    actual.push(run(
-        &mut harness,
-        "rem_result",
-        &[invalid.clone(), etf_integer(2)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "rem_result",
-        &[etf_integer(7), invalid.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "rem_result",
-        &[float.clone(), etf_integer(2)],
-    ));
-    actual.push(run(&mut harness, "rem_result", &[etf_integer(7), float]));
-    actual.push(run(
-        &mut harness,
-        "rem_result",
-        &[invalid.clone(), etf_integer(0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "rem_result",
-        &[etf_power_of_two(200, false), etf_integer(0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "rem_guard",
-        &[etf_integer(-7), etf_integer(3), etf_integer(-1)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "rem_guard",
-        &[etf_integer(7), etf_integer(0), etf_integer(0)],
-    ));
-    actual.push(run(
-        &mut harness,
-        "rem_guard",
-        &[invalid, etf_integer(2), etf_integer(0)],
-    ));
-
-    let expected = expected_rem_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_rem_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; rem oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_rem_matches_pinned_otp_at_the_maximum_bignum_boundary() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum rem argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("maximum rem result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let max = etf_max_bignum(false);
-    let negative_max = etf_max_bignum(true);
-    let max_minus_one = etf_max_bignum_minus_one();
-    let actual = etf_list(vec![
-        run(&mut harness, "rem_result", &[max.clone(), etf_integer(1)]),
-        run(&mut harness, "rem_result", &[max.clone(), etf_integer(-1)]),
-        run(
-            &mut harness,
-            "rem_result",
-            &[negative_max.clone(), etf_integer(1)],
-        ),
-        run(
-            &mut harness,
-            "rem_result",
-            &[negative_max.clone(), etf_integer(-1)],
-        ),
-        run(
-            &mut harness,
-            "rem_result",
-            &[max.clone(), max_minus_one.clone()],
-        ),
-        run(&mut harness, "rem_result", &[negative_max, max_minus_one]),
-        run(&mut harness, "rem_result", &[max.clone(), max.clone()]),
-        run(&mut harness, "rem_max_result", &[max, etf_integer(0)]),
-    ]);
-    let expected = expected_rem_max_rows();
-    assert_eq!(actual, expected);
-    let Some(pinned) = run_rem_max_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maximum-width rem oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_is_map_key_matches_pinned_otp_for_exact_keys_badmap_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_map_key argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default is_map_key result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = is_map_key_expression_cases()
-        .into_iter()
-        .map(|(key, map, _)| run(&mut harness, "is_map_key_result", &[key, map]))
-        .collect::<Vec<_>>();
-    let compound = compound_non_integer();
-    let nonmap = compound_non_map_term();
-    actual.push(run(
-        &mut harness,
-        "is_map_key_result",
-        &[compound.clone(), nonmap.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "is_map_key_guard",
-        &[compound.clone(), is_map_key_compound_map()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "is_map_key_guard",
-        &[etf_integer(99), is_map_key_hamt_map()],
-    ));
-    actual.push(run(&mut harness, "is_map_key_guard", &[compound, nonmap]));
-
-    let expected = expected_is_map_key_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_is_map_key_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; is_map_key oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_map_get_matches_pinned_otp_for_exact_values_badkey_badmap_and_guards() {
-    fn to_dream(value: &EtfTerm) -> Term {
-        dreamvm_etf::etf_to_dream_unindexed(value).expect("map_get argument is a DREAM term")
-    }
-
-    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
-        let args = args.iter().map(to_dream).collect::<Vec<_>>();
-        let value = run_default(harness, FIXTURE, function, &args);
-        dreamvm_etf::dream_to_etf(&value).expect("default map_get result is ETF-portable")
-    }
-
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let mut actual = map_get_success_cases()
-        .into_iter()
-        .map(|(key, map, _)| run(&mut harness, "map_get_result", &[key, map]))
-        .collect::<Vec<_>>();
-    actual.extend(
-        map_get_missing_cases()
-            .into_iter()
-            .map(|(key, map)| run(&mut harness, "map_get_result", &[key, map])),
-    );
-    let compound = compound_non_integer();
-    let nonmap = compound_non_map_term();
-    actual.push(run(
-        &mut harness,
-        "map_get_result",
-        &[compound.clone(), nonmap.clone()],
-    ));
-    actual.push(run(
-        &mut harness,
-        "map_get_guard",
-        &[
-            compound.clone(),
-            EtfTerm::Map(vec![(compound.clone(), map_get_compound_value())]),
-            map_get_compound_value(),
-        ],
-    ));
-    actual.push(run(
-        &mut harness,
-        "map_get_guard",
-        &[etf_integer(99), is_map_key_hamt_map(), etf_atom("missing")],
-    ));
-    actual.push(run(
-        &mut harness,
-        "map_get_guard",
-        &[compound, nonmap, etf_atom("missing")],
-    ));
-
-    let expected = expected_map_get_rows();
-    assert_eq!(etf_list(actual), expected);
-    let Some(pinned) = run_map_get_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; map_get oracle excluded precisely");
-        return;
-    };
-    assert_eq!(pinned, expected);
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 #[test]
 fn pinned_validator_rejects_invalid_multi_pair_aliases() {
@@ -9151,7 +6259,7 @@ fn pinned_validator_rejects_invalid_multi_pair_aliases() {
     std::fs::remove_dir_all(&scratch).expect("remove validator scratch");
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Small(i64),
@@ -9161,11 +6269,11 @@ enum Token {
     End,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
 
@@ -9186,7 +6294,7 @@ impl OwnedTermVisitor for TokenVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     if value.visit_consuming(&mut visitor).is_err() {
@@ -9242,13 +6350,13 @@ fn assert_is_record_fixture_routes(module: &DreamModule, bif_table: &BifTable) {
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct Scenario {
     scheduler: Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Scenario {
     fn new(fixture: &str) -> Self {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
@@ -10192,7 +7300,7 @@ impl Scenario {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_get_map_elements_matches_pinned_otp() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10282,7 +7390,7 @@ fn selected_get_map_elements_matches_pinned_otp() {
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_map_size_matches_pinned_otp_for_admitted_maps_and_badmap() {
     let success = |size| {
@@ -10326,7 +7434,7 @@ fn selected_map_size_matches_pinned_otp_for_admitted_maps_and_badmap() {
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_element_matches_pinned_otp_for_positions_badarg_and_guard() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10451,7 +7559,7 @@ fn selected_element_matches_pinned_otp_for_positions_badarg_and_guard() {
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_byte_size_matches_pinned_otp_for_binary_bitstring_badarg_and_guard() {
     let success = |size| {
@@ -10517,7 +7625,7 @@ fn selected_byte_size_matches_pinned_otp_for_binary_bitstring_badarg_and_guard()
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bit_size_matches_pinned_otp_for_bitstrings_contexts_badarg_and_guard() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10553,7 +7661,7 @@ fn selected_bit_size_matches_pinned_otp_for_bitstrings_contexts_badarg_and_guard
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_binary_part_four_mfas_match_pinned_otp_for_ranges_errors_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10739,7 +7847,7 @@ fn selected_binary_part_four_mfas_match_pinned_otp_for_ranges_errors_and_guards(
     assert_eq!(pinned_live, live);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10768,7 +7876,7 @@ fn selected_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_tl_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10804,7 +7912,7 @@ fn selected_tl_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_tuple_size_matches_pinned_otp_for_tuple_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10830,7 +7938,7 @@ fn selected_tuple_size_matches_pinned_otp_for_tuple_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_not_matches_pinned_otp_for_booleans_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10861,7 +7969,7 @@ fn selected_not_matches_pinned_otp_for_booleans_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_and_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10886,7 +7994,7 @@ fn selected_and_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_or_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10909,7 +8017,7 @@ fn selected_or_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_list_matches_pinned_otp_for_nil_cons_and_guard_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10932,7 +8040,7 @@ fn selected_is_list_matches_pinned_otp_for_nil_cons_and_guard_routes() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_record_two_and_three_match_pinned_otp_for_tuple_native_and_badarg_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10944,7 +8052,7 @@ fn selected_is_record_two_and_three_match_pinned_otp_for_tuple_native_and_badarg
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10967,7 +8075,7 @@ fn selected_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -10990,7 +8098,7 @@ fn selected_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_tuple_matches_pinned_otp_for_tuple_native_record_identity_and_guard_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11017,7 +8125,7 @@ fn selected_is_tuple_matches_pinned_otp_for_tuple_native_record_identity_and_gua
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_shared_table() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11050,7 +8158,7 @@ fn selected_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_shared_table(
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11080,7 +8188,7 @@ fn selected_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() 
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_function_arity_matches_pinned_otp_for_funs_validation_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11144,7 +8252,7 @@ fn selected_is_function_arity_matches_pinned_otp_for_funs_validation_and_guards(
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_integer_range_matches_pinned_otp_for_bounds_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11178,7 +8286,7 @@ fn selected_is_integer_range_matches_pinned_otp_for_bounds_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_atom_matches_pinned_otp_for_value_and_guard_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11201,7 +8309,7 @@ fn selected_is_atom_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_boolean_matches_pinned_otp_for_value_and_guard_routes() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11224,7 +8332,7 @@ fn selected_is_boolean_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_abs_matches_pinned_otp_for_numeric_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11256,7 +8364,7 @@ fn selected_abs_matches_pinned_otp_for_numeric_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11273,7 +8381,7 @@ fn selected_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_float_matches_pinned_otp_for_identity_rounding_overflow_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11311,7 +8419,7 @@ fn selected_float_matches_pinned_otp_for_identity_rounding_overflow_badarg_and_g
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_floor_matches_pinned_otp_for_numbers_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11342,7 +8450,7 @@ fn selected_floor_matches_pinned_otp_for_numbers_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_floor_preserves_maximum_bignum_identity() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11359,7 +8467,7 @@ fn selected_floor_preserves_maximum_bignum_identity() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_trunc_matches_pinned_otp_for_numbers_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11390,7 +8498,7 @@ fn selected_trunc_matches_pinned_otp_for_numbers_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_trunc_preserves_maximum_bignum_identity() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11407,7 +8515,7 @@ fn selected_trunc_preserves_maximum_bignum_identity() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_round_matches_pinned_otp_for_numbers_badarg_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11433,7 +8541,7 @@ fn selected_round_matches_pinned_otp_for_numbers_badarg_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_round_preserves_maximum_bignum_identity() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11450,7 +8558,7 @@ fn selected_round_preserves_maximum_bignum_identity() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_unary_minus_matches_pinned_otp_for_numeric_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11485,7 +8593,7 @@ fn selected_unary_minus_matches_pinned_otp_for_numeric_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_unary_minus_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11502,7 +8610,7 @@ fn selected_unary_minus_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bnot_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11528,7 +8636,7 @@ fn selected_bnot_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bnot_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11547,7 +8655,7 @@ fn selected_bnot_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_band_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11584,7 +8692,7 @@ fn selected_band_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11617,7 +8725,7 @@ fn selected_bor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11635,7 +8743,7 @@ fn selected_bor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bsl_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11681,7 +8789,7 @@ fn selected_bsl_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bsl_rejects_results_beyond_the_otp_bignum_width() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11711,7 +8819,7 @@ fn selected_bsl_rejects_results_beyond_the_otp_bignum_width() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bsl_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11733,7 +8841,7 @@ fn selected_bsl_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bsr_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11777,7 +8885,7 @@ fn selected_bsr_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bsr_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11813,7 +8921,7 @@ fn selected_bsr_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bxor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11850,7 +8958,7 @@ fn selected_bxor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bxor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11874,7 +8982,7 @@ fn selected_bxor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_div_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11908,7 +9016,7 @@ fn selected_div_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_div_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11931,7 +9039,7 @@ fn selected_div_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_rem_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11969,7 +9077,7 @@ fn selected_rem_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_rem_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -11995,7 +9103,7 @@ fn selected_rem_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_is_map_key_matches_pinned_otp_for_exact_keys_badmap_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -12025,7 +9133,7 @@ fn selected_is_map_key_matches_pinned_otp_for_exact_keys_badmap_and_guards() {
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_map_get_matches_pinned_otp_for_exact_values_badkey_badmap_and_guards() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -12064,7 +9172,7 @@ fn selected_map_get_matches_pinned_otp_for_exact_values_badkey_badmap_and_guards
     assert_eq!(pinned, expected);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_early_service_finish_folds_base_reductions_once() {
     let mut scenario = Scenario::new(FIXTURE);
@@ -12100,7 +9208,7 @@ fn selected_early_service_finish_folds_base_reductions_once() {
     );
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[test]
 fn selected_map_size_badmap_retries_with_one_root_and_no_provider_replay() {
     let mut scenario = Scenario::new(FIXTURE);

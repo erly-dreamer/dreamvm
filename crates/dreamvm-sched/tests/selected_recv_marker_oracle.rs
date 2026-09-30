@@ -8,16 +8,15 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{RunResult, SchedulerExitReason};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "recv_marker_test";
 const FUNCTION: &str = "recv_with_timeout";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
 
 fn scenario() -> (
@@ -34,36 +33,13 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_receive_marker_timeout_preserves_otp_result() {
-    let (mut scheduler, owner) = scenario();
-    let function = scheduler
-        .atom_table()
-        .intern(FUNCTION)
-        .expect("intern receive-marker function");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
-    );
-    let result = scheduler
-        .run_entry(&entry)
-        .expect("receive-marker timeout must run");
-    assert!(
-        matches!(result.view(), ReprView::Atom(atom) if atom.atom().as_str() == "timeout"),
-        "receive-marker timeout must return timeout, got {result:?}",
-    );
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 #[derive(Default)]
 struct AtomVisitor(Option<String>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for AtomVisitor {
     type Error = &'static str;
 
@@ -78,7 +54,7 @@ impl OwnedTermVisitor for AtomVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_receive_marker_timeout_preserves_otp_result() {
     let (mut scheduler, owner) = scenario();

@@ -39,7 +39,7 @@
 //! `make_down_message`, the `ERTS_ML_FLG_NAME` `{Name, node()}` object,
 //! lines ~4946-4959; the `kill -> killed` rewrite for `op == EXIT`).
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::path::PathBuf;
 use std::process::Command;

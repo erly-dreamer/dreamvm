@@ -5,7 +5,7 @@
 //! handler continues and before an uncaught worker publishes its monitor
 //! terminal. Error, throw, and exit classes each retain their exact value.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

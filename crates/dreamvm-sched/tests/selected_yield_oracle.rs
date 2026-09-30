@@ -1,6 +1,6 @@
 //! Real-BEAM selected `erlang:yield/0` settlement and scheduling oracle.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

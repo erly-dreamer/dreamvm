@@ -31,31 +31,27 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifCostModel, BifRegistration, NativeOutcome};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::BifVisibility;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::{BifCostModel, BifRegistration, BifVisibility, NativeOutcome};
+
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::{ProcessPriority, ProcessStatus};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerRunValue};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::BifResolver;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
+
 
 static EXTERNAL_COMPARATOR_TRANSCRIPT: std::sync::Mutex<Vec<(i64, i64)>> =
     std::sync::Mutex::new(Vec::new());
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-static LATER_ITERATION_TRANSCRIPT: std::sync::Mutex<Vec<String>> =
-    std::sync::Mutex::new(Vec::new());
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 #[derive(Debug, Default)]
 struct CapturedDispatch {
     site: Option<String>,
@@ -65,12 +61,12 @@ struct CapturedDispatch {
     outcome: Option<String>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct DispatchVisitor {
     captured: CapturedDispatch,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl tracing::field::Visit for DispatchVisitor {
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
         if field.name() == "arity" {
@@ -92,12 +88,12 @@ impl tracing::field::Visit for DispatchVisitor {
     fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct DispatchSubscriber {
     events: std::sync::Arc<std::sync::Mutex<Vec<CapturedDispatch>>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl tracing::Subscriber for DispatchSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.target() == "dreamvm_interp::dispatch"
@@ -132,7 +128,7 @@ impl tracing::Subscriber for DispatchSubscriber {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn capture_dispatches<T>(run: impl FnOnce() -> T) -> (T, Vec<CapturedDispatch>) {
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let subscriber = DispatchSubscriber {
@@ -227,69 +223,9 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn fixture_bif_table() -> BifTable {
-    fn record_external_comparator(args: &[Term]) -> NativeOutcome {
-        let [left, right] = args else {
-            return NativeOutcome::Except(dreamvm_error::Exception::badarg_no_interner());
-        };
-        let (ReprView::Int(left), ReprView::Int(right)) = (left.view(), right.view()) else {
-            return NativeOutcome::Except(dreamvm_error::Exception::badarg_no_interner());
-        };
-        EXTERNAL_COMPARATOR_TRANSCRIPT
-            .lock()
-            .expect("external comparator transcript lock")
-            .push((left, right));
-        NativeOutcome::Return(Term::nil())
-    }
 
-    fn record_later_iteration(args: &[Term]) -> NativeOutcome {
-        let [value] = args else {
-            return NativeOutcome::Except(dreamvm_error::Exception::badarg_no_interner());
-        };
-        let ReprView::Atom(value) = value.view() else {
-            return NativeOutcome::Except(dreamvm_error::Exception::badarg_no_interner());
-        };
-        LATER_ITERATION_TRANSCRIPT
-            .lock()
-            .expect("later-iteration transcript lock")
-            .push(value.atom().as_str().to_owned());
-        NativeOutcome::Return(Term::atom(
-            erly_symbols::Atom::from_utf8(b"true").expect("true atom"),
-        ))
-    }
 
-    let mut table = BifTable::new();
-    table.extend_entries([
-        BifRegistration {
-            module: "d1b_autoload_probe",
-            function: "record",
-            arity: 2,
-            cost_model: BifCostModel::Constant(1),
-            func: record_external_comparator,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-            capability: None,
-            visibility: BifVisibility::Public,
-            native_impl: env!("CARGO_PKG_NAME"),
-            origin: module_path!(),
-        },
-        BifRegistration {
-            module: "d1b_autoload_probe",
-            function: "record_later_iteration",
-            arity: 1,
-            cost_model: BifCostModel::Constant(1),
-            func: record_later_iteration,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-            capability: None,
-            visibility: BifVisibility::Public,
-            native_impl: env!("CARGO_PKG_NAME"),
-            origin: module_path!(),
-        },
-    ]);
-    table
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn fixture_bif_table() -> BifTable {
     fn fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -486,15 +422,9 @@ fn setup_with_preloads(
     (sched, entry)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn direct_entry(_sched: &Scheduler, function: dreamvm_term::AtomIndex, arg: i64) -> EntryPoint {
-    EntryPoint {
-        function,
-        args: vec![Term::from(arg)],
-    }
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn direct_entry(sched: &Scheduler, function: dreamvm_term::AtomIndex, arg: i64) -> EntryPoint {
     let argument = u8::try_from(arg).expect("autoload fixtures use one small integer argument");
     sched
@@ -529,14 +459,14 @@ fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Dr
     let mut waiting_slots = 0;
     let mut productive_slots = 0;
     let mut drained_waits = 0;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let mut resident_action_waits = 0;
     let mut last_result = String::new();
     let mut last_productive = String::new();
     let deadline = Instant::now() + WALL_BUDGET;
     while productive_slots < PRODUCTIVE_SLOT_BUDGET {
         if Instant::now() >= deadline {
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             let entry_status = sched
                 .test_with_resident(entry, |process| {
                     format!(
@@ -546,10 +476,7 @@ fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Dr
                     )
                 })
                 .unwrap_or_else(|| "not resident".to_owned());
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let entry_status = sched
-                .test_with_resident(entry, |process| format!("{:?}", process.status))
-                .unwrap_or_else(|| "not resident".to_owned());
+
             return DriveObservation {
                 outcome: Outcome::DriveFailed(format!(
                     "entry process did not reach a terminal state before the wall deadline: \
@@ -591,12 +518,12 @@ fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Dr
                 productive_slots += 1;
                 last_productive = last_result.clone();
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             RunResult::ResidentActionWait(_) => {
                 resident_action_waits += 1;
                 sched.park_for_io_public(10);
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             RunResult::ProfileDeliveryWait => sched.park_for_io_public(10),
             RunResult::Drained => {
                 drained_waits += 1;
@@ -644,11 +571,7 @@ fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Dr
 fn expect_int(outcome: Outcome, want: i64, what: &str) {
     match outcome {
         Outcome::Exited(v) => {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            match v.view() {
-                ReprView::Int(n) => assert_eq!(n, want, "{what}: expected {want}, got {n}"),
-                other => panic!("{what}: expected integer {want}, got {other:?}"),
-            }
+
             #[cfg(feature = "term-heap-kernel-migration")]
             assert_eq!(
                 v.as_portable_small(),
@@ -666,11 +589,7 @@ fn expect_int(outcome: Outcome, want: i64, what: &str) {
 fn expect_atom(outcome: Outcome, want: &str, what: &str) {
     match outcome {
         Outcome::Exited(value) => {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            match value.view() {
-                ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), want, "{what}"),
-                other => panic!("{what}: expected atom {want}, got {other:?}"),
-            }
+
             #[cfg(feature = "term-heap-kernel-migration")]
             assert_eq!(
                 value.as_portable_atom().map(|atom| atom.as_str()),
@@ -743,7 +662,7 @@ fn assert_apply2_route(
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn assert_apply3_entry_route(
     owner: &dreamvm_code_server::ActivatedExecutionModule,
     function_name: &str,
@@ -1187,7 +1106,7 @@ fn apply_2_external_stateless_bif_resumes_its_continuation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn run_apply3_stateless_case(tail: bool) {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
@@ -1255,7 +1174,7 @@ fn run_apply3_stateless_case(tail: bool) {
 /// A non-tail dynamic call into the real `erlang:apply/3` export restores its
 /// `{Module, Function, Args}` inputs while the selected stateless target is
 /// settled, then advances the ordinary continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn apply_3_external_stateless_bif_resumes_its_non_tail_continuation() {
     run_apply3_stateless_case(false);
@@ -1263,7 +1182,7 @@ fn apply_3_external_stateless_bif_resumes_its_non_tail_continuation() {
 
 /// A tail dynamic call into the real `erlang:apply/3` export preserves the
 /// same replay inputs and arms the deferred tail return after settlement.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn apply_3_external_stateless_bif_resumes_its_tail_continuation() {
     run_apply3_stateless_case(true);
@@ -1277,7 +1196,7 @@ fn apply_3_external_stateless_bif_resumes_its_tail_continuation() {
 /// own outer inputs. Aborting the purge must therefore replay the exact
 /// compound Apply3 input rather than letting slot entry replace its module
 /// register with the inner closure argument.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn nested_apply_3_callable_purge_restores_all_outer_inputs() {
     let Some(erlc) = erlc_path() else {
@@ -1683,10 +1602,9 @@ fn custom_error_handler_wins_before_target_autoload() {
         "the available target must begin unloaded"
     );
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let outcome = drive(&mut sched, &entry);
+
     expect_int(outcome, 101, "custom handler before target autoload");
     assert!(
         !sched.code_server().is_loaded(&target),
@@ -1772,10 +1690,9 @@ fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
         "the target-module handler fixture must begin loaded"
     );
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let outcome = drive(&mut sched, &entry);
+
     expect_int(
         outcome,
         109,
@@ -1797,121 +1714,9 @@ fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The default native `lists:sort/2` callback trampoline consumes the same
-/// custom-handler disposition as direct CallFun dispatch. A callable custom
-/// handler becomes the preemptible callback body without loading the target.
-#[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn native_higher_order_callback_dispatches_callable_custom_handler() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
-        return;
-    };
-    let dir = unique_tmpdir("native-ho-custom-handler");
-    std::fs::create_dir_all(&dir).unwrap();
-    compile(
-        &erlc,
-        &dir,
-        "d1b_native_ho_handler",
-        "-module(d1b_native_ho_handler).\n-export([undefined_function/3]).\n\
-         undefined_function(d1b_native_ho_target, order, [A, B]) -> A =< B.\n",
-    );
-    compile(
-        &erlc,
-        &dir,
-        "d1b_native_ho_target",
-        "-module(d1b_native_ho_target).\n-export([order/2]).\n\
-         order(_, _) -> erlang:error(unexpected_target_call).\n",
-    );
-    compile(
-        &erlc,
-        &dir,
-        "d1b_native_ho_caller",
-        "-module(d1b_native_ho_caller).\n-export([run/1]).\n\
-         run(_) ->\n\
-         \x20   _ = process_flag(error_handler, d1b_native_ho_handler),\n\
-         \x20   case lists:sort(fun d1b_native_ho_target:order/2, [2, 1]) of\n\
-         \x20       [1, 2] -> 113;\n\
-         \x20       Other -> erlang:error({bad_native_ho_result, Other})\n\
-         \x20   end.\n",
-    );
 
-    let target = erly_symbols::Atom::from_utf8(b"d1b_native_ho_target").unwrap();
-    let (mut sched, entry) = setup(&dir, "d1b_native_ho_caller", 0);
-    let _handler = activate_disk_module(&mut sched, &dir, "d1b_native_ho_handler");
-    assert!(!sched.code_server().is_loaded(&target));
-    expect_int(
-        drive(&mut sched, &entry),
-        113,
-        "native higher-order custom handler callback",
-    );
-    assert!(
-        !sched.code_server().is_loaded(&target),
-        "native higher-order custom dispatch must not load the target"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
-/// A private `undefined_function/3` cannot become a native higher-order
-/// callback. The exact target MFA raises before either stock target handling
-/// or the following external-fun autoload slice can run.
-#[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn native_higher_order_private_custom_handler_is_exact_undef() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
-        return;
-    };
-    let dir = unique_tmpdir("native-ho-private-handler");
-    std::fs::create_dir_all(&dir).unwrap();
-    compile(
-        &erlc,
-        &dir,
-        "d1b_native_ho_private_handler",
-        "-module(d1b_native_ho_private_handler).\n-export([marker/1]).\n\
-         marker(invoke) -> undefined_function(d1b_native_ho_target, missing, [2, 1]);\n\
-         marker(_) -> ok.\n\
-         undefined_function(_, _, _) -> false.\n",
-    );
-    compile(
-        &erlc,
-        &dir,
-        "d1b_native_ho_target",
-        "-module(d1b_native_ho_target).\n\
-         -export(['$handle_undefined_function'/2]).\n\
-         '$handle_undefined_function'(_, _) -> true.\n",
-    );
-    compile(
-        &erlc,
-        &dir,
-        "d1b_native_ho_private_caller",
-        "-module(d1b_native_ho_private_caller).\n-export([run/1]).\n\
-         run(_) ->\n\
-         \x20   _ = process_flag(error_handler, d1b_native_ho_private_handler),\n\
-         \x20   try lists:sort(fun d1b_native_ho_target:missing/2, [2, 1]) of\n\
-         \x20       Value -> erlang:error({unexpected_native_ho_success, Value})\n\
-         \x20   catch\n\
-         \x20       error:undef:Stack ->\n\
-         \x20           case Stack of\n\
-         \x20               [{d1b_native_ho_target, missing, [2, 1], _} | _] -> 127;\n\
-         \x20               _ -> erlang:error({bad_native_ho_undef, Stack})\n\
-         \x20           end\n\
-         \x20   end.\n",
-    );
 
-    let target = erly_symbols::Atom::from_utf8(b"d1b_native_ho_target").unwrap();
-    let (mut sched, entry) = setup(&dir, "d1b_native_ho_private_caller", 0);
-    let _handler = activate_disk_module(&mut sched, &dir, "d1b_native_ho_private_handler");
-    let _target = activate_disk_module(&mut sched, &dir, "d1b_native_ho_target");
-    assert!(sched.code_server().is_loaded(&target));
-    expect_int(
-        drive(&mut sched, &entry),
-        127,
-        "native higher-order private custom handler",
-    );
-    assert!(sched.code_server().is_loaded(&target));
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
 /// An external comparator supplied to `lists:sort/2` must park while its
 /// module is loaded, then resume the exact callback once. The fixture callback
@@ -1982,81 +1787,7 @@ fn external_fun_comparator_autoload_parks_then_resumes_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A tail higher-order call can finish one callback before a later callback
-/// needs the shared autoload flight. The completed callback must not replay,
-/// and the failed later callback must retain the original tail position.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn later_tail_callback_autoloads_without_replay_or_raise_site_frame() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
-        return;
-    };
-    let dir = unique_tmpdir("later-tail-external-autoload");
-    std::fs::create_dir_all(&dir).unwrap();
-    LATER_ITERATION_TRANSCRIPT
-        .lock()
-        .expect("later-iteration transcript lock")
-        .clear();
-    compile(
-        &erlc,
-        &dir,
-        "d1b_later_tail_caller",
-        "-module(d1b_later_tail_caller).\n-export([run/1, tail_filter/0]).\n\
-         -compile({no_inline, [tail_filter/0]}).\n\
-         run(_) -> catch_tail().\n\
-         catch_tail() ->\n\
-         \x20   try tail_filter() of\n\
-         \x20       Value -> erlang:error({unexpected_success, Value})\n\
-         \x20   catch\n\
-         \x20       error:undef:Stack ->\n\
-         \x20           case Stack of\n\
-         \x20               [{d1b_later_absent, accept, [aes_128_gcm], _} | Rest] ->\n\
-         \x20                   case has_frame(tail_filter, Rest) of\n\
-         \x20                       false -> 137;\n\
-         \x20                       Shape -> erlang:error({bad_tail_stack, Shape, Stack})\n\
-         \x20                   end;\n\
-         \x20               _ -> erlang:error({bad_later_undef, Stack})\n\
-         \x20           end\n\
-         \x20   end.\n\
-         tail_filter() ->\n\
-         \x20   First = fun(Value) ->\n\
-         \x20       d1b_autoload_probe:record_later_iteration(Value)\n\
-         \x20   end,\n\
-         \x20   Suite = #{key_exchange => dhe_rsa, cipher => aes_128_gcm,\n\
-         \x20             mac => aead, prf => sha256},\n\
-         \x20   ssl:filter_cipher_suites(\n\
-         \x20       [Suite],\n\
-         \x20       [{key_exchange, First},\n\
-         \x20        {cipher, fun d1b_later_absent:accept/1}]).\n\
-         has_frame(_, []) -> false;\n\
-         has_frame(Name, [{?MODULE, Name, _, _} | _]) -> true;\n\
-         has_frame(Name, [_ | Rest]) -> has_frame(Name, Rest).\n",
-    );
-    let absent = erly_symbols::Atom::from_utf8(b"d1b_later_absent").unwrap();
-    let (mut sched, entry) = setup(&dir, "d1b_later_tail_caller", 0);
-    assert!(!sched.code_server().is_loaded(&absent));
 
-    let observed = drive_observing_waits(&mut sched, &entry);
-    expect_int(
-        observed.outcome,
-        137,
-        "later tail callback exact autoload terminal",
-    );
-    assert!(
-        observed.waiting_slots > 0,
-        "the later absent callback must visibly join the autoload flight"
-    );
-    assert_eq!(
-        *LATER_ITERATION_TRANSCRIPT
-            .lock()
-            .expect("later-iteration transcript lock"),
-        ["dhe_rsa"],
-        "the completed first callback must not replay around the later wait"
-    );
-    assert!(!sched.code_server().is_loaded(&absent));
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
 /// A missing external comparator owner attempts auto-load, then raises the
 /// catchable external-MFA `undef` terminal with the original callback
@@ -2150,10 +1881,9 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
         "the exact current generation must lack the requested export"
     );
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let (observed, dispatches) = capture_dispatches(|| drive_observing_waits(&mut sched, &entry));
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let observed = drive_observing_waits(&mut sched, &entry);
+
     expect_int(
         observed.outcome,
         83,
@@ -2174,13 +1904,13 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
             .is_none(),
         "the exact current owner must still lack the requested export"
     );
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let target_dispatches = dispatches.iter().filter(|dispatch| {
         dispatch.module.as_deref() == Some("d1b_external_order")
             && dispatch.function.as_deref() == Some("missing")
             && dispatch.arity == Some(2)
     });
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let (undef, autoload) = target_dispatches.fold((0, 0), |(undef, autoload), dispatch| {
         assert!(
             dispatch
@@ -2195,7 +1925,7 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
             _ => (undef, autoload),
         }
     });
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         assert_eq!(undef, 1, "the loaded missing export emits one exact undef");
         assert_eq!(
@@ -2239,30 +1969,8 @@ fn external_fun_tail_miss_preserves_custom_error_handler_tail_position() {
         "d1b_tail_absent",
         "-module(d1b_tail_absent).\n-export([other/0]).\nother() -> ok.\n",
     );
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let caller_source = "-module(d1b_tail_custom_caller).\n-export([run/1, tail/1]).\n\
-         -compile({no_inline, [tail/1]}).\n\
-         run(_) ->\n\
-         \x20   process_flag(error_handler, d1b_tail_custom_handler),\n\
-         \x20   catch_tail(fun d1b_tail_absent:missing/1).\n\
-         catch_tail(Fun) ->\n\
-         \x20   try tail(Fun) of\n\
-         \x20       Value -> erlang:error({unexpected_success, Value})\n\
-         \x20   catch\n\
-         \x20       error:{case_clause,{custom_handler, d1b_tail_absent, missing, [41]}}:Stack ->\n\
-         \x20           case {top_is_handler(Stack), has_frame(tail, Stack),\n\
-         \x20                 has_frame(catch_tail, Stack)} of\n\
-         \x20               {true, false, true} -> 97;\n\
-         \x20               Shape -> erlang:error({bad_custom_tail_stack, Shape, Stack})\n\
-         \x20           end\n\
-         \x20   end.\n\
-         tail(Fun) -> Fun(41).\n\
-         top_is_handler([{d1b_tail_custom_handler, undefined_function, _, _} | _]) -> true;\n\
-         top_is_handler(_) -> false.\n\
-         has_frame(_, []) -> false;\n\
-         has_frame(Name, [{?MODULE, Name, _, _} | _]) -> true;\n\
-         has_frame(Name, [_ | Rest]) -> has_frame(Name, Rest).\n";
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     let caller_source = "-module(d1b_tail_custom_caller).\n-export([run/1, tail/1]).\n\
          -compile({no_inline, [tail/1]}).\n\
          run(_) ->\n\
@@ -2360,10 +2068,9 @@ fn external_fun_tail_custom_missing_is_exact_undef_without_raise_site() {
     let _handler = activate_disk_module(&mut sched, &dir, "d1b_tail_missing_handler");
     let _target = activate_disk_module(&mut sched, &dir, "d1b_tail_missing_target");
     assert!(sched.code_server().is_loaded(&target));
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let outcome = drive(&mut sched, &entry);
+
     expect_int(outcome, 131, "tail custom-missing exact target undef");
     #[cfg(feature = "term-heap-kernel-migration")]
     assert!(
@@ -2423,10 +2130,9 @@ fn external_fun_tail_miss_preserves_module_handler_tail_position() {
     );
 
     let (mut sched, entry) = setup(&dir, "d1b_tail_module_caller", 0);
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let handler = activate_disk_module(&mut sched, &dir, "d1b_tail_module_handler");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let _ = activate_disk_module(&mut sched, &dir, "d1b_tail_module_handler");
+
     #[cfg(feature = "term-heap-kernel-migration")]
     assert!(
         handler.module().instructions.iter().any(|instruction| {
@@ -2601,11 +2307,8 @@ fn apply_local_fun_ignores_configured_external_handler() {
     };
     let dir = unique_tmpdir("apply-local-handler");
     std::fs::create_dir_all(&dir).unwrap();
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let source = "-module(d1b_apply_local_source).\n-export([make/0]).\n\
-         make() -> binary_to_term(term_to_binary(fun local/2)).\n\
-         local(_, _) -> unexpected.\n";
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     let source = "-module(d1b_apply_local_source).\n-export([make/0]).\n\
          make() -> fun local/2.\n\
          local(_, _) -> unexpected.\n";
@@ -2653,14 +2356,7 @@ fn apply_local_fun_ignores_configured_external_handler() {
         Outcome::Raised(error) => panic!("local-fun producer raised: {error}"),
         Outcome::DriveFailed(detail) => panic!("local-fun producer did not finish: {detail}"),
     };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    match local_fun.view() {
-        ReprView::Fun(fun) => {
-            assert_eq!(fun.kind, dreamvm_term::FunKind::Local);
-            assert_eq!(fun.fun_label, u32::MAX);
-        }
-        other => panic!("NEW_FUN_EXT round-trip returned {other:?}"),
-    }
+
 
     let source = erly_symbols::Atom::from_utf8(b"d1b_apply_local_source").unwrap();
     {

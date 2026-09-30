@@ -1,21 +1,25 @@
-//! Real-bytecode proof for default `select_val` over boxed float literals.
-//!
-//! OTP 29.0.5 compiles `float_arith:select_float/1` to one `select_val`
-//! instruction whose table contains `1.5` and `2.5`. The default interpreter
-//! must compare those literals through the exact activated execution owner;
-//! the small-integer index is only an optimization and cannot reject the
-//! linear boxed-literal path.
-
-#![cfg(not(feature = "term-heap-kernel-migration"))]
-
-use std::sync::Arc;
+//! Real-bytecode proof for select_val over boxed float literals.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_sched::Scheduler;
+use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
+use std::sync::Arc;
+
+#[derive(Default)]
+struct AtomResult(Option<String>);
+impl OwnedTermVisitor for AtomResult {
+    type Error = ();
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        match event {
+            OwnedTermVisitEvent::Atom(atom) => self.0 = Some(atom.as_str().to_owned()),
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+}
 
 #[test]
 fn real_float_select_val_matches_the_pinned_otp_table() {
@@ -29,27 +33,25 @@ fn real_float_select_val_matches_the_pinned_otp_table() {
     let function = scheduler
         .atom_table()
         .intern("select_float")
-        .expect("intern select_float/1");
-
+        .expect("fixture function");
     for (input, expected) in [
         (1.5, "one_point_five"),
         (2.5, "two_point_five"),
         (3.5, "other"),
     ] {
-        let pid = scheduler.spawn_activated_module(
-            Arc::clone(&owner),
-            EntryPoint {
-                function: function.clone(),
-                args: vec![Term::from(input)],
-            },
-            SpawnOpts::default(),
-        );
+        let argument = erly_etf::Term::Float(erly_etf::EtfFloat::try_from(input).unwrap());
+        let entry = scheduler
+            .prepare_selected_direct_entry(function.clone(), &[argument])
+            .expect("canonical float input");
+        let pid = scheduler.spawn_activated_module(Arc::clone(&owner), entry, SpawnOpts::default());
         let result = scheduler
             .run_entry(&pid)
             .unwrap_or_else(|error| panic!("select_float({input}) must run: {error:?}"));
+        let mut visitor = AtomResult::default();
         assert!(
-            matches!(result.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected),
-            "select_float({input}) must return {expected}, got {result:?}"
+            result.visit_consuming(&mut visitor).is_ok(),
+            "fixture returns an atom"
         );
+        assert_eq!(visitor.0.as_deref(), Some(expected));
     }
 }

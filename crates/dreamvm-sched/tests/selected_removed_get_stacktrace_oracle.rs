@@ -8,15 +8,14 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{RunResult, SchedulerExitReason};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "removed_get_stacktrace_probe";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
 
 fn scenario() -> (
@@ -33,36 +32,13 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_dynamic_get_stacktrace_call_raises_undef() {
-    let (mut scheduler, owner) = scenario();
-    let function = scheduler
-        .atom_table()
-        .intern("run")
-        .expect("intern removed-MFA probe function");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
-    );
-    let result = scheduler
-        .run_entry(&entry)
-        .expect("removed-MFA probe must catch undef");
-    assert!(
-        matches!(result.view(), ReprView::Atom(atom) if atom.atom().as_str() == "undef"),
-        "dynamic erlang:get_stacktrace/0 must raise undef, got {result:?}",
-    );
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 #[derive(Default)]
 struct AtomVisitor(Option<String>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for AtomVisitor {
     type Error = &'static str;
 
@@ -77,7 +53,7 @@ impl OwnedTermVisitor for AtomVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn decode_atom(value: OwnedTerm) -> String {
     let mut visitor = AtomVisitor::default();
     value
@@ -86,7 +62,7 @@ fn decode_atom(value: OwnedTerm) -> String {
     visitor.0.expect("selected result atom")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_dynamic_get_stacktrace_call_raises_undef() {
     let (mut scheduler, owner) = scenario();

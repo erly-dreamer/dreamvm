@@ -8,17 +8,16 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{RunResult, SchedulerExitReason};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
+
 use dreamvm_term::Term;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "bs_test_tail2_fixture";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
 
 fn scenario() -> (
@@ -54,46 +53,21 @@ fn entry(
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_module_info_fixture_preserves_exact_metadata_results() {
-    let (mut scheduler, owner) = scenario();
 
-    let module = entry(&mut scheduler, Arc::clone(&owner), "module");
-    let module_result = scheduler
-        .run_entry(&module)
-        .expect("module_info(module) must run");
-    assert!(
-        matches!(
-            module_result.view(),
-            ReprView::Atom(atom) if atom.atom().as_str() == FIXTURE
-        ),
-        "module_info(module) must return the exact module atom, got {module_result:?}",
-    );
 
-    let native_addresses = entry(&mut scheduler, owner, "native_addresses");
-    let native_result = scheduler
-        .run_entry(&native_addresses)
-        .expect("module_info(native_addresses) must run");
-    assert!(
-        matches!(native_result.view(), ReprView::Nil),
-        "portable module_info(native_addresses) must return [], got {native_result:?}",
-    );
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum ExpectedScalar {
     Atom(&'static str),
     Nil,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct ScalarVisitor {
     expected: ExpectedScalar,
     seen: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for ScalarVisitor {
     type Error = &'static str;
 
@@ -117,7 +91,7 @@ impl OwnedTermVisitor for ScalarVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn assert_selected_scalar(value: OwnedTerm, expected: ExpectedScalar) {
     let mut visitor = ScalarVisitor {
         expected,
@@ -129,7 +103,7 @@ fn assert_selected_scalar(value: OwnedTerm, expected: ExpectedScalar) {
     assert!(visitor.seen, "selected module-info result must visit once");
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn run_selected(
     scheduler: &mut Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
@@ -156,7 +130,7 @@ fn run_selected(
     panic!("module_info({key}) exceeded its scheduler budget");
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_module_info_fixture_preserves_exact_metadata_results() {
     let (mut scheduler, owner) = scenario();

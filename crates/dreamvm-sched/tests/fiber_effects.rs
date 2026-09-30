@@ -112,15 +112,9 @@ fn build_fiber_sched_on(node: Option<&str>) -> (Scheduler, Arc<ActivatedExecutio
     (sched, sibling)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn via_probe_dest(target: DreamPid) -> Dest {
-    Dest::via(
-        erly_symbols::Atom::known("fiber_via_registry"),
-        (target, erly_symbols::Atom::known("resolver_probe")),
-    )
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn via_probe_dest(target: DreamPid) -> Dest {
     Dest::via(
         erly_symbols::Atom::known("fiber_via_registry"),
@@ -129,26 +123,17 @@ fn via_probe_dest(target: DreamPid) -> Dest {
     .expect("the selected via name has a bounded encode recipe")
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn global_probe_dest(target: DreamPid) -> Dest {
-    Dest::global((target, erly_symbols::Atom::known("resolver_probe")))
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn global_probe_dest(target: DreamPid) -> Dest {
     Dest::global((target, erly_symbols::Atom::known("resolver_probe")))
         .expect("the selected global name has a bounded encode recipe")
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn unavailable_via_dest() -> Dest {
-    Dest::via(
-        erly_symbols::Atom::known("fiber_via_registry"),
-        erly_symbols::Atom::known("unknown_resolver_name"),
-    )
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn unavailable_via_dest() -> Dest {
     Dest::via(
         erly_symbols::Atom::known("fiber_via_registry"),
@@ -157,15 +142,9 @@ fn unavailable_via_dest() -> Dest {
     .expect("the selected missing name has a bounded encode recipe")
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn blocking_via_dest() -> Dest {
-    Dest::via(
-        erly_symbols::Atom::known("fiber_via_registry"),
-        erly_symbols::Atom::known("block_forever"),
-    )
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn blocking_via_dest() -> Dest {
     Dest::via(
         erly_symbols::Atom::known("fiber_via_registry"),
@@ -741,7 +720,7 @@ fn fiber_registered_send_routes_to_the_observed_pid_and_traces_the_name() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn fiber_via_send_runs_the_real_resolver_before_common_delivery() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
@@ -771,7 +750,7 @@ fn fiber_via_send_runs_the_real_resolver_before_common_delivery() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
@@ -819,7 +798,7 @@ fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn fiber_resolver_failure_returns_the_purpose_error_once() {
     let (mut sched, _sibling_mod) = build_fiber_sched();
     let fiber = spawn_fiber(
@@ -840,7 +819,7 @@ fn fiber_resolver_failure_returns_the_purpose_error_once() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn exiting_a_fiber_cancels_its_real_resolver_runner() {
     let (mut sched, _sibling_mod) = build_fiber_sched();
     let resumed = Arc::new(AtomicBool::new(false));

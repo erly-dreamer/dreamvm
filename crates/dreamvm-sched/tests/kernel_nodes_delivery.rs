@@ -15,33 +15,30 @@
 //! (`monitor_nodes_verb_arms_flag_and_mask_and_snapshots_the_pool`); here the
 //! process is armed directly so the fan-out + classify agreement is isolated.
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::BifVisibility;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_messaging::{Delivery, KernelMask, NodeType, classify};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_nif::{Decode, Encode, OwnedTerm};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
+
+
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::Scheduler;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{EntryPoint, RunResult, SchedulerExitReason};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::BifResolver;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_symbols::Atom;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -78,71 +75,11 @@ fn selected_bif_table() -> BifTable {
     table
 }
 
-/// A stand-in protocol type: it exists only to give `classify` a
-/// `T`. The NODES kernel arm fires before any `T` decode, so its shape is
-/// irrelevant to the assertion -- it just proves the generic still resolves.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Encode, Decode, PartialEq, Debug)]
-#[term(tuple)]
-struct Irrelevant {
-    x: u32,
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn nodeup_fanout_classifies_as_a_typed_nodeup() {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let sub = sched.test_admit_resident(SpawnOpts::default());
 
-    // Arm the process exactly as `Env::monitor_nodes` does: the full-info
-    // subscription the fan-out replays, plus the NODES classifier bit.
-    sched
-        .test_with_resident_mut_preserving_membership(&sub, |p| {
-            p.flags.monitor_nodes.push(MonitorNodesOpts::NATIVE_FULL);
-            p.flags.arm_kernel(KernelMask::NODES);
-        })
-        .unwrap();
-    sched.test_with_resident_ops(|residents| {
-        residents.take_pending_wakeups();
-    });
 
-    // A visible peer joins, carrying a connection id.
-    sched.apply_dist_events(vec![DistEvent::NodeUp {
-        is_hidden: false,
-        node: erly_symbols::NodeName::parse("peer@host").unwrap(),
-        connection_id: Some(7),
-    }]);
 
-    let (raw, mask) = sched
-        .test_with_resident(&sub, |proc| {
-            assert_eq!(
-                proc.inbox.message_len(),
-                1,
-                "the armed subscriber must receive exactly one nodeup message"
-            );
-            (proc.inbox.peek_all()[0].clone(), proc.flags.kernel_mask)
-        })
-        .unwrap();
 
-    match classify::<Irrelevant>(OwnedTerm::from_raw(&raw), mask) {
-        Delivery::NodeUp { node, info } => {
-            assert_eq!(node.as_str(), "peer@host", "the node atom round-trips");
-            assert_eq!(
-                info.connection_id,
-                Some(7),
-                "the full-info fan-out carried the connection id into NodeInfo"
-            );
-            assert!(
-                matches!(info.node_type, Some(NodeType::Visible)),
-                "a visible peer reports node_type visible"
-            );
-            assert!(info.reason.is_none(), "a nodeup carries no nodedown reason");
-        }
-        _ => panic!("the fan-out nodeup must classify as Delivery::NodeUp under the NODES mask"),
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 #[test]
 fn selected_monitor_nodes_duplicate_registration_fans_out_once() {
     let table = selected_bif_table();

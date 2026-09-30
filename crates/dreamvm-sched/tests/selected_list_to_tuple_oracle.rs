@@ -1,6 +1,6 @@
 //! Real-BEAM differential for selected `erlang:list_to_tuple/1`.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

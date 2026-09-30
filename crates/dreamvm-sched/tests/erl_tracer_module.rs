@@ -165,7 +165,7 @@ fn run_scenario(sched: &mut Scheduler) -> Vec<EtfTerm> {
             Err(dreamvm_sched::NativeCallbackTryRecvError::Closed) => {
                 panic!("scenario result channel closed with no value")
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Err(dreamvm_sched::NativeCallbackTryRecvError::Projection(error)) => {
                 panic!("scenario result projection failed: {error}")
             }

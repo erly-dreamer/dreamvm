@@ -1,6 +1,6 @@
 //! Real-BEAM oracle for selected yielding-BIF exception metadata.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

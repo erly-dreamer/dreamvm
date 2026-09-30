@@ -7,19 +7,19 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::{GcRequest, Signal, SystemTaskKind};
 use dreamvm_sched::{EntryPoint, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{RunResult, SchedulerExitReason};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "compare";
 const SITE_FIXTURE: &str = "comparison_bif_sites";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
 
 fn lower_fixture(name: &str) -> DreamModule {
@@ -179,62 +179,13 @@ fn committed_comparison_fixtures_retain_every_native_dispatch_site() {
     );
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_compare_fixture_matches_beam_equivalent_equality() {
-    let (mut scheduler, owner) = scenario();
-    for (function, args, expected) in cases() {
-        let function_atom = scheduler
-            .atom_table()
-            .intern(function)
-            .expect("intern compare function");
-        let pid = scheduler.spawn_activated_module(
-            Arc::clone(&owner),
-            EntryPoint {
-                function: function_atom,
-                args,
-            },
-            SpawnOpts::default(),
-        );
-        let result = scheduler
-            .run_entry(&pid)
-            .unwrap_or_else(|error| panic!("compare:{function}/2 must run: {error:?}"));
-        let expected_atom = if expected { "true" } else { "false" };
-        assert!(
-            matches!(result.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected_atom),
-            "compare:{function}/2 must return {expected_atom}, got {result:?}",
-        );
-    }
 
-    let module = lower_fixture(SITE_FIXTURE);
-    let owner = scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("activate comparison dispatch-site owner");
-    for function in ["bif_eq", "gc_bif_eq", "call_ext_eq"] {
-        let function_atom = scheduler
-            .atom_table()
-            .intern(function)
-            .expect("intern comparison site function");
-        let pid = scheduler.spawn_activated_module(
-            Arc::clone(&owner),
-            EntryPoint {
-                function: function_atom,
-                args: vec![Term::int(1), Term::float(1.0)],
-            },
-            SpawnOpts::default(),
-        );
-        let result = scheduler
-            .run_entry(&pid)
-            .unwrap_or_else(|error| panic!("comparison_bif_sites:{function}/2: {error:?}"));
-        assert!(matches!(result.view(), ReprView::Atom(atom) if atom.atom().as_str() == "true"));
-    }
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Default)]
 struct BoolVisitor(Option<bool>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for BoolVisitor {
     type Error = &'static str;
 
@@ -254,7 +205,7 @@ impl OwnedTermVisitor for BoolVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn decode_bool(value: OwnedTerm) -> bool {
     let mut visitor = BoolVisitor::default();
     value
@@ -263,7 +214,7 @@ fn decode_bool(value: OwnedTerm) -> bool {
     visitor.0.expect("selected compare result visits one atom")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn run_selected_bool(
     scheduler: &mut Scheduler,
     owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
@@ -302,7 +253,7 @@ fn run_selected_bool(
     panic!("selected compare fixture exceeded its scheduler budget")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_compare_fixture_matches_beam_equivalent_equality() {
     let (mut scheduler, owner) = scenario();
@@ -328,7 +279,7 @@ fn selected_compare_fixture_matches_beam_equivalent_equality() {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     assert!(
         scheduler.test_with_resident_ops(|residents| {
@@ -355,7 +306,7 @@ fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     panic!("comparison GC requester exceeded its cleanup budget")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_nested_hybrid_comparison_survives_collection_while_pair_is_live() {
     let (mut scheduler, owner) = scenario();

@@ -1,6 +1,6 @@
 //! Real-BEAM differential for selected OTP 29 native-record operations.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

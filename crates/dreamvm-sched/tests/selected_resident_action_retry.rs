@@ -1,10 +1,6 @@
 //! Executable retry evidence for selected resident Action ownership.
 
-#![cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#![cfg(all (feature = "beam" , feature = "test-observability"))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

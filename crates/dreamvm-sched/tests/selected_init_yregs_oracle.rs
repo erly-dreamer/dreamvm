@@ -1,6 +1,6 @@
 //! Real-BEAM differential for selected `init_yregs` execution.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

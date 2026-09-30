@@ -1,15 +1,15 @@
 //! Source laws for selected off-VM fire-and-forget sends.
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Arc;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_nif::__private::{BuiltTerm, RegionSetTermBuildRejection};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_nif::{Encode, SelectedEncodeContext};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_node_substrate::{SelectedHostSendPreparation, SelectedHostSendSource};
 
 fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
@@ -167,12 +167,12 @@ fn node_detached_reply_retains_one_scoped_source_until_scheduler_settlement() {
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct RetrySelectedReply {
     attempts: Arc<AtomicUsize>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Encode for RetrySelectedReply {
     fn encode_selected<'build>(
         &self,
@@ -185,7 +185,7 @@ impl Encode for RetrySelectedReply {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_reply_source<T: Encode + Send + 'static>(
     value: T,
 ) -> dreamvm_messaging::SelectedNodeReplySource {
@@ -204,7 +204,7 @@ fn selected_reply_source<T: Encode + Send + 'static>(
         .unwrap_or_else(|_| panic!("an unscoped capability retains one reply source"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_host_reply_carrier_retries_the_exact_source() {
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -234,10 +234,10 @@ fn selected_host_reply_carrier_retries_the_exact_source() {
     assert!(!retirement_incident);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct CountSelectedReplyDrop(Arc<AtomicUsize>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Encode for CountSelectedReplyDrop {
     fn encode_selected<'build>(
         &self,
@@ -247,14 +247,14 @@ impl Encode for CountSelectedReplyDrop {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Drop for CountSelectedReplyDrop {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_host_reply_carrier_retires_the_unprepared_source_once() {
     let drops = Arc::new(AtomicUsize::new(0));

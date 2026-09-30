@@ -1,6 +1,6 @@
 //! Real-BEAM oracle for selected `whereis/1` and `function_exported/3`.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

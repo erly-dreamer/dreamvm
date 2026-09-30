@@ -14,7 +14,7 @@
 //! - `erts_internal_request_system_task_3` in `erl_process.c:11576` and the
 //!   process signal path perform a requested major collection before replying.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

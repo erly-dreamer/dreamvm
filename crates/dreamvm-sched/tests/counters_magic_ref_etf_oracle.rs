@@ -10,48 +10,47 @@
 use std::process::Command;
 use std::sync::Arc;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::collections::HashMap;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Mutex;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_code_server::ActivatedExecutionModule;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, lower};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::ProcessStatus;
 use dreamvm_process::SpawnOpts;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_sched::EntryPoint;
+
 use dreamvm_sched::Scheduler;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{RunResult, SchedulerExitReason, SchedulerSet};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{BifResolver, Pid as DreamPid, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "counters_magic_ref_etf";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 500_000;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const LARGE_TERM_COUNT: usize = 16_384;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const CALLER_HOME: usize = 0;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const TARGET_HOME: usize = 1;
 
 fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atom"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn unexpected_fixture_bif<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -63,7 +62,7 @@ fn unexpected_fixture_bif<'call>(
 fn fixture_bif_table() -> BifTable {
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         for (function, arity) in [
             ("term_to_binary", 1),
@@ -158,14 +157,11 @@ fn assert_external_call_shape(
                     .is_some_and(|atom| atom.as_str() == target)
                 && dest.arity == arity
                 && {
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     {
                         dest.bif_ref().is_some() && dest.process_bif_index().is_none()
                     }
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        dest.bif_ref().is_some() || dest.process_bif_index().is_some()
-                    }
+
                 }
         })
         .count();
@@ -216,86 +212,17 @@ fn run_pinned_otp(function: &str) -> Option<EtfTerm> {
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_dream(function: &str) -> EtfTerm {
-    let bifs = fixture_bif_table();
-    let module = lower_fixture(&bifs);
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
-    let module = scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("activate counters MagicRef ETF fixture");
-    let function = scheduler
-        .atom_table()
-        .intern(function)
-        .expect("intern ETF fixture entry");
-    let pid = scheduler.spawn_activated_module(
-        module,
-        EntryPoint {
-            function,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
-    let result = scheduler
-        .run_entry(&pid)
-        .expect("the counters MagicRef ETF fixture must complete");
-    dreamvm_etf::dream_to_etf(&result).expect("the ETF fixture result is portable")
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_expired_dream(backend: &str) -> EtfTerm {
-    let bifs = fixture_bif_table();
-    let module = lower_fixture(&bifs);
-    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
-    let module = scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("activate counters MagicRef ETF fixture");
-    let encode = scheduler
-        .atom_table()
-        .intern("encode_and_release")
-        .expect("intern expired encoder");
-    let options = EtfTerm::List {
-        elements: vec![atom(backend)],
-        tail: Box::new(EtfTerm::Nil),
-    };
-    let options = dreamvm_etf::etf_to_dream(&options, scheduler.atom_table())
-        .expect("convert counters options");
-    let encoder = scheduler.spawn_activated_module(
-        Arc::clone(&module),
-        EntryPoint {
-            function: encode,
-            args: vec![options],
-        },
-        SpawnOpts::default(),
-    );
-    let encoded = scheduler
-        .run_entry(&encoder)
-        .expect("expired encoder completes before decode");
-    let decode = scheduler
-        .atom_table()
-        .intern("decode_expired")
-        .expect("intern expired decoder");
-    let decoder = scheduler.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: decode,
-            args: vec![encoded],
-        },
-        SpawnOpts::default(),
-    );
-    let result = scheduler
-        .run_entry(&decoder)
-        .expect("expired decoder completes");
-    dreamvm_etf::dream_to_etf(&result).expect("expired decoder result is portable")
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
+
 struct Scenario {
     scheduler: Scheduler,
     module: Arc<ActivatedExecutionModule>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Scenario {
     fn new() -> Self {
         let bifs = fixture_bif_table();
@@ -353,14 +280,14 @@ impl Scenario {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn run_dream(function: &str) -> EtfTerm {
     let mut scenario = Scenario::new();
     let pid = scenario.spawn(function, &[]);
     scenario.drive_until_exit(&pid)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn run_expired_dream(backend: &str) -> EtfTerm {
     let mut scenario = Scenario::new();
     let options = EtfTerm::List {
@@ -436,25 +363,25 @@ fn etf_normalized_errors_match_pinned_otp_exactly() {
     assert_eq!(dream, otp, "errors/0 must match pinned OTP exactly");
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 type LocalPidKey = (u32, u32);
-#[cfg(feature = "term-heap-kernel-migration")]
+
 type Placement = Arc<Mutex<HashMap<LocalPidKey, usize>>>;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
     pid.local_parts(domain)
         .expect("the ETF placement table contains only local pids")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct CrossScenario {
     schedulers: Vec<Scheduler>,
     placement: Placement,
     module: Arc<ActivatedExecutionModule>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl CrossScenario {
     fn new() -> Self {
         let bifs = fixture_bif_table();
@@ -579,7 +506,7 @@ impl CrossScenario {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn exit_value<'a>(exits: &'a [(DreamPid, EtfTerm)], pid: &DreamPid) -> &'a EtfTerm {
     &exits
         .iter()
@@ -588,7 +515,7 @@ fn exit_value<'a>(exits: &'a [(DreamPid, EtfTerm)], pid: &DreamPid) -> &'a EtfTe
         .1
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_etf_preserves_live_magic_ref_across_physical_owners() {
     for backend in ["atomics", "write_concurrency"] {
@@ -624,7 +551,7 @@ fn selected_etf_preserves_live_magic_ref_across_physical_owners() {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn assert_large_codec_interleaves(
     function: &str,
     args: Vec<EtfTerm>,
@@ -691,7 +618,7 @@ fn assert_large_codec_interleaves(
     panic!("large {function} did not interleave with a same-home marker")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn large_etf_term() -> EtfTerm {
     EtfTerm::List {
         elements: (0..LARGE_TERM_COUNT)
@@ -704,7 +631,7 @@ fn large_etf_term() -> EtfTerm {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_large_encode_and_decode_interleave_across_yields() {
     let large = large_etf_term();
@@ -722,7 +649,7 @@ fn selected_large_encode_and_decode_interleave_across_yields() {
     assert_eq!(decoded, EtfTerm::Tuple(vec![atom("decoded"), large]));
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn assert_large_codec_survives_major_gc(
     function: &str,
     args: Vec<EtfTerm>,
@@ -821,7 +748,7 @@ fn assert_large_codec_survives_major_gc(
     result
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_large_encode_and_decode_survive_major_gc() {
     let large = large_etf_term();

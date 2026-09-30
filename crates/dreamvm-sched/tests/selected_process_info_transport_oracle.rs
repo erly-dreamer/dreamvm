@@ -16,7 +16,7 @@
 //! - `erl_proc_sig_queue.c:6292-6342` preserves same-sender signal order, so
 //!   request then kill observes the target and kill then request does not.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::collections::HashMap;
 #[cfg(feature = "test-observability")]

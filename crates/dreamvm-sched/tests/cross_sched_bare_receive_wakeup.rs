@@ -38,49 +38,48 @@
 //! owner into the real multithreaded runtime park and routes an actual sibling
 //! message while it sleeps. Together they pin both delivery and event wakeup.
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 use dreamvm_bif_traits::NifCallTermDocument;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::BifVisibility;
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
 };
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 use dreamvm_sched::ProcessKernel;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, VmIdentityDomain};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{
     BifResolver, NativeResourceAllocationLease, NativeResourceAllocationManifest,
     NativeResourceBinaryLease, OwnedTerm, Ref,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
+
 use erly_symbols::Atom;
 
 const SCHED_P: usize = 0;
 const SCHED_Q: usize = 1;
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 struct ArrivalRetirementAllocation {
     bytes: Vec<u8>,
     reference: Ref,
     drops: Arc<AtomicUsize>,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 impl NativeResourceAllocationManifest for ArrivalRetirementAllocation {
     fn reference(&self) -> &Ref {
         &self.reference
@@ -95,14 +94,14 @@ impl NativeResourceAllocationManifest for ArrivalRetirementAllocation {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 impl Drop for ArrivalRetirementAllocation {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn retirement_document(drops: Arc<AtomicUsize>, serial: u32) -> Arc<NifCallTermDocument> {
     let reference = Ref::external(
         erly_symbols::Ref::new(
@@ -134,12 +133,9 @@ fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
         .expect("placement only tracks pids owned by this VM")
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn fixture_bif_table() -> BifTable {
-    BifTable::new()
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -251,33 +247,11 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> DreamPid {
     pid
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom_idx(s: &str) -> AtomIndex {
-    AtomIndex::pack(Atom::from_utf8(s.as_bytes()).expect("ascii atom"), 0, 0)
-}
 
-/// Drive `sched` until `pid` exits, returning its normal-exit value. Bounded so a
-/// regression (the target never wakes) fails as a panic rather than hanging.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_until_exit_value(sched: &mut Scheduler, pid: &DreamPid) -> Term {
-    for _ in 0..64 {
-        match sched.run_one() {
-            RunResult::Exited(p, _reason, value) if &p == pid => return value,
-            RunResult::Drained => {
-                // Idle with the target still alive => it never woke. Keep a few
-                // more trips in case a drain is pending, but the bound below
-                // catches a genuine wakeup loss.
-            }
-            _ => {}
-        }
-    }
-    panic!(
-        "target {pid:?} never exited: a cross-scheduler send to a bare-receive \
-         process did not wake it (wakeup machinery regressed)"
-    );
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
+
 fn run_until_exit_value(sched: &mut Scheduler, pid: &DreamPid) -> OwnedTerm {
     for _ in 0..64 {
         match sched.run_one() {
@@ -295,10 +269,7 @@ fn run_until_exit_value(sched: &mut Scheduler, pid: &DreamPid) -> OwnedTerm {
 /// P parked on a bare `receive` on scheduler 0 wakes and consumes a message sent
 /// by Q from scheduler 1.
 #[test]
-#[cfg(any(
-    not(feature = "term-heap-kernel-migration"),
-    feature = "test-observability"
-))]
+#[cfg(feature = "test-observability")]
 fn bare_receive_process_wakes_on_cross_scheduler_send() {
     const N: usize = 2;
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -363,17 +334,8 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     // retains its raw-Term compatibility seam. The selected build enters the
     // production NIF callback delivery route, which owns a detached document
     // until P's ArrivalIngress and exact resident Action install it.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let routed = {
-        let payload = Term::atom_indexed(atom_idx("cross_sched_wake"));
-        scheds[SCHED_Q]
-            .test_with_resident_ops(|residents| {
-                residents.deliver_send(&q_erly, &Term::pid(p_erly.clone()), &payload, true)
-            })
-            .expect("deliver_send resolves the target")
-            .is_some_and(|resolved| resolved == p_erly)
-    };
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     let routed = ProcessKernel::test_selected_nif_callback_send(
         &mut scheds[SCHED_Q],
         &p_erly,
@@ -409,7 +371,7 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     // Under selected, force the first Action installation to remain pending for
     // one exact owner turn. This exposes notice consumption, claim-backed
     // Action retention, and the fact that P's mailbox is still untouched.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         ProcessKernel::test_force_next_selected_resident_action_install_retry();
         let first = scheds[SCHED_P].run_one();
@@ -435,16 +397,7 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     // Scheduler 0 drains the claim, wakes P, and P consumes the message,
     // returning it as its normal-exit value.
     let value = run_until_exit_value(&mut scheds[SCHED_P], &p);
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    match value.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "cross_sched_wake",
-            "P must wake and consume the exact message Q sent from the sibling \
-             scheduler"
-        ),
-        other => panic!("P returned an unexpected value (expected the sent atom): {other:?}"),
-    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     assert_eq!(
         value.as_portable_atom().map(Atom::as_str),
@@ -462,7 +415,7 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
 /// resource allocation drops make retirement observable without lending the
 /// ingress queue or its frontier counters to the scheduler test.
 #[test]
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn selected_close_and_shutdown_retire_posted_and_claimed_arrivals() {
     let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);
@@ -583,7 +536,7 @@ fn selected_close_and_shutdown_retire_posted_and_claimed_arrivals() {
 }
 
 #[test]
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn selected_taskless_pending_limit_counts_owner_local_claim() {
     let set = SchedulerSet::build(Scheduler::new(AtomTable::default(), fixture_bif_table()), 1);
     let mut schedulers = set.into_schedulers();
@@ -649,10 +602,7 @@ fn selected_taskless_pending_limit_counts_owner_local_claim() {
 /// before that cap. OTP's corresponding route wakes `scheduler_wait` through
 /// `smp_notify_inc_runq` and `erts_sched_finish_poke`.
 #[test]
-#[cfg(any(
-    not(feature = "term-heap-kernel-migration"),
-    feature = "test-observability"
-))]
+#[cfg(feature = "test-observability")]
 fn idle_owner_park_wakes_on_actual_sibling_route() {
     use std::time::{Duration, Instant};
 
@@ -701,12 +651,8 @@ fn idle_owner_park_wakes_on_actual_sibling_route() {
         owner.park_for_io_public(2_000);
         let elapsed = started.elapsed();
         let value = run_until_exit_value(&mut owner, &victim);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let consumed_exact_message = matches!(
-            value.view(),
-            ReprView::Atom(atom) if atom.atom().as_str() == "park_event_wake"
-        );
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
         let consumed_exact_message = value
             .as_portable_atom()
             .is_some_and(|atom| atom.as_str() == "park_event_wake");
@@ -736,22 +682,15 @@ fn idle_owner_park_wakes_on_actual_sibling_route() {
         send_go_rx
             .recv()
             .expect("coordinator releases sibling send");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let routed = sibling
-            .test_with_resident_ops(|residents| {
-                let payload = Term::atom_indexed(atom_idx("park_event_wake"));
-                residents.deliver_send(&sender, &Term::pid(routed_victim.clone()), &payload, true)
-            })
-            .expect("sibling send has a valid target")
-            .is_some_and(|resolved| resolved == routed_victim);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
         let routed = ProcessKernel::test_selected_nif_callback_send(
             &mut sibling,
             &routed_victim,
             Arc::new(NifCallTermDocument::Atom(Atom::known("park_event_wake"))),
         );
         sibling.terminate_process(&sender, ExitReason::Kill);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         for _ in 0..64 {
             if !sibling.test_contains_resident(&sender) {
                 break;

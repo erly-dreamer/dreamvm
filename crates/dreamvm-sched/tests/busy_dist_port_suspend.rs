@@ -28,30 +28,26 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::BifVisibility;
 use dreamvm_ir::lower;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
-};
+
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::BifResolver;
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_symbols::Atom;
 
 fn fixture_bif_table() -> BifTable {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let table = BifTable::new();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     let mut table = BifTable::new();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         fn unexpected_fixture_bif<'call>(
             call: &mut NativeCall<'call>,
@@ -88,60 +84,11 @@ fn fixture_bif_table() -> BifTable {
     table
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn make_scheduler() -> Scheduler {
-    Scheduler::new(AtomTable::default(), fixture_bif_table())
-}
 
-/// A trivial one-instruction module (`return`). Spawned so the sender pid is a
-/// resident, schedulable process the suspend can actually hold off the queue,
-/// never run, so its status is inspected exactly as `apply_dist_events` left it.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn noop_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
-    let module_atom: erly_symbols::Atom = "busy_dist_sus".parse().expect("module atom");
-    let function_atom: erly_symbols::Atom = "run".parse().expect("function atom");
-    let atom_image = PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
-        .expect("portable atom image");
-    let mod_name = atom_image.locus_of(&module_atom).expect("module locus");
-    let func_locus = atom_image.locus_of(&function_atom).expect("function locus");
-    let instructions = vec![Instruction::Label { n: 1 }, Instruction::Return];
-    let mut label_offsets = LabelOffsets::new();
-    label_offsets.insert(Label(1), 0);
-    let module = DreamModule::with_defaults(
-        atom_image,
-        mod_name,
-        vec![FunctionIr {
-            name: func_locus,
-            arity: 0,
-            entry: Label(1),
-        }],
-        instructions,
-        label_offsets,
-    );
-    (module, atom_table.intern("run").expect("entry atom"))
-}
 
-/// Spawn a resident, schedulable process and return its (erly) pid.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn spawn_sender(sched: &mut Scheduler) -> DreamPid {
-    let (module, func_idx) = noop_module(sched.atom_table());
-    let module = sched
-        .activate_portable_module(std::sync::Arc::new(module))
-        .expect("activate sender module");
-    let pid = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: func_idx,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
-    assert!(
-        sched.test_with_resident_ops(|residents| residents.is_alive(&pid)),
-        "the owner claims home while observing its installed sender"
-    );
-    pid
-}
+
+
+
 
 fn make_scheduler_with_async_sender() -> (
     Scheduler,
@@ -207,115 +154,13 @@ fn status(sched: &Scheduler, pid: &DreamPid) -> ProcessStatus {
         .unwrap_or_else(|| panic!("process remains resident: {pid:?}"))
 }
 
-/// A `SuspendDistSender` event TRULY suspends the sending process (holds it off
-/// the run queue); a matching `ResumeDistSenders` on the down-crossing returns
-/// it to `Runnable` and queues the wakeup.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn suspend_dist_sender_parks_then_resume_releases() {
-    let mut sched = make_scheduler();
-    let sender = spawn_sender(&mut sched);
-    let port = dist_port(&sched, 7);
 
-    // Freshly spawned: schedulable.
-    assert_ne!(status(&sched, &sender), ProcessStatus::Suspended);
 
-    // Busy up-crossing that stayed busy: park the sender.
-    sched.apply_dist_events(vec![DistEvent::SuspendDistSender {
-        sus_pid: sender.clone(),
-        dist_port: port.clone(),
-    }]);
-    assert_eq!(
-        status(&sched, &sender),
-        ProcessStatus::Suspended,
-        "a SuspendDistSender must hold the sender off the run queue"
-    );
 
-    // Down-crossing below +zdbbl/2: resume.
-    sched.apply_dist_events(vec![DistEvent::ResumeDistSenders {
-        dist_port: port.clone(),
-    }]);
-    assert_eq!(
-        status(&sched, &sender),
-        ProcessStatus::Runnable,
-        "a ResumeDistSenders must return the parked sender to the run queue"
-    );
-    assert!(
-        sched.test_pending_wakeup_nominations().contains(&sender),
-        "the resumed sender must be queued for re-enqueue (pending_wakeups)"
-    );
-}
 
-/// The port-keyed resume-all: two senders parked on the SAME busy port both
-/// resume on a single down-crossing.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn resume_dist_senders_wakes_all_parked_on_the_port() {
-    let mut sched = make_scheduler();
-    let a = spawn_sender(&mut sched);
-    let b = spawn_sender(&mut sched);
-    let port = dist_port(&sched, 9);
 
-    sched.apply_dist_events(vec![
-        DistEvent::SuspendDistSender {
-            sus_pid: a.clone(),
-            dist_port: port.clone(),
-        },
-        DistEvent::SuspendDistSender {
-            sus_pid: b.clone(),
-            dist_port: port.clone(),
-        },
-    ]);
-    assert_eq!(status(&sched, &a), ProcessStatus::Suspended);
-    assert_eq!(status(&sched, &b), ProcessStatus::Suspended);
 
-    sched.apply_dist_events(vec![DistEvent::ResumeDistSenders {
-        dist_port: port.clone(),
-    }]);
-    assert_eq!(status(&sched, &a), ProcessStatus::Runnable);
-    assert_eq!(status(&sched, &b), ProcessStatus::Runnable);
-}
 
-/// A resume for a DIFFERENT port does not release a sender parked on a still-busy
-/// port. This is the fast-path isolation guard: only the drained peer's senders
-/// wake.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn resume_of_another_port_leaves_the_sender_parked() {
-    let mut sched = make_scheduler();
-    let sender = spawn_sender(&mut sched);
-    let busy = dist_port(&sched, 1);
-    let other = dist_port(&sched, 2);
-
-    sched.apply_dist_events(vec![DistEvent::SuspendDistSender {
-        sus_pid: sender.clone(),
-        dist_port: busy.clone(),
-    }]);
-    sched.apply_dist_events(vec![DistEvent::ResumeDistSenders { dist_port: other }]);
-    assert_eq!(
-        status(&sched, &sender),
-        ProcessStatus::Suspended,
-        "an unrelated peer draining must not resume this sender"
-    );
-}
-
-/// FAST PATH: a scheduler that never sees a `SuspendDistSender` leaves the sender
-/// fully schedulable, with no suspend or latency added to the fast-peer send
-/// path.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn no_suspend_event_leaves_the_sender_schedulable() {
-    let mut sched = make_scheduler();
-    let sender = spawn_sender(&mut sched);
-    let port = dist_port(&sched, 5);
-    // A stray resume for a port with nothing parked is a harmless no-op.
-    sched.apply_dist_events(vec![DistEvent::ResumeDistSenders { dist_port: port }]);
-    assert_ne!(
-        status(&sched, &sender),
-        ProcessStatus::Suspended,
-        "a fast peer never parks the sender"
-    );
-}
 
 /// `async_dist` MECHANISM: a sender with `process_flag(async_dist, true)` is NOT
 /// suspended by a busy-dist-port up-crossing. OTP's `ctx->ignore_busy` opt-out

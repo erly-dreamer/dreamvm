@@ -1,6 +1,6 @@
 //! Real-BEAM oracle for selected direct-port build-retirement settlement.
 
-#![cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#![cfg(feature = "test-observability")]
 
 use std::sync::Arc;
 

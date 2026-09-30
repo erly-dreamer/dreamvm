@@ -14,26 +14,25 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 use std::sync::mpsc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::BifCostMetadata;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 use dreamvm_process::{ExitReason, ProcessStatus};
 use dreamvm_resources::vm_settings::{FilenameWarningMode, NativeNameEncoding};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_sched::EntryPoint;
+
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{BifResolver, Pid as DreamPid};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -46,7 +45,7 @@ fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atom is UTF-8"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn unexpected_fixture_bif<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -61,24 +60,12 @@ fn fixture_bif_table() -> BifTable {
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    table.extend_entries(dreamvm_bif_file::BIF_REGISTRY.iter().map(|entry| {
-        dreamvm_error::BifRegistration::manual(
-            entry.module,
-            entry.function,
-            entry.arity,
-            entry.cost,
-            entry.func as dreamvm_bif_erlang::BifFn,
-            BifCostMetadata::legacy(),
-            "dreamvm-bif-file",
-            "dreamvm_bif_file::dispatch::BIF_REGISTRY",
-        )
-    }));
+    ;
 
     // Scheduler construction lowers embedded support modules too. Any
     // canonical erlang row absent from both real providers gets a closed test
     // stub. The fixture's file and process operations remain production rows.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         let missing = dreamvm_bif_erlang::CANONICAL_BIFS
             .iter()
@@ -144,14 +131,11 @@ fn assert_list_dir_call_shape(module: &DreamModule, wrapper: &str, arity: u32, t
                     .is_some_and(|value| value.as_str() == "list_dir")
                 && dest.arity == 1
                 && {
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     {
                         dest.bif_ref().is_none() && dest.process_bif_index().is_some()
                     }
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        dest.bif_ref().is_some() || dest.process_bif_index().is_some()
-                    }
+
                 }
         })
         .count();
@@ -176,7 +160,7 @@ impl StagedDir {
         ])
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[cfg(feature = "test-observability")]
     fn single_warning() -> Self {
         Self::with_names(&[b"valid_a".as_slice(), b"bad_a_\xff".as_slice()])
     }
@@ -267,74 +251,17 @@ fn run_pinned_otp_mode(dir: &Path, mode: &str) -> (EtfTerm, EtfTerm) {
     (fields[0].clone(), fields[1].clone())
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+
+
+
+
+
 struct Scenario {
     scheduler: Scheduler,
     module: Arc<ActivatedExecutionModule>,
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Scenario {
-    fn new(mode: &str) -> Self {
-        let table = fixture_bif_table();
-        let module = lower_fixture(&table);
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
-        scheduler
-            .vm_settings()
-            .set_native_name_encoding(Some(NativeNameEncoding::Utf8));
-        scheduler
-            .vm_settings()
-            .set_filename_warning_mode(Some(warning_mode(mode)));
-        let module = scheduler
-            .activate_portable_module(Arc::new(module))
-            .expect("activate warning fixture");
-        Self { scheduler, module }
-    }
 
-    fn spawn(&mut self, function: &str, args: &[EtfTerm]) -> dreamvm_term::Pid {
-        let function = self.scheduler.atom_table().intern(function).unwrap();
-        let args = args
-            .iter()
-            .map(|arg| {
-                dreamvm_etf::etf_to_dream(arg, self.scheduler.atom_table())
-                    .expect("convert fixture argument")
-            })
-            .collect();
-        self.scheduler.spawn_activated_module(
-            Arc::clone(&self.module),
-            EntryPoint { function, args },
-            SpawnOpts::default(),
-        )
-    }
-
-    fn drive_until_exit(&mut self, target: &dreamvm_term::Pid) -> EtfTerm {
-        for _ in 0..DRIVE_BUDGET {
-            match self.scheduler.run_one() {
-                RunResult::Exited(pid, reason, value) if &pid == target => {
-                    assert_eq!(reason, SchedulerExitReason::Normal);
-                    return dreamvm_etf::dream_to_etf(&value)
-                        .expect("default fixture result projects to ETF");
-                }
-                RunResult::Exception(pid, error) if &pid == target => {
-                    panic!("default warning fixture raised: {error:?}")
-                }
-                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                    panic!("node terminated while driving default warning fixture")
-                }
-                _ => std::thread::yield_now(),
-            }
-        }
-        panic!("default warning fixture exceeded its scheduler budget")
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct Scenario {
-    scheduler: Scheduler,
-    module: Arc<ActivatedExecutionModule>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Scenario {
     fn new(mode: &str) -> Self {
         let table = fixture_bif_table();
@@ -558,7 +485,7 @@ fn assert_normalized_snapshot(value: &EtfTerm, mode: &str) {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn selected_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -568,7 +495,7 @@ fn selected_runtime() -> tokio::runtime::Runtime {
         .expect("build selected warning oracle runtime")
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn block_only_runtime_worker() -> mpsc::Sender<()> {
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -582,7 +509,7 @@ fn block_only_runtime_worker() -> mpsc::Sender<()> {
     release_tx
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn proper_list(value: &EtfTerm) -> &[EtfTerm] {
     match value {
         EtfTerm::Nil => &[],
@@ -594,7 +521,7 @@ fn proper_list(value: &EtfTerm) -> &[EtfTerm] {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn exit_value<'a>(exits: &'a [(DreamPid, EtfTerm)], pid: &DreamPid) -> &'a EtfTerm {
     &exits
         .iter()
@@ -603,7 +530,7 @@ fn exit_value<'a>(exits: &'a [(DreamPid, EtfTerm)], pid: &DreamPid) -> &'a EtfTe
         .1
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn invalid_names_in_warning_order(before: &EtfTerm) -> Vec<EtfTerm> {
     let mut invalid = proper_list(before)
         .iter()
@@ -614,7 +541,7 @@ fn invalid_names_in_warning_order(before: &EtfTerm) -> Vec<EtfTerm> {
     invalid
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn assert_list_dir_result(value: &EtfTerm, before: &EtfTerm) {
     let EtfTerm::Tuple(fields) = value else {
         panic!("list_dir result must be a tuple: {value:?}")
@@ -629,14 +556,14 @@ fn assert_list_dir_result(value: &EtfTerm, before: &EtfTerm) {
     assert_eq!(proper_list(&fields[1]), expected.as_slice());
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn map_value<'a>(map: &'a [(EtfTerm, EtfTerm)], key: &str) -> &'a EtfTerm {
     map.iter()
         .find_map(|(candidate, value)| (candidate == &atom(key)).then_some(value))
         .unwrap_or_else(|| panic!("warning metadata contains {key}"))
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn assert_warning_message(
     value: &EtfTerm,
     raw_name: &EtfTerm,
@@ -679,7 +606,7 @@ fn assert_warning_message(
     );
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn logger_name(scenario: &mut Scenario) -> dreamvm_term::AtomIndex {
     scenario
         .scheduler
@@ -706,7 +633,7 @@ fn warning_ignore_and_error_modes_match_pinned_otp_exactly() {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[test]
 fn delayed_completion_uses_current_logger_and_group_leader_in_warning_order() {
     let runtime = selected_runtime();
@@ -786,7 +713,7 @@ fn delayed_completion_uses_current_logger_and_group_leader_in_warning_order() {
     );
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[test]
 fn one_shot_prepublication_refusal_retries_without_syscall_or_warning_replay() {
     let runtime = selected_runtime();
@@ -903,7 +830,7 @@ fn one_shot_prepublication_refusal_retries_without_syscall_or_warning_replay() {
     );
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[test]
 fn one_refused_caller_does_not_starve_an_unrelated_ready_trap() {
     let runtime = selected_runtime();
@@ -1031,7 +958,7 @@ fn one_refused_caller_does_not_starve_an_unrelated_ready_trap() {
     );
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[test]
 fn absent_and_dying_loggers_drop_warnings_without_losing_the_return() {
     let runtime = selected_runtime();
@@ -1103,7 +1030,7 @@ fn absent_and_dying_loggers_drop_warnings_without_losing_the_return() {
     );
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[test]
 fn caller_cancellation_retires_the_trap_without_late_warning_or_return() {
     let runtime = selected_runtime();

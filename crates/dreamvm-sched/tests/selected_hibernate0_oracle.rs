@@ -8,15 +8,14 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{RunResult, SchedulerExitReason};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
+
 
 const FIXTURE: &str = "hibernate_reclaim";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 200_000;
 
 fn scenario() -> (
@@ -33,74 +32,13 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_hibernate_fixture_preserves_zero_arity_behavior() {
-    let (mut scheduler, owner) = scenario();
-    let resume = scheduler
-        .atom_table()
-        .intern("resume3")
-        .expect("intern hibernate dummy receiver");
-    let parent = scheduler.spawn_activated_module(
-        Arc::clone(&owner),
-        EntryPoint {
-            function: resume,
-            args: vec![Term::nil()],
-        },
-        SpawnOpts::default(),
-    );
 
-    let queued = scheduler
-        .atom_table()
-        .intern("queued0")
-        .expect("intern hibernate queued-message probe");
-    let target = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function: queued,
-            args: vec![Term::pid(parent)],
-        },
-        SpawnOpts::default(),
-    );
-    for name in ["start", "payload"] {
-        let message = Term::atom(erly_symbols::Atom::known(name));
-        assert!(
-            scheduler.test_with_resident_ops(|residents| residents.send(&target, message)),
-            "prequeue {name} for hibernate_reclaim:queued0/1",
-        );
-    }
 
-    let mut result = None;
-    for _ in 0..1_000 {
-        match scheduler.run_one() {
-            dreamvm_sched::RunResult::Exited(pid, _, value) if pid == target => {
-                result = Some(value);
-                break;
-            }
-            dreamvm_sched::RunResult::Exception(pid, error) if pid == target => {
-                panic!("hibernate_reclaim:queued0/1 raised: {error:?}")
-            }
-            _ => {}
-        }
-    }
-    let result = result.expect("hibernate_reclaim:queued0/1 must not wedge");
-    assert!(
-        matches!(
-            result.view(),
-            ReprView::Tuple(items)
-                if items.len() == 3
-                    && matches!(items[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "woke")
-                    && matches!(items[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "hibernate0")
-        ),
-        "hibernate_reclaim:queued0/1 must resume and return its wake tuple, got {result:?}",
-    );
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Default)]
 struct OkVisitor(bool);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for OkVisitor {
     type Error = &'static str;
 
@@ -116,7 +54,7 @@ impl OwnedTermVisitor for OkVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn assert_selected_ok(value: OwnedTerm) {
     let mut visitor = OkVisitor::default();
     value
@@ -125,7 +63,7 @@ fn assert_selected_ok(value: OwnedTerm) {
     assert!(visitor.0, "selected hibernate probe visits the ok atom");
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_hibernate_fixture_preserves_zero_arity_behavior() {
     let (mut scheduler, owner) = scenario();

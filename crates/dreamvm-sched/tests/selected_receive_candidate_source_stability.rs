@@ -6,7 +6,7 @@
 //! must carry the same ID once. OTP 29.0.5 authority is
 //! `erts_internal_request_system_task_3` in `erts/emulator/beam/erl_process.c`.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

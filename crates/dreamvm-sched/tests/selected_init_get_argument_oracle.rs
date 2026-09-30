@@ -10,7 +10,7 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_term::Term;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 use erly_symbols::Atom;
 
@@ -101,49 +101,9 @@ fn run_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_init_get_argument_matches_pinned_otp() {
-    let (mut scheduler, owner) = configured_scheduler();
-    let function = scheduler
-        .atom_table()
-        .intern("read_pair")
-        .expect("intern fixture function");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: vec![atom("dream_probe"), atom("missing_probe")],
-        },
-        SpawnOpts::default(),
-    );
-    for _ in 0..DRIVE_BUDGET {
-        match scheduler.run_one() {
-            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
-                assert_eq!(value, expected_term());
-                let Some(otp) = run_pinned_otp() else {
-                    eprintln!("pinned OTP unavailable; init argument oracle excluded precisely");
-                    return;
-                };
-                assert_eq!(otp, "{{ok,[[\"alpha\",\"beta\"],[\"gamma\"]]},error}\n");
-                return;
-            }
-            RunResult::Exited(pid, reason, _) if pid == entry => {
-                panic!("init argument fixture exited abnormally: {reason:?}")
-            }
-            RunResult::Exception(pid, error) if pid == entry => {
-                panic!("init argument fixture raised: {error:?}")
-            }
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("node terminated while driving init argument fixture")
-            }
-            _ => {}
-        }
-    }
-    panic!("init argument fixture exceeded its scheduler budget")
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Atom(String),
@@ -154,11 +114,11 @@ enum Token {
     End,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
 
@@ -176,7 +136,7 @@ impl OwnedTermVisitor for TokenVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn expected_tokens(term: Term) -> Vec<Token> {
     fn push(term: Term, output: &mut Vec<Token>) {
         match term.into_repr_owned() {
@@ -206,7 +166,7 @@ fn expected_tokens(term: Term) -> Vec<Token> {
     output
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_init_get_argument_matches_pinned_otp() {
     let (mut scheduler, owner) = configured_scheduler();

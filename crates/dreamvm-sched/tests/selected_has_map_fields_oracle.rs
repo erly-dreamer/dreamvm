@@ -2,28 +2,27 @@
 
 use std::process::Command;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Arc;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_atom_table::AtomTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_ir::{DreamModule, lower};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::SpawnOpts;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_term::Term;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_test_harness::Harness;
+
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "map_ops_test";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
 
 fn atom(name: &str) -> Term {
@@ -85,79 +84,11 @@ fn run_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_default(harness: &mut Harness, function: &str, args: &[Term]) -> Term {
-    harness
-        .run_scheduled(FIXTURE, function, args)
-        .result
-        .unwrap_or_else(|error| panic!("{function} raised: {error:?}"))
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_has_map_fields_matches_pinned_otp() {
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("map_ops_test fixture must load");
-    let flat = flat_map();
-    let hamt = hamt_map();
-    assert_eq!(
-        run_default(
-            &mut harness,
-            "has_keys",
-            &[flat.clone(), Term::int(1), Term::int(2)],
-        ),
-        atom("present"),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            "has_keys",
-            &[flat, Term::int(1), Term::int(3)],
-        ),
-        atom("absent"),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            "has_keys",
-            &[hamt.clone(), Term::int(0), Term::int(39)],
-        ),
-        atom("present"),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            "has_keys",
-            &[hamt.clone(), Term::int(0), Term::int(99)],
-        ),
-        atom("absent"),
-    );
-    assert_eq!(
-        run_default(&mut harness, "has_literal", &[literal_map()]),
-        atom("present"),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            "preserve_on_miss",
-            &[hamt, Term::int(0), Term::int(99), atom("sentinel")],
-        ),
-        Term::tuple(vec![atom("absent"), atom("sentinel")]),
-    );
 
-    let Some(output) = run_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; has_map_fields oracle excluded precisely");
-        return;
-    };
-    assert_eq!(
-        output,
-        "present\nabsent\npresent\nabsent\npresent\n{absent,sentinel}\n",
-    );
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Atom(String),
@@ -165,11 +96,11 @@ enum Token {
     End,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
 
@@ -185,7 +116,7 @@ impl OwnedTermVisitor for TokenVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
@@ -194,13 +125,13 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     visitor.0
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct Scenario {
     scheduler: Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Scenario {
     fn new() -> Self {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
@@ -245,7 +176,7 @@ impl Scenario {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_has_map_fields_matches_pinned_otp() {
     let atom_token = |name: &str| vec![Token::Atom(name.to_owned())];

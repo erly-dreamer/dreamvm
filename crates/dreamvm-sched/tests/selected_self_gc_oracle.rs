@@ -1,6 +1,6 @@
 //! Real-BEAM selected process-local garbage-collection settlement oracle.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::sync::Arc;
 

@@ -94,9 +94,8 @@ fn gc_stress_oracle_matches_dream() {
             expected_exception: entry.expected_exception.clone(),
             expected_reason: None,
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_matches_oracle(&call_result, &entry);
-        #[cfg(feature = "term-heap-kernel-migration")]
+        ;
+
         assert_matches_oracle(call_result, &entry);
     }
 }

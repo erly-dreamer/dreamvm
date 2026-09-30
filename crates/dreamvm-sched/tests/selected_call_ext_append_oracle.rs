@@ -8,7 +8,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 use dreamvm_term::{Pid as DreamPid, Term};
 use erly_symbols::Atom;
@@ -108,38 +108,9 @@ fn spawn_run(
     )
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_call_ext_append_matches_pinned_otp() {
-    let (mut scheduler, owner) = configured_scheduler();
-    let entry = spawn_run(&mut scheduler, owner);
-    for _ in 0..DRIVE_BUDGET {
-        match scheduler.run_one() {
-            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
-                assert_eq!(value, expected_term());
-                let Some(otp) = run_pinned_otp() else {
-                    eprintln!("pinned OTP unavailable; append oracle excluded precisely");
-                    return;
-                };
-                assert_eq!(otp, EXPECTED_OTP);
-                return;
-            }
-            RunResult::Exited(pid, reason, _) if pid == entry => {
-                panic!("append fixture exited abnormally: {reason:?}")
-            }
-            RunResult::Exception(pid, error) if pid == entry => {
-                panic!("append fixture raised outside its catcher: {error:?}")
-            }
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("node terminated while driving append fixture")
-            }
-            _ => {}
-        }
-    }
-    panic!("append fixture exceeded its scheduler budget")
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Atom(String),
@@ -150,11 +121,11 @@ enum Token {
     End,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
 
@@ -172,7 +143,7 @@ impl OwnedTermVisitor for TokenVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn expected_tokens(term: Term) -> Vec<Token> {
     fn push(term: Term, output: &mut Vec<Token>) {
         match term.into_repr_owned() {
@@ -202,7 +173,7 @@ fn expected_tokens(term: Term) -> Vec<Token> {
     output
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_call_ext_append_matches_pinned_otp() {
     let (mut scheduler, owner) = configured_scheduler();

@@ -12,25 +12,24 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Class as ExceptionClass;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifCostMetadata, BifVisibility};
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::{DistSendTarget, ExitReason, ProcessStatus, SpawnOpts};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::{
     DistEvent, OwnedMessageEnvelope, OwnedSeqTraceToken as TransportSeqTraceToken,
     SelectedMessageFrom, StagedToken,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_sched::EntryPoint;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{RunResult, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{BifResolver, OwnedTerm, Pid as DreamPid};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -53,7 +52,7 @@ fn list(elements: impl IntoIterator<Item = EtfTerm>) -> EtfTerm {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn improper_list(elements: impl IntoIterator<Item = EtfTerm>, tail: EtfTerm) -> EtfTerm {
     EtfTerm::List {
         elements: elements.into_iter().collect(),
@@ -61,7 +60,7 @@ fn improper_list(elements: impl IntoIterator<Item = EtfTerm>, tail: EtfTerm) -> 
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn unexpected_fixture_bif<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -77,7 +76,7 @@ fn fixture_bif_table() -> BifTable {
     let _process_anchor = dreamvm_bif_erlang::process::ProcessBifTable::new();
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         assert!(
             table
@@ -162,41 +161,9 @@ impl Scenario {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn spawn(&mut self, function: &str, args: &[EtfTerm]) -> dreamvm_term::Pid {
-        let function = self.scheduler.atom_table().intern(function).unwrap();
-        let args = args
-            .iter()
-            .map(|arg| {
-                if let EtfTerm::Pid(pid) = arg
-                    && let Some(local) = self
-                        .scheduler
-                        .test_resident_pids()
-                        .into_iter()
-                        .find(|resident| resident.to_erly() == *pid)
-                {
-                    return dreamvm_term::Term::pid(local);
-                }
-                if let EtfTerm::Reference(reference) = arg {
-                    let reference = self
-                        .scheduler
-                        .vm_identity_domain()
-                        .classify_ref(reference.clone(), None)
-                        .expect("classify default send reference");
-                    return dreamvm_term::Term::reference(reference);
-                }
-                dreamvm_etf::etf_to_dream(arg, self.scheduler.atom_table())
-                    .expect("convert default send fixture argument")
-            })
-            .collect();
-        self.scheduler.spawn_activated_module(
-            Arc::clone(&self.module),
-            EntryPoint { function, args },
-            SpawnOpts::default(),
-        )
-    }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     fn spawn(&mut self, function: &str, args: &[EtfTerm]) -> DreamPid {
         let function = self.scheduler.atom_table().intern(function).unwrap();
         let entry = self
@@ -243,18 +210,8 @@ impl Scenario {
         }
         for _ in 0..DRIVE_BUDGET {
             match self.scheduler.run_one() {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                RunResult::Exited(pid, ExitReason::Normal, value) => {
-                    let completion = Completion::Returned(
-                        dreamvm_etf::dream_to_etf(&value)
-                            .expect("default send result projects to ETF"),
-                    );
-                    if &pid == target {
-                        return completion;
-                    }
-                    self.completions.insert(pid, completion);
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
+
                 RunResult::Exited(pid, SchedulerExitReason::Normal, value) => {
                     let completion = Completion::Returned(
                         dreamvm_etf::owned_to_etf(value)
@@ -265,19 +222,8 @@ impl Scenario {
                     }
                     self.completions.insert(pid, completion);
                 }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                RunResult::Exception(pid, dreamvm_interp::InterpError::Exception(error)) => {
-                    let completion = Completion::Raised {
-                        class: error.class,
-                        reason: dreamvm_etf::dream_to_etf(&error.value)
-                            .expect("default send exception projects to ETF"),
-                    };
-                    if &pid == target {
-                        return completion;
-                    }
-                    self.completions.insert(pid, completion);
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
+
                 RunResult::Exception(
                     pid,
                     dreamvm_interp::InterpError::OwnedUncaughtException(error),
@@ -336,7 +282,7 @@ impl Scenario {
             .test_with_resident_ops(|residents| residents.local_node())
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn install_send_trace(&mut self, tracee: &dreamvm_term::Pid, tracer: &dreamvm_term::Pid) {
         let flags = dreamvm_trace::flags::TRACE_SEND;
         self.scheduler
@@ -354,7 +300,7 @@ impl Scenario {
             .insert(tracee.clone(), (flags, tracer.clone()));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn deliver_tokenized_go(&mut self, target: &dreamvm_term::Pid) {
         let token = TransportSeqTraceToken::new(
             OwnedTerm::portable_atom(Atom::known("send_destination")),
@@ -397,7 +343,7 @@ fn assert_badarg(completion: Completion) {
     assert_eq!(reason, atom("badarg"));
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn seq_send_event(
     sender: &dreamvm_term::Pid,
     receiver: EtfTerm,
@@ -781,21 +727,7 @@ fn erlang_send3_call_shapes_route_local_and_noconnect_destinations() {
         dead_sends.is_empty(),
         "selected send to a dead local pid has no distribution side effect",
     );
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        assert_eq!(
-            dead_sends.len(),
-            1,
-            "the default legacy path still stages a dead local pid as a distribution send",
-        );
-        assert!(matches!(
-            dead_sends[0].target(),
-            DistSendTarget::Pid {
-                pid,
-                priority: false,
-            } if pid == &dead
-        ));
-    }
+
 
     let remote = tuple([
         atom("selected_send3_remote"),
@@ -819,13 +751,13 @@ fn erlang_send3_call_shapes_route_local_and_noconnect_destinations() {
 #[test]
 fn send3_options_and_priority_alias_order_match_pinned_otp() {
     let mut scenario = Scenario::new();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let priority_alias = scenario
         .scheduler
         .vm_identity_domain()
         .mint_ref([443, 0, 0])
         .expect("mint selected priority alias");
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let sender = scenario.spawn(
         "send3_matrix",
         &[EtfTerm::Reference(priority_alias.to_erly())],
@@ -834,8 +766,7 @@ fn send3_options_and_priority_alias_order_match_pinned_otp() {
     assert!(scenario.scheduler.test_with_resident_ops(|residents| {
         residents.insert_priority_alias(priority_alias, sender.clone())
     }));
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let sender = scenario.spawn("send3_matrix", &[]);
+
     assert_eq!(
         returned(scenario.drive_until_completion(&sender)),
         tuple([
@@ -856,7 +787,7 @@ fn send3_options_and_priority_alias_order_match_pinned_otp() {
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn off_vm_alias_messages_retain_reply_mode_and_channel_completion() {
     use dreamvm_node_substrate::{HostOp, SelectedHostSendSource, SendDest};
@@ -1063,18 +994,8 @@ fn remote_reference_and_registered_tuple_keep_exact_dist_targets_and_payloads() 
     );
     let sends = scenario.scheduler.dist_outbox().take_sends();
     assert_eq!(sends.len(), 1);
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        assert!(matches!(
-            &sends[0].target,
-            DistSendTarget::AliasRef { alias, priority: false } if alias.to_erly() == remote_ref
-        ));
-        assert_eq!(
-            dreamvm_etf::dream_to_etf(sends[0].msg.as_term()).expect("default dist payload ETF"),
-            tuple([atom("remote_alias"), atom("payload")]),
-        );
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
+
+
     {
         let (target, _, payload) = sends.into_iter().next().unwrap().into_parts();
         assert!(matches!(
@@ -1113,7 +1034,7 @@ fn remote_reference_and_registered_tuple_keep_exact_dist_targets_and_payloads() 
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn ordinary_trace_keeps_authored_target_and_only_dead_pid_uses_nonexisting_operation() {
     let message = atom("traced_message");
 
@@ -1205,7 +1126,7 @@ fn ordinary_trace_keeps_authored_target_and_only_dead_pid_uses_nonexisting_opera
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn invalid_send_trace_order_matches_pinned_otp_classification() {
     let mut scenario = Scenario::new();
     let tracer = scenario.waiting_receiver();
@@ -1266,7 +1187,7 @@ fn invalid_send_trace_order_matches_pinned_otp_classification() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn send3_bad_options_reject_before_trace_or_seq_advance() {
     for bad_options in [
         list([atom("bogus")]),
@@ -1323,7 +1244,7 @@ fn send3_bad_options_reject_before_trace_or_seq_advance() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn send3_remote_noconnect_has_no_trace_seq_or_distribution_effect() {
     let mut scenario = Scenario::new();
     let receiver = scenario.waiting_receiver();
@@ -1380,7 +1301,7 @@ fn send3_remote_noconnect_has_no_trace_seq_or_distribution_effect() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn sequential_trace_preserves_alias_and_exact_drop_advance_rules() {
     let mut scenario = Scenario::new();
     let receiver = scenario.waiting_receiver();

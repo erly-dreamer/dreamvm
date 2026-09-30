@@ -4,7 +4,7 @@
 //! selected stateless-BIF path. The test-only retry seam acts only after the
 //! callback and reduction charge have installed their once-only terminal.
 
-#![cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#![cfg(feature = "test-observability")]
 
 use std::collections::HashMap;
 use std::process::Command;

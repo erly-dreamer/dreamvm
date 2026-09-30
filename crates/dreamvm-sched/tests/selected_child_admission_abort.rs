@@ -1,10 +1,6 @@
 //! Selected child-admission rollback through one owned owner-exit reason.
 
-#![cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#![cfg(all (feature = "beam" , feature = "test-observability"))]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};

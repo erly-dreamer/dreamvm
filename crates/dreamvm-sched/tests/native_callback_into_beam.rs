@@ -106,7 +106,7 @@ fn pump_until(sched: &mut Scheduler, mut rx: dreamvm_sched::NativeCallbackReceiv
             Err(dreamvm_sched::NativeCallbackTryRecvError::Closed) => {
                 panic!("native callback result channel closed with no value")
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Err(dreamvm_sched::NativeCallbackTryRecvError::Projection(error)) => {
                 panic!("native callback result projection failed: {error}")
             }
@@ -212,45 +212,10 @@ fn native_callback_delivers_exit_shape_on_a_raise() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn native_callback_unresolvable_target_yields_exit_undef() {
-    let Some(erlc) = erlc_path() else {
-        eprintln!("skip: pinned erlc not installed");
-        return;
-    };
-    let dir = unique_tmpdir("undef");
-    let mut sched = scheduler_with_probe(&dir, &erlc);
 
-    // A function the probe does not export: the OTP apply shape
-    // `{'EXIT', {undef, [{M, F, Args, []} | _]}}` naming the target.
-    let result = native_apply(&mut sched, "does_not_exist", vec![]);
-    match &result {
-        EtfTerm::Tuple(elems) if elems.len() == 2 => {
-            assert_eq!(as_atom(&elems[0]), "EXIT");
-            let EtfTerm::Tuple(reason) = &elems[1] else {
-                panic!("expected {{undef, Trace}}, got {:?}", elems[1]);
-            };
-            assert_eq!(as_atom(&reason[0]), "undef");
-            let EtfTerm::List { elements, .. } = &reason[1] else {
-                panic!("expected a stacktrace list, got {:?}", reason[1]);
-            };
-            let EtfTerm::Tuple(mfa) = &elements[0] else {
-                panic!(
-                    "expected an {{M, F, Args, []}} frame, got {:?}",
-                    elements[0]
-                );
-            };
-            assert_eq!(as_atom(&mfa[1]), "does_not_exist");
-        }
-        other => panic!("expected {{'EXIT', {{undef, Trace}}}}, got {other:?}"),
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_unresolvable_target_closes_until_lifecycle_parity_lands() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");

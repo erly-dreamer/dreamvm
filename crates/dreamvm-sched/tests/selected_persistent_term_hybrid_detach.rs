@@ -1,6 +1,6 @@
 //! Real-BEAM selected persistent-term Hybrid detach and GC oracle.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

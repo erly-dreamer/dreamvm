@@ -193,12 +193,10 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
     for _ in 0..max_slots {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 let value = dreamvm_etf::owned_to_etf(value)
                     .expect("selected stdlib smoke result projects to ETF");
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let value =
-                    dreamvm_etf::dream_to_etf(&value).expect("stdlib smoke result projects to ETF");
+
                 return Outcome::Exited(value);
             }
             RunResult::Exception(pid, err) if pid == entry => {

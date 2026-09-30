@@ -6,7 +6,7 @@
 //! BEAM, static BIF, and process-intercept entries must all publish their call
 //! event before the body under the exact activated execution owner.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use core::convert::Infallible;
 use std::process::Command;

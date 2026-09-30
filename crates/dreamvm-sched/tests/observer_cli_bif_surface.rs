@@ -251,7 +251,7 @@ fn b2_ets_info_nonexistent_table_returns_undefined() {
 
 /// `ets:info/2` reports each retained refcounted-binary occurrence and keeps
 /// OTP's special missing-table `binary` failure precedence.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn ets_info_binary_is_occurrence_based_and_access_independent() {
     let Some(erlc) = erlc_path() else {

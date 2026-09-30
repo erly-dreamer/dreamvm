@@ -11,19 +11,19 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::{ExitReason, GcRequest, Signal, SystemTaskKind};
 use dreamvm_sched::{EntryPoint, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{RunResult, SchedulerExitReason};
 use dreamvm_term::Term;
 
 const FIXTURE: &str = "portable_hash_sites";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 250_000;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const LARGE_PAIR_COUNT: i64 = 4_096;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const LARGE_HASH: i64 = 126_364_713;
 
 fn atom(name: &str) -> Term {
@@ -130,31 +130,9 @@ fn portable_hash_fixture_matches_pinned_otp() {
     );
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_portable_hash_fixture_matches_pinned_results() {
-    let (mut scheduler, owner) = scenario();
-    for (function, args, expected) in cases() {
-        let function_atom = scheduler
-            .atom_table()
-            .intern(function)
-            .expect("intern portable hash function");
-        let entry = scheduler.spawn_activated_module(
-            Arc::clone(&owner),
-            EntryPoint {
-                function: function_atom,
-                args,
-            },
-            SpawnOpts::default(),
-        );
-        let actual = scheduler
-            .run_entry(&entry)
-            .unwrap_or_else(|error| panic!("portable_hash_sites:{function} raised: {error:?}"));
-        assert_eq!(actual, expected, "portable_hash_sites:{function}");
-    }
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn spawn_selected(
     scheduler: &mut Scheduler,
     owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
@@ -172,7 +150,7 @@ fn spawn_selected(
     )
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn run_selected(
     scheduler: &mut Scheduler,
     owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
@@ -200,7 +178,7 @@ fn run_selected(
     panic!("portable hash fixture exceeded its scheduler budget")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_portable_hash_fixture_matches_pinned_results() {
     let (mut scheduler, owner) = scenario();
@@ -210,7 +188,7 @@ fn selected_portable_hash_fixture_matches_pinned_results() {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     assert!(
         scheduler.test_with_resident_ops(|residents| { residents.send(requester, atom("stop")) })
@@ -228,7 +206,7 @@ fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     panic!("portable hash GC requester exceeded its cleanup budget")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
     let (mut scheduler, owner) = scenario();
@@ -300,7 +278,7 @@ fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
     stop_gc_requester(&mut scheduler, &requester);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn process_death_cancels_a_live_portable_hash_holder() {
     let (mut scheduler, owner) = scenario();

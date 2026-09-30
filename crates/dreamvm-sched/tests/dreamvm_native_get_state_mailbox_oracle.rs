@@ -12,22 +12,21 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NifCallTermDocument,
 };
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Class as ExceptionClass;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{BifCostMetadata, BifVisibility};
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_sched::EntryPoint;
+
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, RunResult, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{ProcessKernel, SchedulerExitReason};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{BifResolver, Pid as DreamPid, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -62,7 +61,7 @@ fn list(elements: impl IntoIterator<Item = EtfTerm>) -> EtfTerm {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_control_document(
     term: &EtfTerm,
     identity_domain: &VmIdentityDomain,
@@ -94,7 +93,7 @@ fn selected_control_document(
     Arc::new(document)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn unexpected_fixture_bif<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -114,7 +113,7 @@ fn fixture_bif_table() -> BifTable {
     // stateless rows which are irrelevant to this fixture get closed stubs;
     // both get_state arities must continue to resolve through the real process
     // BIF inventory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         let missing = dreamvm_bif_erlang::CANONICAL_BIFS
             .iter()
@@ -186,14 +185,11 @@ fn assert_get_state_call_shape(
                     .is_some_and(|value| value.as_str() == "get_state")
                 && dest.arity == get_state_arity
                 && {
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     {
                         dest.bif_ref().is_none() && dest.process_bif_index().is_some()
                     }
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        dest.bif_ref().is_some() || dest.process_bif_index().is_some()
-                    }
+
                 }
         })
         .count();
@@ -215,91 +211,17 @@ enum Completion {
     },
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+
+
+
+
+
 struct Scenario {
     scheduler: Scheduler,
     module: Arc<ActivatedExecutionModule>,
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Scenario {
-    fn new() -> Self {
-        let table = fixture_bif_table();
-        let module = lower_fixture(&table);
-        let mut scheduler = Scheduler::new(AtomTable::default(), table);
-        let module = scheduler
-            .activate_portable_module(Arc::new(module))
-            .expect("activate get_state fixture");
-        Self { scheduler, module }
-    }
 
-    fn spawn(&mut self, function: &str, args: &[EtfTerm]) -> dreamvm_term::Pid {
-        let function = self.scheduler.atom_table().intern(function).unwrap();
-        let args = args
-            .iter()
-            .map(|arg| {
-                if let EtfTerm::Pid(pid) = arg
-                    && let Some(local) = self
-                        .scheduler
-                        .test_resident_pids()
-                        .into_iter()
-                        .find(|resident| resident.to_erly() == *pid)
-                {
-                    return dreamvm_term::Term::pid(local);
-                }
-                dreamvm_etf::etf_to_dream(arg, self.scheduler.atom_table())
-                    .expect("convert default fixture argument")
-            })
-            .collect();
-        self.scheduler.spawn_activated_module(
-            Arc::clone(&self.module),
-            EntryPoint { function, args },
-            SpawnOpts::default(),
-        )
-    }
-
-    fn drive_until_completion(&mut self, target: &dreamvm_term::Pid) -> Completion {
-        for _ in 0..DRIVE_BUDGET {
-            match self.scheduler.run_one() {
-                RunResult::Exited(pid, reason, value) if &pid == target => {
-                    assert_eq!(reason, ExitReason::Normal);
-                    return Completion::Returned(
-                        dreamvm_etf::dream_to_etf(&value).expect("default result projects to ETF"),
-                    );
-                }
-                RunResult::Exception(pid, dreamvm_interp::InterpError::Exception(error))
-                    if &pid == target =>
-                {
-                    return Completion::Raised {
-                        class: error.class,
-                        reason: dreamvm_etf::dream_to_etf(&error.value)
-                            .expect("default exception reason projects to ETF"),
-                    };
-                }
-                RunResult::Exception(pid, error) if &pid == target => {
-                    panic!("default get_state fixture raised framework error: {error:?}")
-                }
-                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                    panic!("node terminated while driving default get_state fixture")
-                }
-                RunResult::Drained => std::thread::yield_now(),
-                _ => {}
-            }
-        }
-        let state = self.scheduler.test_with_resident(target, |process| {
-            (process.status.clone(), process.inbox.message_len())
-        });
-        panic!("default get_state fixture exceeded its scheduler budget: {state:?}")
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct Scenario {
-    scheduler: Scheduler,
-    module: Arc<ActivatedExecutionModule>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Scenario {
     fn new() -> Self {
         let table = fixture_bif_table();
@@ -368,17 +290,8 @@ impl Scenario {
     }
 
     fn send(&mut self, target: &dreamvm_term::Pid, message: &EtfTerm) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let message = dreamvm_etf::etf_to_dream(message, self.scheduler.atom_table())
-                .expect("convert test control message");
-            assert!(
-                self.scheduler
-                    .test_with_resident_ops(|residents| residents.deliver_routed(target, message)),
-                "control message reaches live fixture target"
-            );
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
+
         {
             let message = selected_control_document(message, self.scheduler.vm_identity_domain());
             assert!(
@@ -439,32 +352,16 @@ impl Scenario {
             let result = self.scheduler.run_one();
             drove = true;
             match result {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                RunResult::Exited(pid, reason, value) if &pid == observed => {
-                    assert_eq!(reason, ExitReason::Normal);
-                    return Some(Completion::Returned(
-                        dreamvm_etf::dream_to_etf(&value)
-                            .expect("observed default result projects to ETF"),
-                    ));
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
+
                 RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == observed => {
                     return Some(Completion::Returned(
                         dreamvm_etf::owned_to_etf(value)
                             .expect("observed selected result projects to ETF"),
                     ));
                 }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                RunResult::Exception(pid, dreamvm_interp::InterpError::Exception(error))
-                    if &pid == observed =>
-                {
-                    return Some(Completion::Raised {
-                        class: error.class,
-                        reason: dreamvm_etf::dream_to_etf(&error.value)
-                            .expect("observed default exception projects to ETF"),
-                    });
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
+
                 RunResult::Exception(
                     pid,
                     dreamvm_interp::InterpError::OwnedUncaughtException(error),
@@ -592,7 +489,7 @@ fn real_beam_call_shapes_use_both_production_process_bifs() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_control_ingress_reaches_a_plain_real_beam_receiver() {
     let mut scenario = Scenario::new();
     let receiver = scenario.spawn("collect1", &[]);
@@ -868,7 +765,7 @@ fn implicit_timeout_late_reply_and_stale_timer_leave_no_mailbox_residue() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn retained_compound_state_survives_real_major_gc() {
     let mut scenario = Scenario::new();
     let (target, observer) = scenario.live_target();
@@ -904,7 +801,7 @@ fn retained_compound_state_survives_real_major_gc() {
 }
 
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn prepublication_refusal_retries_without_resending_the_system_request() {
     let mut scenario = Scenario::new();
     let (target, observer) = scenario.live_target();

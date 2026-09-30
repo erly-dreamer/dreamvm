@@ -1,10 +1,6 @@
 //! Exact closing-resident ownership across an activated pre-ready failure.
 
-#![cfg(all(
-    feature = "beam",
-    feature = "term-heap-kernel-migration",
-    feature = "test-observability"
-))]
+#![cfg(all (feature = "beam" , feature = "test-observability"))]
 
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};

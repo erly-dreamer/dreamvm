@@ -1,6 +1,6 @@
 //! PendingSpawn lifecycle oracle for selected internal system-task CPC.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::sync::Arc;
 

@@ -2,34 +2,32 @@
 
 use std::process::Command;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Arc;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_atom_table::AtomTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::BifVisibility;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_ir::{DreamModule, Instruction, lower};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::SpawnOpts;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_test_harness::Harness;
+
 
 const FIXTURE: &str = "selected_process_dictionary";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const PROCESS_DICTIONARY_MFAS: [(&str, &str, u32); 7] = [
     ("erlang", "get", 0),
     ("erlang", "get", 1),
@@ -40,7 +38,7 @@ const PROCESS_DICTIONARY_MFAS: [(&str, &str, u32); 7] = [
     ("erlang", "get_keys", 1),
 ];
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -121,35 +119,13 @@ fn run_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_process_dictionary_matches_exact_otp_semantics() {
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("process-dictionary fixture must load");
-    for function in ["run", "run_direct"] {
-        let result = harness
-            .run_scheduled(FIXTURE, function, &[])
-            .result
-            .unwrap_or_else(|error| panic!("default {function} pdict fixture failed: {error:?}"));
-        assert!(
-            matches!(result.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"),
-            "default {function} pdict fixture must return ok, got {result:?}",
-        );
-    }
-    let Some(output) = run_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; process-dictionary oracle excluded precisely");
-        return;
-    };
-    assert_eq!(output, "[ok,ok]\n");
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 #[derive(Default)]
 struct AtomVisitor(Option<String>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for AtomVisitor {
     type Error = &'static str;
 
@@ -164,7 +140,7 @@ impl OwnedTermVisitor for AtomVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_process_dictionary_matches_exact_otp_semantics() {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))

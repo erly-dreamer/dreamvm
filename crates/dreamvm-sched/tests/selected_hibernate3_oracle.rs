@@ -7,12 +7,11 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "hibernate_reclaim";
@@ -32,19 +31,13 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn assert_ok(value: dreamvm_term::Term) {
-    assert!(
-        matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"),
-        "hibernate_reclaim:probe3/0 returned {value:?}",
-    );
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 #[derive(Default)]
 struct OkVisitor(bool);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for OkVisitor {
     type Error = &'static str;
 
@@ -60,7 +53,7 @@ impl OwnedTermVisitor for OkVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn assert_ok(value: OwnedTerm) {
     let mut visitor = OkVisitor::default();
     value
@@ -86,12 +79,8 @@ fn dream_hibernate_three_preserves_ordered_args_and_queued_wake() {
     );
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, _, value) if pid == entry => {
-                assert_ok(value);
-                return;
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
+
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                 assert_ok(value);
                 return;

@@ -2,28 +2,26 @@
 
 use std::process::Command;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Arc;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_atom_table::AtomTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_ir::{DreamModule, lower};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::SpawnOpts;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Term};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_test_harness::Harness;
+
 
 const FIXTURE: &str = "maps_iterator_fun";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
 
 fn run_pinned_otp() -> Option<String> {
@@ -54,45 +52,17 @@ fn run_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn list(values: impl IntoIterator<Item = i64>) -> Term {
-    let mut values = values.into_iter().collect::<Vec<_>>();
-    let mut result = Term::nil();
-    while let Some(value) = values.pop() {
-        result = Term::cons(Term::int(value), result);
-    }
-    result
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_default(function: &str) -> Term {
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("maps_iterator_fun fixture must load");
-    harness
-        .run_scheduled(FIXTURE, function, &[Term::int(0)])
-        .result
-        .unwrap_or_else(|error| panic!("{function}/1 raised: {error:?}"))
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_maps_iterator_fun_order_matches_pinned_otp() {
-    assert_eq!(run_default("descending"), list([3, 2, 1]));
-    assert_eq!(run_default("ascending"), list([1, 2, 3]));
-    let Some(output) = run_pinned_otp() else {
-        eprintln!("pinned OTP unavailable; maps iterator oracle excluded precisely");
-        return;
-    };
-    assert_eq!(output, "[3,2,1]\n[1,2,3]\n");
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
+
+
 #[derive(Default)]
 struct ListVisitor(Vec<i64>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for ListVisitor {
     type Error = &'static str;
 
@@ -108,7 +78,7 @@ impl OwnedTermVisitor for ListVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn decode_list(value: OwnedTerm) -> Vec<i64> {
     let mut visitor = ListVisitor::default();
     value
@@ -117,13 +87,13 @@ fn decode_list(value: OwnedTerm) -> Vec<i64> {
     visitor.0
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct Scenario {
     scheduler: Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Scenario {
     fn new() -> Self {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
@@ -171,7 +141,7 @@ impl Scenario {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_maps_iterator_fun_order_matches_pinned_otp() {
     let mut scenario = Scenario::new();

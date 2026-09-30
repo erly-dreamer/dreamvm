@@ -235,69 +235,9 @@ fn deleted_child_authority_bridges_do_not_return() {
     }
 }
 
-#[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn native_spawn_origin_is_minted_only_by_current_resident_ops() {
-    let root = workspace_root();
-    let mut sources = Vec::new();
-    collect_rust_sources(&root.join("crates"), &mut sources);
-    let callers: Vec<_> = sources
-        .into_iter()
-        .filter(|path| path.components().any(|part| part.as_os_str() == "src"))
-        .filter(|path| read(path).contains("NativeSpawnOrigin::erase"))
-        .collect();
-    assert_eq!(
-        callers,
-        vec![root.join("crates/dreamvm-process/src/resident_ops.rs")],
-        "only ResidentOps may erase exact current native-spawn authority"
-    );
 
-    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
-    let request = declaration(&interp, "fn request_native_spawn(", "fn nodes(");
-    assert!(request.contains("ctx.resident_ops.request_native_spawn"));
-    assert!(!request.contains("native_spawner()"));
 
-    let bif = read(root.join("crates/dreamvm-bif-erlang/src/dreamvm_mod.rs"));
-    assert!(bif.contains("env.request_native_spawn(&ty, init_args, Some(name))"));
-    assert!(!bif.contains("NativeSpawnOrigin::erase"));
-}
 
-#[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn native_spawner_installation_stays_scheduler_owned() {
-    let root = workspace_root();
-    let host = read(root.join("crates/dreamvm-host-runtime/src/native_spawn_host.rs"));
-    let installer = rust_item(&host, "pub fn install_native_spawner(");
-    assert!(installer.contains("sched.install_native_spawner("));
-    assert!(!installer.contains("process_table"));
-    assert!(!installer.contains("set_native_spawner"));
-
-    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
-    let kernel_installer = rust_item(&kernel, "pub fn install_native_spawner(");
-    // The spawner is a field of the resident-independent state half, so the one
-    // sanctioned setter names that half rather than the resident owner it is
-    // reached through today. The pin stays exact: one call form, one function.
-    assert!(kernel_installer.contains("self.state_mut().set_native_spawner(spawner)"));
-    assert!(!kernel_installer.contains("ResidentOps"));
-
-    let mut sources = Vec::new();
-    collect_rust_sources(&root.join("crates"), &mut sources);
-    let raw_setter_callers: Vec<_> = sources
-        .into_iter()
-        .filter(|path| path.components().any(|part| part.as_os_str() == "src"))
-        .filter(|path| read(path).contains(".set_native_spawner("))
-        .collect();
-    assert_eq!(
-        raw_setter_callers,
-        vec![root.join("crates/dreamvm-sched/src/process_kernel.rs")],
-        "only the scheduler kernel may populate the current table slot"
-    );
-
-    let beam = read(root.join("crates/dreamvm-sched/src/beam.rs"));
-    let beam_installer = rust_item(&beam, "pub fn install_native_spawner(");
-    assert!(beam_installer.contains("self.kernel.install_native_spawner(spawner)"));
-    assert!(!beam_installer.contains("process_table"));
-}
 
 #[test]
 fn resident_effect_generation_survives_the_owner_queue() {

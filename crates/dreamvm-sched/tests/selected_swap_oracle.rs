@@ -1,6 +1,6 @@
 //! Real-BEAM differential for selected cross-bank `swap` execution.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

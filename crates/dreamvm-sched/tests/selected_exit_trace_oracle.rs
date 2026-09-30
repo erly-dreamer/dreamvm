@@ -4,7 +4,7 @@
 //! tracer is a real parked resident, and the assertions inspect the resulting
 //! selected mailbox through a scalar-only test observation.
 
-#![cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#![cfg(feature = "test-observability")]
 
 use std::sync::Arc;
 

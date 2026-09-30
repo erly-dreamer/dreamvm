@@ -1,6 +1,6 @@
 //! Failure evidence for a staged selected Rustler init send.
 
-#![cfg(all(feature = "term-heap-kernel-migration", feature = "fault-inject"))]
+#![cfg(feature = "fault-inject")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

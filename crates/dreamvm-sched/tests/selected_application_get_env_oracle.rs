@@ -8,15 +8,14 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{RunResult, SchedulerExitReason};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 
 const FIXTURE: &str = "application_get_env_probe";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
 
 fn scenario() -> (
@@ -33,36 +32,9 @@ fn scenario() -> (
     (scheduler, owner)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_bare_node_get_env_preserves_otp_result_shapes() {
-    let (mut scheduler, owner) = scenario();
-    let function = scheduler
-        .atom_table()
-        .intern("run")
-        .expect("intern get-env probe function");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: Vec::new(),
-        },
-        SpawnOpts::default(),
-    );
-    let result = scheduler.run_entry(&entry).expect("get-env probe must run");
-    assert!(
-        matches!(
-            result.view(),
-            ReprView::Tuple(items)
-                if items.len() == 2
-                    && matches!(items[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "undefined")
-                    && matches!(items[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "fallback")
-        ),
-        "bare-node get_env results must be {{undefined,fallback}}, got {result:?}",
-    );
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     BeginTuple(usize),
@@ -70,11 +42,11 @@ enum Token {
     End,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Default)]
 struct TokenVisitor(Vec<Token>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl OwnedTermVisitor for TokenVisitor {
     type Error = &'static str;
 
@@ -90,7 +62,7 @@ impl OwnedTermVisitor for TokenVisitor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
@@ -99,7 +71,7 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     visitor.0
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_bare_node_get_env_preserves_otp_result_shapes() {
     let (mut scheduler, owner) = scenario();

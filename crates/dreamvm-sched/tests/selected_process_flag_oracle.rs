@@ -1,6 +1,6 @@
 //! Real-BEAM and pinned-OTP oracle for selected `erlang:process_flag/2`.
 
-#![cfg(feature = "term-heap-kernel-migration")]
+
 
 use std::process::Command;
 use std::sync::Arc;

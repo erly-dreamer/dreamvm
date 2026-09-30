@@ -3,39 +3,37 @@
 use std::process::Command;
 use std::sync::Arc;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::any::Any;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::convert::Infallible;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_atom_table::AtomTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::BifVisibility;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_ir::{DreamModule, Instruction, lower};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::SpawnOpts;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 use dreamvm_term::{BifResolver, PreparedTermBuildPlan};
 use dreamvm_term::{ErasedResource, ResourceRef};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_test_harness::Harness;
+
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 const FIXTURE: &str = "named_boot_probe";
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const DRIVE_BUDGET: usize = 100_000;
 
 fn atom(name: &str) -> Atom {
@@ -166,117 +164,15 @@ fn expected_pinned(local_node: &str, peer_node: &str) -> EtfTerm {
     ])
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-struct FixtureResource;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl ErasedResource for FixtureResource {
-    fn is_closed(&self) -> bool {
-        false
-    }
 
-    fn force_close(&self) {}
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_default(harness: &mut Harness, function: &str, args: &[Term]) -> EtfTerm {
-    let result = harness
-        .run_scheduled(FIXTURE, function, args)
-        .result
-        .unwrap_or_else(|error| panic!("{function} raised: {error:?}"));
-    dreamvm_etf::dream_to_etf(&result).expect("default node/1 result is ETF-portable")
-}
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn default_node_one_matches_pinned_otp_including_resource() {
-    let peer_node = format!("node_one_peer_{}@127.0.0.1", std::process::id());
-    assert_eq!(
-        run_pinned_otp(None, &peer_node),
-        expected_pinned("nonode@nohost", &peer_node),
-    );
 
-    let mut harness = Harness::new();
-    harness
-        .load_fixture(FIXTURE)
-        .expect("named_boot_probe fixture must load");
-    let identity = dreamvm_term::VmIdentityDomain::new();
-    let local = [
-        Term::pid(identity.mint_pid(101, 7).expect("local pid")),
-        Term::port(identity.mint_port(103).expect("local port")),
-        Term::reference(identity.mint_ref([107, 0, 0]).expect("local reference")),
-        Term::resource(ResourceRef::from_erased(
-            Arc::new(FixtureResource),
-            "selected_node_one_oracle::FixtureResource",
-        )),
-    ];
-    for value in local {
-        assert_eq!(
-            run_default(&mut harness, "node_one_result", &[value]),
-            expected_ok("nonode@nohost"),
-        );
-    }
-    let peer = atom(&peer_node);
-    for value in [
-        Term::pid(dreamvm_term::Pid::external(ErlPid::new(
-            peer.clone(),
-            17,
-            3,
-            3,
-        ))),
-        Term::port(dreamvm_term::Port::external(ErlPort::new(
-            peer.clone(),
-            19,
-            3,
-        ))),
-        Term::reference(dreamvm_term::Ref::external(
-            ErlRef::new(peer, 3, &[23, 29, 31]).expect("external reference"),
-        )),
-    ] {
-        assert_eq!(
-            run_default(&mut harness, "node_one_result", &[value]),
-            expected_ok(&peer_node),
-        );
-    }
-    let invalid = Term::tuple2(
-        Term::atom(atom("not_identity")),
-        Term::tuple2(Term::atom(atom("nested")), Term::int(42)),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            "node_one_result",
-            std::slice::from_ref(&invalid),
-        ),
-        expected_badarg(),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            "node_one_guard",
-            &[
-                Term::pid(identity.mint_pid(109, 7).expect("guard pid")),
-                Term::atom(atom("nonode@nohost")),
-            ],
-        ),
-        etf_atom("nonode@nohost"),
-    );
-    assert_eq!(
-        run_default(
-            &mut harness,
-            "node_one_guard",
-            &[invalid, Term::atom(atom("nonode@nohost"))],
-        ),
-        etf_atom("invalid"),
-    );
-}
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
+
 fn fixture_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -327,7 +223,7 @@ fn fixture_bif_table() -> BifTable {
     table
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn function_body<'module>(
     module: &'module DreamModule,
     name: &str,
@@ -343,11 +239,11 @@ fn function_body<'module>(
     &module.instructions[start..end]
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug)]
 struct FixtureResource;
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl ErasedResource for FixtureResource {
     fn is_closed(&self) -> bool {
         false
@@ -360,13 +256,13 @@ impl ErasedResource for FixtureResource {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct Scenario {
     scheduler: Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 impl Scenario {
     fn new() -> Self {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
@@ -497,7 +393,7 @@ impl Scenario {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[test]
 fn selected_node_one_matches_pinned_otp_for_identity_resource_badarg_and_guard() {
     let local_node = format!("selected_node_one_{}@127.0.0.1", std::process::id());
