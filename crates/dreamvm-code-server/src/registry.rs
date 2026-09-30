@@ -361,6 +361,16 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+fn resolve_module_activation_during_retry_probe(resolution: ModuleActivationResolution) {
+    MODULE_ACTIVATION_RETRY_PROBE_RESOLUTION.with(|armed| {
+        assert!(
+            armed.replace(Some(resolution)).is_none(),
+            "one test thread arms at most one activation-retry probe resolution"
+        );
+    });
+}
+
 /// Wakeable observation of one exact module activation reservation.
 ///
 /// This value owns no portable or activated module state and grants no stage

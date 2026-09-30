@@ -1015,7 +1015,10 @@ async fn resolution_between_classification_and_carriage_wakes_every_mutation_ret
 #[test]
 fn boot_loaded_claim_cancels_and_commits_only_its_retained_prefix() {
     fn publish(harness: &mut ActivationHarness, name: &str) {
-        let (module, info) = portable_module(name, "entry");
+        let (module, mut info) = portable_module(name, "entry");
+        if name == "boot_on_load" {
+            info.on_load = Some(Mfa::new(atom(name), atom("entry"), 0));
+        }
         let mut claim = harness
             .server
             .reserve_module_activation(
@@ -1054,6 +1057,7 @@ fn boot_loaded_claim_cancels_and_commits_only_its_retained_prefix() {
                 crate::BootInstruction::PrimLoad(vec![
                     atom("boot_first"),
                     atom("boot_first"),
+                    atom("boot_on_load"),
                     atom("boot_second"),
                 ]),
                 crate::BootInstruction::PrimLoad(vec![atom("boot_newer")]),
@@ -1067,6 +1071,7 @@ fn boot_loaded_claim_cancels_and_commits_only_its_retained_prefix() {
         .server
         .admit_boot_load_position(&atom("boot_first"))
         .unwrap();
+    publish(&mut harness, "boot_on_load");
     publish(&mut harness, "boot_second");
     publish(&mut harness, "boot_newer");
     let retained = harness.server.claim_boot_loaded().unwrap();
@@ -1079,7 +1084,13 @@ fn boot_loaded_claim_cancels_and_commits_only_its_retained_prefix() {
             .entries()
             .map(|entry| entry.module.as_str())
             .collect::<Vec<_>>(),
-        ["boot_newer", "boot_first", "boot_second"]
+        [
+            "boot_newer",
+            "boot_on_load",
+            "boot_first",
+            "boot_on_load",
+            "boot_second"
+        ]
     );
     harness.server.cancel_boot_loaded_claim(retained).unwrap();
     let retained = harness.server.claim_boot_loaded().unwrap();
