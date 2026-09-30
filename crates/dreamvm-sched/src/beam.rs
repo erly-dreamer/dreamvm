@@ -12225,8 +12225,8 @@ mod tests {
     // drain_host_ops tests (ADR 0015 C2)
     // -----------------------------------------------------------------------
 
-    /// A `HostOp::Reply` pushed onto the scheduler's `host_op_sender` delivers
-    /// the pre-built `{Tag, Reply}` term into the target's mailbox after one
+    /// A selected reply pushed onto the scheduler's `host_op_sender` delivers
+    /// the destination-built `{Tag, Reply}` term into the target's mailbox after one
     /// `run_one`: the local analogue of erly's peer-transport
     /// `gen_server:call` reply.
     ///
@@ -12236,23 +12236,20 @@ mod tests {
     /// wakeup contract is covered separately.
     #[test]
     fn host_op_reply_delivers_into_mailbox() {
-        use dreamvm_node_substrate::HostOp;
-        use dreamvm_term::Term as DreamTerm;
-
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
 
-        // The host (C3) builds the {Tag, Reply} term; here we stand in with a
-        // simple tagged tuple so the assertion does not depend on ref minting.
-        let reply_term = DreamTerm::tuple(vec![DreamTerm::int(7), DreamTerm::int(99)]);
-
+        let reply = dreamvm_messaging::ReplyTo::from_selected_parts(
+            pid.clone(),
+            make_local_ref(&sched, 7),
+            dreamvm_term::OwnedTerm::portable_small(7).unwrap(),
+            false,
+        );
+        let (target, source) = reply.into_unscoped_node_reply_source(99_i64)
+            .unwrap_or_else(|_| panic!("the fixture reply capability is unscoped"));
         let tx = sched.host_op_sender();
-        tx.send(HostOp::Reply {
-            from: pid.clone(),
-            to: pid.clone(),
-            msg: off(reply_term),
-        })
-        .expect("scheduler holds the receiver");
+        tx.send_selected_reply_source(pid.clone(), target, source)
+            .unwrap_or_else(|_| panic!("the exact resident generation accepts its reply"));
 
         assert!(
             !sched.has_runnable_work(),
@@ -12272,6 +12269,10 @@ mod tests {
             1,
             "HostOp::Reply must enqueue the reply term into the caller's mailbox"
         );
+        let reply = sched.test_take_mailbox_message(&pid).unwrap().expect("the tagged reply arrives");
+        assert_eq!(dreamvm_etf::owned_to_etf(reply).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Integer(7), erly_etf::Term::Integer(99),
+        ]));
         // `spawn_waiting_pid` creates a taskless resident without a scheduler
         // task. The reply route is under test here; runnable scheduling is not.
         // A real task is woken by `drain_resident_signal_wakeups`, while a taskless
@@ -12337,23 +12338,19 @@ mod tests {
         assert!(!sched.is_alive(&message_limited));
     }
 
-    /// A `HostOp::Send { LocalPid }` lands in the target mailbox after one
+    /// A selected host send to `LocalPid` lands in the target mailbox after one
     /// `run_one`, the fire-and-forget local-send mapping.
     #[test]
     fn host_op_send_local_pid_delivers() {
-        use dreamvm_node_substrate::{HostOp, SendDest};
-        use dreamvm_term::Term as DreamTerm;
+        use dreamvm_node_substrate::{SelectedHostSendSource, SendDest};
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
 
         let tx = sched.host_op_sender();
-        tx.send(HostOp::Send {
-            from: pid.clone(),
-            dest: SendDest::LocalPid(pid.clone()),
-            msg: off(DreamTerm::int(42)),
-        })
-        .expect("scheduler holds the receiver");
+        tx.send_selected_host_source(pid.clone(), SendDest::LocalPid(pid.clone()),
+            SelectedHostSendSource::from_typed(42_i64))
+            .unwrap_or_else(|_| panic!("the exact resident generation accepts its send"));
 
         let _ = sched.run_one();
 
@@ -12364,12 +12361,13 @@ mod tests {
             1,
             "HostOp::Send LocalPid must land in the target mailbox"
         );
+        assert_eq!(sched.test_take_mailbox_message(&pid).unwrap()
+            .expect("the host payload arrives").as_portable_small(), Some(42));
     }
 
     #[test]
     fn host_op_send_emits_the_native_senders_trace_event() {
-        use dreamvm_node_substrate::{HostOp, SendDest};
-        use dreamvm_term::ReprView;
+        use dreamvm_node_substrate::{SelectedHostSendSource, SendDest};
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let sender = sched.test_admit_resident(SpawnOpts::default());
@@ -12384,25 +12382,21 @@ mod tests {
 
         sched
             .host_op_sender()
-            .send(HostOp::Send {
-                from: sender.clone(),
-                dest: SendDest::LocalPid(target.clone()),
-                msg: off(Term::int(42)),
-            })
-            .expect("scheduler holds the host-op receiver");
+            .send_selected_host_source(sender.clone(), SendDest::LocalPid(target.clone()),
+                SelectedHostSendSource::from_typed(42_i64))
+            .unwrap_or_else(|_| panic!("the exact native sender generation accepts its send"));
         let _ = sched.run_one();
 
-        let events = sched
-            .test_with_resident(&tracer, |process| process.inbox.peek_all())
-            .expect("tracer exists");
+        let events: Vec<_> = std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
+            .map(|event| dreamvm_etf::owned_to_etf(event).unwrap()).collect();
         assert!(
             events.iter().any(|event| {
-                matches!(event.view(), ReprView::Tuple(fields)
+                matches!(event, erly_etf::Term::Tuple(fields)
                     if fields.len() == 5
-                        && matches!(fields[1].view(), ReprView::Pid(pid) if pid == &sender)
-                        && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
-                        && matches!(fields[3].view(), ReprView::Int(42))
-                        && matches!(fields[4].view(), ReprView::Pid(pid) if pid == &target))
+                        && fields[1] == erly_etf::Term::Pid(sender.to_erly())
+                        && fields[2] == erly_etf::Term::Atom(erly_symbols::Atom::known("send"))
+                        && fields[3] == erly_etf::Term::Integer(42)
+                        && fields[4] == erly_etf::Term::Pid(target.to_erly()))
             }),
             "the traced native sender must emit the ordinary send event; got {events:?}"
         );
@@ -12410,9 +12404,6 @@ mod tests {
 
     #[test]
     fn host_op_reply_emits_the_native_senders_trace_event() {
-        use dreamvm_node_substrate::HostOp;
-        use dreamvm_term::ReprView;
-
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let sender = sched.test_admit_resident(SpawnOpts::default());
         let caller = sched.test_admit_resident(SpawnOpts::default());
@@ -12424,28 +12415,29 @@ mod tests {
             })
             .expect("native sender exists");
 
-        let reply = Term::tuple2(Term::int(7), Term::int(42));
+        let capability = dreamvm_messaging::ReplyTo::from_selected_parts(
+            caller.clone(), make_local_ref(&sched, 7),
+            dreamvm_term::OwnedTerm::portable_small(7).unwrap(), false,
+        );
+        let (target, source) = capability.into_unscoped_node_reply_source(42_i64)
+            .unwrap_or_else(|_| panic!("the fixture reply capability is unscoped"));
+        let reply = erly_etf::Term::Tuple(vec![erly_etf::Term::Integer(7), erly_etf::Term::Integer(42)]);
         sched
             .host_op_sender()
-            .send(HostOp::Reply {
-                from: sender.clone(),
-                to: caller.clone(),
-                msg: off(reply.clone()),
-            })
-            .expect("scheduler holds the host-op receiver");
+            .send_selected_reply_source(sender.clone(), target, source)
+            .unwrap_or_else(|_| panic!("the exact native sender generation accepts its reply"));
         let _ = sched.run_one();
 
-        let events = sched
-            .test_with_resident(&tracer, |process| process.inbox.peek_all())
-            .expect("tracer exists");
+        let events: Vec<_> = std::iter::from_fn(|| sched.test_take_mailbox_message(&tracer).unwrap())
+            .map(|event| dreamvm_etf::owned_to_etf(event).unwrap()).collect();
         assert!(
             events.iter().any(|event| {
-                matches!(event.view(), ReprView::Tuple(fields)
+                matches!(event, erly_etf::Term::Tuple(fields)
                     if fields.len() == 5
-                        && matches!(fields[1].view(), ReprView::Pid(pid) if pid == &sender)
-                        && matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "send")
+                        && fields[1] == erly_etf::Term::Pid(sender.to_erly())
+                        && fields[2] == erly_etf::Term::Atom(erly_symbols::Atom::known("send"))
                         && fields[3] == reply
-                        && matches!(fields[4].view(), ReprView::Pid(pid) if pid == &caller))
+                        && fields[4] == erly_etf::Term::Pid(caller.to_erly()))
             }),
             "a traced native gen_server reply must emit a send event; got {events:?}"
         );
