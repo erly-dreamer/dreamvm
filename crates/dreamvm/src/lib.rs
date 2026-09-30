@@ -559,12 +559,6 @@ impl Vm {
     /// composes with a host runtime and preserves startup failures as values.
     #[must_use]
     pub fn with_atom_limit(atom_limit: AtomLimit) -> Self {
-        // The leaf-JIT factory is registered at the application composition
-        // layer so this VM library does not depend upward on the JIT crate. An
-        // embedder that wants the JIT calls
-        // `dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory)`
-        // itself once at startup. See `dreamvm-cli/src/main.rs`.
-
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

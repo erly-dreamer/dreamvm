@@ -219,3 +219,16 @@ just gate
 See [Architecture](../design/architecture.md) for the surrounding layer map
 and [Test discipline](../stewardship/test-discipline.md) for fixture and
 differential-test requirements.
+
+## Native artifact boundary
+
+The facade executes loaded BEAM through the selected scheduler. It installs no
+legacy generated-code factory or native entry. Sole JIT activation tests and
+call-path benchmarks are absent. The existing deep sieve fixture remains an
+ordinary scheduled BEAM regression for bounded host stack use and exact output.
+Offline native artifact inspection belongs to the Cranelift backend and xtask.
+
+Existing recursive call-out fixtures continue to check exact literal values and
+argument preservation under ordinary scheduler allocation pressure. The reload
+scenario uses the selected portable entry and observes the replacement module
+on the next external call. These tests install no generated-code hook.

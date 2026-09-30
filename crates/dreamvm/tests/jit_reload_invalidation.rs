@@ -1,39 +1,15 @@
-//! Regression: the leaf-JIT cache MUST be invalidated on a hot code reload.
+//! Scheduled calls observe the new module after a successful hot reload.
 //!
-//! BEAM-compat (`docs/stewardship/beam-compatibility.md`): OTP hot code loading
-//! guarantees the NEXT call to a module after `code:load_binary/3` runs the NEW
-//! code. DREAM's per-thread `JitCache` is keyed by module NAME (the wrapped
-//! `AtomIndex` `Eq`/`Hash` are generation-insensitive by design), so before the
-//! `code_load_epoch` invalidation substrate a JIT-compiled hot leaf kept
-//! executing its STALE compiled body across a reload -- a silent wrong-answer,
-//! exactly the class of divergence BEAM-compat forbids.
-//!
-//! The scenario uses real `.beam` modules compiled against the
-//! `mise.toml`-pinned OTP:
-//!
-//!   1. `hot_reload_target:val/0` returns 1; a driver warms it past the JIT
-//!      hotness threshold so the leaf is compiled + cached.
-//!   2. `code:load_binary/3` installs a NEW `hot_reload_target` whose `val/0`
-//!      returns 2.
-//!   3. The next `hot_reload_target:val/0` MUST return 2 (the new code).
-//!
-//! The default configuration proves the interpreter observes the reload.
-//! `--features unsafe-jit` registers the Cranelift leaf-JIT hook and proves its
-//! cache is invalidated when the code-load epoch changes.
-//!
-//! Skips gracefully when the pinned OTP toolchain is absent.
+//! The pinned OTP compiles a replacement module for the existing reload
+//! scenario. The result must switch from the old value to the new value.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_ir::{DreamModule, lower};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_sched::EntryPoint;
+use dreamvm_ir::{lower, DreamModule};
 use dreamvm_sched::{RunResult, Scheduler, SpawnOpts};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 
@@ -75,13 +51,6 @@ fn lower_beam(_sched: &Scheduler, beam: &Path) -> DreamModule {
 /// the `{Before, After}` pair of `hot_reload_target:val/0` results straddling a
 /// `code:load_binary/3` hot reload.
 fn run_reload_scenario(driver_dir: &Path, v1_dir: &Path, new_bin: Vec<u8>) -> EtfTerm {
-    // Register the real Cranelift leaf-JIT hook so the hot leaf actually compiles
-    // (the bug bites only with the JIT on). Under the default build this whole
-    // block is compiled out and the scenario runs interpreter-only -- a sanity
-    // baseline that the reload IS observed absent any JIT cache.
-    #[cfg(feature = "unsafe-jit")]
-    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
-
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     // `hot_reload_target` v1 is autoloaded from the code path on first call.
     sched.code_path_mut().add_pathz(v1_dir.to_path_buf());
@@ -93,27 +62,16 @@ fn run_reload_scenario(driver_dir: &Path, v1_dir: &Path, new_bin: Vec<u8>) -> Et
         .expect("portable test driver activates");
 
     let run = sched.atom_table().intern("run").expect("intern run");
-    #[cfg(feature = "term-heap-kernel-migration")]
     let entry_point = sched
         .prepare_selected_direct_entry(run, &[EtfTerm::Binary(new_bin)])
         .expect("prepare selected reload binary");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let entry_point = EntryPoint {
-        function: run,
-        args: vec![Term::binary(new_bin)],
-    };
     let entry = sched.spawn_activated_module(driver, entry_point, SpawnOpts::default());
 
     let mut idle_parks = 0;
     for _ in 0..200_000 {
         match sched.run_one() {
-            #[cfg(feature = "term-heap-kernel-migration")]
             RunResult::Exited(pid, _, value) if pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).expect("portable reload result");
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            RunResult::Exited(pid, _, value) if pid == entry => {
-                return dreamvm_etf::dream_to_etf(&value).expect("portable reload result");
             }
             RunResult::Exception(pid, exc) if pid == entry => {
                 panic!("reload driver raised: {exc:?}")
@@ -138,13 +96,13 @@ fn as_int(term: &EtfTerm) -> Option<i64> {
 }
 
 #[test]
-fn jit_leaf_cache_is_invalidated_on_hot_reload() {
+fn scheduled_calls_observe_hot_reload() {
     let erlc = match OtpInstallation::discover()
         .and_then(|installation| installation.executable("erlc"))
     {
         Ok(erlc) => erlc,
         Err(error) => {
-            eprintln!("SKIP jit_leaf_cache_is_invalidated_on_hot_reload: {error}");
+            eprintln!("SKIP scheduled_calls_observe_hot_reload: {error}");
             return;
         }
     };
@@ -168,10 +126,7 @@ fn jit_leaf_cache_is_invalidated_on_hot_reload() {
     );
     let new_bin = std::fs::read(v2_dir.join("hot_reload_target.beam")).expect("read v2 .beam");
 
-    // The driver: warm `val/0` well past the JIT hotness threshold so it compiles
-    // and caches, snapshot the Before value, hot-reload the module from the v2
-    // bytes, then read the After value. Both reads are cross-module `call_ext`
-    // to the leaf -- the S7 try_jit_ext_leaf path the stale cache poisoned.
+    // Exercise repeated calls and allocation pressure through the scheduler.
     let driver_src = "-module(reload_driver).\n\
         -export([run/1]).\n\
         run(NewBin) ->\n\
@@ -198,8 +153,7 @@ fn jit_leaf_cache_is_invalidated_on_hot_reload() {
                 as_int(&es[1]),
                 Some(2),
                 "AFTER code:load_binary, hot_reload_target:val/0 MUST return 2 \
-                 (the new code) -- a stale JIT-compiled body returning 1 is a \
-                 BEAM-compat violation"
+                 (the new code), preserving hot reload semantics"
             );
         }
         other => panic!("expected a {{Before, After}} 2-tuple, got {other:?}"),
