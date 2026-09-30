@@ -1753,3 +1753,8 @@ canonical fun metadata and admits its logical identity through CodeServer;
 the owning closure normalization and admission bridge are deleted. Unicode
 encoding redirects use the VM atom table directly and preserve the existing
 selected system-limit terminal on atom admission refusal.
+
+Selected `ets:whereis/1` validates an atom name against the VM's resident
+registry and freezes its table identity before result construction. It uses
+the existing ETS metadata-result holder and root transaction, returning the
+magic table identity for a live name or `undefined` for an absent name.

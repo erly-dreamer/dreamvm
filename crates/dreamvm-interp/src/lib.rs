@@ -4511,6 +4511,7 @@ pub struct PreparedResidentPersistentTermPointTarget {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentEtsOperation {
+    Whereis,
     New,
     All,
     Info,
@@ -23218,7 +23219,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if !matches!(
             holder.operation,
-            ResidentEtsOperation::Info | ResidentEtsOperation::SuperUser
+            ResidentEtsOperation::Info | ResidentEtsOperation::Whereis | ResidentEtsOperation::SuperUser
         ) || !matches!(holder.stage, ResidentEtsStage::ResolveTable)
         {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -64895,6 +64896,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("new", 2) => (ResidentEtsOperation::New, "new"),
                 ("all", 0) => (ResidentEtsOperation::All, "all"),
                 ("info", 2) => (ResidentEtsOperation::Info, "info"),
+                ("whereis", 1) => (ResidentEtsOperation::Whereis, "whereis"),
                 ("delete", 1) => (ResidentEtsOperation::DeleteTable, "delete"),
                 ("lookup", 2) => (ResidentEtsOperation::Lookup, "lookup"),
                 ("lookup_element", 3) => (ResidentEtsOperation::LookupElement, "lookup_element"),
@@ -64981,6 +64983,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ResidentEtsFailure::StaleRequest,
                         )));
                     };
+                    if operation == ResidentEtsOperation::Whereis {
+                        let name =
+                            with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                                value.as_atom().map_err(|_| ())
+                            });
+                        let Ok(Some(name)) = name else {
+                            self.process
+                                .resident_ets
+                                .as_mut()
+                                .expect("an ETS holder was admitted")
+                                .stage = ResidentEtsStage::Badarg;
+                            continue;
+                        };
+                        let value = match registry.resolve_name(&name) {
+                            ResidentEtsTableLookup::Live(table) => table
+                                .snapshot_info(ResidentEtsInfoItem::Id)
+                                .value
+                                .expect("table identity is scalar metadata"),
+                            ResidentEtsTableLookup::Missing => {
+                                ResidentEtsInfoValue::Atom(erly_symbols::Atom::known("undefined"))
+                            }
+                            ResidentEtsTableLookup::Invariant
+                            | ResidentEtsTableLookup::InvalidReference => {
+                                return Some(Err(InterpError::EtsSettlementFailed(
+                                    ResidentEtsFailure::Table,
+                                )));
+                            }
+                        };
+                        if let Err(failure) = self.process.install_ets_info_value(value) {
+                            return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                        }
+                        continue;
+                    }
                     if operation == ResidentEtsOperation::SuperUser {
                         let flag =
                             with_selected_resident_term(terms, self.process.x_regs[0], |value| {
