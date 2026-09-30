@@ -69876,7 +69876,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     let route = if self.cur_module.owner().module().module_name().as_str() == entry.module {
                         exact_loaded_resource_call_route(ctx.process_bif_table, call.bif.slot(),
-                            self.cur_module.owner(), ctx)
+                            self.cur_module.owner().activated_module(), ctx)
                     } else {
                         current_loaded_resource_call_route(ctx.process_bif_table,
                             call.bif.slot(), entry.module, ctx)

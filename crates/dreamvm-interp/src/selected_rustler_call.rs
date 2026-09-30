@@ -77,7 +77,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_rustler_call = Some(ResidentRustlerCallHolder {
             bif: call.bif,
             resume_ip: call.resume_ip,
-            owner: call.owner.clone(),
+            owner: call.owner.shared_dispatch_borrow(),
             selected,
             capability,
             stage: if call.argument_count == 0 {
