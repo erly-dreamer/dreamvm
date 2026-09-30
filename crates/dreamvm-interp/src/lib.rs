@@ -13125,72 +13125,17 @@ impl PublicCallRootAuthority {
     pub fn retain(&self) {}
 }
 
-/// Owner-minted proof that current active and suspended native statepoints
-/// contain no process-heap terms outside the ordinary interpreter banks.
-#[doc(hidden)]
-pub struct NativeStatepointRootAuthority {
-    _private: (),
-}
-
-impl NativeStatepointRootAuthority {
-    /// Retain the owner-minted proof through the root-inventory boundary.
-    #[doc(hidden)]
-    pub fn retain(&self) {}
-}
-
-/// Owner-minted proof that the current parked parent continuation contains no
-/// process-heap term words.
-///
-/// No generated executable entry or parked native parent exists in the
-/// current runtime composition.
-#[doc(hidden)]
-pub struct ParkedParentContinuationRootAuthority {
-    _private: (),
-}
-
-impl ParkedParentContinuationRootAuthority {
-    /// Retain the owner-minted proof through the root-inventory boundary.
-    #[doc(hidden)]
-    pub fn retain(&self) {}
-}
-
 /// Zero-root authorities owned by one interpreter process.
 #[doc(hidden)]
 pub struct InterpreterRootAuthorities {
     public_call: PublicCallRootAuthority,
-    native_statepoint: NativeStatepointRootAuthority,
-    parked_parent: ParkedParentContinuationRootAuthority,
 }
 
 impl InterpreterRootAuthorities {
-    /// Separate the sealed authorities for semantic inventory classification.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    /// Consume the sealed public-call authority for scheduler classification.
     #[doc(hidden)]
-    pub fn into_parts(
-        self,
-    ) -> (
-        PublicCallRootAuthority,
-        NativeStatepointRootAuthority,
-        ParkedParentContinuationRootAuthority,
-    ) {
-        (self.public_call, self.native_statepoint, self.parked_parent)
-    }
-
-    /// Separate selected zero-root authorities for scheduler classification.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn into_parts(
-        self,
-    ) -> (
-        PublicCallRootAuthority,
-        NativeStatepointRootAuthority,
-        ParkedParentContinuationRootAuthority,
-    ) {
-        (
-            self.public_call,
-            self.native_statepoint,
-            self.parked_parent,
-        )
+    pub fn into_public_call(self) -> PublicCallRootAuthority {
+        self.public_call
     }
 }
 
@@ -22508,8 +22453,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         InterpreterRootAuthorities {
             public_call: PublicCallRootAuthority { _private: () },
-            native_statepoint: NativeStatepointRootAuthority { _private: () },
-            parked_parent: ParkedParentContinuationRootAuthority { _private: () },
         }
     }
 

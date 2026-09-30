@@ -64,6 +64,9 @@ The interpreter has no generated executable hook, factory, invocation,
 recursion continuation, or per-slot JIT selector. Offline object inspection
 uses its canonical cost model without installing another execution authority.
 Ordinary calls execute through the selected interpreter dispatch path.
+The former native statepoint and parked-parent zero-root reservations are
+deleted with their runtime owners; the root inventory classifies only the
+remaining current execution boundaries.
 
 ## Process state
 

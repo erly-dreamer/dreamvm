@@ -17,7 +17,6 @@ use dreamvm_gc::{ProcessRegionPostCollection, ProcessRegionRootAdmission};
 use dreamvm_interp::{
     HibernateContinuation, InterpreterExecutionRootCounts, InterpreterExecutionRootLifecycle,
     InterpreterExecutionRootRole, InterpreterRootAuthorities, LatencyPolicy,
-    NativeStatepointRootAuthority, ParkedParentContinuationRootAuthority,
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -171,7 +170,6 @@ define_root_categories! {
     TimerPayload => (TypedZero, "timer_payload"),
     PublicCall => (TypedZero, "public_call"),
     AttachedFragment => (TypedZero, "attached_fragment"),
-    NativeStatepoint => (TypedZero, "native_statepoint"),
     SchedulerTaskBoundary => (TypedZero, "scheduler_task_boundary"),
     NativeFiberResume => (TypedZero, "native_fiber_resume"),
     OpaqueNativeExecutionOwner => (TypedZero, "opaque_native_execution_owner"),
@@ -481,7 +479,6 @@ impl StoreZeroRoots<'_> {
 
 struct InterpreterZeroRoots<'roots> {
     public_call: PublicCallRootAuthority,
-    native_statepoint: NativeStatepointZeroReservation,
     task: &'roots TaskDetachedRootAuthority,
     native_owner: TaskNativeOwnerAuthority<'roots>,
 }
@@ -550,49 +547,6 @@ type ExecutionPostCollectionAuthorities<'roots> = (
     Vec<YieldingMapSnapshotPostCollectionAuthority<'roots>>,
     Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
 );
-
-/// Internal V1 subdivision of the native-statepoint root category.
-///
-/// The current runtime reserves each subkind explicitly even though every arm
-/// is zero-root. A later dynamic arm must therefore open one named subkind
-/// rather than silently changing the category's meaning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NativeStatepointSubkind {
-    /// A generated activation currently executing at a statepoint.
-    ActiveStatepoint,
-    /// A generated activation suspended in process-owned state.
-    SuspendedActivation,
-    /// The interpreted or generated parent parked around a child activation.
-    ParkedParentContinuation,
-}
-
-impl NativeStatepointSubkind {
-    const ALL: [Self; 3] = [
-        Self::ActiveStatepoint,
-        Self::SuspendedActivation,
-        Self::ParkedParentContinuation,
-    ];
-}
-
-/// Complete zero reservation for all current native-statepoint subkinds.
-struct NativeStatepointZeroReservation {
-    current: NativeStatepointRootAuthority,
-    parked_parent: ParkedParentContinuationRootAuthority,
-}
-
-impl NativeStatepointZeroReservation {
-    fn retain(&self) {
-        for subkind in NativeStatepointSubkind::ALL {
-            match subkind {
-                NativeStatepointSubkind::ActiveStatepoint
-                | NativeStatepointSubkind::SuspendedActivation => self.current.retain(),
-                NativeStatepointSubkind::ParkedParentContinuation => {
-                    self.parked_parent.retain();
-                }
-            }
-        }
-    }
-}
 
 impl<'scope> From<BeamResidentRootAuthorities<'scope>> for TableZeroRoots<'scope> {
     fn from(authorities: BeamResidentRootAuthorities<'scope>) -> Self {
@@ -663,17 +617,9 @@ impl<'roots> InterpreterZeroRoots<'roots> {
         task: &'roots TaskDetachedRootAuthority,
         native_owner: TaskNativeOwnerAuthority<'roots>,
     ) -> Self {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let (public_call, native_statepoint, parked_parent) = authorities.into_parts();
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let (public_call, native_statepoint, parked_parent) =
-            authorities.into_parts();
+        let public_call = authorities.into_public_call();
         Self {
             public_call,
-            native_statepoint: NativeStatepointZeroReservation {
-                current: native_statepoint,
-                parked_parent,
-            },
             task,
             native_owner,
         }
@@ -793,20 +739,16 @@ impl RetainedZeroRoots<'_> {
             ExecutionZeroRoots::Interpreter(zero) => {
                 let InterpreterZeroRoots {
                     public_call,
-                    native_statepoint,
                     task,
                     native_owner,
                 } = zero;
                 let _: &PublicCallRootAuthority = public_call;
-                let _: &NativeStatepointZeroReservation = native_statepoint;
                 let _: &&TaskDetachedRootAuthority = task;
                 let _: &TaskNativeOwnerAuthority<'_> = native_owner;
                 public_call.retain();
-                native_statepoint.retain();
                 task.retain();
                 native_owner.retain();
                 categories.insert(RootCategory::PublicCall);
-                categories.insert(RootCategory::NativeStatepoint);
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
@@ -818,7 +760,6 @@ impl RetainedZeroRoots<'_> {
                 // With no interpreter task, public-call, statepoint, and task
                 // storage are impossible by the typed lifecycle variant.
                 categories.insert(RootCategory::PublicCall);
-                categories.insert(RootCategory::NativeStatepoint);
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
@@ -829,7 +770,6 @@ impl RetainedZeroRoots<'_> {
                 let _: &RustHostNativeOwnerAuthority<'_> = native_owner;
                 native_owner.retain();
                 categories.insert(RootCategory::PublicCall);
-                categories.insert(RootCategory::NativeStatepoint);
                 categories.insert(RootCategory::SchedulerTaskBoundary);
                 categories.insert(RootCategory::NativeFiberResume);
                 categories.insert(RootCategory::OpaqueNativeExecutionOwner);
@@ -6627,7 +6567,6 @@ mod tests {
             RootCategory::TimerPayload,
             RootCategory::PublicCall,
             RootCategory::AttachedFragment,
-            RootCategory::NativeStatepoint,
             RootCategory::SchedulerTaskBoundary,
             RootCategory::NativeFiberResume,
             RootCategory::OpaqueNativeExecutionOwner,
