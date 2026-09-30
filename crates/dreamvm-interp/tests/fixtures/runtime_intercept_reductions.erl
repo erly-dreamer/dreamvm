@@ -11,7 +11,7 @@
 %% visible, including through the external-fun dispatch path.
 -module(runtime_intercept_reductions).
 -export([compare_binary_to_atom/2, code_all_loaded/1,
-         code_all_loaded_after_loading/2]).
+         code_all_loaded_after_loading/2, invoke_erlang/2]).
 
 compare_binary_to_atom(Bin, N) ->
     {reductions, BeforeOne} = process_info(self(), reductions),
@@ -52,3 +52,5 @@ code_all_loaded_loop(0, _Gather) -> ok;
 code_all_loaded_loop(N, Gather) ->
     _ = Gather(),
     code_all_loaded_loop(N - 1, Gather).
+
+invoke_erlang(Function, Args) -> apply(erlang, Function, Args).

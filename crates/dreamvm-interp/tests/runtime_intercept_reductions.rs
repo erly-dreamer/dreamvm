@@ -109,6 +109,19 @@ fn atom_name_validation_and_existing_lookup_preserve_otp_precedence() {
     fn atom(name: &str) -> Term {
         Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test atom"))
     }
+    fn invoke(harness: &Harness, function: &str, args: &[Term]) -> CallResult {
+        harness.call(
+            "runtime_intercept_reductions",
+            "invoke_erlang",
+            &[
+                atom(function),
+                Term::List {
+                    elements: args.to_vec(),
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+        )
+    }
     fn chars(bytes: &[u8], tail: Term) -> Term {
         Term::List {
             elements: bytes.iter().map(|byte| integer(i64::from(*byte))).collect(),
@@ -122,30 +135,100 @@ fn atom_name_validation_and_existing_lookup_preserve_otp_precedence() {
     }
 
     let mut harness = Harness::new();
-    harness.load_fixture("otp/erlang").expect("actual Erlang providers load");
+    harness
+        .load_fixture("runtime_intercept_reductions")
+        .expect("real wrapper fixture loads");
     let absent = b"interp_atom_lookup_does_not_mint_a_name";
-    raises(harness.call("erlang", "list_to_existing_atom", &[chars(absent, Term::Nil)]), "badarg");
-    raises(harness.call("erlang", "binary_to_existing_atom", &[Term::Binary(absent.to_vec()), atom("utf8")]), "badarg");
+    raises(
+        invoke(
+            &harness,
+            "list_to_existing_atom",
+            &[chars(absent, Term::Nil)],
+        ),
+        "badarg",
+    );
+    raises(
+        invoke(
+            &harness,
+            "binary_to_existing_atom",
+            &[Term::Binary(absent.to_vec()), atom("utf8")],
+        ),
+        "badarg",
+    );
     // Failed existing lookup must not make the second lookup succeed.
-    raises(harness.call("erlang", "list_to_existing_atom", &[chars(absent, Term::Nil)]), "badarg");
-    harness.call("erlang", "binary_to_atom", &[Term::Binary(absent.to_vec()), atom("utf8")])
-        .expect_value(atom(std::str::from_utf8(absent).unwrap()));
-    harness.call("erlang", "list_to_existing_atom", &[chars(absent, Term::Nil)])
-        .expect_value(atom(std::str::from_utf8(absent).unwrap()));
+    raises(
+        invoke(
+            &harness,
+            "list_to_existing_atom",
+            &[chars(absent, Term::Nil)],
+        ),
+        "badarg",
+    );
+    invoke(
+        &harness,
+        "binary_to_atom",
+        &[Term::Binary(absent.to_vec()), atom("utf8")],
+    )
+    .expect_value(atom(std::str::from_utf8(absent).unwrap()));
+    invoke(
+        &harness,
+        "list_to_existing_atom",
+        &[chars(absent, Term::Nil)],
+    )
+    .expect_value(atom(std::str::from_utf8(absent).unwrap()));
 
     // The create path checks the 256th cons before its element or improper
     // tail, while existing lookup collapses that length failure to badarg.
     let long = chars(&[b'a'; 256], atom("improper_tail"));
-    raises(harness.call("erlang", "list_to_atom", &[long.clone()]), "system_limit");
-    raises(harness.call("erlang", "list_to_existing_atom", &[long]), "badarg");
-    raises(harness.call("erlang", "list_to_atom", &[chars(&[b'a'; 255], atom("improper_tail"))]), "badarg");
-    raises(harness.call("erlang", "binary_to_atom", &[Term::Binary(vec![b'a'; 256]), atom("utf8")]), "system_limit");
-    raises(harness.call("erlang", "binary_to_existing_atom", &[Term::Binary(vec![b'a'; 256]), atom("utf8")]), "badarg");
-    raises(harness.call("erlang", "binary_to_atom", &[Term::Binary(vec![0xff]), atom("utf8")]), "badarg");
+    raises(
+        invoke(&harness, "list_to_atom", &[long.clone()]),
+        "system_limit",
+    );
+    raises(invoke(&harness, "list_to_existing_atom", &[long]), "badarg");
+    raises(
+        invoke(
+            &harness,
+            "list_to_atom",
+            &[chars(&[b'a'; 255], atom("improper_tail"))],
+        ),
+        "badarg",
+    );
+    raises(
+        invoke(
+            &harness,
+            "binary_to_atom",
+            &[Term::Binary(vec![b'a'; 256]), atom("utf8")],
+        ),
+        "system_limit",
+    );
+    raises(
+        invoke(
+            &harness,
+            "binary_to_existing_atom",
+            &[Term::Binary(vec![b'a'; 256]), atom("utf8")],
+        ),
+        "badarg",
+    );
+    raises(
+        invoke(
+            &harness,
+            "binary_to_atom",
+            &[Term::Binary(vec![0xff]), atom("utf8")],
+        ),
+        "badarg",
+    );
 
     let canonical = Term::Atom(erly_symbols::Atom::from_utf8(&[0xc3, 0xa9]).expect("UTF-8 atom"));
-    harness.call("erlang", "binary_to_atom", &[Term::Binary(vec![0xe9]), atom("latin1")])
-        .expect_value(canonical.clone());
-    harness.call("erlang", "binary_to_existing_atom", &[Term::Binary(vec![0xc3, 0xa9]), atom("utf8")])
-        .expect_value(canonical);
+    invoke(
+        &harness,
+        "binary_to_atom",
+        &[Term::Binary(vec![0xe9]), atom("latin1")],
+    )
+    .expect_value(canonical.clone());
+    invoke(
+        &harness,
+        "binary_to_existing_atom",
+        &[Term::Binary(vec![0xc3, 0xa9]), atom("utf8")],
+    )
+    .expect_value(canonical);
 }

@@ -202,6 +202,11 @@ fn interp_oracle_passes() {
                 .load_fixture("otp/json")
                 .expect("otp/json.beam must load for the json fixtures");
         }
+        if fixture_name == "bitstring_badarg" {
+            harness
+                .load_fixture("otp/binary")
+                .expect("OTP binary wrappers load for bitstring validation");
+        }
         if fixture_name == "base64_differential" {
             harness
                 .load_fixture("otp/base64")
