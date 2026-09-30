@@ -92,173 +92,55 @@ pub(crate) const NATIVE_TARGET_ENTRY_OFFSET: i32 =
 pub(crate) const NATIVE_TARGET_CODE_CTX_OFFSET: i32 =
     std::mem::offset_of!(LegacyTargetLayout, code_ctx) as i32;
 
-// This precursor proves the descriptor agrees with the retiring runtime layout.
-// The assertion is removed together with that executable owner.
-const _: () = {
-    assert!(
-        std::mem::size_of::<LegacyFrameLayout>() == std::mem::size_of::<crate::frame::JitFrame>()
-    );
-    assert!(
-        std::mem::align_of::<LegacyFrameLayout>() == std::mem::align_of::<crate::frame::JitFrame>()
-    );
-    assert!(
-        std::mem::size_of::<LegacyRuntimeLayout>()
-            == std::mem::size_of::<crate::context::JitRuntimeCtx>()
-    );
-    assert!(
-        std::mem::align_of::<LegacyRuntimeLayout>()
-            == std::mem::align_of::<crate::context::JitRuntimeCtx>()
-    );
-    assert!(
-        std::mem::size_of::<LegacyCodeLayout>()
-            == std::mem::size_of::<crate::context::JitCodeCtx>()
-    );
-    assert!(
-        std::mem::align_of::<LegacyCodeLayout>()
-            == std::mem::align_of::<crate::context::JitCodeCtx>()
-    );
-    assert!(
-        std::mem::size_of::<LegacyTargetLayout>()
-            == std::mem::size_of::<dreamvm_native_code::NativeTarget>()
-    );
-    assert!(
-        std::mem::align_of::<LegacyTargetLayout>()
-            == std::mem::align_of::<dreamvm_native_code::NativeTarget>()
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, header)
-            == std::mem::offset_of!(crate::frame::JitFrame, header)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, bif_table)
-            == std::mem::offset_of!(crate::frame::JitFrame, bif_table)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, module)
-            == std::mem::offset_of!(crate::frame::JitFrame, module)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, call_stack)
-            == std::mem::offset_of!(crate::frame::JitFrame, call_stack)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, unwind)
-            == std::mem::offset_of!(crate::frame::JitFrame, unwind)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, process_ctx)
-            == std::mem::offset_of!(crate::frame::JitFrame, process_ctx)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, x_regs)
-            == std::mem::offset_of!(crate::frame::JitFrame, x_regs)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, y_regs)
-            == std::mem::offset_of!(crate::frame::JitFrame, y_regs)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, y_len)
-            == std::mem::offset_of!(crate::frame::JitFrame, y_len)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, y_cap)
-            == std::mem::offset_of!(crate::frame::JitFrame, y_cap)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, stack_words)
-            == std::mem::offset_of!(crate::frame::JitFrame, stack_words)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, fast_stack_limit)
-            == std::mem::offset_of!(crate::frame::JitFrame, fast_stack_limit)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, cont_stack)
-            == std::mem::offset_of!(crate::frame::JitFrame, cont_stack)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, cont_len)
-            == std::mem::offset_of!(crate::frame::JitFrame, cont_len)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, cont_cap)
-            == std::mem::offset_of!(crate::frame::JitFrame, cont_cap)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, entry_label)
-            == std::mem::offset_of!(crate::frame::JitFrame, entry_label)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, native_yield_allowed)
-            == std::mem::offset_of!(crate::frame::JitFrame, native_yield_allowed)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, native_resume_label)
-            == std::mem::offset_of!(crate::frame::JitFrame, native_resume_label)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, native_resume_cont_id)
-            == std::mem::offset_of!(crate::frame::JitFrame, native_resume_cont_id)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, native_resume_x0)
-            == std::mem::offset_of!(crate::frame::JitFrame, native_resume_x0)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, native_resume_y0)
-            == std::mem::offset_of!(crate::frame::JitFrame, native_resume_y0)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, native_resume_y_len)
-            == std::mem::offset_of!(crate::frame::JitFrame, native_resume_y_len)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, native_resume_ip)
-            == std::mem::offset_of!(crate::frame::JitFrame, native_resume_ip)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, process_resume_ip)
-            == std::mem::offset_of!(crate::frame::JitFrame, process_resume_ip)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, process_step_tag)
-            == std::mem::offset_of!(crate::frame::JitFrame, process_step_tag)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, legacy_abi12_reserved_0)
-            == std::mem::offset_of!(crate::frame::JitFrame, legacy_abi12_reserved_0)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, legacy_abi12_reserved_1)
-            == std::mem::offset_of!(crate::frame::JitFrame, legacy_abi12_reserved_1)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, append_nil_cache_src)
-            == std::mem::offset_of!(crate::frame::JitFrame, append_nil_cache_src)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, append_nil_cache_word)
-            == std::mem::offset_of!(crate::frame::JitFrame, append_nil_cache_word)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, append_nil_cache_raw_cost)
-            == std::mem::offset_of!(crate::frame::JitFrame, append_nil_cache_raw_cost)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, append_nil_cache_valid)
-            == std::mem::offset_of!(crate::frame::JitFrame, append_nil_cache_valid)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, fcalls)
-            == std::mem::offset_of!(crate::frame::JitFrame, fcalls)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, status)
-            == std::mem::offset_of!(crate::frame::JitFrame, status)
-    );
-    assert!(
-        std::mem::offset_of!(LegacyFrameLayout, exception_ptr)
-            == std::mem::offset_of!(crate::frame::JitFrame, exception_ptr)
-    );
-};
+/// Status: normal (no error, no deopt).
+pub const JITFRAME_OK: u32 = 0;
+/// Status: deopt requested (unsupported opcode in function being JIT'd).
+pub const JITFRAME_DEOPT: u32 = 1;
+/// Status: exception raised.
+pub const JITFRAME_EXCEPTION: u32 = 2;
+/// Status: return instruction reached at top of call stack.
+/// Reserved for intra-module call support.
+#[allow(dead_code)]
+pub const JITFRAME_RETURN: u32 = 3;
+/// Status: the native loop spent its reduction budget and yielded.
+///
+/// Unlike DEOPT/EXCEPTION (which re-run the whole function from the saved args),
+/// a yield is not an error and must not re-run: the loop state is already live in
+/// the process's X-register bank (the frame reuses it), and `fcalls` has been
+/// written back. The seam re-enters this same call site next slot, resuming the
+/// native loop from the updated X registers, mirroring the interpreter's
+/// reduction-yield (`InterpError::Yielded`). Only emitted by a self-tail-recursive
+/// loop backedge. Not feature-gated: the codegen that emits it
+/// (`compile_one`/`emit_instrs`) is always compiled; only execution is gated.
+pub const JITFRAME_YIELD: u32 = 4;
+/// Status: a native non-tail recursion unwound to the interpreter.
+///
+/// Unlike DEOPT (re-run the whole leaf from the outermost args, which is both
+/// unsound and unfair for recursion), an unwind means each in-flight activation
+/// has already spilled its `(resume_ip, live-Y-frame)` into the
+/// `JitFrame.unwind` buffer (innermost first, via `shim_spill_frame`), and
+/// control has returned all the way to `execute_jit`. The caller reconstructs
+/// the interpreter call stack from the buffer and resumes there. Emitted only
+/// by a recursion-mode region (`compile_one` self-recursion codegen); never by
+/// a leaf. Not feature-gated (the codegen is always compiled; only execution
+/// is gated).
+pub const JITFRAME_UNWIND: u32 = 5;
+/// Status: a recursion-mode region hit a defensive never-taken path (an
+/// end-of-function fall-through that a well-formed function reaches only if the
+/// static analysis was wrong). The hook handles it by marking the function
+/// `interpreter_only` first (breaking any re-entry cycle) and then re-running
+/// from the saved args in the interpreter (sound: the region is pure). Distinct
+/// from UNWIND so a genuine bail can never be mistaken for an in-flight unwind.
+pub const JITFRAME_BAIL: u32 = 6;
+/// Status: typed fused recursion suspended as process-owned native state.
+pub const JITFRAME_NATIVE_RECURSION_YIELD: u32 = 7;
+/// Status: process-aware native region exited to the interpreter.
+pub const JITFRAME_PROCESS_EXIT: u32 = 8;
+
+/// Process exit step: continue in the interpreter.
+pub const JITFRAME_PROCESS_STEP_CONTINUE: u32 = 0;
+/// Process exit step: park on receive.
+pub const JITFRAME_PROCESS_STEP_WAIT: u32 = 1;
+
+/// Number of X-register slots in the JIT register file.
+pub const X_REG_COUNT: usize = 1024;

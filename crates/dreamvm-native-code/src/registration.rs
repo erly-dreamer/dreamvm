@@ -26,6 +26,9 @@ pub enum RuntimeFingerprintKind {
 /// policy or the interpreter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateFallback {
+    /// The historical product is recognizable but has no execution authority.
+    LegacyProductUnavailable,
+
     /// The persistent key predates or otherwise cannot name an exact product.
     InactiveKeyEncoding {
         /// Encoding version found after the stable key magic.
@@ -532,18 +535,17 @@ impl StaticArtifactRegistration {
     /// Classify product availability before validating an exact-current claim.
     ///
     /// Key-v1 and unsupported-product candidates are read only through the
-    /// stable magic/version/source prefix. Their remaining key, manifest,
-    /// digest, and linked inventories are deliberately left untouched. Once a
-    /// key claims the exact current product and selected dimensions, malformed
-    /// canonical bytes or any descriptor disagreement remains a fatal
-    /// validation error.
+    /// stable magic/version/source prefix. The recognizable historical product
+    /// also returns a typed unavailable result before provider or linked-entry
+    /// resolution. Canonical manifest inspection remains available separately
+    /// through [`Self::validate`].
     ///
     /// # Errors
     ///
     /// Returns an exact-current structural, digest, or inventory error.
     pub fn classify(
         &self,
-        provider: &StaticArtifactProvider,
+        _provider: &StaticArtifactProvider,
     ) -> Result<StaticArtifactCandidate<'_>, StaticArtifactValidationError> {
         let limits = ArtifactManifestDecodeLimits::default();
         let key_bytes = ArtifactManifest::embedded_key_bytes(self.manifest, limits)
@@ -566,28 +568,11 @@ impl StaticArtifactRegistration {
                     reason: CandidateFallback::UnsupportedProduct { discriminant },
                 });
             }
-            ArtifactKeyPrefix::Current { .. } => {}
-        }
-
-        let key = PersistentArtifactKey::decode_canonical(key_bytes).map_err(|source| {
-            StaticArtifactValidationError::Manifest(ArtifactManifestError::ArtifactKey(source))
-        })?;
-        let beam = key.beam();
-        if let Some(kind) = key.dimensions().first_mismatch(provider.dimensions()) {
-            return Ok(StaticArtifactCandidate::Fallback {
+            ArtifactKeyPrefix::Current { beam } => Ok(StaticArtifactCandidate::Fallback {
                 beam,
-                reason: CandidateFallback::DimensionMismatch { kind },
-            });
+                reason: CandidateFallback::LegacyProductUnavailable,
+            }),
         }
-
-        let validated = self.validate()?;
-        if let Err(reason) = provider.check_requirements(validated.manifest().abi()) {
-            return Ok(StaticArtifactCandidate::Fallback {
-                beam,
-                reason: CandidateFallback::ProviderIncompatible { reason },
-            });
-        }
-        Ok(StaticArtifactCandidate::Current(Box::new(validated)))
     }
 
     /// Decode the canonical manifest and verify every linked entry and material.

@@ -117,8 +117,6 @@ mod code_lifetime_tournament;
 mod code_observation;
 mod compiler;
 mod context;
-mod dispatch;
-mod frame;
 mod legacy_layout;
 #[allow(dead_code)]
 mod native_code_service;
@@ -129,7 +127,6 @@ mod register_storage_tournament;
 // artifact seal, VM-local store, and binding packets exist.
 #[allow(dead_code)]
 mod safe_artifact_loader;
-mod shims;
 // Preserve the existing crate-private planning path while the shared schema
 // and verifier live in their backend-neutral crate. No production compiler
 // consumer invokes this alias yet.
@@ -331,10 +328,8 @@ pub use code_observation::{
     JitNativePublicationSite, JitNativeReturnSite, JitNativeReturnStatus,
     JitNativeSemanticExitSite,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use compiler::run_or_interpret;
 pub use compiler::{
-    CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
+    JitError,
     NativeDiagnosticBatch, StaticArtifactEmissionError, StaticDefinitionProjection,
     StaticEntryRejection, StaticModuleAotProjection, StaticModuleArtifact,
     StaticSourceEntryAdmission, StaticSourceEntryProjection, emit_static_module_artifact,
@@ -343,14 +338,11 @@ pub use compiler::{
     static_bif_callext_lowerings, static_entry_native_attempts, static_entry_native_completions,
     static_entry_native_resumes,
 };
-#[cfg(feature = "unsafe-jit")]
-pub use compiler::{CraneliftLeafJit, execute_jit, leaf_jit_factory};
 #[cfg(feature = "test-observability")]
 pub use compiler::{
     NativeLiveCodeCaptureClock, NativeLiveCodeCaptureError, NativeLiveCodeRecorder,
     dynamic_entry_native_completions,
 };
-pub use dispatch::{DispatchSlot, DispatchTable, dispatch_trampoline_hits};
 #[cfg(feature = "register-storage-tournament")]
 pub use register_storage_tournament::{
     CurrentRegisterStorageControl, DENSITY_PROCESS_COUNTS, DIRTY_CACHE_X_WORDS,
@@ -364,6 +356,5 @@ pub use register_storage_tournament::{
     run_register_storage_tournament,
 };
 pub use static_catalog::{
-    StaticBifInventoryError, StaticCatalogInstallError, StaticEntryFallback,
-    StaticMaterialFallback, install_linked_static_artifacts, static_bif_abi_fingerprint,
+    StaticBifInventoryError, static_bif_abi_fingerprint,
 };

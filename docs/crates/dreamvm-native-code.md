@@ -29,6 +29,11 @@ P4 generation-seal prerequisite now consumes the one-shot construction grant;
 the P4 service directory and binding-open protocol remain absent, and public
 AOT status is unchanged.
 
+Runtime candidate classification recognizes the historical `LegacyOwningAbi12`
+tag and returns `LegacyProductUnavailable` before provider or linked-entry
+resolution. Canonical key and manifest inspection remain available through
+their passive validators. No replacement executable product is selected.
+
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

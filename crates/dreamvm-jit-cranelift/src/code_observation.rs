@@ -728,51 +728,51 @@ fn frame_field_for_offset(offset: i32) -> Option<JitNativeFrameField> {
     let offset = usize::try_from(offset).ok()?;
     let fields = [
         (
-            std::mem::offset_of!(crate::frame::JitFrame, y_len),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, y_len),
             JitNativeFrameField::YLen,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, stack_words),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, stack_words),
             JitNativeFrameField::StackWords,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, fcalls),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, fcalls),
             JitNativeFrameField::Fcalls,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, cont_len),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, cont_len),
             JitNativeFrameField::ContinuationLen,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, native_resume_label),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_label),
             JitNativeFrameField::NativeResumeLabel,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, native_resume_cont_id),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_cont_id),
             JitNativeFrameField::NativeResumeContinuation,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, native_resume_x0),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_x0),
             JitNativeFrameField::NativeResumeX0,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, native_resume_y0),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_y0),
             JitNativeFrameField::NativeResumeY0,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, native_resume_y_len),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_y_len),
             JitNativeFrameField::NativeResumeYLen,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, native_resume_ip),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, native_resume_ip),
             JitNativeFrameField::NativeResumeIp,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, process_resume_ip),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, process_resume_ip),
             JitNativeFrameField::ProcessResumeIp,
         ),
         (
-            std::mem::offset_of!(crate::frame::JitFrame, process_step_tag),
+            std::mem::offset_of!(crate::legacy_layout::LegacyFrameLayout, process_step_tag),
             JitNativeFrameField::ProcessStepTag,
         ),
     ];
@@ -830,7 +830,7 @@ pub(crate) fn build_current_native_packet(
 }
 
 fn current_native_layouts() -> JitCurrentNativeLayouts {
-    let fixed_x_home_words = crate::frame::X_REG_COUNT as u64;
+    let fixed_x_home_words = crate::legacy_layout::X_REG_COUNT as u64;
     let fixed_x_home_bytes = fixed_x_home_words
         .checked_mul(std::mem::size_of::<dreamvm_term::Term>() as u64)
         .expect("fixed X-register slab size fits u64");
@@ -843,7 +843,7 @@ fn current_native_layouts() -> JitCurrentNativeLayouts {
         .checked_mul(std::mem::size_of::<usize>() as u64)
         .expect("scratch continuation slab size fits u64");
     JitCurrentNativeLayouts {
-        frame: AbiLayout::of::<crate::frame::JitFrame>(),
+        frame: AbiLayout::of::<crate::legacy_layout::LegacyFrameLayout>(),
         register_home_word: AbiLayout::of::<dreamvm_term::Term>(),
         fixed_x_home_words,
         fixed_x_home_bytes,
@@ -851,8 +851,8 @@ fn current_native_layouts() -> JitCurrentNativeLayouts {
         scratch_y_home_bytes,
         scratch_continuation_words,
         scratch_continuation_bytes,
-        runtime_context: AbiLayout::of::<crate::context::JitRuntimeCtx>(),
-        code_context: AbiLayout::of::<crate::context::JitCodeCtx>(),
+        runtime_context: AbiLayout::of::<crate::legacy_layout::LegacyRuntimeLayout>(),
+        code_context: AbiLayout::of::<crate::legacy_layout::LegacyCodeLayout>(),
         native_target: AbiLayout::of::<NativeTarget>(),
         helper_binding: AbiLayout::of::<RuntimeHelperBinding>(),
         entry_return_word: AbiLayout::of::<u64>(),

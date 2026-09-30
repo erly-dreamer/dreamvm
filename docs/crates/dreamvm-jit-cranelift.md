@@ -12,8 +12,8 @@ applies that contract and
 to every current route that C4 must bind or make incapable of publication.
 Artifact-key-v2 and typed candidate fallback are active. The default selected
 runtime retains safe lowering and artifact inspection but has no generated
-execution entry. The older `LegacyOwningAbi12` path remains outside that
-default. This work does not activate the
+execution entry. `LegacyOwningAbi12` remains recognizable as historical artifact metadata and
+a typed unavailable execution product. This work does not activate the
 sealed text request, binding open, or any generated execution route through
 the new service.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) now selects
@@ -33,7 +33,7 @@ the same VM's code server retains its other half. The code server implements
 the P4 committed-generation seal prerequisite, but neither that seal nor the
 pairing is visible to this crate. The service has no binding directory,
 `BindingOpen`, generation query, address, publication, or invocation surface.
-`LegacyOwningAbi12` is ineligible for that future binding. A selected C5
+`LegacyOwningAbi12` is ineligible for any runtime binding. A selected C5
 product and its resident runtime material projection remain typed blockers.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
