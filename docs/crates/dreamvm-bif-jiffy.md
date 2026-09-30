@@ -100,7 +100,7 @@ scheduler turns, so it reports a late fault without re-reading the prefix.
 
 ## Implementation
 
-All four MFAs use lexical
+The ordinary provider has no migration selector. All four MFAs use lexical
 continuations that retain only opaque process-root and map-snapshot IDs plus
 host JSON state. Scalar projection, map traversal, canonical last-write-wins
 map construction, return publication, and late structured exceptions execute

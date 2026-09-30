@@ -36,7 +36,7 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # interp (L7) drives the actual self-mailbox sweep with it. Same posture as the
 # password-NIF / os_mon module-set consumption -- inet does not depend on interp,
 # so no cycle.
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet", features = ["term-heap-kernel-migration"] }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 # v0.6 password-NIF interception (`try_intercept_password_nif`): the set of
@@ -49,7 +49,7 @@ dreamvm-bif-password = { path = "../dreamvm-bif-password" }
 # (`os_mon:init/1` and `stop/1`) live in dreamvm-bif-os-mon (L6); interp (L7)
 # consumes its module list and routes those callbacks through the aggregate
 # BifTable. Public metric calls stay in OTP bytecode.
-dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon", features = ["term-heap-kernel-migration"] }
+dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # D1b: the dispatch loop intercepts `code:*` external calls and routes them
 # into the scheduler-owned CodeServer + CodePath (the analogue of the `ets:*`

@@ -36,17 +36,17 @@ c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1", features = ["term-heap-kernel-migration"] }
+dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet", features = ["term-heap-kernel-migration"] }
-dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy", features = ["term-heap-kernel-migration"] }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-bif-jiffy = { path = "../dreamvm-bif-jiffy" }
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }
 dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
-dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon", features = ["term-heap-kernel-migration"] }
+dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
 dreamvm-bif-password = { path = "../dreamvm-bif-password" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }

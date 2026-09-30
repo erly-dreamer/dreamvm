@@ -43,29 +43,28 @@
 #![allow(unsafe_code)]
 
 use std::ffi::CString;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
     NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
     TermRefListVisit,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_symbols::Atom;
 
 /// Map a POSIX `errno` to the symbolic atom OTP's `esock_make_error_errno`
 /// produces (the lowercase symbolic name). Only the values these calls actually
 /// raise are mapped by name; anything else falls back to `einval`, which is the
 /// value `prim_net_nif.c` uses for its own unmapped-error defaults.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn errno_name(errno: i32) -> &'static str {
     match errno {
         libc::ENODEV => "enodev",
@@ -84,7 +83,7 @@ fn errno_name(errno: i32) -> &'static str {
 /// The Erlang wrapper tests both argument shapes before the NIF decodes either
 /// string. Keeping that order makes a bad list plus a non-list raise the
 /// wrapper's `function_clause`, as in pinned `prim_net.erl`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AiArgShape {
     List,
@@ -92,7 +91,6 @@ enum AiArgShape {
     Other,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_ai_arg_shape(args: BifArgs<'_>, ordinal: usize) -> Result<AiArgShape, ExceptionSpec> {
     let shape = args.with_term_ref(ordinal, |value| {
         Ok(match value.class()? {
@@ -120,7 +118,7 @@ fn selected_ai_arg_shape(args: BifArgs<'_>, ordinal: usize) -> Result<AiArgShape
 /// `esock_decode_string` uses `enif_get_string` after the wrapper's list
 /// guard. Every element must be a Latin-1 byte, and an embedded NUL truncates
 /// the name passed to libc only after the entire list has been validated.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_ai_arg(args: BifArgs<'_>, ordinal: usize) -> Result<CString, ExceptionSpec> {
     let parsed = args.with_term_ref(ordinal, |value| {
         let mut bytes = Vec::new();
@@ -187,7 +185,7 @@ fn selected_ai_arg(args: BifArgs<'_>, ordinal: usize) -> Result<CString, Excepti
 /// Returns the raw OS hostname (unshortened -- unlike `inet:gethostname/0`,
 /// which truncates at the first dot). OTP: `prim_net_nif.c enet_gethostname`
 /// (`gethostname(2)`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "gethostname", arity = 0, cost = 5)]
 pub fn bif_pn_gethostname_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -227,7 +225,6 @@ pub fn bif_pn_gethostname_0_selected<'call>(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hostname_install_exception(failure: NativeCallInstallRejection) -> ExceptionSpec {
     match failure {
         NativeCallInstallRejection::Allocation
@@ -238,7 +235,6 @@ fn selected_hostname_install_exception(failure: NativeCallInstallRejection) -> E
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hostname_raise<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -253,7 +249,7 @@ fn selected_hostname_raise<'call>(
 
 /// One resolved `addrinfo` node, copied out of the C list so no raw pointer
 /// crosses an `await`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct AddrInfoOwned {
     family: i32,
     socktype: i32,
@@ -262,7 +258,7 @@ struct AddrInfoOwned {
 }
 
 /// A copied-out socket address. `getaddrinfo` only ever yields inet / inet6.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum SockAddrOwned {
     V4 {
         port: u16,
@@ -286,7 +282,7 @@ enum SockAddrOwned {
 /// service is given) matches OTP's output verbatim.
 ///
 /// OTP: `prim_net.erl getaddrinfo/2` -> `nif_getaddrinfo/3`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getaddrinfo", arity = 2, cost = 30)]
 pub fn bif_pn_getaddrinfo_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -349,10 +345,8 @@ pub fn bif_pn_getaddrinfo_2_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedGetaddrinfoResume(Result<Vec<AddrInfoOwned>, i32>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for SelectedGetaddrinfoResume {
     fn resume(
         self: Box<Self>,
@@ -367,7 +361,7 @@ impl ResumeRecipe for SelectedGetaddrinfoResume {
 
 /// Drive `getaddrinfo(3)` and copy every node out into owned Rust values.
 /// Returns the raw `EAI_*` code on failure (mapped to an atom by the caller).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn getaddrinfo_blocking(
     host: Option<CString>,
     service: Option<CString>,
@@ -419,7 +413,7 @@ fn getaddrinfo_blocking(
 /// # Safety
 /// `sa` must be a valid, non-null sockaddr pointer at least wide enough for its
 /// family-specific struct.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 unsafe fn read_sockaddr(sa: *const libc::sockaddr) -> SockAddrOwned {
     let family = unsafe { (*sa).sa_family } as i32;
     match family {
@@ -447,7 +441,7 @@ unsafe fn read_sockaddr(sa: *const libc::sockaddr) -> SockAddrOwned {
 
 /// Combine the 16 network-order bytes of an IPv6 address into 8 host-order
 /// u16 segments (big-endian pairs), matching OTP's tuple form.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn segments(bytes: [u8; 16]) -> [u16; 8] {
     let mut segs = [0u16; 8];
     for (i, seg) in segs.iter_mut().enumerate() {
@@ -456,7 +450,6 @@ fn segments(bytes: [u8; 16]) -> [u16; 8] {
     segs
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_getaddrinfo(
     result: Result<Vec<AddrInfoOwned>, i32>,
     builder: &mut dreamvm_term::TermBuilder<'_>,
@@ -479,7 +472,7 @@ fn build_getaddrinfo(
 
 /// A direct off-slot call uses the same copied resolver result but installs it
 /// through the synchronous selected call owner instead of a trap recipe.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_getaddrinfo_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -506,7 +499,6 @@ fn selected_getaddrinfo_terminal<'call>(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_build_addr_info<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     info: AddrInfoOwned,
@@ -542,7 +534,6 @@ fn selected_build_addr_info<'build>(
     ])
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_build_sockaddr<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     address: SockAddrOwned,
@@ -599,7 +590,6 @@ fn selected_build_sockaddr<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_addr_info<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     info: AddrInfoOwned,
@@ -616,7 +606,6 @@ fn build_addr_info<'build>(
     ])
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_family<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     family: i32,
@@ -629,7 +618,6 @@ fn build_family<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_socktype<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     socktype: i32,
@@ -645,7 +633,6 @@ fn build_socktype<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_protocol<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     protocol: i32,
@@ -659,7 +646,6 @@ fn build_protocol<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_sockaddr<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     address: SockAddrOwned,
@@ -710,7 +696,7 @@ fn build_sockaddr<'build>(
 
 /// Map an `EAI_*` return code to the atom `prim_net_nif.c enet_getaddrinfo`
 /// produces (`esock_make_error`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn eai_reason(code: i32) -> &'static str {
     // glibc exposes EAI_ADDRFAMILY under GNU feature flags, while the Rust
     // libc crate deliberately omits that non-POSIX constant on Linux. OTP's
@@ -742,7 +728,6 @@ fn eai_reason(code: i32) -> &'static str {
 // prim_net:getservbyname/2, getservbyport/2
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_service_list_guard(args: BifArgs<'_>, ordinal: usize) -> Result<bool, ExceptionSpec> {
     match args.with_term_ref(ordinal, |value| value.class()) {
         Ok(Ok(LexicalTermClass::Nil | LexicalTermClass::ListCell)) => Ok(true),
@@ -755,7 +740,6 @@ fn selected_service_list_guard(args: BifArgs<'_>, ordinal: usize) -> Result<bool
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_service_cstring(
     args: BifArgs<'_>,
     ordinal: usize,
@@ -772,7 +756,6 @@ fn selected_service_cstring(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_service_port(args: BifArgs<'_>) -> Result<Option<u32>, ExceptionSpec> {
     let magnitude = match args.with_term_ref(0, |value| value.integer_sign_magnitude()) {
         Ok(Ok(value)) => value,
@@ -803,7 +786,7 @@ fn selected_service_port(args: BifArgs<'_>) -> Result<Option<u32>, ExceptionSpec
 /// A miss is `{error, einval}` (OTP's `srv == NULL` branch).
 ///
 /// OTP: `prim_net_nif.c enet_getservbyname` (`getservbyname(3)`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getservbyname", arity = 2, cost = 5)]
 pub fn bif_pn_getservbyname_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -849,7 +832,7 @@ pub fn bif_pn_getservbyname_2_selected<'call>(
 /// ports and non-list protocols fail the Erlang wrapper clause.
 ///
 /// OTP: `prim_net_nif.c enet_getservbyport` (`getservbyport(3)`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getservbyport", arity = 2, cost = 5)]
 pub fn bif_pn_getservbyport_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -895,7 +878,7 @@ pub fn bif_pn_getservbyport_2_selected<'call>(
 /// of the returned fields so a concurrent scheduler thread cannot overwrite the
 /// buffer mid-copy. (glibc ships `getservby*_r`, but the `libc` crate does not
 /// expose them, so the locked non-reentrant form is the safe portable path.)
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn servent_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -905,7 +888,7 @@ fn servent_lock() -> &'static Mutex<()> {
 ///
 /// # Safety
 /// `name`/`proto` are valid NUL-terminated C strings (or NULL for `proto`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -> Option<u16> {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `name`/`proto` outlive the call; the lock serializes the shared
@@ -923,7 +906,7 @@ fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -
 /// Resolve a detached service name with the same serialized host lookup as
 /// `prim_net:getservbyname/2`. SCTP connect supplies `"sctp"` here rather
 /// than accepting a TCP service with the same name.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn selected_named_service_port(name: &str, protocol: &str) -> Option<u16> {
     let name = std::ffi::CString::new(name).ok()?;
     let protocol = std::ffi::CString::new(protocol).ok()?;
@@ -936,14 +919,13 @@ pub(crate) fn selected_named_service_port(name: &str, protocol: &str) -> Option<
 /// # Safety
 /// `proto` is a valid NUL-terminated C string or NULL; `port` is in network
 /// byte order.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum ServiceNameLookup {
     Name(Vec<u8>),
     Missing,
     SystemLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn getservbyport_lookup(port: libc::c_int, proto: *const libc::c_char) -> ServiceNameLookup {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `proto` outlives the call; the lock serializes the shared static
@@ -968,7 +950,6 @@ fn getservbyport_lookup(port: libc::c_int, proto: *const libc::c_char) -> Servic
 // prim_net:if_name2index/1, if_index2name/1, if_names/0
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedCString {
     Name(CString),
     Einval,
@@ -979,7 +960,7 @@ enum SelectedCString {
 
 /// `prim_net.erl` first guards `is_list/1`; the NIF then copies a bounded
 /// Latin-1 charlist into its interface or service C buffer.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_cstring(value: TermRef<'_>, capacity: usize) -> SelectedCString {
     match value.class() {
         Ok(LexicalTermClass::Nil | LexicalTermClass::ListCell) => {}
@@ -1028,7 +1009,6 @@ fn selected_cstring(value: TermRef<'_>, capacity: usize) -> SelectedCString {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedIfResult {
     Index(u32),
     Name([u8; libc::IF_NAMESIZE + 1], usize),
@@ -1037,7 +1017,6 @@ enum SelectedIfResult {
     Error(&'static str),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_if_charlist<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     bytes: &[u8],
@@ -1050,7 +1029,6 @@ fn selected_if_charlist<'build>(
     Ok(chars)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_if_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1093,7 +1071,7 @@ fn selected_if_terminal<'call>(
 ///
 /// OTP: `prim_net_nif.c enet_if_name2index` (`if_nametoindex(3)`); a `0` return
 /// maps `errno` to an atom (an unknown interface is `enodev`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "if_name2index", arity = 1, cost = 5)]
 pub fn bif_pn_if_name2index_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1133,7 +1111,7 @@ pub fn bif_pn_if_name2index_1_selected<'call>(
 ///
 /// OTP: `prim_net_nif.c enet_if_index2name` (`if_indextoname(3)`); a NULL
 /// return is `{error, enxio}`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "if_index2name", arity = 1, cost = 5)]
 pub fn bif_pn_if_index2name_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1171,7 +1149,7 @@ pub fn bif_pn_if_index2name_1_selected<'call>(
 ///
 /// OTP: `prim_net_nif.c enet_if_names` (`if_nameindex(3)`), iterated in list
 /// order until the `{0, NULL}` sentinel.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "if_names", arity = 0, cost = 10)]
 pub fn bif_pn_if_names_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1193,10 +1171,9 @@ pub fn bif_pn_if_names_0_selected<'call>(
 
 /// The host allocation is released on every successful, rejected, or panicking
 /// path. Only copied index and name bytes reach the selected result builder.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct IfNameIndexArray(*mut libc::if_nameindex);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for IfNameIndexArray {
     fn drop(&mut self) {
         // SAFETY: this is the non-null array returned by `if_nameindex`, owned
@@ -1205,7 +1182,6 @@ impl Drop for IfNameIndexArray {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedIfNamesHost {
     Names(Vec<(u32, Vec<u8>)>),
     Error(&'static str),
@@ -1213,7 +1189,6 @@ enum SelectedIfNamesHost {
     Corrupt,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_if_names_host() -> SelectedIfNamesHost {
     // SAFETY: `if_nameindex` allocates a NUL-sentinel-terminated array which we
     // retain in `IfNameIndexArray` until all host fields have been copied.
@@ -1258,7 +1233,7 @@ fn selected_if_names_host() -> SelectedIfNamesHost {
 
 /// One copied libc interface node. The selected terminal owns these host
 /// fields; no sockaddr pointer or process-local term crosses the build seam.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct SelectedIfaddrEntry {
     name: Vec<u8>,
     flags: libc::c_uint,
@@ -1267,7 +1242,6 @@ struct SelectedIfaddrEntry {
     peer: Option<(&'static str, SelectedIfaddr)>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedIfaddr {
     Inet(SockAddrOwned),
     Packet {
@@ -1279,17 +1253,14 @@ enum SelectedIfaddr {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedIfaddrsHost {
     Entries(Vec<SelectedIfaddrEntry>),
     Error(&'static str),
     SystemLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedIfaddrsList(*mut libc::ifaddrs);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedIfaddrsList {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -1300,7 +1271,6 @@ impl Drop for SelectedIfaddrsList {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_copy_ifaddr_bytes(bytes: &[u8]) -> Result<Vec<u8>, ()> {
     let mut copied = Vec::new();
     copied.try_reserve_exact(bytes.len()).map_err(|_| ())?;
@@ -1310,7 +1280,7 @@ fn selected_copy_ifaddr_bytes(bytes: &[u8]) -> Result<Vec<u8>, ()> {
 
 /// Copy one sockaddr before freeifaddrs; unsupported families omit the map
 /// field, exactly as OTP make_ifaddrs omits an undefined encoded address.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 unsafe fn selected_copy_if_sockaddr(
     sa: *const libc::sockaddr,
 ) -> Result<Option<SelectedIfaddr>, ()> {
@@ -1342,7 +1312,7 @@ unsafe fn selected_copy_if_sockaddr(
 }
 
 /// The libc list is fully retired before a selected result plan is installed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills one owned list, guarded by SelectedIfaddrsList.
@@ -1408,7 +1378,6 @@ fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
     SelectedIfaddrsHost::Entries(entries)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_build_ifaddr_flags<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     bits: libc::c_uint,
@@ -1440,7 +1409,6 @@ fn selected_build_ifaddr_flags<'build>(
     Ok(list)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hatype_name(value: u16) -> Option<&'static str> {
     match value {
         libc::ARPHRD_ETHER => Some("ether"),
@@ -1455,7 +1423,6 @@ fn selected_hatype_name(value: u16) -> Option<&'static str> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_pkttype_name(value: u8) -> Option<&'static str> {
     match value {
         libc::PACKET_HOST => Some("host"),
@@ -1470,7 +1437,6 @@ fn selected_pkttype_name(value: u8) -> Option<&'static str> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_build_if_sockaddr<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     address: SelectedIfaddr,
@@ -1508,7 +1474,6 @@ fn selected_build_if_sockaddr<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_build_ifaddr_entry<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     entry: SelectedIfaddrEntry,
@@ -1545,7 +1510,7 @@ fn selected_build_ifaddr_entry<'build>(
 
 /// Selected prim_net leaf. OTP requires an Extra map before host enumeration.
 /// The known Linux netns option gap is recorded in the crate scope.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getifaddrs", arity = 1, cost = 30)]
 pub fn bif_pn_getifaddrs_1_selected<'call>(
     call: &mut NativeCall<'call>,

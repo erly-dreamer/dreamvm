@@ -7,9 +7,7 @@ license.workspace = true
 description = "DER encoding and decoding for Erlang public_key and ASN.1 support"
 
 [features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-]
+default = []
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

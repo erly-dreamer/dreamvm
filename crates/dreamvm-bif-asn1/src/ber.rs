@@ -40,21 +40,20 @@
 //! itself, so on malformed input it returns `{error, -1}` as a normal value,
 //! not an exception.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeCall,
     NativeCallInstallRejection, NativeOutcome, TermRef, TermRefListVisit, TermRefWalkControl,
     TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe, TrapCompletion,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
 use crate::ber_document::{BerDecodeFailure, BerDocument, BerForm};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 
 // ---------------------------------------------------------------------------
@@ -70,7 +69,6 @@ use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 // Erlang wrapper `asn1rt_nif.erl:97-103`.
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_document<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     document: &BerDocument,
@@ -106,7 +104,6 @@ fn build_document<'build>(
         .expect("document root is rendered"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(bytes.len())
@@ -115,7 +112,6 @@ fn selected_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildReject
     Ok(copy)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_terminal_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -135,7 +131,6 @@ fn selected_terminal_failure<'call>(
         .expect("a rejected prepublication build leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_access_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: BifArgAccessRejection,
@@ -153,7 +148,6 @@ fn selected_access_failure<'call>(
         .expect("a rejected lexical projection leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_iolist_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: SelectedIolistFailure,
@@ -170,10 +164,8 @@ fn selected_iolist_failure<'call>(
         .expect("an iolist projection failure leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BerDecodeFailureRecipe(BerDecodeFailure);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for BerDecodeFailureRecipe {
     fn resume(
         self: Box<Self>,
@@ -207,7 +199,7 @@ impl ResumeRecipe for BerDecodeFailureRecipe {
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `asn1rt_nif:decode_ber_tlv/1` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "decode_ber_tlv", arity = 1, cost = 10)]
 pub fn decode_ber_tlv_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -245,7 +237,6 @@ pub fn decode_ber_tlv_selected<'call>(
 // Encode
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectedEncodeFailure {
     Invalid,
@@ -254,26 +245,22 @@ enum SelectedEncodeFailure {
     Capacity,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedEncodeNode {
     tag: u32,
     content_len: usize,
     value: SelectedPlannedValue,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedPlannedValue {
     Primitive(Vec<u8>),
     Constructed,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedEncodePlan {
     nodes: Vec<SelectedEncodeNode>,
     encoded_len: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedEncodePlan {
     fn build(root: TermRef<'_>) -> Result<Self, SelectedEncodeFailure> {
         let mut nodes = Vec::new();
@@ -444,7 +431,6 @@ impl SelectedEncodePlan {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tlv_tag(tlv: TermRef<'_>) -> Result<u32, SelectedEncodeFailure> {
     let arity = tlv
         .tuple_arity()
@@ -462,7 +448,7 @@ fn selected_tlv_tag(tlv: TermRef<'_>) -> Result<u32, SelectedEncodeFailure> {
 }
 
 /// Selected lexical `asn1rt_nif:encode_ber_tlv/1` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "asn1rt_nif", name = "encode_ber_tlv", arity = 1, cost = 10)]
 pub fn encode_ber_tlv_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -505,7 +491,6 @@ pub fn encode_ber_tlv_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_encode_error<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,

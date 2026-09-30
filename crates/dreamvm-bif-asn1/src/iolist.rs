@@ -13,16 +13,15 @@
 //! tuple, etc.) cannot be flattened; OTP returns `badarg` in that case, which
 //! the caller surfaces.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge,
     TermRefWalkEvent, TermRefWalkVisit,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::RegionSetTermProjectionRejection;
 
 /// Why selected lexical iolist projection failed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SelectedIolistFailure {
     /// The resident value is not an iolist.
@@ -34,7 +33,7 @@ pub(crate) enum SelectedIolistFailure {
 }
 
 /// Flatten one selected lexical iolist without retaining a resident handle.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn flatten_iolist_ref(term: TermRef<'_>) -> Result<Vec<u8>, SelectedIolistFailure> {
     let mut out = Vec::new();
     let mut failure = None;
@@ -114,7 +113,6 @@ pub(crate) fn flatten_iolist_ref(term: TermRef<'_>) -> Result<Vec<u8>, SelectedI
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn prevalidate_iolist_spine(term: TermRef<'_>) -> Result<(), SelectedIolistFailure> {
     let mut tail_failure = None;
     let visit = term

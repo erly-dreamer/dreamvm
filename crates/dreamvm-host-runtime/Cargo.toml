@@ -29,7 +29,6 @@ beam = [
     "dep:tempfile",
     "dreamvm-rust-process/beam",
     "dreamvm-sched/beam",
-    "dreamvm-bif-os-mon/term-heap-kernel-migration",
     "dreamvm-ets/term-heap-kernel-migration",
 ]
 # Test-only forwarding for active selected scheduler composition tests. The

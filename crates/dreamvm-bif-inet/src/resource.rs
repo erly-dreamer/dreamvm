@@ -25,8 +25,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use dreamvm_term::Pid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
 use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
@@ -2289,7 +2288,7 @@ impl SocketInner {
     /// returned future completes, the reader can no longer publish an
     /// old-owner delivery; bytes observed across the transition remain in the
     /// shared framing buffer for a later re-arm.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) async fn quiesce_active_reader(&self) -> Result<(), ()> {
         self.arm_budget(dreamvm_resources::socket_delivery::ActiveMode::Passive);
         match passive_read_half(self).await {
@@ -2896,101 +2895,6 @@ fn port_data_message(
         list: !binary_mode,
         header,
     }
-}
-
-/// Build an Erlang string term (proper list of byte integers) from raw bytes,
-/// the payload shape a passive `recv` returns under `{mode, list}`. Used by the
-/// active-mode reader and the passive `recv` path to honour `{mode, list}` for
-/// raw and length/line framings.
-#[cfg(all(
-    not(feature = "term-heap-kernel-migration"),
-    not(feature = "test-observability")
-))]
-pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
-    let mut list = Term::nil();
-    for &b in bytes.iter().rev() {
-        list = Term::cons(Term::int(b as i64), list);
-    }
-    list
-}
-
-/// Instrumented copy of [`bytes_to_charlist`] for focused measurements.
-#[cfg(all(
-    not(feature = "term-heap-kernel-migration"),
-    feature = "test-observability"
-))]
-pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
-    crate::list_observability::record_bytes_to_charlist(bytes.len());
-    let mut list = Term::nil();
-    for &b in bytes.iter().rev() {
-        list = Term::cons(Term::int(b as i64), list);
-    }
-    list
-}
-
-/// Build the OTP-shaped payload term for a de-framed binary-mode payload,
-/// honouring `{header, N}`.
-///
-/// With `header == 0` the result is a plain binary `<<Bytes>>`. With
-/// `header == N > 0` the first `min(N, len)` bytes become a leading list of byte
-/// integers; if `N >= len` the whole payload is delivered as a *proper* list
-/// (no binary tail), otherwise the remaining `len - N` bytes form the binary
-/// tail (`[B0, .. | <<Rest>>]`). This mirrors `tcp_reply_binary_data` /
-/// `inet_async_binary_data` in OTP's `inet_drv.c` (lines 2774, 3182): the guard
-/// is `(mode == LIST || hsz > len)` -> whole payload as a list, else
-/// `STRING_CONS(hsz) ++ <<rest>>`.
-///
-/// Only called on the binary-mode path; in list mode the whole payload is
-/// already a charlist (`bytes_to_charlist`) and `header` is a no-op, matching
-/// OTP's `mode == LIST` short-circuit.
-#[cfg(all(
-    not(feature = "term-heap-kernel-migration"),
-    not(feature = "test-observability")
-))]
-pub(crate) fn binary_payload_with_header(bytes: &[u8], header: u32) -> Term {
-    let hsz = header as usize;
-    // hsz == 0: plain binary (the common case -- no leading list prefix).
-    if hsz == 0 {
-        return Term::binary(bytes.to_vec());
-    }
-    // hsz > len: whole payload as a proper list (OTP `hsz > len` short-circuit).
-    if hsz > bytes.len() {
-        return bytes_to_charlist(bytes);
-    }
-    // hsz <= len: first hsz bytes as a list prefix, the rest as a binary tail
-    // (improper list, possibly with an empty `<<>>` tail when hsz == len).
-    let mut term = Term::binary(bytes[hsz..].to_vec());
-    for &b in bytes[..hsz].iter().rev() {
-        term = Term::cons(Term::int(b as i64), term);
-    }
-    term
-}
-
-/// Instrumented copy of [`binary_payload_with_header`] for focused
-/// measurements.
-#[cfg(all(
-    not(feature = "term-heap-kernel-migration"),
-    feature = "test-observability"
-))]
-pub(crate) fn binary_payload_with_header(bytes: &[u8], header: u32) -> Term {
-    let hsz = header as usize;
-    // hsz == 0: plain binary (the common case -- no leading list prefix).
-    if hsz == 0 {
-        return Term::binary(bytes.to_vec());
-    }
-    // hsz > len: whole payload as a proper list (OTP `hsz > len` short-circuit).
-    if hsz > bytes.len() {
-        crate::list_observability::record_binary_payload_proper_list();
-        return bytes_to_charlist(bytes);
-    }
-    // hsz <= len: first hsz bytes as a list prefix, the rest as a binary tail
-    // (improper list, possibly with an empty `<<>>` tail when hsz == len).
-    crate::list_observability::record_binary_payload_list_prefix(hsz);
-    let mut term = Term::binary(bytes[hsz..].to_vec());
-    for &b in bytes[..hsz].iter().rev() {
-        term = Term::cons(Term::int(b as i64), term);
-    }
-    term
 }
 
 /// Map a read-side `std::io::Error` to an OTP POSIX reason atom name for the
@@ -4469,8 +4373,6 @@ pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    use dreamvm_term::ReprView;
 
     #[test]
     fn tcp_terminal_errno_normalization_matches_operation_and_shutdown_state() {
@@ -5311,95 +5213,6 @@ mod tests {
 
         assert!(socket_set_priority(&socket, -1).is_err());
         assert_eq!(read_kernel_opts(&socket).priority, Some(3));
-    }
-
-    /// `binary_payload_with_header` reproduces OTP's `inet_drv.c` `hsz` split
-    /// exactly (lines 2774 / 3182). The boundary is `hsz > len` (proper list)
-    /// vs `hsz <= len` (list prefix + binary tail, possibly `<<>>`).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_payload_with_header_matches_otp_boundary() {
-        // Decompose a payload term into (list-prefix bytes, Option<tail bytes>).
-        // `None` tail means a proper list (Nil terminator).
-        fn parts(t: &Term) -> (Vec<u8>, Option<Vec<u8>>) {
-            let mut prefix = Vec::new();
-            let mut cur = t.clone();
-            loop {
-                match cur.view() {
-                    ReprView::Cons(h, tail) => {
-                        let ReprView::Int(b) = h.view() else {
-                            panic!("prefix element not a byte int: {h:?}");
-                        };
-                        prefix.push(b as u8);
-                        cur = tail.clone();
-                    }
-                    ReprView::Binary(b) => return (prefix, Some(b.to_vec())),
-                    ReprView::Nil => return (prefix, None),
-                    other => panic!("unexpected tail: {other:?}"),
-                }
-            }
-        }
-
-        // header == 0: plain binary (empty list prefix, full binary tail).
-        let (p, tail) = parts(&binary_payload_with_header(b"abcde", 0));
-        assert!(p.is_empty());
-        assert_eq!(tail.as_deref(), Some(&b"abcde"[..]));
-
-        // hsz < len: N-byte list prefix + binary tail.
-        let (p, tail) = parts(&binary_payload_with_header(b"abcdefgh", 3));
-        assert_eq!(p, b"abc");
-        assert_eq!(tail.as_deref(), Some(&b"defgh"[..]));
-
-        // hsz == len: full list prefix + empty `<<>>` tail (NOT a proper list).
-        let (p, tail) = parts(&binary_payload_with_header(b"abc", 3));
-        assert_eq!(p, b"abc");
-        assert_eq!(tail.as_deref(), Some(&b""[..]));
-
-        // hsz > len: proper list, no binary tail.
-        let (p, tail) = parts(&binary_payload_with_header(b"abc", 10));
-        assert_eq!(p, b"abc");
-        assert_eq!(tail, None);
-    }
-
-    #[cfg(all(
-        not(feature = "term-heap-kernel-migration"),
-        feature = "test-observability"
-    ))]
-    #[test]
-    fn socket_list_construction_counts_are_exact_and_do_not_leak() {
-        use crate::{
-            SocketListConstructionCounts, reset_socket_list_construction_counts,
-            take_socket_list_construction_counts,
-        };
-
-        reset_socket_list_construction_counts();
-        let _ = bytes_to_charlist(b"abcd");
-        let _ = binary_payload_with_header(b"abcdef", 2);
-        let _ = binary_payload_with_header(b"xyz", 3);
-        let _ = binary_payload_with_header(b"uvw", 9);
-        let _ = binary_payload_with_header(b"plain", 0);
-
-        assert_eq!(
-            take_socket_list_construction_counts(),
-            SocketListConstructionCounts {
-                bytes_to_charlist_invocations: 2,
-                bytes_to_charlist_input_bytes: 7,
-                list_cells_constructed: 12,
-                binary_payload_list_prefix_branches: 2,
-                binary_payload_proper_list_branches: 1,
-            }
-        );
-        assert_eq!(
-            take_socket_list_construction_counts(),
-            SocketListConstructionCounts::default()
-        );
-
-        let _ = bytes_to_charlist(b"q");
-        reset_socket_list_construction_counts();
-        assert_eq!(
-            take_socket_list_construction_counts(),
-            SocketListConstructionCounts::default()
-        );
     }
 
     /// End-to-end active-mode delivery wakeup seam: a real loopback `{active,

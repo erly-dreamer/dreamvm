@@ -81,23 +81,21 @@
 //! and option structures. Each module documents its pointer and lifetime
 //! contract.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 mod address;
 mod atoms;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod dispatch;
+
 // Native `inet:getifaddrs/0` host-interface enumeration. Carries its own
 // module-scoped `#[allow(unsafe_code)]` for the `getifaddrs(3)` FFI walk (ADR
 // 0021). DREAM sockets are Resources, so OTP's `prim_inet:getifaddrs(Socket)`
 // `function_clause`s -- this shadows the Erlang path.
 mod getifaddrs;
 mod http_parser;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod inet_driver_selected;
 #[cfg(feature = "test-observability")]
 mod list_observability;
 mod monitor;
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod owned_reason_test_support;
 // Native `prim_net` host: the modern `net` API backend (ADR 0025). Intercepts
 // the `prim_net` public API (called cross-module from `net.erl`) so
@@ -110,9 +108,9 @@ mod net_nif;
 pub(crate) mod raw_sockopt;
 mod resolve;
 mod resource;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod selected_build;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod selected_controlling_process;
 // Native `gen_sctp` host. SCTP descriptors share the datagram registry with
 // `gen_udp`; only the wire format is its own.
@@ -137,9 +135,6 @@ mod tcp;
 mod trap;
 pub(crate) mod udp;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
-#[cfg(feature = "term-heap-kernel-migration")]
 pub use inet_driver_selected::{
     InetDriverBindEffectResult, InetDriverBindError, InetDriverBindRequest, InetDriverGetoptsError,
     InetDriverListenEffectResult, InetDriverListenError, InetDriverListenRequest,
@@ -151,14 +146,14 @@ pub use list_observability::{
     SocketListConstructionCounts, reset_socket_list_construction_counts,
     take_socket_list_construction_counts,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use monitor::InetMonitorDown;
 pub use monitor::{
     InetMonitorRegistry, clear_current_monitor_registry, set_current_monitor_registry,
 };
 pub use resource::{ListenerState, SocketState};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use selected_controlling_process::{
     SelectedInetControlAdmission, admit as admit_selected_inet_control,
@@ -177,47 +172,37 @@ pub use socket_nif::{
 // `prim_file:internal_get_nif_resource/1` builds this handle from the source
 // file's fd; `prim_socket:sendfile/5` (here) reads it back and retains it for
 // partial `/4` continuations.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use socket_nif::make_sendfile_file_handle;
+
 // Owner-EOL cleanup: closes sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tcp::close_owned_sockets_for_owner;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use tcp::close_owned_sockets_for_owner_with_owned_reason;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use tcp::close_owned_sockets_for_owner_with_reason;
+
 pub use tcp::{TcpRegistry, clear_current_tcp_registry, set_current_tcp_registry};
 // Per-VM UDP registry installed by the scheduler.
 pub use udp::{UdpRegistry, clear_current_udp_registry, set_current_udp_registry};
 // Hidden test support for exercising scheduler pinning against the real
 // listener registry.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use tcp::{test_close_listener, test_register_listener_owned};
+
 // Arm a `gen_tcp:connect` socket's default `{active, true}` reader on-slot.
 // Called by the scheduler right after a connect trap resumes (the connect trap
 // future runs off-slot and parks the mode for the scheduler to apply here).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use tcp::arm_pending_connect_active;
+
 // Cross-crate socket-fd extraction for prim_file:sendfile/8.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use tcp::extract_socket_fd;
+
 // Legacy controlling_process/2 flush leg: the pure shape-match predicate the
 // inverse-gated interpreter drives over the old owner's mailbox. The selected
 // default uses the scheduler-owned transaction instead.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use tcp::is_sync_input_message;
+
 // UDP equivalent of the above.
 pub use udp::close_owned_udp_for_owner;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use udp::close_owned_udp_for_owner_with_owned_reason;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use udp::close_owned_udp_for_owner_with_reason;
+
 // Default UDP flush predicate for gen_udp:controlling_process/2. The selected
 // composition classifies the same OTP shapes through its paused source.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use udp::is_udp_sync_input_message;
+
 // I/O-shaped trap adapters. The neutral scheduling machinery lives in
 // dreamvm-resources so unrelated layer-6 crates do not depend on networking.
 pub use trap::trap_io;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use trap::trap_io_build;

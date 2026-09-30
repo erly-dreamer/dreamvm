@@ -7,9 +7,7 @@ license.workspace = true
 description = "Native system metrics for Erlang's os_mon applications on DREAM"
 
 [features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-]
+default = []
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

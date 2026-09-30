@@ -44,17 +44,17 @@ use std::path::{Path, PathBuf};
 
 use crate::atoms::{atom_eafnosupport, atom_einval, atom_inet, atom_inet6, atom_nxdomain};
 use crate::trap::trap_blocking_build;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
     NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
     TermRefListVisit,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection, TermBuilder,
 };
@@ -63,7 +63,6 @@ use dreamvm_term::{
 // inet:getaddr and inet:getaddrs
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_addrs_result(
     addrs: Option<Vec<IpAddr>>,
     first_only: bool,
@@ -88,7 +87,6 @@ fn build_addrs_result(
     builder.select_result(result)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn native_ip<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     ip: IpAddr,
@@ -113,7 +111,6 @@ fn native_ip<'build>(
     builder.tuple(&values)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn native_list<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     values: &[NativeBuilt<'build>],
@@ -125,7 +122,6 @@ fn native_list<'build>(
     Ok(list)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn native_error(
     builder: &mut NativeBuild<'_, '_>,
     reason: erly_symbols::Atom,
@@ -136,7 +132,6 @@ fn native_error(
     builder.select(result)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn native_addrs_result(
     addrs: Option<Vec<IpAddr>>,
     first_only: bool,
@@ -162,7 +157,6 @@ fn native_addrs_result(
     builder.select(result)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedForwardHost {
     Direct(IpAddr),
     Name(String),
@@ -171,7 +165,7 @@ enum SelectedForwardHost {
 
 /// OTP's tuple clauses precede the `visible_string/1` clause. Only atoms and
 /// proper ASCII-visible lists can reach name resolution; binaries cannot.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_forward_host(
     host: TermRef<'_>,
 ) -> Result<SelectedForwardHost, SelectedReverseAddressFailure> {
@@ -231,20 +225,17 @@ fn selected_forward_host(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedAddrsReply {
     Addresses(Vec<IpAddr>),
     Nxdomain,
     SystemLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedAddrsResume {
     reply: SelectedAddrsReply,
     first_only: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for SelectedAddrsResume {
     fn resume(
         self: Box<Self>,
@@ -275,7 +266,6 @@ impl ResumeRecipe for SelectedAddrsResume {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_addrs_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -300,7 +290,6 @@ fn selected_addrs_terminal<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_one_address_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -322,7 +311,7 @@ fn selected_one_address_terminal<'call>(
 
 /// Keep the resolver's address order, including repeated addresses. The
 /// worker owns only Rust IP identities and never constructs a BEAM list.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 async fn selected_resolve_host(name: String, want_v6: bool) -> SelectedAddrsReply {
     let lookup = match tokio::net::lookup_host((name.as_str(), 0u16)).await {
         Ok(lookup) => lookup,
@@ -345,7 +334,6 @@ async fn selected_resolve_host(name: String, want_v6: bool) -> SelectedAddrsRepl
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_addrs_error<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -359,7 +347,7 @@ fn selected_addrs_error<'call>(
 
 /// Both exported timer-bearing entries share OTP's `getaddrs_tm/3` lexical
 /// decision. `getaddr_tm/3` selects only the first address in resolver order.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_addrs_bif<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -437,7 +425,7 @@ fn selected_addrs_bif<'call>(
 }
 
 /// `inet:getaddrs_tm/3` builds the full address list after host resolution.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs_tm", arity = 3, cost = 30)]
 pub fn bif_getaddrs_tm_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -448,7 +436,7 @@ pub fn bif_getaddrs_tm_3_selected<'call>(
 
 /// OTP `inet:getaddr_tm/3` calls `getaddrs_tm/3` and returns the first result.
 /// The timer is passed through without a local deadline, as for the list form.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddr_tm", arity = 3, cost = 30)]
 pub fn bif_getaddr_tm_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -458,7 +446,7 @@ pub fn bif_getaddr_tm_3_selected<'call>(
 }
 
 /// OTP `inet:getaddr/2` supplies an infinite timeout to `getaddr_tm/3`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddr", arity = 2, cost = 30)]
 pub fn bif_getaddr_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -468,7 +456,7 @@ pub fn bif_getaddr_2_selected<'call>(
 }
 
 /// OTP `inet:getaddrs/2` supplies an infinite timeout to `getaddrs_tm/3`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs", arity = 2, cost = 30)]
 pub fn bif_getaddrs_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -481,13 +469,11 @@ pub fn bif_getaddrs_2_selected<'call>(
 // inet:gethostbyaddr/1,2  (reverse DNS -- the inet_gethost_native path)
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedReverseAddressFailure {
     SystemLimit,
     Corrupt,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_reverse_projection<T>(
     result: Result<T, RegionSetTermProjectionRejection>,
 ) -> Result<T, SelectedReverseAddressFailure> {
@@ -499,7 +485,7 @@ fn selected_reverse_projection<T>(
 
 /// Project one reverse-address argument while the call still owns its roots.
 /// The worker receives only the copied IP identity, never a resident word.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_reverse_address(
     address: TermRef<'_>,
 ) -> Result<Option<IpAddr>, SelectedReverseAddressFailure> {
@@ -582,13 +568,11 @@ fn selected_reverse_address(
         .and_then(|text| text.parse().ok()))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedReverseResume {
     name: Option<String>,
     address: IpAddr,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for SelectedReverseResume {
     fn resume(
         self: Box<Self>,
@@ -601,7 +585,6 @@ impl ResumeRecipe for SelectedReverseResume {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_reverse_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -616,7 +599,6 @@ fn selected_reverse_terminal<'call>(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_reverse_bif<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -705,7 +687,7 @@ fn selected_reverse_bif<'call>(
 }
 
 /// The exported timer-bearing entry. OTP's arity-3 form is private.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr_tm", arity = 2, cost = 30)]
 pub fn bif_gethostbyaddr_tm_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -715,7 +697,7 @@ pub fn bif_gethostbyaddr_tm_2_selected<'call>(
 }
 
 /// OTP `inet:gethostbyaddr/1` passes a false timer to the timed entry.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 1, cost = 30)]
 pub fn bif_gethostbyaddr_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -725,7 +707,7 @@ pub fn bif_gethostbyaddr_1_selected<'call>(
 }
 
 /// OTP `inet:gethostbyaddr/2` validates timeout through `start_timer/1` first.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 2, cost = 30)]
 pub fn bif_gethostbyaddr_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -734,7 +716,6 @@ pub fn bif_gethostbyaddr_2_selected<'call>(
     selected_reverse_bif(call, args, true)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_reverse_result(
     name: Option<String>,
     ip: IpAddr,
@@ -769,7 +750,6 @@ fn build_reverse_result(
     builder.select_result(result)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn native_reverse_result(
     name: Option<String>,
     ip: IpAddr,
@@ -848,7 +828,7 @@ fn hosts_file_name_for(ip: IpAddr) -> Option<String> {
 /// shortened to the part before the first `.` (`do_gethostname/1`). DREAM has
 /// no port driver, so the bytecode path returns the `"nohost.nodomain"`
 /// fallback; this intercept reads the real OS hostname.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostname", arity = 0, cost = 3)]
 pub fn bif_gethostname_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -875,7 +855,7 @@ pub fn bif_gethostname_0_selected<'call>(
 /// with an atom module. DREAM's classic sockets are retained resources, while
 /// the module-socket clause requires only its outer tuple and module atom.
 /// Returns the full hostname (NOT shortened); `gethostname/0` shortens it.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostname", arity = 1, cost = 3)]
 pub fn bif_gethostname_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -916,14 +896,12 @@ pub fn bif_gethostname_1_selected<'call>(
     selected_hostname_terminal(call, args, os_hostname_full())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedHostnameSocket {
     Classic(dreamvm_term::ResourceRef),
     Module,
     Invalid,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hostname_socket(
     socket: TermRef<'_>,
 ) -> Result<SelectedHostnameSocket, RegionSetTermProjectionRejection> {
@@ -948,7 +926,6 @@ fn selected_hostname_socket(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hostname_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -970,7 +947,6 @@ fn selected_hostname_terminal<'call>(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hostname_install_exception(failure: NativeCallInstallRejection) -> ExceptionSpec {
     match failure {
         NativeCallInstallRejection::Allocation
@@ -981,7 +957,6 @@ fn selected_hostname_install_exception(failure: NativeCallInstallRejection) -> E
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hostname_raise<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,

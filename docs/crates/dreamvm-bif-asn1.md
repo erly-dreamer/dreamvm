@@ -40,6 +40,7 @@ shape. Same-layer workspace consumers may use this hidden byte-tree boundary
 to share BER acceptance, but it exposes neither raw `Term` construction nor
 certificate-schema interpretation.
 
+The ordinary provider has no migration selector.
 The three `#[bif]` declarations register lexical `NativeCall` and `BifArgs`
 bodies directly in the canonical inventory. The retired owning-term dispatch
 table and codec are deleted. Input walks retain the destination owner borrow,

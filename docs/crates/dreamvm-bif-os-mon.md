@@ -122,6 +122,7 @@ ordinary BIF table for those callbacks. Public metric MFAs are intentionally
 absent: they fall through to OTP bytecode and reach the workers through the
 normal client/server path.
 
+The ordinary provider has no migration selector.
 Both callbacks register through lexical `dreamvm-bif-traits` inventory.
 `init/1` validates its lexical nil argument before building the supervisor
 result under one destination-scoped return; `stop/1` stages `ok` before

@@ -85,7 +85,7 @@ mod per;
 /// The inventory rows share object files with these callbacks. The facade
 /// calls this link-only anchor before collecting distributed inventory so BER
 /// and PER cannot disappear under linker dead stripping.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {
@@ -97,7 +97,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     core::hint::black_box(providers).len()
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests {
     use core::task::{Context, Poll, Waker};
 

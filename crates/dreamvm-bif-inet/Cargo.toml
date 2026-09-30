@@ -7,12 +7,8 @@ license.workspace = true
 description = "Native Erlang TCP, inet, and socket operations for DREAM"
 
 [features]
-default = ["term-heap-kernel-migration"]
+default = []
 test-observability = []
-# Select the execution-word term boundary across the complete native provider
-# stack used by this crate.
-term-heap-kernel-migration = [
-]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

@@ -8,11 +8,10 @@ through `prim_socket`, and the modern `net` API through `prim_net`.
 
 The crate sits at layer 6. It translates BEAM terms into host networking
 operations and translates results, readiness notifications, and active-mode
-messages back into BEAM terms. The default composition publishes canonical
-`BifRegistration` inventory rows for converted bodies. The legacy
-[`BIF_REGISTRY`](../../crates/dreamvm-bif-inet/src/dispatch.rs) is compiled
-only without the selected feature. The selected feature also chooses the
-matching boundary in BIF traits, errors, GC, resources, and terms.
+messages back into BEAM terms. The ordinary composition publishes canonical lexical `BifRegistration`
+inventory rows. Owning-term provider callbacks, the private owning registry,
+and the runtime selector are absent. Host operations retain typed resources
+and host data; the destination process owns every constructed result.
 
 ## Responsibilities
 
@@ -135,8 +134,6 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   pauses delivery, forwards the matching mailbox prefix, and grants ownership
   to the live target. No delivery admitted before the cutoff can appear under
   the new owner, and no delivery admitted after it can return to the old owner.
-  The inverse-gated legacy path retargets the provider before an
-  interpreter-owned helper sweeps the old owner's mailbox.
 - Deferred active-HTTP charlists are process-lifecycle state: on-heap partial
   terms are GC roots, while `message_queue_data = off_heap` builds directly in
   independent fragments and stays outside heap/root accounting. The non-`Send`
@@ -217,12 +214,11 @@ paired selected `accept/1,2` keeps an accepted descriptor private across the
 trap and publishes it when the resumed destination build succeeds. The current
 selected parser covers explicit kernel and soft listen options; the kernel
 application default-listen environment and descriptor adoption still need a
-typed projection before the inverse callback can be deleted.
+typed projection for complete parity.
 The selected `connect/3,4` path detaches host, port, options, and an optional
 local bind before its DNS and connect trap. It publishes the connected typed
 resource after the destination accepts `{ok, Socket}`. The default-connect
-environment still needs the same typed admission work before the inverse route
-is removed. The selected `connect/3` also accepts OTP's overloaded sockaddr
+environment still needs the same typed admission work for complete parity. The selected `connect/3` also accepts OTP's overloaded sockaddr
 map form, while its address guard distinguishes binary input from `connect/4`.
 The selected `send/2` and `recv/2,3` paths detach iodata or framing state
 before asynchronous host I/O. They retain the typed socket across the trap,
@@ -285,10 +281,9 @@ its returned reference before publishing the monitor record. A liveness
 recheck after registration resolves a concurrent close with one `noproc` DOWN.
 Selected `inet:cancel_monitor/1` holds the registry lock while it installs its
 boolean terminal and retires the record, so a close cannot change the answer
-between lookup and cancellation. Only the inverse-gated legacy composition
-delivers through the old native-message inbox ABI. Its raw list and binary
-payload builders remain gated to that composition; selected active delivery
-retains host bytes and builds the mailbox term at the destination.
+between lookup and cancellation. Active delivery retains host bytes and
+builds the mailbox term at the destination; the old native-message inbox ABI
+and raw payload builders are absent.
 
 Selected async and blocking trap adapters retain only plain host data and a
 destination-scoped `ResumeRecipe`; their worker slots cannot retain `Term`,
@@ -517,8 +512,7 @@ delayed result before `enotconn`.
 same per-VM datagram registry as `gen_udp`, so registry lookup, `inet:close/1`,
 `inet:port/1`, `inet:sockname/1`, `inet:getstat/1,2`, `inet:info/1`, and
 owner-exit cleanup are the machinery the datagram host already provides. The
-inverse-gated legacy composition also provides the direct
-`controlling_process/2` route. The selected interpreter admits
+interpreter admits
 `gen_sctp:controlling_process/2` through the shared UDP resource transaction;
 its mailbox grammar forwards queued
 `{sctp, Socket, Address, Port, Payload}` values under the original owner.
@@ -535,7 +529,7 @@ socket through a bounded trap, races close and caller cancellation, and builds
 data and event tuples only under the destination owner. Its open path arms
 active delivery before registry publication, so a concurrent close always
 sees the delivery ID. The remaining direct SCTP operations still need selected
-providers before the inverse callbacks can be deleted.
+providers for complete parity.
 The selected `send/3,4`, `eof/2`, and `abort/2` paths project payload and
 association fields before a cancellable host send trap. Their outer guards
 match OTP's distinct record-or-integer send and record-only EOF/abort forms.
@@ -735,8 +729,8 @@ canonical local reference, then publishes the descriptor only after its
 return terminal installs. The selected `nif_close/1` likewise installs its
 terminal before retiring the registry slot, descriptor, and pending selects.
 `nif_finalize_close/1` completes the synchronous close path. These private
-entries follow the ordinary OTP wrappers; the inverse public callbacks remain
-until the rest of the modern socket provider is selected.
+entries follow the ordinary OTP wrappers. Modern socket operations without
+a canonical provider retain the compatibility gaps recorded below.
 The selected `nif_listen/2` applies the signed C backlog to the live host
 descriptor, preserves a retryable socket when the host refuses the call, and
 promotes a successful listener into reactor-owned typed state.
@@ -1130,8 +1124,8 @@ claims that the behavior is permanently out of scope.
   replacement for `prim_inet`, not a resource-returning `open` shim.
 - `gen_sctp` is hosted natively (see the supported surface above) with three
   deliberate boundaries. The default selected composition has no direct
-  `gen_sctp:controlling_process/2` producer; only the inverse-gated legacy
-  composition exposes that route. The address-bearing options `sctp_primary_addr`,
+  `gen_sctp:controlling_process/2` provider row; the interpreter admits the
+  current route through its shared UDP ownership transaction. The address-bearing options `sctp_primary_addr`,
   `sctp_set_peer_primary_addr`, `sctp_peer_addr_params`, `sctp_status`, and
   `sctp_get_peer_addr_info` answer `{error, einval}` where OTP answers the
   value: their kernel structures embed a `sockaddr_storage` under a
@@ -1411,35 +1405,12 @@ consume its registries, delivery predicates, and trap helpers at higher layers.
 
 ## Focused list-construction observation
 
-The non-default `test-observability` feature exposes caller-thread counters for
-legacy socket payload list construction. The raw builders are present only in
-the inverse-gated composition; selected destination builds do not increment
-these counters. The counters report `bytes_to_charlist`
-invocations and input bytes, total list cells requested by the observed
-builders, and the list-prefix and proper-list branches of
-`binary_payload_with_header`. Use the explicit reset and take operations around
-a focused run; taking the counts also clears them so consecutive runs do not
-inherit earlier work. Stopped caller-thread snapshots combine through
-`SocketListConstructionCounts::merge_from`, which adds each field with
-saturation and retains no payload or thread identity.
-
-This observation measures requested construction only. It does not report
-whether cells survive or move during garbage collection, does not establish
-which terms remain reachable, and does not retain term contents. The counters
-are local to the calling thread. Builds without `test-observability` contain
-neither their storage nor recording calls: the hot builders use separate,
-uninstrumented function bodies.
-
-The non-distributed daemon's stopped runtime packet takes this caller-thread
-state on every scheduler thread. In the inverse-gated composition it covers
-passive TCP list receive, including buffered completion and `trap_io_build`
-resume, plus passive binary payloads that use `{header, N}`. It is not a
-whole-socket-path counter. Active
-binary header construction runs in the Tokio socket reader, whose thread-local
-state is not joined as a scheduler snapshot. Active TCP and UDP list delivery
-build through `dreamvm-resources::socket_delivery`, outside these builders and
-outside this counter. Those paths need a separately owned cross-thread observer
-before the packet may claim them.
+The non-default `test-observability` feature retains the stopped-runtime
+socket-list counter snapshot shape. The removed owning payload builders were
+its producers, so those fields remain zero in canonical execution. They do
+not measure destination-owned socket payload construction, surviving cells,
+or cross-thread active delivery. Current semantic and ownership evidence uses
+the real socket differentials below.
 
 ## Verification
 

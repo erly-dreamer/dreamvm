@@ -20,16 +20,15 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{NativeBuild, NativeBuilt};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::RegionSetTermBuildRejection;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_symbols::Atom;
 
 /// Host-only result of one device-control read. No process term leaves the
 /// descriptor lock; the caller builds this value in its selected destination.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) enum SelectedIoctlRead {
     Integer(i32),
     Boolean(bool),
@@ -41,7 +40,6 @@ pub(crate) enum SelectedIoctlRead {
     Interfaces(Vec<(Vec<u8>, [u8; 16])>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_charlist<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     bytes: &[u8],
@@ -54,7 +52,6 @@ fn selected_charlist<'build>(
     Ok(list)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_integer<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     value: i64,
@@ -66,7 +63,6 @@ fn selected_integer<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_sockaddr<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     raw: [u8; 16],
@@ -118,7 +114,6 @@ fn selected_sockaddr<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hardware_family(family: u16) -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
@@ -141,7 +136,6 @@ fn selected_hardware_family(family: u16) -> Option<&'static str> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_build_ioctl_read<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     read: SelectedIoctlRead,
@@ -407,7 +401,6 @@ fn ioctl_ifconf(fd: impl AsFd) -> io::Result<Vec<IfReq>> {
     Ok(out)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ioctl_nullary(
     fd: impl AsFd,
     name: &str,
@@ -432,7 +425,6 @@ pub(crate) fn selected_ioctl_nullary(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ioctl_by_index(
     fd: impl AsFd,
     request: libc::c_ulong,
@@ -443,7 +435,6 @@ pub(crate) fn selected_ioctl_by_index(
     Ok(SelectedIoctlRead::InterfaceName(req.name_string()))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ioctl_by_name(
     fd: impl AsFd,
     name: &str,
@@ -461,13 +452,11 @@ pub(crate) fn selected_ioctl_by_name(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedIoctlWrite {
     Integer(i32),
     Sockaddr([u8; 16]),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ioctl_set(
     fd: impl AsFd,
     request: libc::c_ulong,
@@ -485,7 +474,7 @@ pub(crate) fn selected_ioctl_set(
 /// Keep OTP's GET-before-flag-map-validation order within one descriptor lock.
 /// The caller's decoder borrows the lexical process argument only after the
 /// host has returned the current flags, and no process term enters this owner.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn selected_ioctl_set_flags<E>(
     fd: impl AsFd,
     request: libc::c_ulong,
@@ -493,11 +482,7 @@ pub(crate) fn selected_ioctl_set_flags<E>(
     decode: impl FnOnce() -> Result<Vec<(i32, bool)>, E>,
 ) -> io::Result<Result<(), E>> {
     let mut req = IfReq::named(interface);
-    ioctl_ifreq(
-        fd.as_fd(),
-        libc::SIOCGIFFLAGS as libc::c_ulong,
-        &mut req,
-    )?;
+    ioctl_ifreq(fd.as_fd(), libc::SIOCGIFFLAGS as libc::c_ulong, &mut req)?;
     let changes = match decode() {
         Ok(changes) => changes,
         Err(error) => return Ok(Err(error)),

@@ -13,7 +13,7 @@ fault-inject = []
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet", features = ["term-heap-kernel-migration"] }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }

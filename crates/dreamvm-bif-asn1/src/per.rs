@@ -36,15 +36,13 @@
 //! rightmost bits of that byte still unassigned (`1..=8`); bits fill from the
 //! most-significant end.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 
 /// The integer error code `encode_per_complete` surfaces in the
@@ -58,7 +56,7 @@ use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
 
 /// Selected lexical `asn1rt_nif:encode_per_complete/1` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "asn1rt_nif",
     name = "encode_per_complete",
@@ -103,7 +101,6 @@ pub fn encode_per_complete_selected<'call>(
         .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_per_error<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -117,7 +114,6 @@ fn selected_per_error<'call>(
     .unwrap_or_else(|failure| selected_terminal_failure(call, failure))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_terminal_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -137,7 +133,6 @@ fn selected_terminal_failure<'call>(
         .expect("a rejected prepublication build leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_access_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: BifArgAccessRejection,

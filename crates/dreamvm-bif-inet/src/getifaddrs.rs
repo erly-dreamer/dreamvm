@@ -34,19 +34,18 @@
 use std::collections::HashMap;
 use std::ffi::CStr;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeCallInstallRejection,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::RegionSetTermBuildRejection;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_symbols::Atom;
 
 /// `inet:getifaddrs() -> {ok, [{Ifname, Ifopts}]} | {error, posix()}`.
 ///
 /// OTP: `inet:getifaddrs/0` and `prim_inet:comp_ifaddrs/1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "inet", name = "getifaddrs", arity = 0, cost = 30)]
 pub fn bif_getifaddrs_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -96,7 +95,6 @@ pub fn bif_getifaddrs_0_selected<'call>(
     .unwrap_or_else(|failure| selected_raise(call, selected_install_failure(failure)))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_install_failure(failure: NativeCallInstallRejection) -> ExceptionSpec {
     match failure {
         NativeCallInstallRejection::Allocation
@@ -107,7 +105,6 @@ fn selected_install_failure(failure: NativeCallInstallRejection) -> ExceptionSpe
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_raise<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -116,7 +113,6 @@ fn selected_raise<'call>(
         .expect("one selected inet:getifaddrs BIF installs at most one terminal")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_charlist<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     bytes: &[u8],
@@ -129,7 +125,6 @@ fn build_charlist<'build>(
     Ok(list)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_option<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     option: HostOption,
