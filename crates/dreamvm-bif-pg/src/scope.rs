@@ -1,4 +1,4 @@
-//! Async pg client wrapper used by the client-side BIF dispatch.
+//! Source-free async pg client for querying a remote peer.
 //!
 //! [`PgScope`]`<A>` wraps an `erly_pg_tokio::PgClient<A>` connected to a remote
 //! peer running the pg server, and exposes async query methods for the three
@@ -8,15 +8,13 @@
 //! - [`PgScope::get_members`] returns `Vec<erly_symbols::Pid>`
 //! - [`PgScope::get_local_members`] returns `Vec<erly_symbols::Pid>`
 //!
-//! These methods return `erly_etf`-layer values; the DREAM-term conversion
-//! happens in [`crate::dispatch`] after the async call returns.
+//! These methods return portable ETF values and canonical protocol identities.
+//! They do not borrow a process heap or install a runtime BIF provider.
 //!
 //! ## Sharing one client
 //!
-//! `PgClient` takes `&self` on queries but the BIF dispatch layer needs to
-//! share one connection across multiple calls. An `Arc` lets the default
-//! runtime's `PgBifDispatch` hand out cloneable scope references
-//! without serializing whole network round trips.
+//! `PgClient` takes `&self` on queries. An `Arc` lets callers share one
+//! connection without serializing whole network round trips.
 //!
 //! The client is safe to share directly because its async driver task owns the
 //! mutable distribution adapter and RPC correlation state. Each query sends a
@@ -28,7 +26,7 @@
 //! [`PgScope`] is generic over `A: AsyncAdapter + Send + 'static`. Production
 //! code instantiates `PgScope<erly_erldist_tokio::DistConnection>`; tests
 //! substitute a `MockAsyncAdapter`. Both share the same query paths and
-//! dispatch code.
+//! client wrapper.
 //!
 //! ## `Send + Sync + 'static` bound
 //!
