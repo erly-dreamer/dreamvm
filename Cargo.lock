@@ -1383,6 +1383,7 @@ dependencies = [
  "erly-file-host-core",
  "erly-symbols",
  "inventory",
+ "nix",
  "num-bigint",
  "num-traits",
  "rustix",

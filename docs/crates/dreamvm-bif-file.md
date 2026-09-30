@@ -580,3 +580,16 @@ Selected `get_handle/1` returns the native descriptor bytes under that same
 owner and lock. Unix uses the native C `int` representation; Windows uses its
 native handle representation, as in OTP's `efile_get_handle`. The returned
 bytes remain opaque and do not duplicate the descriptor or its ownership.
+
+Selected `prim_file:advise/4` and `allocate/3` resolve the controlling
+resource before classifying their rooted range arguments. Both dirty-I/O
+operations serialize with close and owner-down on the same descriptor lock,
+check cancellation before a native effect, and leave the logical position
+and read-ahead cache intact. Nonnumeric ranges return `badarg`; negative,
+floating, or out-of-range numbers and invalid advice return `einval`.
+Allocation preserves native errors and retries interrupted calls. Linux
+uses safe `rustix` allocation followed by the safe `nix` POSIX fallback,
+as in OTP's Unix file implementation. Windows allocation returns `enotsup`;
+advice is a successful recommendation there. On Unix the pinned OTP
+`efile_advise` treats positive POSIX advice errors as success, and the
+selected worker preserves that result.

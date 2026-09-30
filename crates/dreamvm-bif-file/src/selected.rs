@@ -2559,6 +2559,8 @@ enum HandleOperation {
     Truncate,
     Sync,
     Datasync,
+    Advise,
+    Allocate,
     ReadHandleInfo,
     ReadHandleInfoOptions,
     GetHandle,
@@ -2583,6 +2585,8 @@ impl YieldingBifSeed for HandleSeed {
             | HandleOperation::Read
             | HandleOperation::Position
             | HandleOperation::ReadHandleInfoOptions => 2,
+            HandleOperation::Allocate => 3,
+            HandleOperation::Advise => 4,
         }
     }
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
@@ -2608,6 +2612,12 @@ impl YieldingBifSeed for HandleSeed {
                 HandleOperation::Read | HandleOperation::Position
             )
             .then(|| roots[1]),
+            range: matches!(
+                self.operation,
+                HandleOperation::Allocate | HandleOperation::Advise
+            )
+            .then(|| (roots[1], roots[2])),
+            advice: matches!(self.operation, HandleOperation::Advise).then(|| roots[3]),
             metadata: match self.operation {
                 HandleOperation::ReadHandleInfo => Some(MetadataOptions {
                     opts: None,
@@ -2631,6 +2641,8 @@ struct HandleContinuation {
     bytes: Option<ByteCollector>,
     size: Option<YieldingRootId>,
     metadata: Option<MetadataOptions>,
+    range: Option<(YieldingRootId, YieldingRootId)>,
+    advice: Option<YieldingRootId>,
 }
 
 impl YieldingBifContinuation for HandleContinuation {
@@ -2708,7 +2720,30 @@ impl YieldingBifContinuation for HandleContinuation {
         } else {
             None
         };
+        let range = if let Some((offset, length)) = self.range.take() {
+            let range = (context.number(offset)?, context.number(length)?);
+            context.release_root(offset)?;
+            context.release_root(length)?;
+            Some(range)
+        } else {
+            None
+        };
+        let advice = if let Some(root) = self.advice.take() {
+            let advice = context.atom_identity(root)?;
+            context.release_root(root)?;
+            advice
+        } else {
+            None
+        };
         let request = match self.operation {
+            HandleOperation::Allocate => {
+                let (offset, length) = range.ok_or(YieldingResumeFailure::InvalidRoot)?;
+                crate::handles::SelectedHandleRequest::Allocate(handle, offset, length)
+            }
+            HandleOperation::Advise => {
+                let (offset, length) = range.ok_or(YieldingResumeFailure::InvalidRoot)?;
+                crate::handles::SelectedHandleRequest::Advise(handle, offset, length, advice)
+            }
             HandleOperation::GetHandle => crate::handles::SelectedHandleRequest::GetHandle(handle),
             HandleOperation::ReadHandleInfo | HandleOperation::ReadHandleInfoOptions => {
                 let time = self
@@ -2969,4 +3004,41 @@ pub fn prim_file_get_handle_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
     start_handle(HandleOperation::GetHandle, caller, call, process)
+}
+
+/// Recommend an access pattern for a controlled descriptor without changing its position.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "advise",
+    arity = 4,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_advise_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::Advise, caller, call, process)
+}
+
+/// Allocate a descriptor range without changing its current position.
+/// Native allocation failures are returned as POSIX error tuples.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "allocate",
+    arity = 3,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_allocate_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::Allocate, caller, call, process)
 }

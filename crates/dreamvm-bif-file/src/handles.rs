@@ -446,6 +446,17 @@ pub(crate) enum SelectedHandleRequest {
     ),
     Truncate(Arc<PrimFileHandle>),
     Sync(Arc<PrimFileHandle>, bool),
+    Allocate(
+        Arc<PrimFileHandle>,
+        Option<RegionSetNumber>,
+        Option<RegionSetNumber>,
+    ),
+    Advise(
+        Arc<PrimFileHandle>,
+        Option<RegionSetNumber>,
+        Option<RegionSetNumber>,
+        Option<erly_symbols::Atom>,
+    ),
     Close(Arc<PrimFileHandle>),
     Write(Arc<PrimFileHandle>, Option<Vec<u8>>),
     Read(Arc<PrimFileHandle>, Option<RegionSetNumber>),
@@ -561,6 +572,12 @@ pub(crate) fn selected_handle_io(
                     Err(error) => crate::reply::selected_error_posix(io_error_to_posix(&error)),
                 },
             );
+        }
+        SelectedHandleRequest::Allocate(handle, offset, length) => {
+            return selected_range_io(&handle, offset, length, None, &token);
+        }
+        SelectedHandleRequest::Advise(handle, offset, length, advice) => {
+            return selected_range_io(&handle, offset, length, Some(advice), &token);
         }
         SelectedHandleRequest::Read(handle, size) => {
             return selected_read(&handle, Some(size), &token);
@@ -885,5 +902,117 @@ mod selected_worker_tests {
         assert_eq!(file.metadata().unwrap().len(), 6);
         assert_eq!(file.stream_position().unwrap(), 4);
         assert_eq!(handle.read_state.lock().unwrap().buffer, b"cd");
+    }
+}
+
+// The resource lock precedes argument validation, as in file_handle_wrapper.
+fn selected_range_io(
+    handle: &PrimFileHandle,
+    offset: Option<RegionSetNumber>,
+    length: Option<RegionSetNumber>,
+    advice: Option<Option<erly_symbols::Atom>>,
+    cancel: &dreamvm_resources::CancelToken,
+) -> crate::trap::FileTrapTerminal {
+    use crate::trap::{FileReply, FileTrapTerminal};
+    use num_traits::ToPrimitive;
+    let reply = |value| FileTrapTerminal::Return(value);
+    let guard = handle.file_ref().lock().expect("file range lock poisoned");
+    if cancel.is_cancelled() {
+        return reply(FileReply::error_named("closed"));
+    }
+    let Some(file) = guard.as_ref() else {
+        return reply(FileReply::error_named("einval"));
+    };
+    let (Some(offset), Some(length)) = (offset, length) else {
+        return reply(FileReply::error_named("badarg"));
+    };
+    let integer = |number: RegionSetNumber| match number {
+        RegionSetNumber::Small(value) => Some(value),
+        RegionSetNumber::BigInt(value) => value.to_i64(),
+        RegionSetNumber::Float(_) => None,
+    };
+    let (Some(offset), Some(length)) = (integer(offset), integer(length)) else {
+        return reply(FileReply::error_named("einval"));
+    };
+    if offset < 0 || length < 0 {
+        return reply(FileReply::error_named("einval"));
+    }
+    if let Some(advice) = advice {
+        let name = advice.as_ref().map(erly_symbols::Atom::as_str);
+        if !matches!(
+            name,
+            Some("normal" | "random" | "sequential" | "will_need" | "dont_need" | "no_reuse")
+        ) {
+            return reply(FileReply::error_named("einval"));
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::Advice;
+            let advice = match name {
+                Some("normal") => Advice::Normal,
+                Some("random") => Advice::Random,
+                Some("sequential") => Advice::Sequential,
+                Some("will_need") => Advice::WillNeed,
+                Some("dont_need") => Advice::DontNeed,
+                Some("no_reuse") => Advice::NoReuse,
+                _ => unreachable!("validated advice"),
+            };
+            // OTP checks posix_fadvise for a negative result, although POSIX
+            // returns positive errno values. Preserve its successful result.
+            let _ = rustix::fs::fadvise(
+                file,
+                offset as u64,
+                std::num::NonZeroU64::new(length as u64),
+                advice,
+            );
+        }
+        return reply(FileReply::ok());
+    }
+    #[cfg(unix)]
+    {
+        let result = loop {
+            let result = rustix::fs::fallocate(
+                file,
+                rustix::fs::FallocateFlags::empty(),
+                offset as u64,
+                length as u64,
+            );
+            if result != Err(rustix::io::Errno::INTR) {
+                break result;
+            }
+            if cancel.is_cancelled() {
+                return reply(FileReply::error_named("closed"));
+            }
+        };
+        // Linux OTP retries any failed fallocate through posix_fallocate.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let result = if result.is_err() {
+            loop {
+                if cancel.is_cancelled() {
+                    return reply(FileReply::error_named("closed"));
+                }
+                let result = nix::fcntl::posix_fallocate(file, offset, length)
+                    .map_err(|error| rustix::io::Errno::from_raw_os_error(error as i32));
+                if result != Err(rustix::io::Errno::INTR) {
+                    break result;
+                }
+                if cancel.is_cancelled() {
+                    return reply(FileReply::error_named("closed"));
+                }
+            }
+        } else {
+            result
+        };
+        return reply(match result {
+            Ok(()) => FileReply::ok(),
+            Err(error) => crate::reply::selected_error_posix(io_error_to_posix(
+                &std::io::Error::from_raw_os_error(error.raw_os_error()),
+            )),
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        reply(FileReply::error_named("enotsup"))
     }
 }
