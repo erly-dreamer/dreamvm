@@ -512,10 +512,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn prepare_resident_rustler_terminal(
         &mut self,
         call: &ResidentProcessBifCall,
-        module: erly_symbols::Atom,
-        function: erly_symbols::Atom,
-        badarg: erly_symbols::Atom,
-        panicked: erly_symbols::Atom,
+        module: &'static str,
+        function: &'static str,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self.resident_rustler_call_mut(call)?;
         if matches!(holder.stage, ResidentRustlerCallStage::Terminal { .. }) {
@@ -530,8 +528,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             outcome => {
                 let (reason, code) = match outcome {
                     Outcome::Raise(reason) => (reason.clone(), 0),
-                    Outcome::BadArg => (std::sync::Arc::new(Document::Atom(badarg)), 3),
-                    Outcome::Panicked => (std::sync::Arc::new(Document::Atom(panicked)), 0),
+                    Outcome::BadArg => (std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known("badarg"))), 3),
+                    Outcome::Panicked => (std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known("nif_panicked"))), 0),
                     Outcome::Return(_) => unreachable!("returns use the first terminal branch"),
                 };
                 let mut args = Vec::new();
@@ -542,8 +540,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 roles.try_reserve_exact(4)
                     .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 roles.push(reason);
-                roles.push(std::sync::Arc::new(Document::Atom(module)));
-                roles.push(std::sync::Arc::new(Document::Atom(function)));
+                roles.push(std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known(module))));
+                roles.push(std::sync::Arc::new(Document::Atom(erly_symbols::Atom::known(function))));
                 roles.push(std::sync::Arc::new(Document::flat_list(args,
                     std::sync::Arc::new(Document::Nil))));
                 (std::sync::Arc::new(Document::Tuple(roles)), true, code)

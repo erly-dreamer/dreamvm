@@ -37451,23 +37451,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if !task.interp.resident_rustler_call_needs_detach(&call)? {
             let entry = process_table.entry_view(call.bif().slot())
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-            let atoms = self.context.state.arc_atom_table();
-            let terminal_atoms = (|| {
-                Ok::<_, ()>((
-                    atoms.intern(entry.module).map_err(|_| ())?.atom().clone(),
-                    atoms.intern(entry.function).map_err(|_| ())?.atom().clone(),
-                    atoms.intern("badarg").map_err(|_| ())?.atom().clone(),
-                    atoms.intern("nif_panicked").map_err(|_| ())?.atom().clone(),
-                ))
-            })();
-            let (module, function, badarg, panicked) = match terminal_atoms {
-                Ok(atoms) => atoms,
-                Err(()) => return Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
-                    resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
-                }),
-            };
             if let Err(failure) = task.interp.prepare_resident_rustler_terminal(
-                &call, module, function, badarg, panicked) {
+                &call, entry.module, entry.function) {
                 return if matches!(failure, ResidentStatelessBifFailure::HolderAllocation) {
                     Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                         resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
