@@ -6313,6 +6313,7 @@ struct SelectedCallTraceEvaluationHolder {
     pending_emission: Option<SelectedCallTracePendingEmission>,
     armed_return_trace: Option<Box<ReturnTraceMark>>,
     arguments_source: Option<SelectedCallTraceSource>,
+    exact_inputs: Option<selected_call_trace::ExactInputs>,
 }
 
 /// Same-IP holder for one selected process send and its bounded detach.
@@ -55358,6 +55359,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 armed_return_trace: None,
                 arguments_source: requires_arguments
                     .then(|| SelectedCallTraceSource::Building(self.process.nil_word)),
+                exact_inputs: None,
             });
         }
 
@@ -55376,6 +55378,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     resume_ip: self.process.ip,
                     allocation_retry: false,
                 });
+            }
+            if holder.exact_inputs.is_some() {
+                let holder = self
+                    .process
+                    .selected_call_trace
+                    .as_mut()
+                    .expect("retained exact call request");
+                let budget = usize::try_from(self.process.fcalls.max(1))
+                    .unwrap_or(1)
+                    .min(64);
+                let progress = holder
+                    .exact_inputs
+                    .as_mut()
+                    .expect("retained exact call request")
+                    .resume(
+                        holder.workspace.as_ref().expect("retained ETS evaluator"),
+                        budget,
+                    );
+                match progress {
+                    Ok(selected_call_trace::Progress::Pending {
+                        work_charged,
+                        allocation_retry,
+                    }) => {
+                        self.process
+                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        return Err(InterpError::SelectedTraceSemanticService {
+                            resume_ip: self.process.ip,
+                            allocation_retry,
+                        });
+                    }
+                    Ok(selected_call_trace::Progress::Ready {
+                        work_charged,
+                        reply,
+                    }) => {
+                        holder.exact_inputs = None;
+                        if holder
+                            .workspace
+                            .as_mut()
+                            .expect("retained ETS evaluator")
+                            .accept_reply(reply)
+                            .is_err()
+                        {
+                            self.process.selected_call_trace = None;
+                            return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
+                        }
+                        self.process
+                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                        return Err(InterpError::SelectedTraceSemanticService {
+                            resume_ip: self.process.ip,
+                            allocation_retry: false,
+                        });
+                    }
+                    Err(_) => {
+                        self.process.selected_call_trace = None;
+                        return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
+                    }
+                }
             }
             if holder.pending_emission.is_some() {
                 return Err(InterpError::SelectedCallTraceEmissionRequested {
@@ -55472,6 +55531,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             work_charged,
                             request,
                         }) => {
+                            if matches!(
+                                request.operation(),
+                                SelectedTraceSemanticOperation::ExactInputs { .. }
+                            ) {
+                                let holder = self
+                                    .process
+                                    .selected_call_trace
+                                    .as_mut()
+                                    .expect("retained exact call request");
+                                let Some(SelectedCallTraceSource::Ready(source)) =
+                                    holder.arguments_source.as_ref()
+                                else {
+                                    return Err(
+                                        SelectedCallTraceEmissionFailure::ProgramGeneration.into(),
+                                    );
+                                };
+                                holder.exact_inputs = Some(
+                                    selected_call_trace::ExactInputs::new(request, source.clone())
+                                        .map_err(|_| {
+                                            SelectedCallTraceEmissionFailure::ProgramGeneration
+                                        })?,
+                                );
+                                self.process.charge_reductions(
+                                    u32::try_from(work_charged).unwrap_or(u32::MAX),
+                                );
+                                return Err(InterpError::SelectedTraceSemanticService {
+                                    resume_ip: self.process.ip,
+                                    allocation_retry: false,
+                                });
+                            }
                             let (reply, semantic_work, allocation_retry) = {
                                 let workspace = self
                                     .process

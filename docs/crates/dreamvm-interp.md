@@ -68,6 +68,15 @@ The former native statepoint and parked-parent zero-root reservations are
 deleted with their runtime owners; the root inventory classifies only the
 remaining current execution boundaries.
 
+Selected call tracing prepares one argument list from the exact live register
+prefix in the process heap, then detaches that list through the bounded cohort
+session. Its source root and detach roots participate in the complete running
+inventory. Every route observes the same canonical immutable argument source,
+and publication retries retain its existing destination recipe before callee
+entry. Repeated match variables retain the ETS semantic request while the
+existing term comparison workspace resolves exact source paths in bounded
+slices. The ETS workspace remains the sole match evaluator.
+
 ## Process state
 
 `ProcessImpl<P>` contains the execution state that belongs to one BEAM process:

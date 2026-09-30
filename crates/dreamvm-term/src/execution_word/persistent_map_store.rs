@@ -14,6 +14,11 @@
 //! value retains an independently retireable Fragment cohort or nested Store
 //! edge.
 
+mod owned_comparison;
+pub use owned_comparison::{
+    OwnedTermExactCompareFailure, OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
+};
+
 use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
@@ -6316,13 +6321,17 @@ pub(super) enum OwnedSemanticRoleProgress {
 /// Each resume reborrows the prepared source, validates one child, and leaves
 /// the previous locus intact if that projection rejects.
 struct OwnedSemanticRoleCursor {
-    steps: Box<[usize]>,
+    steps: std::collections::VecDeque<usize>,
     next_step: usize,
     locus: OwnedSemanticValueLocus<PreparedSemanticObject>,
 }
 
 impl OwnedSemanticRoleCursor {
     fn new(steps: Box<[usize]>) -> Self {
+        Self::new_deque(Vec::from(steps).into())
+    }
+
+    fn new_deque(steps: std::collections::VecDeque<usize>) -> Self {
         Self {
             steps,
             next_step: 0,

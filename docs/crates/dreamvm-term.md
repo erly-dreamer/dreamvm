@@ -30,6 +30,11 @@ no live owner grows before a later fallible map append.
   remain private.
 - Fragment roots and `OwnedTerm` retain complete detached values. A public
   owned value never borrows a process heap or a running execution word.
+- Exact comparisons over detached source paths use the existing bounded
+  cross-backing census, Fragment and Store schedules, role cursor, and pair
+  cursor. Storage refusal retains the canonical sources and unconsumed work.
+  The call-trace host uses this workspace to settle repeated match variables;
+  no resident word or borrowed semantic view crosses a scheduler slice.
 - A bounded map-pair projection visits Flat and Hybrid maps under one owner
   borrow. It returns only copied atom, integer, small-tuple, and short binary
   fields for lexical consumers; neither resident words nor Store roots escape.

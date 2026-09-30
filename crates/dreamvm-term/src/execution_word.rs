@@ -22,7 +22,10 @@ mod persistent_map;
     reason = "the closed persistent store remains private until its B5 descriptor cutover"
 )]
 mod persistent_map_store;
-pub use persistent_map_store::LexicalBoundedMapField;
+pub use persistent_map_store::{
+    LexicalBoundedMapField, OwnedTermExactCompareFailure, OwnedTermExactCompareProgress,
+    OwnedTermExactCompareWorkspace,
+};
 mod persistent_term_store;
 mod portable_hash_stream;
 mod region_set;
