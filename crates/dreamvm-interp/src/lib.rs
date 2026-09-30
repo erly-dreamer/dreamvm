@@ -65032,6 +65032,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 ResidentEtsInfoValue::Atom(erly_symbols::Atom::known("undefined"))
                             }
                             ResidentEtsTableLookup::Invariant
+                            | ResidentEtsTableLookup::Foreign
                             | ResidentEtsTableLookup::InvalidReference => {
                                 return Some(Err(InterpError::EtsSettlementFailed(
                                     ResidentEtsFailure::Table,
