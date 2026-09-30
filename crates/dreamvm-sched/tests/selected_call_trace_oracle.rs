@@ -19,7 +19,7 @@ use dreamvm_bif_traits::{
     NativeCallBackend, NativeCallBackendRejection, NativeCallBrand, RegionTermRefPairVisitor,
     RegionTermRefVisitor, TermScope, TermScopeBackend,
 };
-use dreamvm_error::BifVisibility;
+use dreamvm_bif_traits::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::{GcRequest, ProcessBifContext, ProcessTable, ResidentOps, SpawnOpts};
 #[cfg(feature = "test-observability")]
@@ -95,7 +95,7 @@ fn source_detach_bif_table() -> BifTable {
             arity,
             cost_model: BifCostModel::Constant(1),
             func: unexpected_fixture_bif,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
             capability: None,
             visibility: BifVisibility::Public,
             native_impl: env!("CARGO_PKG_NAME"),
