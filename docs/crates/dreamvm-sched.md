@@ -3457,3 +3457,9 @@ normal home restores its original host CPU mask and retires its realized
 binding before that thread can enter another host task. Binding prior-result
 heap preparation runs without the setter lock; checked owner generation is
 revalidated before the allocation-free return and policy publication.
+
+Ordinary stateless cons results first use the existing bounded nonmoving
+writer under exact source pins. That path preserves the declared BIF cost and
+does not enumerate unrelated execution roots. Capacity misses retain their
+prepared receipt, precharge the existing moving transaction, and admit the
+complete running inventory before growth and semantic refresh.

@@ -26624,6 +26624,149 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         use dreamvm_interp::ResidentStatelessBifFailure;
 
+        if plan.is_bounded_cons_build() {
+            use dreamvm_gc::{
+                ProcessRegionConsBuildAttempt as Attempt, ProcessRegionConsGrowthFailure as Failure,
+            };
+            let atom_table = self.context.state.arc_atom_table();
+            let lease = self.context.state.term_domain_lease();
+            let pending = match heap_scope
+                .try_bounded_cons_build(lease, plan, pins, |atom: erly_symbols::Atom| {
+                    atom_table.intern(atom.as_str())
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            {
+                Attempt::Appended(built) => return Ok(RunningResidentStatelessBuild {
+                    built, retirement_incident: false,
+                }),
+                Attempt::NeedsGrowth(pending) => pending,
+            };
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let slab_extent = task.interp.resident_yielding_root_storage_extent()
+                .map_err(|_| ResidentStatelessBifFailure::RootInventory)?;
+            let root_plan = RootCountPlan::running(
+                self.process(),
+                &task.interp,
+                x_extent,
+                y_extent,
+            );
+            // Some signal and deferred-build entries retain no roots. Their
+            // physical extents still participate in immutable and mutable walks.
+            let process = self.process();
+            let process_walk_extent = process
+                .inbox
+                .entry_count()
+                .saturating_add(process.inbox.pending_signal_len())
+                .saturating_add(
+                    process
+                        .rare_opt()
+                        .map_or(0, |rare| rare.deferred_message_builders.len()),
+                );
+            // Charge the entire completed count pass before growth preparation
+            // can refuse, including holders and physical holes outside X/Y.
+            let count_work = x_extent
+                .saturating_add(y_extent)
+                .saturating_add(root_plan.capacity())
+                .saturating_add(slab_extent)
+                .saturating_add(process_walk_extent.saturating_mul(2));
+            let count_reductions = u32::try_from(count_work.div_ceil(32)).unwrap_or(u32::MAX);
+            task
+                .interp
+                .charge_resident_stateless_bif_cost(count_reductions);
+            heap_scope
+                .charge_bounded_cons_growth_attempt(lease, &pending, root_plan.capacity(), |work| {
+                    let reductions = u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX);
+                    task
+                        .interp
+                        .charge_resident_stateless_bif_cost(reductions);
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            // Inventory refusal can follow a partial slot enumeration. Charge
+            // the entire exact traversal bound before lending mutable roots.
+            let inventory_work = root_plan
+                .capacity()
+                .saturating_mul(2)
+                .saturating_add(slab_extent)
+                .saturating_add(process_walk_extent.saturating_mul(2));
+            let inventory_reductions =
+                u32::try_from(inventory_work.div_ceil(32)).unwrap_or(u32::MAX);
+            task
+                .interp
+                .charge_resident_stateless_bif_cost(inventory_reductions);
+            let authority = task
+                .interp
+                .current_dispatch_literal_semantic_authority();
+            let outcome = match authority {
+                Some(authority) => authority.consume(|capability| {
+                    let capability = Some(capability);
+                    self.with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            let mut zero_roots = None;
+                            let outcome = heap_scope.grow_bounded_cons_build(
+                                term_lease,
+                                pending,
+                                capability.as_ref(),
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero, refresh) =
+                                        inventory.into_process_region_collection_parts();
+                                    zero_roots = Some(zero);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                        roots, refresh,
+                                    ))
+                                },
+                            );
+                            drop(zero_roots);
+                            outcome
+                        },
+                    )
+                }),
+                None => {
+                    let capability: Option<
+                        dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+                    > = None;
+                    self.with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            let mut zero_roots = None;
+                            let outcome = heap_scope.grow_bounded_cons_build(
+                                term_lease,
+                                pending,
+                                capability.as_ref(),
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero, refresh) =
+                                        inventory.into_process_region_collection_parts();
+                                    zero_roots = Some(zero);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                        roots, refresh,
+                                    ))
+                                },
+                            );
+                            drop(zero_roots);
+                            outcome
+                        },
+                    )
+                }
+            };
+            return outcome
+                .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+                .map(|(built, _, retirement_incident)| RunningResidentStatelessBuild {
+                    built, retirement_incident,
+                })
+                .map_err(|failure| match failure {
+                    Failure::Inventory(_) => ResidentStatelessBifFailure::RootInventory,
+                    Failure::Allocation => ResidentStatelessBifFailure::TerminalInstall,
+                    Failure::Build(_) => ResidentStatelessBifFailure::TerminalInstall,
+                });
+        }
         let atom_table = self.context.state.arc_atom_table();
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
