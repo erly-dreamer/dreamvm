@@ -127,13 +127,9 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_etf::etf_to_dream_in_domain;
+
 use dreamvm_process::{FreshPidReservation, PidDirectory, PidGenerator};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::transfer_off_heap_term_to_vm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
+
 use dreamvm_term::{
     Pid as DreamPid, Ref as DreamRef, VmIdentityDomain, VmIdentityError, next_ref_counter,
     ref_counter_words,
@@ -156,7 +152,7 @@ pub use host_op::{
     ResidentHostEffects, ResidentHostOp, SendDest, SpawnReplyResponse, SubstrateTimerAck,
     SubstrateTimerOutcome, SupervisedHostTaskOutcome, SupervisedHostTaskRole,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use host_op::{
     SelectedBoundedHostOpSender, SelectedBoundedHostOpTryError, SelectedHostOpRejected,
@@ -171,16 +167,15 @@ pub use native_callback::{
     clear_current_native_callback_handle, current_native_callback_handle,
     set_current_native_callback_handle,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use native_callback::{
     NativeCallbackProjectionError, SelectedApplyMfaSource, SelectedNativeApplyFunSource,
     SelectedNativeApplyFunTarget, SelectedNativeApplyOutcome, SelectedNativeApplyReply,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use query::AllocatorObservationFailure;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use query::LargestProcessMemoryAggregation;
+
 pub use query::{
     BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, MemoryQueryAggregation,
     ProcessKillEntry, ProcessListQueryAggregation, QueryError, QueryHandle, SubstrateQuery,
@@ -224,20 +219,10 @@ pub enum SubstrateError {
     #[error("scheduler HostOp channel closed; effect dropped")]
     ChannelClosed,
 
-    /// The inverse hosted-exit reason carrier has been retired.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[error("inverse hosted exit route is unavailable")]
-    HostedExitUnavailable,
-
     /// A term could not be converted across the `erly_etf` <-> `dreamvm_term`
     /// boundary (a shape with no DREAM analogue).
     #[error("term conversion across the etf boundary failed: {0}")]
     TermConversion(String),
-
-    /// A DREAM term originated in another VM and could not be transferred.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[error("term transfer into the substrate VM failed: {0}")]
-    TermTransfer(#[from] dreamvm_term::TermTransferError),
 
     /// A timer owner did not belong to this VM.
     #[error("timer owner is not a local pid")]
@@ -249,7 +234,7 @@ pub enum SubstrateError {
 }
 
 /// Source-preserving refusal to enqueue one selected resident reply.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use = "a rejected reply value or recipe must be retried or retired"]
 pub enum SelectedSubstrateReplyFailure<T> {
     /// Reply capability scope validation failed before HostOp admission.
@@ -295,9 +280,7 @@ pub struct DreamSubstrateTx {
     resident_spawn_restricted: bool,
     /// The VM identity retained by every local pid and reference this seam mints.
     identity_domain: VmIdentityDomain,
-    /// The shared node atom table, for etf -> DREAM term conversion.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    atom_table: Arc<AtomTable>,
+
     /// Snapshot of the host's own registered names, for `whereis`.
     own_names: Mutex<HashMap<Atom, DreamPid>>,
     /// The host's own self-pid, used as the distribution `From` for
@@ -337,7 +320,7 @@ enum HostEffectLane {
 /// retains the rootless completion capability, so cancellation or unwinding
 /// after the scheduler acknowledges preparation still releases the parked
 /// owner-exit transaction exactly once.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedHostedExitReady {
     reason: Option<dreamvm_term::OwnedTerm>,
@@ -345,7 +328,6 @@ pub struct SelectedHostedExitReady {
     pid: DreamPid,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedHostedExitReady {
     /// Take the exact callback reason while retaining the completion terminal.
     ///
@@ -379,7 +361,6 @@ impl SelectedHostedExitReady {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedHostedExitReady {
     fn drop(&mut self) {
         let _ = self.publish_completion();
@@ -394,7 +375,6 @@ impl HostEffectLane {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn send_reply_source(
         &self,
         subject: DreamPid,
@@ -422,7 +402,6 @@ impl HostEffectLane {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn send_host_source(
         &self,
         subject: DreamPid,
@@ -438,7 +417,6 @@ impl HostEffectLane {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn send_exit_source(
         &self,
         subject: DreamPid,
@@ -460,7 +438,6 @@ impl HostEffectLane {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn send_native_exit_source(
         &self,
         subject: DreamPid,
@@ -475,7 +452,6 @@ impl HostEffectLane {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn send_hosted_exit_source(
         &self,
         subject: DreamPid,
@@ -554,7 +530,7 @@ impl DreamSubstrateTx {
     pub fn new(tx: HostOpSender, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
         let identity_domain = tx.identity_domain().clone();
         let pid_directory = tx.pid_directory_handle();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _ = atom_table;
         Self {
             tx: HostEffectLane::Trusted(tx),
@@ -562,8 +538,7 @@ impl DreamSubstrateTx {
             pid_directory,
             resident_spawn_restricted: false,
             identity_domain,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            atom_table,
+
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
             resident_bootstrap_pid: Mutex::new(None),
@@ -632,7 +607,7 @@ impl DreamSubstrateTx {
     ) -> Self {
         let identity_domain = tx.identity_domain().clone();
         let pid_directory = tx.pid_directory_handle();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _ = atom_table;
         Self {
             tx: HostEffectLane::Trusted(tx),
@@ -640,8 +615,7 @@ impl DreamSubstrateTx {
             pid_directory,
             resident_spawn_restricted: false,
             identity_domain,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            atom_table,
+
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
             resident_bootstrap_pid: Mutex::new(None),
@@ -682,7 +656,7 @@ impl DreamSubstrateTx {
     ) -> Self {
         let identity_domain = effects.identity_domain().clone();
         let self_pid = effects.pid().clone();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _ = atom_table;
         Self {
             tx: HostEffectLane::Resident(effects),
@@ -690,8 +664,7 @@ impl DreamSubstrateTx {
             pid_directory: None,
             resident_spawn_restricted: true,
             identity_domain,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            atom_table,
+
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(Some(self_pid)),
             resident_bootstrap_pid: Mutex::new(None),
@@ -852,7 +825,7 @@ impl DreamSubstrateTx {
 
     /// Compile and queue one selected semantic send without constructing a
     /// DREAM term away from the sender's resident scope.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn push_selected_send(&self, dest: SendDest, message: &EtfTerm) -> Result<(), SubstrateError> {
         let source = SelectedHostSendSource::from_etf(message, &self.identity_domain)
             .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
@@ -864,56 +837,10 @@ impl DreamSubstrateTx {
             })
     }
 
-    /// Reply to a parsed gen_call capability with an already encoded DREAM
-    /// term, preserving its complete reply tag and alias route.
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn reply_term(
-        &mut self,
-        reply_to: ReplyTo,
-        reply: DreamTerm,
-    ) -> Result<(), SubstrateError> {
-        let (target, msg) = dreamvm_messaging::runtime::into_unscoped_reply_term(reply_to, reply)
-            .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
-        let msg = transfer_off_heap_term_to_vm(OffHeapTerm::detach(&msg), &self.identity_domain)?;
-        if let Some(pid) = target.as_pid() {
-            let pid = pid.clone();
-            return if pid.local_parts(&self.identity_domain).is_some() {
-                self.push(HostOp::Reply {
-                    from: self.send_from(),
-                    to: pid,
-                    msg,
-                })
-            } else {
-                self.push(HostOp::Send {
-                    from: self.send_from(),
-                    dest: SendDest::RemotePid(pid),
-                    msg,
-                })
-            };
-        }
-        if let Some(alias) = target.as_reference() {
-            let alias_ref = alias.clone();
-            let dest = if alias_ref.local_parts(&self.identity_domain).is_some() {
-                SendDest::LocalAliasRef { alias_ref }
-            } else {
-                SendDest::AliasRef { alias_ref }
-            };
-            return self.push(HostOp::Send {
-                from: self.send_from(),
-                dest,
-                msg,
-            });
-        }
-        Err(SubstrateError::TermConversion(
-            "gen_call reply target was neither a pid nor an alias".to_owned(),
-        ))
-    }
-
     /// Seal and enqueue one selected resident reply without constructing a
     /// DREAM term off-slot.
     #[doc(hidden)]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn reply_term<T: dreamvm_messaging::runtime::Encode + Send + 'static>(
         &mut self,
         reply_to: ReplyTo,
@@ -930,7 +857,7 @@ impl DreamSubstrateTx {
     /// Queue one raw-facade ETF reply through the selected semantic send
     /// transaction without rebuilding a DREAM term on the host task.
     #[doc(hidden)]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn reply_etf(&mut self, reply_to: ReplyTo, reply: EtfTerm) -> Result<(), SubstrateError> {
         let (target, reply_tag) = reply_to.into_unscoped_etf_parts().map_err(|capability| {
             drop(capability);
@@ -958,50 +885,9 @@ impl DreamSubstrateTx {
         self.push_selected_send(dest, &message)
     }
 
-    /// Exit a process with an already encoded DREAM reason.
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn exit_term(&mut self, to: Pid, reason: DreamTerm) -> Result<(), SubstrateError> {
-        let to = self.import_source_erased_pid(to);
-        let reason =
-            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reason), &self.identity_domain)?;
-        self.push(HostOp::Exit {
-            from: self.send_from(),
-            to,
-            reason,
-            ack: None,
-        })
-    }
-
-    /// Inverse hosted-exit entry point retained until feature-tree removal.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SubstrateError::HostedExitUnavailable`].
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn begin_hosted_exit(&mut self, _pid: Pid, _reason: DreamTerm) -> Result<(), SubstrateError> {
-        Err(SubstrateError::HostedExitUnavailable)
-    }
-
-    /// Inverse ETF hosted-exit entry point retained until feature-tree removal.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SubstrateError::HostedExitUnavailable`].
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn begin_hosted_exit_etf(
-        &mut self,
-        _pid: Pid,
-        _reason: EtfTerm,
-    ) -> Result<(), SubstrateError> {
-        Err(SubstrateError::HostedExitUnavailable)
-    }
-
     /// Selected ETF-boundary hosted exit without constructing a DREAM term on
     /// the callback task.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn begin_hosted_exit_etf(
         &mut self,
@@ -1020,7 +906,7 @@ impl DreamSubstrateTx {
     }
 
     /// Begin a selected hosted exit with the typed callback's exact owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn begin_hosted_exit_owned(
         &mut self,
@@ -1039,7 +925,7 @@ impl DreamSubstrateTx {
 
     /// Build and park one typed selected hosted-exit reason, returning the
     /// exact canonical owner used by the termination callback.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub async fn begin_hosted_exit_typed<T>(
         &mut self,
@@ -1070,46 +956,16 @@ impl DreamSubstrateTx {
         }
     }
 
-    /// Inverse hosted-exit completion retained until feature-tree removal.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SubstrateError::HostedExitUnavailable`].
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn complete_hosted_exit(
-        &mut self,
-        _pid: Pid,
-        _reason: DreamTerm,
-    ) -> Result<(), SubstrateError> {
-        Err(SubstrateError::HostedExitUnavailable)
-    }
-
     /// Complete a selected hosted exit after consuming its callback-owned
     /// reason at the host task.
     ///
     /// The scheduler retains the complete prepared owner-exit transaction, so
     /// this operation is only the ordered rootless completion fence.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn complete_hosted_exit_owned(&mut self, pid: Pid) -> Result<(), SubstrateError> {
         let pid = self.import_source_erased_pid(pid);
         self.push(HostOp::CompleteHostedExitOwned { pid })
-    }
-
-    /// Inverse ETF completion retained until feature-tree removal.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SubstrateError::HostedExitUnavailable`].
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[doc(hidden)]
-    pub fn complete_hosted_exit_etf(
-        &mut self,
-        _pid: Pid,
-        _reason: EtfTerm,
-    ) -> Result<(), SubstrateError> {
-        Err(SubstrateError::HostedExitUnavailable)
     }
 
     fn wait_for_timer(
@@ -1129,50 +985,6 @@ impl DreamSubstrateTx {
             // Tokio progress, so the acknowledgement cannot deadlock.
             _ => receive(),
         }
-    }
-
-    /// Convert an `erly_etf::Term` into a VM-bound `dreamvm_term::Term`,
-    /// interning atoms into the shared node table and recovering exact-current
-    /// identities anywhere in the term tree.
-    ///
-    /// The erly trait erases the source provenance of canonical pid, port, and
-    /// reference values. Re-entering through the VM domain here restores local
-    /// authority only for the exact current node incarnation; stale and foreign
-    /// identities remain external.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn to_dream(&self, term: &EtfTerm) -> Result<DreamTerm, SubstrateError> {
-        etf_to_dream_in_domain(term, &self.atom_table, &self.identity_domain, None)
-            .map_err(|e| SubstrateError::TermConversion(e.to_string()))
-    }
-
-    /// Build the `'$gen_call'` wire reply term for a decoded tag.
-    ///
-    /// Matches OTP `gen.erl:240-282` and erly's own `reply_gen_call` byte for
-    /// byte:
-    ///
-    /// - [`GenCallTag::Mref`] -> `{Mref, Reply}` (a bare reference as the first
-    ///   tuple element), matching the local caller's `receive {Mref, Reply}`.
-    /// - [`GenCallTag::Alias`] -> `{Tag, Reply}`, preserving the complete
-    ///   received alias tag. Ordinary calls use `[alias | AliasRef]`;
-    ///   `gen_server:multi_call/4` uses
-    ///   `[[alias | AliasRef] | MonitorRef]`.
-    ///
-    /// The built term is identical whether the caller is local or remote; only
-    /// the *delivery* differs (see [`Self::reply_gen_call`]): a local caller
-    /// gets a direct mailbox enqueue, a remote caller gets the same term routed
-    /// back over dist. The tag is preserved verbatim because OTP callers
-    /// pattern-match the complete term, including `multi_call`'s outer monitor.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn build_gen_reply(
-        &self,
-        tag: &GenCallTag,
-        reply: DreamTerm,
-    ) -> Result<DreamTerm, SubstrateError> {
-        let tag = match tag {
-            GenCallTag::Mref(mref) => DreamTerm::reference(DreamRef::external(mref.clone())),
-            GenCallTag::Alias { reply_tag, .. } => self.to_dream(reply_tag)?,
-        };
-        Ok(DreamTerm::tuple(vec![tag, reply]))
     }
 
     // --- typed off-VM introspection reads --------------------------------
@@ -1289,9 +1101,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         // clean `Normal` exit. The abnormal `{rust_panic, Msg}` exit-to-peers
         // path is minted by the host-runtime supervisor's watcher, not
         // here.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _ = self.push(HostOp::TerminateLocal { pid, reason: None });
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Err(source) = self
             .tx
             .send_native_exit_source(pid, SelectedNativeExitSource::normal())
@@ -1318,22 +1128,11 @@ impl NodeSubstrate for DreamSubstrateTx {
                 }
             }
         };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             self.push_selected_send(dest, &message)
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let msg = self.to_dream(&message)?;
-            // Carry the host's own pid as the distribution `From`
-            // (the drain uses it for the remote send arms; local delivery
-            // ignores it, because `!` carries no sender in the mailbox).
-            self.push(HostOp::Send {
-                from: self.send_from(),
-                dest,
-                msg: OffHeapTerm::detach(&msg),
-            })
-        }
+
     }
 
     fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
@@ -1405,7 +1204,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         {
             return Ok(());
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let source = SelectedHostSendSource::from_etf(&reason, &self.identity_domain)
                 .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
@@ -1416,16 +1215,7 @@ impl NodeSubstrate for DreamSubstrateTx {
                     SubstrateError::ChannelClosed
                 })
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let reason = self.to_dream(&reason)?;
-            self.push(HostOp::Exit {
-                from: self.send_from(),
-                to: dream_to,
-                reason: OffHeapTerm::detach(&reason),
-                ack: None,
-            })
-        }
+
     }
 
     fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {
@@ -1506,7 +1296,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         envelope: &GenCallEnvelope,
         reply: EtfTerm,
     ) -> Result<(), Self::Error> {
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let tag = match &envelope.tag {
                 GenCallTag::Mref(reference) => EtfTerm::Reference(reference.clone()),
@@ -1532,72 +1322,6 @@ impl NodeSubstrate for DreamSubstrateTx {
             self.push_selected_send(dest, &message)
         }
 
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let reply = self.to_dream(&reply)?;
-            let reply = self.build_gen_reply(&envelope.tag, reply)?;
-            let msg =
-                transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reply), &self.identity_domain)?;
-
-            // Route the reply the way OTP `gen:reply/2` does
-            // (`lib/stdlib/src/gen.erl`), keyed on the tag shape, not on caller
-            // locality:
-            //
-            //   reply({_To, [alias | Alias]}, R) -> Alias ! {Tag, R};   % alias tag
-            //   reply({To,   Tag},           R) -> To ! {Tag, R}.       % bare Mref
-            //
-            // The alias arm sends to the alias ref regardless of whether the caller
-            // is local or remote. A local alias reply must not shortcut to the caller
-            // pid's mailbox: `[alias | Ref]` is the timeout-cancellable route, and
-            // the alias registry's resolution (a live pid alias -> its owner; a
-            // channel alias -> the off-VM caller's channel; an unregistered alias ->
-            // silent drop) preserves OTP's deactivate-on-timeout behavior. A local
-            // shortcut would deliver a late reply as mailbox garbage where OTP
-            // drops it, and would bypass the channel-alias route used by off-VM
-            // `Node::call`. The bare-Mref arm keeps its pid
-            // delivery: a plain monitor-ref reply is a `To ! {Tag, R}` to the caller.
-            match &envelope.tag {
-                GenCallTag::Alias { alias_ref, .. } => {
-                    let alias_ref = self.import_source_erased_ref(alias_ref.clone());
-                    let dest = if alias_ref.local_parts(&self.identity_domain).is_some() {
-                        // Local alias -> the local alias registry (pid / channel /
-                        // drop), via `deliver_send_prio`.
-                        SendDest::LocalAliasRef { alias_ref }
-                    } else {
-                        // Remote alias -> DOP_ALIAS_SEND to the Mref alias on the
-                        // caller's node. `alias_ref.node()` names the peer the daemon
-                        // dials.
-                        SendDest::AliasRef { alias_ref }
-                    };
-                    self.push(HostOp::Send {
-                        from: self.send_from(),
-                        dest,
-                        msg,
-                    })
-                }
-                GenCallTag::Mref(_) => {
-                    // Bare-Mref reply -> `To ! {Mref, Reply}`: a direct mailbox
-                    // enqueue for a local caller (the in-scheduler `gen_server:call`
-                    // shape), a DOP_SEND to the caller pid for a remote one.
-                    if self.is_local_pid(&envelope.from_pid) {
-                        let to = self.import_source_erased_pid(envelope.from_pid.clone());
-                        self.push(HostOp::Reply {
-                            from: self.send_from(),
-                            to,
-                            msg,
-                        })
-                    } else {
-                        self.push(HostOp::Send {
-                            from: self.send_from(),
-                            dest: SendDest::RemotePid(DreamPid::external(
-                                envelope.from_pid.clone(),
-                            )),
-                            msg,
-                        })
-                    }
-                }
-            }
-        }
     }
 
     fn reply_spawn_request(
@@ -1635,24 +1359,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         function: Atom,
         args: Vec<EtfTerm>,
     ) -> Result<(), Self::Error> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            // Convert the etf args to DREAM terms here (next to the host, off the
-            // scheduler thread), as `send` converts its payload; the
-            // drain then spawns the transient applier with no further conversion.
-            let args = args
-                .iter()
-                .map(|arg| self.to_dream(arg).map(|term| OffHeapTerm::detach(&term)))
-                .collect::<Result<Vec<_>, _>>()?;
-            self.push(HostOp::ApplyMfa {
-                device_pid: self.import_source_erased_pid(device),
-                token,
-                module,
-                function,
-                args,
-            })
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let source =
                 SelectedApplyMfaSource::from_etf(module, function, &args, &self.identity_domain)
@@ -1681,9 +1388,7 @@ impl NodeSubstrate for DreamSubstrateTx {
                 SubstrateError::InvalidTimerDestination,
             ));
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let msg = OffHeapTerm::detach(&self.to_dream(&msg).map_err(TimerError::Substrate)?);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let msg = match &msg {
             EtfTerm::Atom(atom) => dreamvm_term::OwnedTerm::portable_atom(atom.clone()),
             EtfTerm::Nil => dreamvm_term::OwnedTerm::portable_nil(),
@@ -1742,5 +1447,4 @@ impl NodeSubstrate for DreamSubstrateTx {
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub use query::SchedulerBindingControlResult;

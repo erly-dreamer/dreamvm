@@ -93,7 +93,6 @@ fn substrate() -> (DreamSubstrateTx, mpsc::Receiver<HostOp>) {
     )
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[test]
 fn supervised_panic_messages_keep_host_effect_fifo_order() {
     use dreamvm_resources::RustPanicMessage;
@@ -141,7 +140,6 @@ fn supervised_panic_messages_keep_host_effect_fifo_order() {
     assert_eq!(received[1].as_str(), "second panic");
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[test]
 fn selected_hosted_exit_ready_drop_publishes_one_completion_terminal() {
     use crate::{HostEffectLane, SelectedHostedExitReady};

@@ -18,13 +18,8 @@
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Pid as DreamPid;
 use erly_symbols::{Atom, NodeName};
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::{HostOp, HostOpSender, SendDest};
 
 /// Completion channel for a scheduler-owned query.
 ///
@@ -63,7 +58,7 @@ impl<T> From<tokio::sync::oneshot::Sender<T>> for QueryReply<T> {
 }
 
 /// Failure of one scheduler-owned allocator reply publication.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum AllocatorObservationFailure {
@@ -76,7 +71,7 @@ pub enum AllocatorObservationFailure {
 }
 
 /// Outcome of an exact scheduler-thread binding control.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchedulerBindingControlResult { Applied, Stale, Domain, Unsupported, OsFailure }
 
@@ -89,153 +84,6 @@ pub enum SchedulerBindingControlResult { Applied, Stale, Domain, Unsupported, Os
 #[derive(Debug)]
 pub struct MemoryQueryAggregation {
     state: Mutex<MemoryQueryAggregationState>,
-}
-
-/// Shared completion state for `memsup`'s node-wide largest-process sample.
-///
-/// Public only because scheduler owners exchange it through
-/// [`SubstrateQuery::LargestProcessMemoryPart`]. The final contribution queues
-/// an ordinary message to the native `memsup` service; no scheduler waits for
-/// another scheduler or for the hosted callback.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct LargestProcessMemoryAggregation {
-    state: Mutex<LargestProcessMemoryAggregationState>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct LargestProcessMemoryAggregationState {
-    remaining: usize,
-    largest: Option<(DreamPid, usize)>,
-    incomplete: bool,
-    requester: DreamPid,
-    tag: dreamvm_term::OffHeapTerm,
-    completion: Option<HostOpSender>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl std::fmt::Debug for LargestProcessMemoryAggregation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LargestProcessMemoryAggregation")
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl LargestProcessMemoryAggregation {
-    /// Start an aggregation with one owner-routed lookup per snapshotted pid.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn new(
-        process_count: usize,
-        requester: DreamPid,
-        tag: dreamvm_term::OffHeapTerm,
-        completion: HostOpSender,
-    ) -> Self {
-        Self {
-            state: Mutex::new(LargestProcessMemoryAggregationState {
-                remaining: process_count,
-                largest: None,
-                incomplete: false,
-                requester,
-                tag,
-                completion: Some(completion),
-            }),
-        }
-    }
-
-    /// Complete an empty snapshot, or leave a non-empty one pending.
-    #[doc(hidden)]
-    pub fn finish_if_empty(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("largest-process query aggregation poisoned");
-        if state.remaining == 0 {
-            Self::finish(&mut state);
-        }
-    }
-
-    /// Add one process's owner-read memory value.
-    ///
-    /// `None` means the snapshotted process exited before its query reached the
-    /// owner. Equal sizes use the lower pid, matching OTP's first-winner scan
-    /// over process order.
-    #[doc(hidden)]
-    pub fn contribute(&self, pid: DreamPid, bytes: Option<usize>) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("largest-process query aggregation poisoned");
-        if state.completion.is_none() || state.remaining == 0 {
-            return;
-        }
-        if let Some(bytes) = bytes {
-            let replace = state
-                .largest
-                .as_ref()
-                .is_none_or(|(current_pid, current_bytes)| {
-                    bytes > *current_bytes
-                        || (bytes == *current_bytes
-                            && (pid.id(), pid.serial()) < (current_pid.id(), current_pid.serial()))
-                });
-            if replace {
-                state.largest = Some((pid, bytes));
-            }
-        }
-        state.remaining -= 1;
-        if state.remaining == 0 {
-            Self::finish(&mut state);
-        }
-    }
-
-    /// Record one lookup that an owning scheduler could not accept.
-    ///
-    /// The aggregation still waits for every already-admitted lookup, then
-    /// publishes `undefined` instead of a plausible but incomplete maximum.
-    /// This also lets the native service leave its collecting state rather
-    /// than waiting forever for a reply that cannot arrive.
-    #[doc(hidden)]
-    pub fn unavailable(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("largest-process query aggregation poisoned");
-        if state.completion.is_none() || state.remaining == 0 {
-            return;
-        }
-        state.incomplete = true;
-        state.remaining -= 1;
-        if state.remaining == 0 {
-            Self::finish(&mut state);
-        }
-    }
-
-    fn finish(state: &mut LargestProcessMemoryAggregationState) {
-        let Some(completion) = state.completion.take() else {
-            return;
-        };
-        let largest = if state.incomplete {
-            dreamvm_term::Term::atom(Atom::known("undefined"))
-        } else {
-            state.largest.take().map_or_else(
-                || dreamvm_term::Term::atom(Atom::known("undefined")),
-                |(pid, bytes)| {
-                    dreamvm_term::Term::tuple2(
-                        dreamvm_term::Term::pid(pid),
-                        dreamvm_term::Term::int(i64::try_from(bytes).unwrap_or(i64::MAX)),
-                    )
-                },
-            )
-        };
-        let message = dreamvm_term::Term::tuple2(state.tag.clone().into_term(), largest);
-        let requester = state.requester.clone();
-        let _ = completion.send(HostOp::Send {
-            from: requester.clone(),
-            dest: SendDest::LocalPid(requester),
-            msg: dreamvm_term::OffHeapTerm::detach(&message),
-        });
-    }
 }
 
 /// Shared completion state for a node-wide process-list query.
@@ -808,11 +656,9 @@ pub enum SubstrateQuery {
         caller: DreamPid,
         /// The local destination process.
         target: DreamPid,
-        /// Detached message crossing from the legacy dirty worker.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        msg: OffHeapTerm,
+
         /// Source-free selected call-arena root crossing from the dirty worker.
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         msg: dreamvm_nif::SelectedEncodeSource,
         /// `true` when delivery was admitted and committed.
         reply: Sender<bool>,
@@ -959,7 +805,7 @@ pub enum SubstrateQuery {
     },
 
     /// Apply an admitted binding change on its exact normal scheduler thread.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     SchedulerBindChange {
         /// Exact requesting VM domain.
         domain: dreamvm_term::VmIdentityDomain,
@@ -978,7 +824,7 @@ pub enum SubstrateQuery {
     /// The selected caller admits every source role and destination route before
     /// sending any observation. The scheduler validates its VM and home before
     /// committing this sole canonical message arrival.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     AllocatorObservation {
         /// Exact VM authority retained by the requesting process.
         domain: dreamvm_term::VmIdentityDomain,
@@ -1006,20 +852,6 @@ pub enum SubstrateQuery {
         aggregation: Arc<MemoryQueryAggregation>,
     },
 
-    /// Read one snapshotted process's memory from its current owner for a
-    /// node-wide `memsup` reduction.
-    ///
-    /// This is pid-targeted so the ordinary query router follows migration and
-    /// buffers the request while a handoff is in flight. Host code should never
-    /// construct it directly.
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    LargestProcessMemoryPart {
-        /// The snapshotted process to read.
-        pid: DreamPid,
-        /// Shared aggregate completed by the final pid lookup.
-        aggregation: Arc<LargestProcessMemoryAggregation>,
-    },
 }
 
 impl SubstrateQuery {
@@ -1036,9 +868,7 @@ impl SubstrateQuery {
             Self::IsProcessAlive { pid, .. }
             | Self::KillProcess { pid, .. }
             | Self::ProcessSummary { pid, .. } => Some(pid),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::LargestProcessMemoryPart { pid, .. } => Some(pid),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::AllocatorObservation { .. } | Self::SchedulerBindChange { .. } => None,
             Self::CanonicalLocalPid { .. }
             | Self::Whereis { .. }
@@ -1227,72 +1057,4 @@ mod tests {
         domain.mint_pid(id, 0).expect("valid local test pid")
     }
 
-    #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn largest_process_reduction_waits_for_every_lookup_and_uses_node_order_on_ties() {
-        let (tx, rx) = channel();
-        let completion =
-            HostOpSender::without_wake_in_domain(tx, dreamvm_term::VmIdentityDomain::new());
-        let domain = completion.identity_domain().clone();
-        let requester = pid(&domain, 1);
-        let tag = dreamvm_term::Term::atom(Atom::known("sample"));
-        let aggregation = LargestProcessMemoryAggregation::new(
-            3,
-            requester.clone(),
-            dreamvm_term::OffHeapTerm::detach(&tag),
-            completion,
-        );
-
-        aggregation.contribute(pid(&domain, 9), Some(4096));
-        aggregation.contribute(pid(&domain, 7), None);
-        assert!(rx.try_recv().is_err(), "partial reductions must not reply");
-        aggregation.contribute(pid(&domain, 3), Some(4096));
-
-        let HostOp::Send { from, dest, msg } =
-            rx.recv().expect("final contribution queues the result")
-        else {
-            panic!("largest-process reduction queued the wrong host operation");
-        };
-        assert_eq!(from, requester);
-        assert_eq!(dest, SendDest::LocalPid(requester));
-        assert_eq!(
-            msg.into_term(),
-            dreamvm_term::Term::tuple2(
-                tag,
-                dreamvm_term::Term::tuple2(
-                    dreamvm_term::Term::pid(pid(&domain, 3)),
-                    dreamvm_term::Term::int(4096),
-                ),
-            )
-        );
-    }
-
-    #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn unavailable_largest_process_lookup_publishes_undefined_after_admitted_queries_finish() {
-        let (tx, rx) = channel();
-        let completion =
-            HostOpSender::without_wake_in_domain(tx, dreamvm_term::VmIdentityDomain::new());
-        let domain = completion.identity_domain().clone();
-        let aggregation = LargestProcessMemoryAggregation::new(
-            2,
-            pid(&domain, 1),
-            dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::atom(Atom::known("sample"))),
-            completion,
-        );
-        aggregation.contribute(pid(&domain, 2), Some(1024));
-        assert!(rx.try_recv().is_err());
-        aggregation.unavailable();
-
-        let HostOp::Send { msg, .. } = rx.recv().expect("failed aggregate still completes") else {
-            panic!("largest-process reduction queued the wrong host operation");
-        };
-        assert_eq!(
-            msg.into_term(),
-            dreamvm_term::Term::tuple2(
-                dreamvm_term::Term::atom(Atom::known("sample")),
-                dreamvm_term::Term::atom(Atom::known("undefined")),
-            )
-        );
-    }
 }

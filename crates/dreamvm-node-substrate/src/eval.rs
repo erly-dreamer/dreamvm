@@ -23,39 +23,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_messaging::ReplyScope;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_nif::SelectedEncodeSource;
 use dreamvm_process::CompletionSender;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::TermTransferError;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm, transfer_off_heap_term_to_vm};
+
 use dreamvm_term::{
     Pid, Ref, VmIdentityDomain, VmIdentityError, next_ref_counter, ref_counter_words,
 };
 use erly_symbols::{Atom, NodeName};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type BoundedHostOpSender = tokio::sync::mpsc::Sender<HostOp>;
-#[cfg(feature = "term-heap-kernel-migration")]
 type BoundedHostOpSender = crate::SelectedBoundedHostOpSender;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type BoundedHostOpPermit<'sender> = tokio::sync::mpsc::Permit<'sender, HostOp>;
-#[cfg(feature = "term-heap-kernel-migration")]
 type BoundedHostOpPermit<'sender> = crate::host_op::SelectedBoundedHostOpPermit<'sender>;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type BoundedHostOpTryError = tokio::sync::mpsc::error::TrySendError<HostOp>;
-#[cfg(feature = "term-heap-kernel-migration")]
 type BoundedHostOpTryError = crate::SelectedBoundedHostOpTryError;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type TrustedHostOpSender = std::sync::mpsc::Sender<HostOp>;
-#[cfg(feature = "term-heap-kernel-migration")]
 type TrustedHostOpSender = crate::HostOpSender;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::SelectedHostSendSource;
 use crate::{HostOp, OffVmCallSource, SendDest};
 
@@ -70,12 +54,8 @@ use crate::{HostOp, OffVmCallSource, SendDest};
 /// thread both reach it. Empty for every scheduler with no eval consumer.
 pub type EvalPending = Arc<Mutex<HashMap<Ref, CompletionSender>>>;
 
-/// Exact argument source carried by one off-VM eval request.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub type EvalArgs = Vec<OffHeapTerm>;
-
 /// Send-safe typed argument sources carried by one selected off-VM eval.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub type EvalArgs = Vec<SelectedEncodeSource>;
 
 /// The live, VM-local node name observed by off-VM handles.
@@ -125,12 +105,7 @@ pub enum EvalDispatchError {
     /// A non-blocking `try_*` operation found the bounded ingress lane full.
     /// Async operations wait for capacity instead of returning this.
     Full,
-    /// The inverse off-VM send route has no owning-term terminal.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Unavailable,
-    /// A term carried an identity that cannot enter this VM.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Transfer(TermTransferError),
+
 }
 
 impl std::fmt::Display for EvalDispatchError {
@@ -138,22 +113,12 @@ impl std::fmt::Display for EvalDispatchError {
         match self {
             Self::SchedulerGone => write!(f, "eval scheduler ingress channel closed"),
             Self::Full => write!(f, "eval external-ingress lane is full"),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::Unavailable => write!(f, "inverse off-VM send route is unavailable"),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::Transfer(error) => write!(f, "term transfer into eval VM failed: {error}"),
+
         }
     }
 }
 
 impl std::error::Error for EvalDispatchError {}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl From<TermTransferError> for EvalDispatchError {
-    fn from(error: TermTransferError) -> Self {
-        Self::Transfer(error)
-    }
-}
 
 /// A cloneable, `Send` handle an off-VM caller uses to run `M:F(Args)` on
 /// the VM and receive the outcome through a channel alias. Obtain one from
@@ -376,9 +341,7 @@ impl EvalHandle {
 
     fn queue_cancel(&self, alias: Ref) {
         self.reclaim(&alias);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _ = self.cleanup.send(HostOp::CancelChannelAlias { alias });
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _ = self.cleanup.send(HostOp::CancelChannelAlias { alias });
         self.wake();
     }
@@ -470,8 +433,7 @@ impl EvalHandle {
         dest: SendDest,
         envelope: OffVmCallSource,
     ) -> Result<(), EvalDispatchError> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let envelope = transfer_off_heap_term_to_vm(envelope, self.vm_identity_domain())?;
+
         let permit = self.reserve_ingress().await?;
         if publish_reserved(
             permit,
@@ -499,8 +461,7 @@ impl EvalHandle {
         dest: SendDest,
         envelope: OffVmCallSource,
     ) -> Result<(), EvalDispatchError> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let envelope = transfer_off_heap_term_to_vm(envelope, self.vm_identity_domain())?;
+
         let op = self.deposit_call(alias.clone(), reply, dest, envelope);
         let result = self.ingress.try_send(op);
         self.wake();
@@ -510,19 +471,6 @@ impl EvalHandle {
         })
     }
 
-    /// Send `msg` to `dest` from the synthetic off-VM caller (no reply), waiting
-    /// for bounded ingress capacity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EvalDispatchError::Unavailable`] while the inverse send
-    /// authority is retired.
-    ///
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn send(&self, _dest: SendDest, _msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
-        Err(EvalDispatchError::Unavailable)
-    }
-
     /// Selected counterpart to [`Self::send`] retaining one semantic source
     /// until bounded ingress accepts the exact HostOp FIFO head.
     ///
@@ -530,7 +478,7 @@ impl EvalHandle {
     ///
     /// Returns [`EvalDispatchError::SchedulerGone`] if shutdown seals or
     /// disconnects bounded scheduler ingress before publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub async fn send(
         &self,
         dest: SendDest,
@@ -548,28 +496,13 @@ impl EvalHandle {
         result.map_err(|_| EvalDispatchError::SchedulerGone)
     }
 
-    /// Blocking counterpart to [`Self::send`]. Waits for bounded ingress
-    /// capacity, then returns once the send has been queued. The scheduler
-    /// delivers it asynchronously; this method does not wait for the receiver
-    /// to consume the message.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EvalDispatchError::Unavailable`] while the inverse send
-    /// authority is retired.
-    ///
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send_blocking(&self, _dest: SendDest, _msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
-        Err(EvalDispatchError::Unavailable)
-    }
-
     /// Selected blocking counterpart to [`Self::send`].
     ///
     /// # Errors
     ///
     /// Returns [`EvalDispatchError::SchedulerGone`] if shutdown seals or
     /// disconnects bounded scheduler ingress before publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn send_blocking(
         &self,
         dest: SendDest,
@@ -584,24 +517,13 @@ impl EvalHandle {
         result.map_err(|_| EvalDispatchError::SchedulerGone)
     }
 
-    /// The non-blocking sibling of [`Self::send`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EvalDispatchError::Unavailable`] while the inverse send
-    /// authority is retired.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn try_send(&self, _dest: SendDest, _msg: DreamTerm) -> Result<(), EvalDispatchError> {
-        Err(EvalDispatchError::Unavailable)
-    }
-
     /// Selected non-blocking counterpart to [`Self::send`].
     ///
     /// # Errors
     ///
     /// Returns [`EvalDispatchError::Full`] when bounded ingress has no
     /// capacity, or [`EvalDispatchError::SchedulerGone`] once it closes.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn try_send(
         &self,
         dest: SendDest,
@@ -636,16 +558,6 @@ impl EvalHandle {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn transfer_args(&self, args: EvalArgs) -> Result<EvalArgs, EvalDispatchError> {
-        args.into_iter()
-            .map(|arg| {
-                transfer_off_heap_term_to_vm(arg, self.vm_identity_domain()).map_err(Into::into)
-            })
-            .collect()
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn transfer_args(&self, args: EvalArgs) -> Result<EvalArgs, EvalDispatchError> {
         Ok(args)
     }
@@ -710,13 +622,6 @@ impl EvalHandle {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn publish_reserved(permit: BoundedHostOpPermit<'_>, op: HostOp) -> Result<(), HostOp> {
-    permit.send(op);
-    Ok(())
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn publish_reserved(
     permit: BoundedHostOpPermit<'_>,
     op: HostOp,
@@ -724,15 +629,6 @@ fn publish_reserved(
     permit.send(op)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn bounded_dispatch_error(error: BoundedHostOpTryError) -> EvalDispatchError {
-    match error {
-        tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
-        tokio::sync::mpsc::error::TrySendError::Closed(_) => EvalDispatchError::SchedulerGone,
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn bounded_dispatch_error(error: BoundedHostOpTryError) -> EvalDispatchError {
     if error.is_full() {
         EvalDispatchError::Full
@@ -779,18 +675,6 @@ impl Drop for EvalCancellationGuard {
 mod cancellation_guard_tests {
     use super::*;
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn test_ingress(
-        ingress: tokio::sync::mpsc::Sender<HostOp>,
-        cleanup: std::sync::mpsc::Sender<HostOp>,
-        _live_node: &LiveNodeIdentity,
-        _reply_scope: &ReplyScope,
-        _notify: &Arc<tokio::sync::Notify>,
-    ) -> (BoundedHostOpSender, TrustedHostOpSender) {
-        (ingress, cleanup)
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn test_ingress(
         ingress: tokio::sync::mpsc::Sender<HostOp>,
         cleanup: std::sync::mpsc::Sender<HostOp>,
@@ -885,15 +769,8 @@ mod cancellation_guard_tests {
         let alias = handle.mint_alias().expect("mint live alias");
 
         // Fill the single ingress slot so the next dispatch must wait.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        handle
-            .send(
-                SendDest::LocalPid(handle.caller().clone()),
-                dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1)),
-            )
-            .await
-            .expect("the first send takes the only ingress slot");
-        #[cfg(feature = "term-heap-kernel-migration")]
+        ;
+
         handle
             .send(
                 SendDest::LocalPid(handle.caller().clone()),
@@ -995,7 +872,6 @@ mod cancellation_guard_tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test]
     async fn selected_send_preserves_bounded_ingress_outcomes() {
         let (handle, mut ingress_rx) = handle_with_ingress(1);
@@ -1045,7 +921,6 @@ mod cancellation_guard_tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_blocking_send_waits_for_the_same_fifo_slot() {
         let (handle, mut ingress_rx) = handle_with_ingress(1);
@@ -1088,7 +963,6 @@ mod cancellation_guard_tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test]
     async fn cancelling_selected_send_before_ingress_has_no_vm_effect() {
         let (handle, mut ingress_rx) = handle_with_ingress(1);

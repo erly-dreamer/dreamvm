@@ -11,6 +11,9 @@ The crate also owns the typed messages and handles that cross this boundary.
 The scheduler consumes those messages; `dreamvm-host-runtime`, the public SDK,
 and native BIF implementations produce them.
 
+The host and callback boundaries are unconditional canonical consumers. No
+migration selector or alternate owning-term effect lane remains.
+
 ## Responsibilities
 
 - Implement `erly_node_substrate::NodeSubstrate` as `DreamSubstrateTx`.
@@ -147,7 +150,7 @@ fire-and-forget use. Composite native processes can register a
 `HostExitControl` route so they dispose of owned children before their own
 `DOWN` becomes visible.
 
-In the selected term-owner composition, supervised watcher panics cross the
+In the ordinary runtime, supervised watcher panics cross the
 same ordered host-effect lane as a `RustPanicMessage`. This sealed bounded DTO
 is rootless and allocation-free to clone; it cannot carry `Term`,
 `OffHeapTerm`, or `OwnedTerm`. The destination scheduler snapshots its bytes
@@ -164,8 +167,6 @@ coroutine publishes and returns that recipe only after `Ready` wins. A
 pre-ready initialization failure transfers the exact source into the startup
 close. If cancellation wins while the recipe is still local, scheduler-owned
 pending-future retirement drops it and the source under unwind containment.
-The default composition retains its detached compatibility reason until that
-runtime authority is removed.
 
 Selected hosted-service exits publish a generation-bound
 `BeginHostedExitSource`, then keep its prepared owner-exit transaction with the
@@ -232,15 +233,11 @@ not depend on wider resident or process-state reads.
 
 External eval and direct-call requests use a bounded Tokio channel. Awaiting
 methods apply backpressure; `try_*` methods report `EvalDispatchError::Full`.
-In the ordinary selected composition, `HostOp::Eval` carries one
+In the ordinary runtime, `HostOp::Eval` carries one
 `SelectedEncodeSource` per argument. Each source is `Send` and owns its exact
 Rust value; the scheduler creates a destination recipe only after the FIFO
 admits the request.
-The inverse composition retains detached `OffHeapTerm` arguments and its
-term-transfer error variant; selected dispatch has no owning-term transfer.
-The inverse off-VM send entry points return a typed `Unavailable` error until
-their feature tree is retired; they no longer enqueue a detached term. The
-selected `HostOp::OffVmSendSource` carries one
+The selected `HostOp::OffVmSendSource` carries one
 `SelectedHostSendSource`, which can retain either an ordinary typed message or the
 complete scoped tag and value of a detached reply. Both remain semantic while
 bounded ingress owns the FIFO head, including across scheduler-local capacity
@@ -258,9 +255,8 @@ cancellation all consume it through the VM-wide alias registry, preventing
 double completion and making `noproc` or the server's exact exit reason
 available to the off-VM caller. Selected eval completes that route with a
 typed return owner, raised class plus reason and stacktrace owners, or a
-resource-limit result. Default eval retains its tagged detached-term result.
-A value shaped like `{'EXIT', Reason}` therefore remains an ordinary return in
-both compositions.
+resource-limit result.
+A value shaped like `{'EXIT', Reason}` therefore remains an ordinary return in the runtime.
 
 Cancellation uses the trusted `HostOp` lane rather than the bounded request
 lane. `EvalCancellationGuard` can therefore queue alias cleanup from `Drop`
@@ -334,7 +330,7 @@ call, and wait APIs translate that terminal state into their typed
   one-shot answer. Exact-pid, liveness, and registered-name submissions all
   use the common wake-and-wait path. A separate effect capability uses that
   typed request/reply lane only for dirty Rustler NIF send, routed by caller
-  home and carrying an `OffHeapTerm`; it does not expose the ordinary host
+  home and carrying a canonical detached owner; it does not expose the ordinary host
   effect sender. A stopped route rejects the enqueue, and a queued operation
   dropped during shutdown closes its reply, so neither case strands the worker.
 - No callback or query may block a scheduler thread. Genuine asynchronous work

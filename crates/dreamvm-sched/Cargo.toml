@@ -73,7 +73,6 @@ unsafe-arena = [
 # homes. BEAM-only providers are forwarded by `beam` above.
 term-heap-kernel-migration = [
     "dreamvm-process/term-heap-kernel-migration",
-    "dreamvm-node-substrate/term-heap-kernel-migration",
 ]
 # Compile the unsafe-JIT interpreter integration. Inline native continuation is
 # conservatively disabled because the former type-erased scheduler probe could

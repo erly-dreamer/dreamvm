@@ -6,18 +6,11 @@ publish.workspace = true
 license.workspace = true
 description = "Typed host-operation bridge between erly node services and DREAM's scheduler"
 
-[features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-    "dreamvm-process/term-heap-kernel-migration",
-    "dreamvm-resources/term-heap-kernel-migration",
-]
-
 [dependencies]
 dreamvm-term       = { path = "../dreamvm-term" }
-dreamvm-resources  = { path = "../dreamvm-resources", optional = true }
+dreamvm-resources  = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
 dreamvm-etf        = { path = "../dreamvm-etf" }
-dreamvm-process    = { path = "../dreamvm-process" }
+dreamvm-process    = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
 # Authoritative process-summary and memory queries share the value types used
 # by the scheduler-side Env surface.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }

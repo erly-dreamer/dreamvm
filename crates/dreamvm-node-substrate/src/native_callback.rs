@@ -26,14 +26,11 @@ use std::task::{Context, Poll};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::EtfError;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_etf::etf_to_dream_in_domain;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_etf::{
     SelectedEtfTermBuildLimits, SelectedEtfTermBuildRecipe, SelectedEtfTermBuildRecipeFailure,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
+
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use tokio::sync::oneshot;
@@ -63,27 +60,13 @@ impl NativeCallbackSender {
         self.inner.is_closed()
     }
 
-    /// Publish one default-runtime result.
-    ///
-    /// # Errors
-    ///
-    /// Returns the exact result when the native caller has stopped waiting.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send(self, result: EtfTerm) -> Result<(), EtfTerm> {
-        self.inner
-            .send(NativeCallbackReply::Term(result))
-            .map_err(|reply| match reply {
-                NativeCallbackReply::Term(term) => term,
-            })
-    }
-
     /// Publish one fully prepared selected-runtime result.
     ///
     /// # Errors
     ///
     /// Returns the exact prepared result when the native caller has stopped
     /// waiting.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn send_selected(
         self,
         result: SelectedNativeApplyReply,
@@ -106,7 +89,7 @@ impl NativeCallbackSender {
     /// # Errors
     ///
     /// Returns the exact failure when the native caller has stopped waiting.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn send_selected_failure(
         self,
         error: NativeCallbackProjectionError,
@@ -123,22 +106,18 @@ impl NativeCallbackSender {
 }
 
 enum NativeCallbackReply {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Term(EtfTerm),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     Selected(SelectedNativeApplyReply),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     SelectedFailure(NativeCallbackProjectionError),
 }
 
 impl NativeCallbackReply {
     fn into_term(self) -> Result<EtfTerm, NativeCallbackReceiveError> {
         match self {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::Term(term) => Ok(term),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::Selected(result) => result.into_term(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::SelectedFailure(error) => Err(NativeCallbackReceiveError::Projection(error)),
         }
     }
@@ -150,7 +129,7 @@ pub enum NativeCallbackReceiveError {
     /// The result producer closed the one-shot without a result.
     Closed,
     /// The selected bounded result could not be encoded or projected.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     Projection(NativeCallbackProjectionError),
 }
 
@@ -158,7 +137,7 @@ impl std::fmt::Display for NativeCallbackReceiveError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closed => formatter.write_str("native callback result channel closed"),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::Projection(error) => {
                 write!(formatter, "native callback projection failed: {error}")
             }
@@ -176,7 +155,7 @@ pub enum NativeCallbackTryRecvError {
     /// The result producer closed the one-shot without a result.
     Closed,
     /// The selected bounded result could not be encoded or projected.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     Projection(NativeCallbackProjectionError),
 }
 
@@ -185,7 +164,7 @@ impl std::fmt::Display for NativeCallbackTryRecvError {
         match self {
             Self::Empty => formatter.write_str("native callback result is not ready"),
             Self::Closed => formatter.write_str("native callback result channel closed"),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::Projection(error) => {
                 write!(formatter, "native callback projection failed: {error}")
             }
@@ -217,7 +196,7 @@ impl NativeCallbackReceiver {
         match self.inner.try_recv() {
             Ok(reply) => reply.into_term().map_err(|error| match error {
                 NativeCallbackReceiveError::Closed => NativeCallbackTryRecvError::Closed,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 NativeCallbackReceiveError::Projection(error) => {
                     NativeCallbackTryRecvError::Projection(error)
                 }
@@ -274,7 +253,7 @@ impl Future for NativeCallbackReceiver {
 }
 
 /// Catch-compatible selected callback result shape.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectedNativeApplyOutcome {
@@ -285,7 +264,7 @@ pub enum SelectedNativeApplyOutcome {
 }
 
 /// Move-only selected callback result projected by [`NativeCallbackReceiver`].
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedNativeApplyReply {
     outcome: SelectedNativeApplyOutcome,
@@ -295,7 +274,7 @@ pub struct SelectedNativeApplyReply {
 }
 
 /// Selected result encoding or off-scheduler projection failure.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug)]
 pub enum NativeCallbackProjectionError {
     /// The bounded result cursor could not reserve persistent host work.
@@ -317,7 +296,6 @@ pub enum NativeCallbackProjectionError {
     RetirementIncident,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Display for NativeCallbackProjectionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -339,10 +317,8 @@ impl std::fmt::Display for NativeCallbackProjectionError {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::error::Error for NativeCallbackProjectionError {}
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedNativeApplyReply {
     /// Retain one fully encoded result and its exact source until off-scheduler
     /// projection or receiver cancellation.
@@ -472,14 +448,12 @@ impl SelectedNativeApplyReply {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedNativeApplyReply {
     fn drop(&mut self) {
         let _ = self.retire_source_contained();
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_panic_payload_contained(payload: Box<dyn std::any::Any + Send + 'static>) {
     if let Err(replacement) =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
@@ -494,13 +468,13 @@ pub enum NativeCallbackError {
     /// An argument term could not be converted into a VM term.
     ArgConversion(EtfError),
     /// A selected callback value could not become a bounded semantic recipe.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     SelectedPreparation(SelectedEtfTermBuildRecipeFailure),
     /// The scheduler's `HostOp` channel is closed (the scheduler is gone).
     SchedulerGone,
     /// A selected result could not be encoded or projected outside the
     /// scheduler.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     ResultProjection(NativeCallbackProjectionError),
     /// The apply was dispatched but the result channel closed before a value
     /// arrived. This covers scheduler shutdown, an unencodable default-runtime
@@ -514,12 +488,12 @@ impl std::fmt::Display for NativeCallbackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ArgConversion(e) => write!(f, "native callback arg conversion failed: {e}"),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::SelectedPreparation(e) => {
                 write!(f, "native callback semantic preparation failed: {e}")
             }
             Self::SchedulerGone => write!(f, "native callback scheduler channel closed"),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::ResultProjection(error) => {
                 write!(f, "native callback result projection failed: {error}")
             }
@@ -535,7 +509,7 @@ impl std::error::Error for NativeCallbackError {}
 /// The target is canonical scalar identity and `arguments` retains one bounded
 /// semantic recipe per argument in invocation order. No ETF tree, execution
 /// word, or heap owner crosses scheduler ingress.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected MFA source must enter the scheduler or be retired"]
 pub struct SelectedApplyMfaSource {
@@ -544,7 +518,6 @@ pub struct SelectedApplyMfaSource {
     arguments: Option<Vec<SelectedEtfTermBuildRecipe>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl core::fmt::Debug for SelectedApplyMfaSource {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -556,7 +529,6 @@ impl core::fmt::Debug for SelectedApplyMfaSource {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedApplyMfaSource {
     const LIMITS: SelectedEtfTermBuildLimits =
         SelectedEtfTermBuildLimits::new(65_536, 32 * 1024 * 1024);
@@ -618,7 +590,6 @@ impl SelectedApplyMfaSource {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedApplyMfaSource {
     fn drop(&mut self) {
         let parts = (
@@ -635,7 +606,7 @@ impl Drop for SelectedApplyMfaSource {
 }
 
 /// Rootless callable identity for one selected native fun application.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum SelectedNativeApplyFunTarget {
@@ -666,7 +637,6 @@ pub enum SelectedNativeApplyFunTarget {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedNativeApplyFunTarget {
     /// Defining module when this value is callable.
     #[must_use]
@@ -684,7 +654,7 @@ impl SelectedNativeApplyFunTarget {
 /// argument recipes followed by the local fun's captured environment, all in
 /// invocation order. No ETF tree, execution word, or heap owner crosses the
 /// host-operation channel.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected native fun source must enter the scheduler or be retired"]
 pub struct SelectedNativeApplyFunSource {
@@ -692,7 +662,6 @@ pub struct SelectedNativeApplyFunSource {
     values: Vec<SelectedEtfTermBuildRecipe>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl core::fmt::Debug for SelectedNativeApplyFunSource {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -703,7 +672,6 @@ impl core::fmt::Debug for SelectedNativeApplyFunSource {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedNativeApplyFunSource {
     const LIMITS: SelectedEtfTermBuildLimits =
         SelectedEtfTermBuildLimits::new(65_536, 32 * 1024 * 1024);
@@ -796,8 +764,7 @@ impl SelectedNativeApplyFunSource {
 pub struct NativeCallbackHandle {
     host_op_tx: HostOpSender,
     pending: NativeApplyPending,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    atom_table: Arc<AtomTable>,
+
     next_token: Arc<AtomicU64>,
 }
 
@@ -816,33 +783,14 @@ impl NativeCallbackHandle {
         atom_table: Arc<AtomTable>,
         next_token: Arc<AtomicU64>,
     ) -> Self {
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _ = atom_table;
         Self {
             host_op_tx,
             pending,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            atom_table,
+
             next_token,
         }
-    }
-
-    /// Convert callback arguments from ETF into the off-heap terms a
-    /// [`HostOp`] carries.
-    ///
-    /// Each argument is converted and detached in one step: the intermediate
-    /// scheduler-heap [`Term`](dreamvm_term::Term) is consumed by
-    /// [`OffHeapTerm::detach`] immediately and never outlives the closure, so
-    /// only the off-heap vector is built.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn detach_args(&self, args: &[EtfTerm]) -> Result<Vec<OffHeapTerm>, NativeCallbackError> {
-        args.iter()
-            .map(|a| {
-                etf_to_dream_in_domain(a, &self.atom_table, self.host_op_tx.identity_domain(), None)
-                    .map(|term| OffHeapTerm::detach(&term))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(NativeCallbackError::ArgConversion)
     }
 
     /// Queue `catch module:function(args)` on the VM and return the receiver the
@@ -872,9 +820,7 @@ impl NativeCallbackHandle {
         function: Atom,
         args: Vec<EtfTerm>,
     ) -> Result<NativeCallbackReceiver, NativeCallbackError> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let dream_args = self.detach_args(&args)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let source = SelectedApplyMfaSource::from_etf(
             module,
             function,
@@ -893,14 +839,6 @@ impl NativeCallbackHandle {
             .expect("native-apply registry poisoned")
             .insert(token, NativeCallbackSender { inner: reply_tx });
 
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let operation = HostOp::ApplyMfaNative {
-            token,
-            module,
-            function,
-            args: dream_args,
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
         let operation = HostOp::ApplyMfaNative { token, source };
 
         self.host_op_tx.send(operation).map_err(|_| {
@@ -944,7 +882,7 @@ impl NativeCallbackHandle {
         let rx = self.request(module, function, args)?;
         rx.await.map_err(|error| match error {
             NativeCallbackReceiveError::Closed => NativeCallbackError::Cancelled,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeCallbackReceiveError::Projection(error) => {
                 NativeCallbackError::ResultProjection(error)
             }
@@ -984,17 +922,7 @@ impl NativeCallbackHandle {
         fun: EtfTerm,
         args: Vec<EtfTerm>,
     ) -> Result<NativeCallbackReceiver, NativeCallbackError> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let dream_fun = etf_to_dream_in_domain(
-            &fun,
-            &self.atom_table,
-            self.host_op_tx.identity_domain(),
-            None,
-        )
-        .map_err(NativeCallbackError::ArgConversion)?;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let dream_args = self.detach_args(&args)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let source =
             SelectedNativeApplyFunSource::from_etf(&fun, &args, self.host_op_tx.identity_domain())
                 .map_err(NativeCallbackError::SelectedPreparation)?;
@@ -1008,13 +936,6 @@ impl NativeCallbackHandle {
             .expect("native-apply registry poisoned")
             .insert(token, NativeCallbackSender { inner: reply_tx });
 
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let operation = HostOp::ApplyFunNative {
-            token,
-            fun: OffHeapTerm::detach(&dream_fun),
-            args: dream_args,
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
         let operation = HostOp::ApplyFunNative { token, source };
 
         self.host_op_tx.send(operation).map_err(|_| {
@@ -1056,7 +977,7 @@ impl NativeCallbackHandle {
         let rx = self.request_fun(fun, args)?;
         rx.await.map_err(|error| match error {
             NativeCallbackReceiveError::Closed => NativeCallbackError::Cancelled,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             NativeCallbackReceiveError::Projection(error) => {
                 NativeCallbackError::ResultProjection(error)
             }
@@ -1101,16 +1022,14 @@ pub fn current_native_callback_handle() -> Option<NativeCallbackHandle> {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     use core::convert::Infallible;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     use std::any::Any;
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     use std::sync::atomic::AtomicUsize;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     use dreamvm_gc::{ProcessHeap, Rootset};
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     use dreamvm_term::{
         AtomIndex, MagicPayload, MagicReferenceSaveError, OwnedTerm, PreparedTermBuildPlan,
         SchedulerTermLease, TermBuildRootMap, TermDomainOwner, VmIdentityDomain,
@@ -1132,7 +1051,6 @@ mod tests {
         assert_send_unpin::<NativeCallbackReceiver>();
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_encoded(source: dreamvm_term::OwnedTerm) -> dreamvm_etf::SelectedOwnedEtfTerm {
         let mut session = dreamvm_etf::SelectedOwnedEtfEncodeSession::new(source);
         loop {
@@ -1159,14 +1077,12 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     struct SelectedOwnedFixture {
         _runtime: VmIdentityRuntimeOwner,
         _term_owner: TermDomainOwner,
         _lease: SchedulerTermLease,
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn materialize_owned(
         plan: PreparedTermBuildPlan,
         identity_domain: VmIdentityDomain,
@@ -1205,13 +1121,11 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     struct SaveCounter {
         calls: AtomicUsize,
         rejection: Option<MagicReferenceSaveError>,
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn track_magic_save(
         opaque: &Arc<dyn Any + Send + Sync>,
         _reference: &dreamvm_term::Ref,
@@ -1226,7 +1140,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_magic_encoded(
         rejection: Option<MagicReferenceSaveError>,
     ) -> (
@@ -1255,53 +1168,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn receiver_preserves_nonblocking_and_blocking_modes() {
-        let (sender, mut receiver) = callback_channel();
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(NativeCallbackTryRecvError::Empty)
-        ));
-        sender
-            .send(EtfTerm::Atom(Atom::known("ready")))
-            .expect("the open receiver accepts one result");
-        assert_eq!(
-            receiver.try_recv().expect("the buffered result is ready"),
-            EtfTerm::Atom(Atom::known("ready"))
-        );
 
-        let (sender, receiver) = callback_channel();
-        sender
-            .send(EtfTerm::SmallInteger(7))
-            .expect("the open blocking receiver accepts one result");
-        assert_eq!(
-            receiver
-                .blocking_recv()
-                .expect("blocking receive completes"),
-            EtfTerm::SmallInteger(7)
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    async fn receiver_preserves_await_and_close_modes() {
-        let (sender, receiver) = callback_channel();
-        sender
-            .send(EtfTerm::Nil)
-            .expect("the open async receiver accepts one result");
-        assert_eq!(receiver.await.expect("await completes"), EtfTerm::Nil);
-
-        let (sender, mut receiver) = callback_channel();
-        receiver.close();
-        assert!(sender.send(EtfTerm::Nil).is_err());
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(NativeCallbackTryRecvError::Closed)
-        ));
-    }
-
-    #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_receiver_projects_return_and_caught_exit_off_scheduler() {
         for outcome in [
             SelectedNativeApplyOutcome::Return,
@@ -1333,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn selected_send_refusal_returns_the_exact_unprojected_reply() {
         let encoded = selected_encoded(dreamvm_term::OwnedTerm::portable_nil());
         let (sender, receiver) = callback_channel();
@@ -1348,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn selected_magic_save_follows_decode_and_never_replays() {
         let (encoded, saves, reference, _fixture) = selected_magic_encoded(None);
         assert_eq!(saves.calls.load(Ordering::SeqCst), 0);
@@ -1373,7 +1240,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn selected_decode_failure_and_receiver_drop_publish_no_magic_save() {
         let (encoded, saves, _reference, _fixture) = selected_magic_encoded(None);
         let (source, _chunks, deferred_magic) = encoded.into_parts();
@@ -1408,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn selected_magic_save_failure_is_typed_and_not_replayed() {
         let (encoded, saves, _reference, _fixture) =
             selected_magic_encoded(Some(MagicReferenceSaveError::IdentityCollision));
@@ -1436,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn selected_projection_preserves_the_chronological_first_failure() {
         assert!(matches!(
             SelectedNativeApplyReply::first_projection_error(
@@ -1452,7 +1319,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn selected_receiver_preserves_blocking_mode() {
         let (sender, receiver) = callback_channel();
         sender
@@ -1470,7 +1337,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     async fn selected_receiver_preserves_await_and_close_modes() {
         let (sender, receiver) = callback_channel();
         assert!(receiver.is_empty());
@@ -1564,41 +1431,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn mfa_request_classifies_nested_exact_current_and_stale_identities() {
-        let (handle, rx, domain) = handle_with_receiver();
-        let exact = erly_symbols::Pid::new(Atom::known("nonode@nohost"), 7, 0, 0);
-        let stale = erly_symbols::Pid::new(Atom::known("nonode@nohost"), 8, 0, 1);
 
-        let _reply = handle
-            .request(
-                Atom::known("erlang"),
-                Atom::known("self"),
-                vec![EtfTerm::Tuple(vec![
-                    EtfTerm::Pid(exact),
-                    EtfTerm::Pid(stale),
-                ])],
-            )
-            .expect("callback request queues");
-
-        let HostOp::ApplyMfaNative { args, .. } = rx.try_recv().expect("request queued") else {
-            panic!("expected MFA callback request");
-        };
-        let dreamvm_term::ReprView::Tuple(elements) = args[0].as_term().view() else {
-            panic!("expected nested tuple argument");
-        };
-        let dreamvm_term::ReprView::Pid(exact) = elements[0].view() else {
-            panic!("expected exact pid");
-        };
-        let dreamvm_term::ReprView::Pid(stale) = elements[1].view() else {
-            panic!("expected stale pid");
-        };
-        assert!(exact.local_parts(&domain).is_some());
-        assert!(!stale.is_internal());
-    }
-
-    #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_mfa_source_retains_target_and_argument_order() {
         let (handle, rx, _domain) = handle_with_receiver();
 
@@ -1638,7 +1471,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn selected_mfa_preparation_failure_publishes_nothing() {
         let (handle, rx, _domain) = handle_with_receiver();
         let oversized = EtfTerm::Tuple(vec![EtfTerm::Nil; 65_536]);
@@ -1668,44 +1501,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn fun_request_classifies_nested_identity_in_the_fun_and_arguments() {
-        let (handle, rx, domain) = handle_with_receiver();
-        let exact_ref =
-            erly_symbols::Ref::new(Atom::known("nonode@nohost"), 0, &[9]).expect("valid ref");
-        let foreign_ref =
-            erly_symbols::Ref::new(Atom::known("peer@host"), 2, &[10]).expect("valid ref");
 
-        let _reply = handle
-            .request_fun(
-                EtfTerm::Tuple(vec![EtfTerm::Reference(exact_ref)]),
-                vec![EtfTerm::Tuple(vec![EtfTerm::Reference(foreign_ref)])],
-            )
-            .expect("callback request queues");
-
-        let HostOp::ApplyFunNative { fun, args, .. } = rx.try_recv().expect("request queued")
-        else {
-            panic!("expected fun callback request");
-        };
-        let dreamvm_term::ReprView::Tuple(fun_elements) = fun.as_term().view() else {
-            panic!("expected tuple fun probe");
-        };
-        let dreamvm_term::ReprView::Ref(exact) = fun_elements[0].view() else {
-            panic!("expected exact ref");
-        };
-        assert!(exact.local_parts(&domain).is_some());
-
-        let dreamvm_term::ReprView::Tuple(arg_elements) = args[0].as_term().view() else {
-            panic!("expected tuple argument probe");
-        };
-        let dreamvm_term::ReprView::Ref(foreign) = arg_elements[0].view() else {
-            panic!("expected foreign ref");
-        };
-        assert!(!foreign.is_internal());
-    }
-
-    #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_local_fun_source_retains_argument_then_capture_order() {
         let (handle, rx, _domain) = handle_with_receiver();
         let creator = erly_symbols::Pid::new(Atom::known("nonode@nohost"), 7, 0, 0);
@@ -1765,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn selected_external_fun_source_retains_exact_mfa_and_arguments() {
         let (handle, rx, _domain) = handle_with_receiver();
         let fun = EtfTerm::Export(erly_etf::Export {
