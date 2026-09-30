@@ -862,6 +862,8 @@ const OTP_MODULE_LOCATIONS_EVAL: &str = concat!(
     "Module = list_to_atom(Name), ",
     "case code:which(Module) of ",
     "Path when is_list(Path) -> io:put_chars([Name, 0, \"path\", 0, Path, 0]); ",
+    "preloaded -> Path = filename:join(code:lib_dir(erts, ebin), Name ++ \".beam\"), ",
+    "io:put_chars([Name, 0, \"path\", 0, Path, 0]); ",
     "Other -> io:put_chars([Name, 0, \"other\", 0, ",
     "io_lib:format(\"~tp\", [Other]), 0]) ",
     "end end, init:get_plain_arguments()), halt()."

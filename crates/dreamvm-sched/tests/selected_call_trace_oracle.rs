@@ -156,13 +156,17 @@ fn configured_source_detach_dream() -> (
         2,
         "the selected source oracle has only its self-GC marker and trace_pattern/3",
     );
-    let lists_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
-        .expect("parse pinned OTP lists fixture");
-    let lists = lower(&lists_repr, &table).expect("lower pinned OTP lists fixture");
+    let dependencies = ["otp/lists", "otp/erlang"].map(|fixture| {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("parse pinned OTP trace dependency");
+        lower(&repr, &table).expect("lower pinned OTP trace dependency")
+    });
     let mut scheduler = Scheduler::new(AtomTable::default(), table);
-    scheduler
-        .activate_portable_module(Arc::new(lists))
-        .expect("activate pinned OTP lists dependency");
+    for dependency in dependencies {
+        scheduler
+            .activate_portable_module(Arc::new(dependency))
+            .expect("activate pinned OTP trace dependency");
+    }
     scheduler
         .activate_portable_module(Arc::new(peer))
         .expect("activate exact selected call-trace peer owner");
@@ -183,13 +187,17 @@ fn configured_runtime_module() -> (
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse selected call-trace fixture");
     let module: DreamModule = lower(&repr, &target_table).expect("lower fixture");
-    let lists_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
-        .expect("parse pinned OTP lists fixture");
-    let lists = lower(&lists_repr, &target_table).expect("lower pinned OTP lists fixture");
+    let dependencies = ["otp/lists", "otp/erlang"].map(|fixture| {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+            .expect("parse pinned OTP trace dependency");
+        lower(&repr, &target_table).expect("lower pinned OTP trace dependency")
+    });
     let mut scheduler = Scheduler::new(AtomTable::default(), target_table);
-    scheduler
-        .activate_portable_module(Arc::new(lists))
-        .expect("activate pinned OTP lists dependency");
+    for dependency in dependencies {
+        scheduler
+            .activate_portable_module(Arc::new(dependency))
+            .expect("activate pinned OTP trace dependency");
+    }
     scheduler
         .activate_portable_module(Arc::new(peer))
         .expect("activate exact selected call-trace peer owner");

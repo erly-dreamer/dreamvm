@@ -1994,6 +1994,7 @@ static OTP_APPLICATION_CONTROLLER_BEAM: &[u8] =
     include_bytes!("../fixtures/otp/application_controller.beam");
 static OTP_CODE_BEAM: &[u8] = include_bytes!("../fixtures/otp/code.beam");
 static OTP_ERROR_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/error_logger.beam");
+static OTP_ERLANG_BEAM: &[u8] = include_bytes!("../fixtures/otp/erlang.beam");
 static OTP_ETS_BEAM: &[u8] = include_bytes!("../fixtures/otp/ets.beam");
 static OTP_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/logger.beam");
 static OTP_LISTS_BEAM: &[u8] = include_bytes!("../fixtures/otp/lists.beam");
@@ -2641,6 +2642,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "otp/application_controller" => OTP_APPLICATION_CONTROLLER_BEAM,
         "otp/code" => OTP_CODE_BEAM,
         "otp/error_logger" => OTP_ERROR_LOGGER_BEAM,
+        "otp/erlang" => OTP_ERLANG_BEAM,
         "otp/ets" => OTP_ETS_BEAM,
         "otp/logger" => OTP_LOGGER_BEAM,
         "otp/lists" => OTP_LISTS_BEAM,
@@ -3015,6 +3017,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/binary",
         "otp/code",
         "otp/dict",
+        "otp/erlang",
         "otp/error_logger",
         "otp/ets",
         "otp/gen",
@@ -3198,6 +3201,7 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
         "code" => Some(OTP_CODE_BEAM),
         "dict" => Some(OTP_DICT_BEAM),
         "error_logger" => Some(OTP_ERROR_LOGGER_BEAM),
+        "erlang" => Some(OTP_ERLANG_BEAM),
         "ets" => Some(OTP_ETS_BEAM),
         "logger" => Some(OTP_LOGGER_BEAM),
         "lists" => Some(OTP_LISTS_BEAM),
@@ -3237,6 +3241,7 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "code",
         "dict",
         "error_logger",
+        "erlang",
         "ets",
         "gb_sets",
         "gb_trees",
