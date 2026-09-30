@@ -4,8 +4,8 @@
 //! - `preflight`         : run the full local CI sweep: fmt, build, clippy,
 //!   strict release-prerequisite validation, the pinned launcher differential,
 //!   the `--cfg acceptance` clippy pass over `dreamvm-acceptance` (the
-//!   cfg-gated harnesses the default clippy never compiles), test, the JIT
-//!   `unsafe-jit` stages, the skewed-feature composition, and the full
+//!   cfg-gated harnesses the default clippy never compiles), test, the private
+//!   object-loader stages, the skewed-feature composition, and the full
 //!   `just gate` integrity set (check-layers, check-bif-duplicates,
 //!   check-shim-callers, check-runtime-shims, check-compat-matrix,
 //!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
@@ -903,13 +903,10 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             None,
         ),
-        // The dreamvm-jit-cranelift execution path (execute_jit, shims) and
-        // its interp-vs-JIT equivalence tests sit behind the `unsafe-jit`
-        // feature, which is off by default (ADR 0009). The workspace stages
-        // above never compile them, so the JIT can rot silently. Build,
-        // lint, and test the crate with the feature on so CI exercises it.
+        // Exercise the private audited object loader used by current object
+        // resource and seal consumers. Generated runtime invocation is retired.
         (
-            "jit unsafe-jit clippy",
+            "native object-loader clippy",
             &[
                 "clippy",
                 "-p",
@@ -924,7 +921,7 @@ fn cmd_preflight() -> Result<(), String> {
             None,
         ),
         (
-            "jit unsafe-jit test",
+            "native object-loader test",
             &[
                 "test",
                 "-p",
@@ -934,23 +931,15 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             None,
         ),
-        // The deep-recursion native-stack-overflow regression
-        // (`dreamvm/tests/sieve_stack_overflow.rs`, the `JIT_STACK_RED_ZONE`
-        // guard). It reproduces ONLY in an optimised build: a debug build
-        // deopt-re-runs `sieve/1` in the interpreter instead of bouncing
-        // interp<->JIT natively, so the overflow never happens. Hence a dedicated
-        // RELEASE stage (scoped to the one test target to bound the extra
-        // release-build cost); the feature-gated test compiles out of the
-        // debug workspace stages above.
+        // Retain the scheduled real-BEAM recursion check on an optimized
+        // build and a bounded host thread stack.
         (
-            "sieve stack-overflow regression (release, unsafe-jit)",
+            "sieve stack regression (release)",
             &[
                 "test",
                 "-p",
                 "dreamvm",
                 "--release",
-                "--features",
-                "unsafe-jit",
                 "--test",
                 "sieve_stack_overflow",
             ],
