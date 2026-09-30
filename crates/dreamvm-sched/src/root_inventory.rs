@@ -136,6 +136,7 @@ define_root_categories! {
     ResidentSendOptions => (MutableSlots, "resident_send_options"),
     ResidentPersistentTermDetach => (MutableSlots, "resident_persistent_term_detach"),
     ResidentTracePatternDetach => (MutableSlots, "resident_trace_pattern_detach"),
+    ResidentCallTraceSource => (MutableSlots, "resident_call_trace_source"),
     ResidentLexicalSemantic => (MutableSlots, "resident_lexical_semantic"),
     ResidentNifInit => (MutableSlots, "resident_nif_init"),
     ResidentEts => (MutableSlots, "resident_ets"),
@@ -2009,6 +2010,10 @@ impl RootCountPlan {
                 RootCategory::ResidentTracePatternDetach,
             ),
             (
+                InterpreterExecutionRootRole::ResidentCallTraceSource,
+                RootCategory::ResidentCallTraceSource,
+            ),
+            (
                 InterpreterExecutionRootRole::ResidentLexicalSemantic,
                 RootCategory::ResidentLexicalSemantic,
             ),
@@ -3292,6 +3297,17 @@ fn cohort_detach_allocation_failure(
 pub(crate) enum RunningResidentPersistentTermDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
+}
+
+/// Failure at the exact call-argument detach boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningSelectedCallTraceSourceFailure {
+    Request(dreamvm_interp::SelectedCallTraceEmissionFailure),
+    Source {
+        failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        work_charged: usize,
+        retry_safe: bool,
+    },
 }
 
 /// Why the complete running inventory could not advance a trace-pattern source.
@@ -4859,6 +4875,150 @@ impl<'roots> RunningRootInventory<'roots> {
         Ok(outcome)
     }
 
+    /// Advance one selected call-trace source without argument replay.
+    pub(crate) fn advance_selected_call_trace_source_detach(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::SelectedCallTraceSourceRequest,
+    ) -> Result<RunningSelectedTracePatternDetachOutcome, RunningSelectedCallTraceSourceFailure>
+    {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a call-trace source detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a call-trace source detach retains its complete running root plan"
+        );
+
+        if !interp
+            .selected_call_trace_source_detach_installed(request)
+            .map_err(RunningSelectedCallTraceSourceFailure::Request)?
+        {
+            interp
+                .start_selected_call_trace_source_detach(request, heap_scope, term_lease)
+                .map_err(RunningSelectedCallTraceSourceFailure::Request)?
+                .map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                })?;
+            drop((process, zero, table));
+            return Ok(RunningSelectedTracePatternDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_selected_call_trace_source_detach_mut(request, |detach| {
+                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningSelectedCallTraceSourceFailure::Request)?
+            .map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: 0,
+            })?;
+        let progress = interp
+            .with_selected_call_trace_source_detach_mut(request, |detach| {
+                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+            })
+            .map_err(RunningSelectedCallTraceSourceFailure::Request)?
+            .map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: refresh_work,
+            })?;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("call-trace source detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningSelectedTracePatternDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_selected_call_trace_source_detach_mut(request, |detach| {
+                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningSelectedCallTraceSourceFailure::Request)?
+                    .map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                RunningSelectedTracePatternDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                interp
+                    .with_selected_call_trace_source_detach_mut(request, |detach| {
+                        if placeholder_prepared {
+                            heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        } else {
+                            heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                        }
+                    })
+                    .map_err(RunningSelectedCallTraceSourceFailure::Request)?
+                    .map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                RunningSelectedTracePatternDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_selected_call_trace_source_detach(request)
+                    .map_err(RunningSelectedCallTraceSourceFailure::Request)?;
+                let cohort = heap_scope
+                    .finish_owned_term_cohort_detach(term_lease, detach)
+                    .map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
+                        retry_safe: false,
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                interp
+                    .finish_selected_call_trace_source_detach(request, cohort)
+                    .map_err(RunningSelectedCallTraceSourceFailure::Request)?;
+                RunningSelectedTracePatternDetachOutcome::SourceReady {
+                    work_charged: charged(work_charged),
+                }
+            }
+        };
+        drop((process, zero, table));
+        Ok(outcome)
+    }
+
     /// Detach one runtime debugger envelope without sequential trace roles.
     ///
     /// The event remains rooted in the selected stateless-BIF holder until
@@ -5447,6 +5607,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 }
                 InterpreterExecutionRootRole::ResidentTracePatternDetach => {
                     RootCategory::ResidentTracePatternDetach
+                }
+                InterpreterExecutionRootRole::ResidentCallTraceSource => {
+                    RootCategory::ResidentCallTraceSource
                 }
                 InterpreterExecutionRootRole::ResidentLexicalSemantic => {
                     RootCategory::ResidentLexicalSemantic

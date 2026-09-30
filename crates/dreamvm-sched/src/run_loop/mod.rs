@@ -6111,20 +6111,51 @@ impl Scheduler {
                             .replace(Some((erl_pid.clone(), attempt)));
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
-                    Err(InterpError::LexicalSemanticService {
-                        resume_ip: _,
-                        allocation_retry,
-                    })
-                    | Err(InterpError::SelectedTraceSemanticService {
-                        resume_ip: _,
-                        allocation_retry,
-                    }) => {
+                    Err(InterpError::LexicalSemanticService { resume_ip: _, allocation_retry }) => {
                         slot.restore_default_message_wakes(iteration_wakeups);
                         slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
                         }
+                        let attempt = if allocation_retry {
+                            active_kernel
+                                .lexical_semantic_service_attempt()
+                                .unwrap_or(0)
+                                .saturating_add(1)
+                                .max(1)
+                        } else {
+                            0
+                        };
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        selected_lexical_semantic_retry.replace(Some((
+                            erl_pid.clone(),
+                            attempt,
+                        )));
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    Err(InterpError::SelectedTraceSemanticService { resume_ip: _, allocation_retry }) => {
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        let allocation_retry = if let Some(request) = task.interp.selected_call_trace_source_request() {
+                            match active_kernel.settle_running_selected_call_trace_source(task, &mut heap_scope, &request) {
+                                Ok(None) => continue,
+                                Ok(Some(allocation_retry)) => allocation_retry,
+                                Err(failure) => {
+                                    break (
+                                        Err(InterpError::SelectedCallTraceEmissionFailed(failure)),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                            }
+                        } else { allocation_retry };
                         let attempt = if allocation_retry {
                             active_kernel
                                 .lexical_semantic_service_attempt()

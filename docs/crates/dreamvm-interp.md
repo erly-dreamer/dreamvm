@@ -187,20 +187,25 @@ fail, evaluation suppresses that trace action instead of turning invalid source
 into an unconditional emission. Send and receive event patterns are emitted
 by the BIF trace layer and are outside this call evaluator.
 
-Under `term-heap-kernel-migration`, the first call-trace surface is deliberately
-narrow and complete. `ProcessBifCtx` must carry the current `VmRegistries`;
+The current selected call-trace source boundary remains incomplete until the
+full semantic and terminal consumers are joined. `ProcessBifCtx` must carry the current `VmRegistries`;
 constructed contexts retain `None` and fail closed. Every OTP-valid entry
 route, including local calls and tails, synthetic and cross-module calls,
 direct and higher-order funs, dynamic apply, intercepts, and native BIFs, runs
 one shared same-instruction preflight. Named targets must exist in the exact VM
 export catalog before a trace holder can be installed. The preflight snapshots
-one local, arity-only route and its exact registry generation, downcasts the
+the ordered routes and their exact registry generation, downcasts each
 immutable program to the selected ETS implementation, and drives its evaluator
 under the process reduction budget.
 
 The live program subset is one wildcard clause with no guards and an empty
 body. Other programs are rejected before publication. An emitting match
-freezes only the tracee, MFA, arity, and timestamp in a destination recipe.
+freezes the tracee, MFA, argument payload or arity, and timestamp in a
+destination recipe. Argument routes first build one list from the exact live
+X-register prefix under the selected process heap. The same-instruction holder
+inventories that list and its bounded cohort-detach roots. Every route then
+uses the completed canonical owned source; retries preserve its cursor and
+never independently copy the argument graph for another route.
 The scheduler must acknowledge tracer-mailbox publication at the same
 instruction before the interpreter pushes a return frame, changes the callee
 IP, invokes a native body, or enters BEAM code. A bytecode higher-order callback

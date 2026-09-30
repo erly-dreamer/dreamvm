@@ -2182,6 +2182,16 @@ pub struct SelectedTracePatternSourceRequest {
     _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
 }
 
+/// Scalar request for the retained call argument source.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedCallTraceSourceRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    tracee: Pid,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
 /// Why one selected call-trace event could not reach its exact tracer route.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -4221,6 +4231,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentPersistentTermDetach,
     /// Source retained by one bounded selected trace-pattern detach.
     ResidentTracePatternDetach,
+    /// Argument list or detach roots retained by a selected call trace.
+    ResidentCallTraceSource,
     /// Load-info source retained until one Rustler init callback owns it.
     ResidentNifInit,
     /// Collision candidate retained by one selected ETS point operation.
@@ -6267,12 +6279,21 @@ struct SelectedCallTracePendingEmission {
     recipe: dreamvm_process::ResidentCallTraceRecipe,
 }
 
-/// Root-free continuation spanning selected call matching and publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedCallTraceSource {
+    Building(ProcessWord),
+    AwaitingDetach(ProcessWord),
+    Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
+    Ready(dreamvm_term::OwnedTerm),
+}
+
+/// Continuation spanning selected call matching and publication.
 ///
-/// Every route is an immutable provider snapshot. The only term-bearing event
-/// is a destination recipe containing portable identities and scalars. It
-/// remains in this running process until the scheduler commits it to the exact
-/// tracer producer, so retry cannot let the callee body overtake the event.
+/// The synthetic argument list and bounded detach retain exact process roots
+/// until canonical immutable ownership is ready. All routes then observe that
+/// same source. Each event remains in this running process until the scheduler
+/// commits it to the exact tracer producer, so retry cannot let the callee body
+/// overtake the event.
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedCallTraceEvaluationHolder {
     generation: core::num::NonZeroU64,
@@ -6291,6 +6312,7 @@ struct SelectedCallTraceEvaluationHolder {
     workspace: Option<SelectedTraceMatchEvaluationWorkspace>,
     pending_emission: Option<SelectedCallTracePendingEmission>,
     armed_return_trace: Option<Box<ReturnTraceMark>>,
+    arguments_source: Option<SelectedCallTraceSource>,
 }
 
 /// Same-IP holder for one selected process send and its bounded detach.
@@ -11511,7 +11533,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::XRegister,
         Self::YStack,
         Self::ProcessDictionaryKey,
@@ -11530,6 +11552,7 @@ impl InterpreterExecutionRootRole {
         Self::ResidentSendOptions,
         Self::ResidentPersistentTermDetach,
         Self::ResidentTracePatternDetach,
+        Self::ResidentCallTraceSource,
         Self::ResidentNifInit,
         Self::ResidentEts,
         Self::ResidentWritableConstruction,
@@ -37247,6 +37270,192 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// The argument source remains ahead of every match and callee entry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_source_request(&self) -> Option<SelectedCallTraceSourceRequest> {
+        let holder = self.selected_call_trace.as_ref()?;
+        match holder.arguments_source.as_ref()? {
+            SelectedCallTraceSource::Ready(_) => None,
+            _ => Some(SelectedCallTraceSourceRequest {
+                generation: holder.generation,
+                resume_ip: holder.resume_ip,
+                tracee: self.pid.clone(),
+                _thread_bound: core::marker::PhantomData,
+            }),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_selected_call_trace_source(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        let holder = self
+            .selected_call_trace
+            .as_ref()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.resume_ip != self.ip
+            || request.tracee != self.pid
+        {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_source_build_arity(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<Option<usize>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let holder = self
+            .selected_call_trace
+            .as_ref()
+            .expect("validated call source holder");
+        Ok(matches!(
+            holder.arguments_source,
+            Some(SelectedCallTraceSource::Building(_))
+        )
+        .then_some(holder.arity as usize))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_selected_call_trace_source_list(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        built: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let source = &mut self
+            .selected_call_trace
+            .as_mut()
+            .expect("validated call source holder")
+            .arguments_source;
+        let Some(SelectedCallTraceSource::Building(root)) = source else {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        };
+        built.publish_into(root);
+        *source = Some(SelectedCallTraceSource::AwaitingDetach(*root));
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_source_detach_installed(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<bool, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        Ok(matches!(
+            self.selected_call_trace
+                .as_ref()
+                .expect("validated call source holder")
+                .arguments_source,
+            Some(SelectedCallTraceSource::Detaching(_))
+        ))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn start_selected_call_trace_source_detach(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        SelectedCallTraceEmissionFailure,
+    > {
+        self.validate_selected_call_trace_source(request)?;
+        let holder = self
+            .selected_call_trace
+            .as_mut()
+            .expect("validated call source holder");
+        let Some(SelectedCallTraceSource::AwaitingDetach(root)) = holder.arguments_source.as_ref()
+        else {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        };
+        let detach = match scope.start_owned_term_cohort_detach(lease, &[*root]) {
+            Ok(detach) => detach,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        holder.arguments_source = Some(SelectedCallTraceSource::Detaching(detach));
+        Ok(Ok(()))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_call_trace_source_detach_mut<R>(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
+    ) -> Result<R, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let Some(SelectedCallTraceSource::Detaching(detach)) = self
+            .selected_call_trace
+            .as_mut()
+            .expect("validated call source holder")
+            .arguments_source
+            .as_mut()
+        else {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        };
+        Ok(use_detach(detach))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_call_trace_source_detach(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, SelectedCallTraceEmissionFailure>
+    {
+        self.validate_selected_call_trace_source(request)?;
+        let source = &mut self
+            .selected_call_trace
+            .as_mut()
+            .expect("validated call source holder")
+            .arguments_source;
+        match source.take() {
+            Some(SelectedCallTraceSource::Detaching(detach)) => Ok(detach),
+            other => {
+                *source = other;
+                Err(SelectedCallTraceEmissionFailure::StaleRequest)
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_selected_call_trace_source_detach(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let mut terms = cohort.into_terms();
+        let source = terms
+            .next()
+            .ok_or(SelectedCallTraceEmissionFailure::Publication)?;
+        if terms.next().is_some() {
+            return Err(SelectedCallTraceEmissionFailure::Publication);
+        }
+        let holder = self
+            .selected_call_trace
+            .as_mut()
+            .expect("validated call source holder");
+        if holder.arguments_source.is_some() {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        holder.arguments_source = Some(SelectedCallTraceSource::Ready(source));
+        Ok(())
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn validate_selected_call_trace_request(
         &self,
@@ -46088,6 +46297,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     });
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(source) = self
+                    .selected_call_trace
+                    .as_mut()
+                    .and_then(|holder| holder.arguments_source.as_mut())
+                {
+                    match source {
+                        SelectedCallTraceSource::Building(root)
+                        | SelectedCallTraceSource::AwaitingDetach(root) => {
+                            visit(InterpreterExecutionRootRole::ResidentCallTraceSource, root)
+                        }
+                        SelectedCallTraceSource::Detaching(detach) => {
+                            detach.visit_roots_mut(|root| {
+                                visit(InterpreterExecutionRootRole::ResidentCallTraceSource, root)
+                            })
+                        }
+                        SelectedCallTraceSource::Ready(_) => {}
+                    }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let geometry = self.resident_lexical_semantic.postcollection_geometry();
                     let ResidentLexicalSemanticHolder {
@@ -46458,6 +46686,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 }
                                 _ => 0,
                             });
+                    counts[InterpreterExecutionRootRole::ResidentCallTraceSource as usize] = self
+                        .selected_call_trace
+                        .as_ref()
+                        .and_then(|holder| holder.arguments_source.as_ref())
+                        .map_or(0, |source| match source {
+                            SelectedCallTraceSource::Building(_)
+                            | SelectedCallTraceSource::AwaitingDetach(_) => 1,
+                            SelectedCallTraceSource::Detaching(detach) => detach.root_count(),
+                            SelectedCallTraceSource::Ready(_) => 0,
+                        });
                     counts[InterpreterExecutionRootRole::ResidentLexicalSemantic as usize] =
                         self.resident_lexical_semantic.root_count();
                     counts[InterpreterExecutionRootRole::ResidentNifInit as usize] = self
@@ -55096,11 +55334,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if routes.is_empty() {
                 return Ok(None);
             }
-            if routes.iter().any(|route| {
+            let requires_arguments = routes.iter().any(|route| {
                 route.flags & dreamvm_trace::flags::TRACE_ARITY_ONLY == 0
-            }) {
-                return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
-            }
+                    || matches!(
+                        route.pattern,
+                        dreamvm_trace::registry::SelectedCallTracePattern::Program(_)
+                    )
+            });
             let provider_generation = routes[0].generation;
             if routes
                 .iter()
@@ -55134,6 +55374,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 workspace: None,
                 pending_emission: None,
                 armed_return_trace: None,
+                arguments_source: requires_arguments
+                    .then(|| SelectedCallTraceSource::Building(self.process.nil_word)),
             });
         }
 
@@ -55143,6 +55385,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .selected_call_trace
                 .as_ref()
                 .expect("a selected call preflight retains its holder");
+            if holder
+                .arguments_source
+                .as_ref()
+                .is_some_and(|source| !matches!(source, SelectedCallTraceSource::Ready(_)))
+            {
+                return Err(InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: false,
+                });
+            }
             if holder.pending_emission.is_some() {
                 return Err(InterpError::SelectedCallTraceEmissionRequested {
                     request: SelectedCallTraceEmissionRequest {
@@ -55362,6 +55614,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     holder.function.clone(),
                     holder.arity,
                     timestamp,
+                )
+                .with_call_payload(
+                    if route.flags & dreamvm_trace::flags::TRACE_ARITY_ONLY == 0 {
+                        match holder.arguments_source.as_ref() {
+                            Some(SelectedCallTraceSource::Ready(arguments)) => {
+                                Some(arguments.clone())
+                            }
+                            _ => return Err(SelectedCallTraceEmissionFailure::Publication.into()),
+                        }
+                    } else {
+                        None
+                    },
+                    None,
                 ),
             });
         }

@@ -18055,6 +18055,147 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Build one synthetic Args list in the existing process owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_running_selected_call_trace_source(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::SelectedCallTraceSourceRequest,
+    ) -> Result<bool, dreamvm_interp::SelectedCallTraceEmissionFailure> {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_term::PreparedTermBuildPlan;
+        let Some(arity) = task
+            .interp
+            .selected_call_trace_source_build_arity(request)?
+        else {
+            return Ok(true);
+        };
+        let plan = match PreparedTermBuildPlan::build(arity, |builder, roots| {
+            let mut tail = builder.nil()?;
+            for root in roots.iter().rev() {
+                let argument = builder.existing(root)?;
+                tail = builder.cons(argument, tail)?;
+            }
+            builder.select_result(tail)
+        }) {
+            Ok(plan) => plan,
+            Err(_) => return Ok(false),
+        };
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let root_map = match root_plan.x_register_prefix_term_build_root_map(arity) {
+            Ok(root_map) => root_map,
+            Err(_) => return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::StaleRequest),
+        };
+        let atom_table = self.context.state.arc_atom_table();
+        let built = self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let mut retained_zero_roots = None;
+                let prepared = heap_scope.prepare_term_build(
+                    term_lease,
+                    plan,
+                    root_map,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                    },
+                );
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(
+                        PreparationFailure::Inventory(_)
+                        | PreparationFailure::Plan(_)
+                        | PreparationFailure::Pins(_)
+                        | PreparationFailure::RootScratchAllocationFailure,
+                    ) => return Ok(None),
+                    Err(PreparationFailure::TermDomain(_)) => {
+                        return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication);
+                    }
+                };
+                let retained_zero_roots = retained_zero_roots
+                    .ok_or(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication)?;
+                let commit = match prepared.build() {
+                    Ok(commit) => commit,
+                    Err(_) => return Ok(None),
+                };
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                drop(retained_zero_roots);
+                if retirement_incident {
+                    return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication);
+                }
+                Ok(Some(built))
+            },
+        );
+        let built = match built {
+            Ok(Ok(Some(built))) => built,
+            Ok(Ok(None)) | Err(_) => return Ok(false),
+            Ok(Err(failure)) => return Err(failure),
+        };
+        task.interp
+            .install_selected_call_trace_source_list(request, built)?;
+        Ok(true)
+    }
+
+    /// Advance argument preparation before matching or publishing any route.
+    /// `Some` reports whether a retry needs allocation; `None` is ready.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_running_selected_call_trace_source(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::SelectedCallTraceSourceRequest,
+    ) -> Result<Option<bool>, dreamvm_interp::SelectedCallTraceEmissionFailure> {
+        use crate::root_inventory::{
+            RunningSelectedCallTraceSourceFailure as Failure,
+            RunningSelectedTracePatternDetachOutcome as Outcome,
+        };
+        if !self.prepare_running_selected_call_trace_source(task, heap_scope, request)? {
+            return Ok(Some(true));
+        }
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let result =
+            self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
+                inventory.advance_selected_call_trace_source_detach(heap_scope, lease, request)
+            });
+        match result {
+            Ok(Ok(Outcome::SourceReady { work_charged })) => {
+                task.interp
+                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                Ok(None)
+            }
+            Ok(Ok(Outcome::Retry { work_charged })) => {
+                task.interp
+                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                Ok(Some(false))
+            }
+            Ok(Err(Failure::Request(failure))) => Err(failure),
+            Ok(Err(Failure::Source {
+                failure,
+                work_charged,
+                retry_safe,
+            })) => {
+                task.interp
+                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                drop(failure);
+                if retry_safe {
+                    Ok(Some(true))
+                } else {
+                    Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication)
+                }
+            }
+            Err(_) => Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication),
+        }
+    }
+
     /// Prepare the exact synthetic `erlang:send/2` badarg without publishing
     /// an ordinary trace. A rejected heap transaction changes no send state,
     /// so the same request can retry without replaying classification.
