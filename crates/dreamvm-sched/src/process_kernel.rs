@@ -27483,6 +27483,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => abort(task, request, failure),
                 }
             }
+            Action::AdvanceSelectDelete => {
+                match task.interp.advance_ets_select_delete(&request) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory | Failure::Retry) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
             Action::AdvanceMatchCandidate => {
                 match task.interp.advance_ets_match_candidate(&request) {
                     Ok(()) => RunningResidentMaterialization::Installed,

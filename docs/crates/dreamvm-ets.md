@@ -26,8 +26,8 @@ removes only the helper-owned synthetic table when OTP's logger starts.
 ## Selected operations
 
 The selected `ResidentEtsOperation` path handles table creation, lookup,
-mutation, information, folds, and `match_object`. It keeps table objects in
-owned storage and routes exact comparison and arithmetic ordering through the
+mutation, information, folds, `match_object`, and `internal_select_delete`.
+It keeps table objects in owned storage and routes exact comparison and arithmetic ordering through the
 resident term owner. `SelectedTraceMatchCompileWorkspace` and
 `SelectedTraceMatchEvaluationWorkspace` compile and evaluate the pinned OTP
 trace-pattern dialect with bounded requests. The compiler retains a detached
@@ -43,9 +43,14 @@ literal roles, excludes trace-only operations, and rejects an empty table
 body. The existing semantic expression consumer returns an exact-true
 predicate from the final table body expression. Earlier body exceptions
 produce `EXIT` values while later expressions still execute, as in OTP's
-match-program body sequence. The `internal_select_delete/2` producer and
-version-qualified survivor publication are being connected to this engine;
-this compiler support alone does not admit that missing runtime leaf.
+match-program body sequence. `internal_select_delete/2` checks write access
+before compiling the specification, evaluates each frozen snapshot object
+through this same engine, and retains exact matching objects. Bounded canonical
+comparisons filter current buckets into survivors before preparing the existing
+point mutation receipt. The removed-copy count changes only after publication;
+a stale receipt requeries the same object without recounting committed work.
+The process retains source, semantic, import and result roots through allocation
+retry and retires its exact semantic continuation on cancellation.
 
 `ResidentEtsTable::begin_binary_info` freezes one immutable table version and
 walks table-owned binary roots with a bounded cursor. `snapshot_all` freezes

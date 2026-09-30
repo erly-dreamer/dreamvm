@@ -251,6 +251,8 @@ mod selected_receive_trace_match;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_call_trace;
 #[cfg(feature = "term-heap-kernel-migration")]
+mod selected_ets_delete;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod selected_config_fd;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -4533,6 +4535,7 @@ pub enum ResidentEtsOperation {
     FoldLeft,
     FoldRight,
     MatchObject,
+    SelectDelete,
     RawFirst,
     RawNext,
     SuperUser,
@@ -4661,6 +4664,9 @@ enum ResidentEtsStage {
     MatchPatternCompile {
         table: Arc<ResidentEtsTable>,
     },
+    SelectDeleteDrive,
+    SelectDeleteCount,
+
     Hash {
         table: Arc<ResidentEtsTable>,
     },
@@ -4809,6 +4815,8 @@ enum ResidentEtsCandidateContinuation {
     Fold {
         cursor: ResidentEtsFoldCursor,
     },
+    SelectDeleteKey,
+
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4909,6 +4917,9 @@ struct ResidentEtsHolder {
     match_evaluation: Option<dreamvm_ets::SelectedEtsPatternMatchWorkspace>,
     match_candidate: Option<dreamvm_term::OwnedTerm>,
     match_results: Vec<dreamvm_term::OwnedTerm>,
+    select_delete_table: Option<Arc<ResidentEtsTable>>,
+    select_delete: Option<selected_ets_delete::Publication>,
+    tail_call: bool,
     stage: ResidentEtsStage,
 }
 
@@ -4955,6 +4966,8 @@ pub enum ResidentEtsAction {
     DetachMatchPattern,
     /// Validate one bounded slice of the standalone ETS pattern.
     AdvanceMatchPatternCompile,
+    /// Advance exact matched-object survivor preparation and publication.
+    AdvanceSelectDelete,
     /// Compare one bounded slice of a frozen object with the compiled pattern.
     AdvanceMatchCandidate,
     /// Project the configured tuple key into an inventoried holder slot.
@@ -6292,6 +6305,10 @@ struct SelectedCallTracePrimitive {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedCallTracePurpose {
     Entry,
+    EtsPredicate {
+        ets_generation: core::num::NonZeroU64,
+        owner: ExecutionModuleDispatchBorrow,
+    },
     Return { frame_depth: usize, caller: Option<(Atom, Atom, u32)>, return_to_phase: bool },
 }
 
@@ -22985,6 +23002,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             key_root: matches!(
                 operation,
                 ResidentEtsOperation::MatchObject
+                    | ResidentEtsOperation::SelectDelete
                     | ResidentEtsOperation::RawNext
                     | ResidentEtsOperation::LookupBinaryInfo
             )
@@ -23010,6 +23028,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             match_evaluation: None,
             match_candidate: None,
             match_results: Vec::new(),
+            select_delete_table: None,
+            select_delete: None,
+            tail_call: false,
             stage: if operation == ResidentEtsOperation::All {
                 ResidentEtsStage::AllStart
             } else {
@@ -23270,6 +23291,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<PreparedTermBuildPlan, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
+        if matches!(holder.stage, ResidentEtsStage::SelectDeleteCount) {
+            return Self::ets_info_plan(&ResidentEtsInfoValue::Unsigned(
+                self.ets_select_delete_pending_count()?));
+        }
         let ResidentEtsStage::InfoBuild { value } = &holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -23285,6 +23310,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result: ProcessWord,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        if self.resident_ets.as_ref().is_some_and(|holder|
+            matches!(holder.stage, ResidentEtsStage::SelectDeleteCount)) {
+            return self.finish_ets_select_delete_count(request, result);
+        }
         if !matches!(
             self.resident_ets.as_ref().map(|holder| &holder.stage),
             Some(ResidentEtsStage::InfoBuild { .. })
@@ -24000,6 +24029,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: ResidentEtsRequest,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(&request)?;
+        if let Some(holder) = self.selected_call_trace.as_ref()
+            && matches!(&holder.purpose, SelectedCallTracePurpose::EtsPredicate { ets_generation, owner }
+                if *ets_generation == request.generation && owner.same_dispatch_owner(&request.owner))
+        {
+            let origin = (holder.generation, holder.resume_ip);
+            if self.yielding_bif.as_ref().is_some_and(|wrapper| wrapper.trace_origin == Some(origin)) {
+                self.yielding_bif = None;
+            }
+            self.selected_call_trace = None;
+        }
         self.resident_ets = None;
         Ok(())
     }
@@ -24292,6 +24331,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::AllBuild { next: 0, .. } => Ok(ResidentEtsAction::FinishAll),
             ResidentEtsStage::AllBuild { .. } => Ok(ResidentEtsAction::BuildAllItem),
             ResidentEtsStage::InfoBuild { .. } => Ok(ResidentEtsAction::BuildInfo),
+            ResidentEtsStage::SelectDeleteCount => Ok(ResidentEtsAction::BuildInfo),
+            ResidentEtsStage::SelectDeleteDrive => Ok(ResidentEtsAction::AdvanceSelectDelete),
             ResidentEtsStage::InfoBinaryStart { .. } => Ok(ResidentEtsAction::BeginInfoBinary),
             ResidentEtsStage::InfoBinaryScan { .. } => Ok(ResidentEtsAction::AdvanceInfoBinary),
             ResidentEtsStage::InfoBinaryBuild { next: 0, .. } => {
@@ -24635,6 +24676,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(ResidentEtsAction::AdvanceLookup)
             }
             ResidentEtsStage::BagObjects { .. } => Ok(ResidentEtsAction::AdvanceLookup),
+            ResidentEtsStage::SelectedHash { .. } | ResidentEtsStage::SelectedOrdered { .. }
+                | ResidentEtsStage::Missing { .. }
+                if operation == ResidentEtsOperation::SelectDelete =>
+            {
+                self.install_ets_select_delete_bucket(request)?;
+                Ok(ResidentEtsAction::AdvanceSelectDelete)
+            }
             ResidentEtsStage::SelectedHash { .. } | ResidentEtsStage::SelectedOrdered { .. }
                 if operation == ResidentEtsOperation::Member =>
             {
@@ -24982,7 +25030,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.stage = old;
             return Err((ResidentEtsFailure::StaleRequest, source));
         };
-        holder.match_compile = Some(SelectedTraceMatchCompileWorkspace::new_ets_pattern(source));
+        holder.match_compile = Some(if holder.operation == ResidentEtsOperation::SelectDelete {
+            holder.select_delete_table = Some(Arc::clone(&table));
+            SelectedTraceMatchCompileWorkspace::new_ets_match_spec(source)
+        } else {
+            SelectedTraceMatchCompileWorkspace::new_ets_pattern(source)
+        });
         holder.stage = ResidentEtsStage::MatchPatternCompile { table };
         Ok(())
     }
@@ -25189,6 +25242,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentEtsFailure::StaleRequest)?
             == 0
         {
+            if self.resident_ets.as_ref().is_some_and(|holder|
+                holder.operation == ResidentEtsOperation::SelectDelete) {
+                self.begin_ets_select_delete_publication(request)?;
+                return Ok(true);
+            }
             if self
                 .resident_ets
                 .as_ref()
@@ -25223,7 +25281,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let match_object = self
             .resident_ets
             .as_ref()
-            .is_some_and(|holder| holder.operation == ResidentEtsOperation::MatchObject);
+            .is_some_and(|holder| matches!(holder.operation, ResidentEtsOperation::MatchObject | ResidentEtsOperation::SelectDelete));
         let plan = if match_object {
             None
         } else {
@@ -25943,6 +26001,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsCandidateContinuation::Fold { cursor } => {
                 ResidentEtsStage::FoldCallback { cursor }
             }
+            ResidentEtsCandidateContinuation::SelectDeleteKey => {
+                holder.key_root = Some(candidate);
+                holder.candidate_root = None;
+                let table = Arc::clone(&holder.select_delete.as_ref()
+                    .ok_or(ResidentEtsFailure::StaleRequest)?.table);
+                if let Some(ordered) = table.ordered() {
+                    ResidentEtsStage::OrderedCandidates { table: Arc::clone(&table), step: ordered.snapshot().query() }
+                } else {
+                    ResidentEtsStage::Hash { table }
+                }
+            }
         };
         Ok(())
     }
@@ -25959,7 +26028,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if holder.operation != ResidentEtsOperation::MatchObject {
+        if !matches!(holder.operation, ResidentEtsOperation::MatchObject | ResidentEtsOperation::SelectDelete) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         if holder.match_candidate.is_none() {
@@ -36855,6 +36924,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_call_trace
             .as_ref()
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if let SelectedCallTracePurpose::EtsPredicate { ets_generation, owner } = &holder.purpose {
+            let ets = self.resident_ets.as_ref().ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+            if ets.generation != *ets_generation || ets.resume_ip != holder.resume_ip
+                || ets.operation != ResidentEtsOperation::SelectDelete
+                || !ets.owner.same_dispatch_owner(owner) {
+                return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+            }
+        }
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
             || holder.resume_ip != self.ip
@@ -37960,6 +38037,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
         match &mut holder.purpose {
+            SelectedCallTracePurpose::EtsPredicate { .. } => {
+                return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+            }
             SelectedCallTracePurpose::Entry => {
                 holder.next_route = holder
                     .next_route
@@ -56643,6 +56723,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         tail_call: bool,
     ) -> Result<(), InterpError> {
+        if self.selected_ets_predicate_entry_replay(module, function, arity, tail_call)? {
+            return Ok(());
+        }
         let module = Atom::from_utf8(module.as_bytes())
             .map_err(|_| SelectedCallTraceEmissionFailure::ProgramGeneration)?;
         let function = Atom::from_utf8(function.as_bytes())
@@ -65244,6 +65327,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("foldl", 3) => (ResidentEtsOperation::FoldLeft, "foldl"),
                 ("foldr", 3) => (ResidentEtsOperation::FoldRight, "foldr"),
                 ("match_object", 2) => (ResidentEtsOperation::MatchObject, "match_object"),
+                ("internal_select_delete", 2) => (ResidentEtsOperation::SelectDelete, "internal_select_delete"),
                 _ => return None,
             }
         };
@@ -65288,12 +65372,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(None) => {}
             Err(failure) => return Some(Err(InterpError::EtsSettlementFailed(failure))),
         }
-        if self.process.resident_ets.is_none()
-            && let Err(failure) =
-                self.process
-                    .begin_ets_settlement(owner, operation, Arc::clone(&registry))
-        {
-            return Some(Err(InterpError::EtsSettlementFailed(failure)));
+        if self.process.resident_ets.is_none() {
+            if let Err(failure) = self.process.begin_ets_settlement(owner, operation, Arc::clone(&registry)) {
+                return Some(Err(InterpError::EtsSettlementFailed(failure)));
+            }
+            self.process.resident_ets.as_mut().expect("admitted ETS holder").tail_call = is_tail;
         }
 
         loop {
@@ -65652,7 +65735,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         operation,
                         ResidentEtsOperation::Insert | ResidentEtsOperation::InsertNew
                     );
-                    if operation == ResidentEtsOperation::MatchObject {
+                    if matches!(operation, ResidentEtsOperation::MatchObject | ResidentEtsOperation::SelectDelete) {
                         self.process
                             .resident_ets
                             .as_mut()
@@ -65823,6 +65906,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
                 Some(ResidentEtsStage::FoldCallback { .. }) => {
+                    if operation == ResidentEtsOperation::SelectDelete {
+                        match self.advance_selected_ets_predicate() {
+                            Ok(()) => continue,
+                            Err(error) => return Some(Err(error)),
+                        }
+                    }
                     if operation == ResidentEtsOperation::MatchObject {
                         return Some(Err(InterpError::EtsSettlementRequested {
                             request: self.process.ets_request().unwrap_or_else(|failure| {
@@ -66188,6 +66277,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::FoldCursor { .. }
                     | ResidentEtsStage::MatchPatternDetach { .. }
                     | ResidentEtsStage::MatchPatternCompile { .. }
+                    | ResidentEtsStage::SelectDeleteDrive
+                    | ResidentEtsStage::SelectDeleteCount
                     | ResidentEtsStage::SelectedOrdered { .. }
                     | ResidentEtsStage::Missing { .. }
                     | ResidentEtsStage::ProjectInsertKey { .. }
