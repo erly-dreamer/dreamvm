@@ -13186,9 +13186,6 @@ enum ModuleActivationRetryOperation {
         return_shape: dreamvm_process::PurgeReturnShape,
     },
     FailedOnLoadPurge,
-    ErtsInternalPrepare {
-        failed_on_load: bool,
-    },
     LoadNif,
 }
 
@@ -21166,21 +21163,6 @@ fn dispatch_runtime_bif(
     bif_resolver: &impl dreamvm_ir::BifResolver,
     caller: RuntimeBifCaller<'_>,
 ) -> Option<RuntimeBifDispatch> {
-    // Route erts_internal:* to its own handler; fall through for erlang:*.
-    if module_name == "erts_internal" {
-        return dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
-            func_name,
-            arity,
-            args,
-            ctx,
-            caller.pid,
-            caller.callable_purge_token,
-        )
-        .map(|result| RuntimeBifDispatch {
-            result,
-            extra_reductions: 0,
-        });
-    }
     // `erlang:statistics/1` has two scheduler-proportional snapshot arms.
     // Keep their observed work attached to the runtime-intercept outcome; the
     // generic Erlang fan-out below carries only a `Result` and is intentionally
@@ -61383,28 +61365,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ModuleActivationRetryOperation::LoadNif,
                         &module,
                     );
-                } else if module_name == "erts_internal"
-                    && func_name == "purge_module"
-                    && arity == 2
-                    && let (ReprView::Atom(module), ReprView::Atom(operation)) =
-                        (self.process.x_regs[0].view(), self.process.x_regs[1].view())
-                {
-                    let operation = match operation.atom().as_str() {
-                        "prepare" => Some(ModuleActivationRetryOperation::ErtsInternalPrepare {
-                            failed_on_load: false,
-                        }),
-                        "prepare_on_load" => {
-                            Some(ModuleActivationRetryOperation::ErtsInternalPrepare {
-                                failed_on_load: true,
-                            })
-                        }
-                        _ => None,
-                    };
-                    if let Some(operation) = operation {
-                        let module = module.atom().clone();
-                        self.process
-                            .consume_module_activation_replay(operation, &module);
-                    }
                 }
             }
             let current_slot_reductions =
@@ -101805,87 +101765,7 @@ mod tests {
         domain.mint_pid(99, 0).expect("test owner pid")
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
-    #[test]
-    fn direct_purge_module_protocol_retains_the_exact_process_token() {
-        let atom_table = Arc::new(make_atom_table());
-        let process_bif_table = ProcessBifTable::new();
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let caller = test_owner_pid(process_table.identity_domain());
-        let (old, old_info) = resource_route_module(&atom_table, "direct_purge", [1; 16]);
-        let (current, current_info) = resource_route_module(&atom_table, "direct_purge", [2; 16]);
-        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
-        activation.publish(old, old_info, None);
-        activation.publish(current, current_info, None);
-        let server = Arc::clone(&activation.server);
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(Arc::clone(&server));
-        let mut token = None;
-        let atom = |name: &str| {
-            Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test atom"))
-        };
-        let call =
-            |module: &str,
-             op: &str,
-             ctx: &mut ProcessBifCtx<'_>,
-             token: &mut Option<dreamvm_code_server::CallablePurgeToken>| {
-                dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
-                    "purge_module",
-                    2,
-                    &[atom(module), atom(op)],
-                    ctx,
-                    &caller,
-                    Some(token),
-                )
-                .expect("purge_module/2 is intercepted")
-            };
-        let assert_atom = |result: Result<Term, Exception>, expected: &str| {
-            let term = result.expect("purge protocol step succeeds");
-            assert!(
-                matches!(term.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected),
-                "expected `{expected}`, got {term:?}",
-            );
-        };
-        let assert_badarg = |result: Result<Term, Exception>| {
-            let error = result.expect_err("invalid purge protocol step raises badarg");
-            assert!(
-                matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "badarg"),
-                "expected badarg, got {:?}",
-                error.value,
-            );
-        };
 
-        assert_atom(
-            call("direct_purge", "prepare", &mut ctx, &mut token),
-            "true",
-        );
-        assert!(token.is_some(), "prepare parks the exact process token");
-        assert_badarg(call("direct_purge", "prepare", &mut ctx, &mut token));
-        assert_badarg(call("other_module", "abort", &mut ctx, &mut token));
-        assert!(token.is_some(), "a module mismatch retains the live token");
-        assert_atom(call("direct_purge", "abort", &mut ctx, &mut token), "false");
-        assert!(token.is_none(), "abort consumes the matching token");
-
-        assert_atom(
-            call("direct_purge", "prepare", &mut ctx, &mut token),
-            "true",
-        );
-        assert_badarg(call("other_module", "complete", &mut ctx, &mut token));
-        assert!(token.is_some(), "a module mismatch retains the live token");
-        assert_atom(
-            call("direct_purge", "complete", &mut ctx, &mut token),
-            "true",
-        );
-        assert!(token.is_none(), "complete consumes the matching token");
-        assert_badarg(call("direct_purge", "complete", &mut ctx, &mut token));
-        assert!(
-            !server
-                .lock()
-                .expect("code server lock")
-                .has_old_code(&erly_symbols::Atom::from_utf8(b"direct_purge").unwrap()),
-            "the exact old generation retires only at matching complete",
-        );
-    }
 
     // -----------------------------------------------------------------------
     // code_module_status / all_loaded / module_status -- BL-STDLIB-10
