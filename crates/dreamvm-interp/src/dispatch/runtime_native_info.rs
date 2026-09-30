@@ -615,11 +615,59 @@ pub struct SelectedNativeInfoBuild {
     pub extra_reductions: u32,
 }
 
-/// Prepare one immutable native enumeration page without a resident scan.
-///
-/// `visited` is the initial scan work when supplied. Continuations charge only
-/// snapshot rows copied into their page. Offsets beyond the snapshot produce
-/// an empty page and the end marker, preserving the diagnostic API contract.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedNativeInfoPage {
+    rows: Vec<(dreamvm_term::Pid, Atom)>,
+    continuation: Option<(dreamvm_term::ResourceRef, usize)>,
+    reductions: u32,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedNativeInfoPage {
+    fn capture(
+        snapshot: &dreamvm_resources::Resource<dreamvm_process::process_bif::SelectedNativeInfoSnapshot>,
+        offset: usize,
+        visited: Option<u32>,
+    ) -> Result<Self, dreamvm_bif_traits::ExceptionSpec> {
+        use dreamvm_bif_traits::ExceptionSpec;
+        snapshot.with_value(|snapshot_value| {
+            let rows = snapshot_value.rows();
+            let end = offset.saturating_add(NATIVE_INFO_PAGE).min(rows.len());
+            let page = rows.get(offset..end).unwrap_or(&[]);
+            let mut copied = Vec::new();
+            copied.try_reserve_exact(page.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
+            copied.extend(page.iter().cloned());
+            Ok(Self {
+                rows: copied,
+                continuation: (end < rows.len()).then(|| (snapshot.as_resource_ref(), end)),
+                reductions: visited.unwrap_or_else(|| u32::try_from(page.len()).unwrap_or(u32::MAX)),
+            })
+        }).map_err(|_| ExceptionSpec::Badarg)?
+    }
+
+    fn write(&self, builder: &mut dreamvm_term::TermBuilder<'_>) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+        let mut list = builder.nil()?;
+        for (pid, kind) in self.rows.iter().rev() {
+            let pid = builder.pid(pid.clone())?;
+            let kind = builder.atom(kind.clone())?;
+            let entry = builder.tuple(&[pid, kind])?;
+            list = builder.cons(entry, list)?;
+        }
+        let continuation = match &self.continuation {
+            None => builder.atom(Atom::known("$end_of_natives"))?,
+            Some((resource, offset)) => {
+                let tag = builder.atom(Atom::known(CONT_TAG))?;
+                let resource = builder.resource(resource.clone())?;
+                let offset = builder.small(i64::try_from(*offset).map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Capacity)?)?;
+                builder.tuple(&[tag, resource, offset])?
+            }
+        };
+        let result = builder.tuple(&[list, continuation])?;
+        builder.select_result(result)
+    }
+}
+
+/// Prepare one immutable page without another resident scan.
 ///
 /// # Errors
 /// Returns `badarg` for a closed snapshot, `system_limit` for allocation or
@@ -630,35 +678,48 @@ pub fn prepare_selected_native_info_page(
     offset: usize,
     visited: Option<u32>,
 ) -> Result<SelectedNativeInfoBuild, dreamvm_bif_traits::ExceptionSpec> {
-    use dreamvm_bif_traits::ExceptionSpec;
-    snapshot.with_value(|value| {
-        let rows = value.rows();
-        let end = offset.saturating_add(NATIVE_INFO_PAGE).min(rows.len());
-        let page = rows.get(offset..end).unwrap_or(&[]);
-        let extra_reductions = visited.unwrap_or_else(|| u32::try_from(page.len()).unwrap_or(u32::MAX));
-        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _roots| {
-            let mut list = builder.nil()?;
-            for (pid, kind) in page.iter().rev() {
-                let pid = builder.pid(pid.clone())?;
-                let kind = builder.atom(kind.clone())?;
-                let entry = builder.tuple(&[pid, kind])?;
-                list = builder.cons(entry, list)?;
-            }
-            let continuation = if end >= rows.len() {
-                builder.atom(Atom::known("$end_of_natives"))?
-            } else {
-                let tag = builder.atom(Atom::known(CONT_TAG))?;
-                let resource = builder.resource(snapshot.as_resource_ref())?;
-                let offset = builder.small(i64::try_from(end).map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Capacity)?)?;
-                builder.tuple(&[tag, resource, offset])?
-            };
-            let result = builder.tuple(&[list, continuation])?;
-            builder.select_result(result)
-        }).map_err(|rejection| match rejection {
-            dreamvm_term::RegionSetTermBuildRejection::Allocation
-            | dreamvm_term::RegionSetTermBuildRejection::Capacity => ExceptionSpec::SystemLimit,
-            _ => ExceptionSpec::RustPanic,
+    let page = SelectedNativeInfoPage::capture(snapshot, offset, visited)?;
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _roots| page.write(builder))
+        .map_err(|rejection| match rejection {
+            dreamvm_term::RegionSetTermBuildRejection::Allocation | dreamvm_term::RegionSetTermBuildRejection::Capacity => dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+            _ => dreamvm_bif_traits::ExceptionSpec::RustPanic,
         })?;
-        Ok(SelectedNativeInfoBuild { plan, extra_reductions })
-    }).map_err(|_| ExceptionSpec::Badarg)?
+    Ok(SelectedNativeInfoBuild { plan, extra_reductions: page.reductions })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedNativeInfoPageResume { page: std::sync::Arc<SelectedNativeInfoPage> }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for SelectedNativeInfoPageResume {
+    fn resume(self: Box<Self>, context: &mut dreamvm_error::ResumeContext<'_>) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let page = self.page.clone();
+        context.return_term_or_retry(self, |builder, roots| {
+            if !roots.is_empty() { return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm); }
+            page.write(builder)
+        })
+    }
+}
+
+/// Retain a completed page through caller destination refusals without rescans.
+///
+/// Operation-observed work is charged once by the existing completion wrapper.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn resume_selected_native_info_page(
+    snapshot: dreamvm_resources::Resource<dreamvm_process::process_bif::SelectedNativeInfoSnapshot>,
+    offset: usize,
+    visited: Option<u32>,
+) -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+    use dreamvm_bif_traits::ExceptionSpec;
+    let (recipe, reductions): (Box<dyn dreamvm_error::ResumeRecipe + Send>, u32) = match SelectedNativeInfoPage::capture(&snapshot, offset, visited) {
+        Ok(page) => { let reductions = page.reductions; (Box::new(SelectedNativeInfoPageResume { page: std::sync::Arc::new(page) }), reductions) }
+        Err(error) => {
+            let reason = match error { ExceptionSpec::Badarg => "badarg", ExceptionSpec::SystemLimit => "system_limit", _ => unreachable!("page capture has no build-invariant failure") };
+            (dreamvm_error::resume::raise_build(dreamvm_error::Class::Error, move |builder| {
+                let value = builder.atom(Atom::known(reason))?;
+                builder.select_result(value)
+            }), visited.unwrap_or(0))
+        }
+    };
+    dreamvm_error::resume::with_reductions(recipe, reductions)
 }

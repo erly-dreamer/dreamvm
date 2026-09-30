@@ -2098,6 +2098,9 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum PreparedSelectedProcessBifRelationship {
+    NativeInfo {
+        requests: Vec<dreamvm_process::PreparedResidentSignalDelivery>,
+    },
     ResetSeqTrace {
         generation: dreamvm_process::SeqTraceResetGeneration,
         activated: Arc<std::sync::atomic::AtomicBool>,
@@ -30987,6 +30990,80 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    /// Admit the complete scalar owner fanout before trapping and publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_native_info(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        query: dreamvm_process::process_bif::SelectedNativeInfoQuery,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_process::process_bif::{SelectedNativeInfoQuery as Query, SelectedNativeInfoReplyFence, SelectedNativeInfoSnapshot};
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        match query {
+            Query::Continue { snapshot, offset } => {
+                let future: dreamvm_error::TrapFuture = Box::pin(async move {
+                    dreamvm_error::TrapCompletion::Resume(dreamvm_interp::resume_selected_native_info_page(snapshot, offset, None))
+                });
+                Ok(RunningSelectedProcessBifSettlement::Trap { call, future, publication: None })
+            }
+            Query::Enumerate => {
+                let requester = self.process().pid.clone();
+                let domain = self.context.state.identity_domain().clone();
+                let admitted = (|| -> Result<_, ()> {
+                    let targets = self.context.state.try_live_pids().map_err(|_| ())?;
+                    let visited = u32::try_from(targets.len()).unwrap_or(u32::MAX);
+                    let mut requests = Vec::new();
+                    let mut waits = Vec::new();
+                    let mut rows = Vec::new();
+                    requests.try_reserve_exact(targets.len()).map_err(|_| ())?;
+                    waits.try_reserve_exact(targets.len()).map_err(|_| ())?;
+                    rows.try_reserve_exact(targets.len()).map_err(|_| ())?;
+                    for target in targets {
+                        let Some(route) = self.context.state.prepare_resident_delivery_route(&target)? else { continue; };
+                        let (fence, wait) = SelectedNativeInfoReplyFence::channel();
+                        let reply = self.context.state.prepare_transferable_resident_delivery_route(&requester)?
+                            .ok_or(())?.prepare_native_info_reply(fence)?;
+                        requests.push(route.prepare_native_info_request(reply)?);
+                        waits.push(wait);
+                    }
+                    Ok((requests, waits, rows, visited))
+                })();
+                let (requests, waits, mut rows, visited) = match admitted {
+                    Ok(batch) => batch,
+                    Err(()) => return self.settle_running_direct_process_bif(
+                        task, heap_scope, process_table, port_table, call,
+                        dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                            terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit, value: None,
+                            }, retained_pins: Vec::new(),
+                        }, None),
+                };
+                let containment = self.prepare_running_process_bif_postpublication_containment()?;
+                let future: dreamvm_error::TrapFuture = Box::pin(async move {
+                    for wait in waits {
+                        if let Some(snapshot) = wait.await { rows.push((snapshot.pid, snapshot.type_name)); }
+                    }
+                    let snapshot = dreamvm_resources::Resource::new_unregistered(SelectedNativeInfoSnapshot::new(domain, rows));
+                    dreamvm_error::TrapCompletion::Resume(dreamvm_interp::resume_selected_native_info_page(snapshot, 0, Some(visited)))
+                });
+                let effect = PreparedSelectedProcessBifEffect {
+                    request: None, failure_reply: None, pg_request: None, trace_delivered: None,
+                    relationship: Some(PreparedSelectedProcessBifRelationship::NativeInfo { requests }),
+                };
+                Ok(RunningSelectedProcessBifSettlement::Trap {
+                    call, future, publication: Some(PreparedSelectedProcessBifPublication { effect, containment }),
+                })
+            }
+            // The PID lens and exact CodeService metadata join are the next
+            // complete native-info slice; no owning-Term callback is admitted.
+            Query::Pid(_) => Err(Failure::Dispatch),
+        }
+    }
+
     /// Install a static capability from the interpreter's compiled authority.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_system_info_build(
@@ -31630,6 +31707,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Some(dreamvm_process::SelectedProcessBifEffect::SeqTrace(operation)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
                 return self.settle_running_selected_seq_trace(task, heap_scope, process_table, port_table, call, operation);
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::NativeInfo(query)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_native_info(task, heap_scope, process_table, port_table, call, query);
             }
             (
                 ResidentStatelessBifInvocation::Synchronous {
@@ -35848,6 +35934,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } = effect;
         if let Some(relationship) = relationship {
             match relationship {
+                PreparedSelectedProcessBifRelationship::NativeInfo { requests } => {
+                    for request in requests {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, request).map_err(|_| ())?;
+                    }
+                }
                 PreparedSelectedProcessBifRelationship::ResetSeqTrace { generation, activated, requests } => {
                     if generation.advance().is_ok() {
                         activated.store(true, std::sync::atomic::Ordering::Release);

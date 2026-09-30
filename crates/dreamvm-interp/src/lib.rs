@@ -269,7 +269,7 @@ pub use dispatch::runtime_system_info::prepare_system_info_identity;
 #[doc(hidden)]
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dispatch::runtime_native_info::{
-    SelectedNativeInfoBuild, prepare_selected_native_info_page,
+    SelectedNativeInfoBuild, prepare_selected_native_info_page, resume_selected_native_info_page,
 };
 
 #[doc(hidden)]
@@ -55785,62 +55785,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 (request.reply_boolean(exact), charged)
             }
             SelectedTraceSemanticOperation::EvaluateBody { recipe } => {
-                fn inspect_exception_action(
-                    workspace: &SelectedTraceMatchEvaluationWorkspace,
-                    recipe: SelectedTraceValueRecipeId,
-                    depth: usize,
-                    charged: &mut u32,
-                    exception_trace: &mut bool,
-                ) -> Result<(), ()> {
-                    const MAX_ACCEPTED_ACTION_NODES: usize = 8;
-                    if depth >= MAX_ACCEPTED_ACTION_NODES
-                        || usize::try_from(*charged).unwrap_or(usize::MAX)
-                            >= MAX_ACCEPTED_ACTION_NODES
-                    {
-                        return Err(());
-                    }
-                    *charged = charged.saturating_add(1);
-                    let recipe = workspace.value_recipe(recipe).ok_or(())?;
+                let mut pending = Vec::new();
+                if pending.try_reserve(1).is_err() {
+                    allocation_retry = true;
+                    return (request.reply_rejected(), 1);
+                }
+                pending.push(recipe);
+                let mut charged = 0u32;
+                let mut exception_trace = false;
+                while let Some(recipe) = pending.pop() {
+                    charged = charged.saturating_add(1);
+                    let Some(recipe) = workspace.value_recipe(recipe) else {
+                        return (request.reply_rejected(), charged);
+                    };
                     match recipe.opcode {
                         SelectedTraceValueRecipeOpcode::PortableTrue
-                            if recipe.operands.is_empty() =>
-                        {
-                            Ok(())
-                        }
-                        SelectedTraceValueRecipeOpcode::Call(
-                            SelectedTraceCallOpcode::ExceptionTrace,
-                        ) if recipe.operands.is_empty() && !*exception_trace => {
-                            *exception_trace = true;
-                            Ok(())
-                        }
-                        SelectedTraceValueRecipeOpcode::Sequence if !recipe.operands.is_empty() => {
-                            for operand in recipe.operands {
-                                inspect_exception_action(
-                                    workspace,
-                                    *operand,
-                                    depth + 1,
-                                    charged,
-                                    exception_trace,
-                                )?;
+                            if recipe.operands.is_empty() => {}
+                        SelectedTraceValueRecipeOpcode::Call(SelectedTraceCallOpcode::ExceptionTrace)
+                            if recipe.operands.is_empty() => {
+                                exception_trace = true;
                             }
-                            Ok(())
+                        SelectedTraceValueRecipeOpcode::Sequence if !recipe.operands.is_empty() => {
+                            if pending.try_reserve(recipe.operands.len()).is_err() {
+                                allocation_retry = true;
+                                return (request.reply_rejected(), charged);
+                            }
+                            pending.extend(recipe.operands.iter().rev().copied());
                         }
-                        _ => Err(()),
+                        _ => return (request.reply_rejected(), charged),
                     }
-                }
-
-                let mut charged = 0;
-                let mut exception_trace = false;
-                if inspect_exception_action(
-                    workspace,
-                    recipe,
-                    0,
-                    &mut charged,
-                    &mut exception_trace,
-                )
-                .is_err()
-                {
-                    return (request.reply_rejected(), 1);
                 }
                 (
                     request.reply_body(SelectedTraceBodyOutcome {
