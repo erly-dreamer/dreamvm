@@ -2591,3 +2591,11 @@ the terminal and updating the existing scalar owners. Refusal preserves the
 prior state. Both internal wall-time entry points reach this same effect;
 accounting returns `ok`, and the system-flag wrapper returns the previous
 boolean without a separate yielding mutation or thread-local VM fallback.
+
+`VmRegistries` retains only the current selected system-profile settings,
+canonical trace sessions, scalar system-flag owners, and canonical owned
+CPU topology. The inverse raw topology/logger setters, off-heap profiler and
+module-tracer holders, and pid-to-port tracer side map are removed. Synchronous
+installed-context access requires the scheduler's exact VM; the old
+process-wide fallback registry no longer exists. Off-slot observers and
+asynchronous work retain an explicit handle to that same VM owner.

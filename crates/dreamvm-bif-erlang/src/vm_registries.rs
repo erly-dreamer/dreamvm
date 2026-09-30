@@ -3,20 +3,17 @@
 //! ## Cross-VM isolation contract
 //!
 //! Each VM owns one [`VmRegistries`] inside an `Arc`, shared by its scheduler
-//! threads. A scheduler installs that Arc into the slot-scoped thread-local
-//! the private `CURRENT_VM` thread-local at the top of every dispatch slot and clears it at the
-//! bottom. Synchronous BIFs resolve the VM through that context. Async and
+//! threads. A scheduler installs that Arc into the private `CURRENT_VM`
+//! thread-local at slot entry and clears it at slot exit. Synchronous BIFs resolve the VM through that context. Async and
 //! off-slot runtime work must capture the owning `Arc` explicitly.
 //!
-//! ## Why a thread-local access channel rather than `ProcessBifCtx`
-//! threading
+//! ## Installed context
 //!
-//! The [`crate::lifecycle`] and [`crate::trace`] BIFs are authored with the
-//! `#[bif]` macro. That macro's generated wrappers do not carry a
-//! `ProcessBifCtx` reference into the body, and extending it to do so would
-//! invade every BIF crate. The thread-local keeps that constraint at the
-//! dispatch boundary. Cross-VM isolation follows from each VM installing its
-//! own `Arc<VmRegistries>`.
+//! Selected process callbacks borrow explicit VM capabilities through their
+//! process context. Synchronous observers that require the dispatch window
+//! borrow the scheduler's installed registry. Missing context is an invariant
+//! failure; no process-wide registry is created. Async and off-slot work
+//! retain an explicit handle to the same owner.
 //!
 //! ## Off-slot access
 //!
@@ -174,19 +171,13 @@ pub struct SystemFlagState {
     cpu_topology: std::sync::Mutex<dreamvm_term::OwnedTerm>,
     #[cfg(feature = "term-heap-kernel-migration")]
     cpu_topology_generation: AtomicU64,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    cpu_topology: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
+
     outstanding_system_requests_limit: AtomicUsize,
 }
 
 impl SystemFlagState {
     fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Self {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let atom = |name: &[u8]| {
-            dreamvm_term::Term::atom(
-                erly_symbols::Atom::from_utf8(name).expect("system flag default atom"),
-            )
-        };
+
         Self {
             // `logger`, not `undefined`: the emulator boots with the kernel
             // `logger` process as its system logger and only ever leaves that
@@ -203,36 +194,9 @@ impl SystemFlagState {
             )),
             #[cfg(feature = "term-heap-kernel-migration")]
             cpu_topology_generation: AtomicU64::new(0),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            cpu_topology: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
-                b"undefined",
-            ))),
+
             outstanding_system_requests_limit: AtomicUsize::new(64),
         }
-    }
-
-    /// Replace the system-logger destination and return its prior value.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `system_logger` `Mutex` is poisoned, i.e. a prior
-    /// holder of the lock panicked while holding it.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn swap_system_logger(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
-        use dreamvm_term::ReprView;
-        let next = match value.view() {
-            ReprView::Atom(atom) if atom.atom().as_str() == "logger" => {
-                SystemLoggerDestination::Registered
-            }
-            ReprView::Atom(atom) if atom.atom().as_str() == "undefined" => {
-                SystemLoggerDestination::Disabled
-            }
-            ReprView::Pid(pid) if pid.local_parts(&self.identity_domain).is_some() => {
-                SystemLoggerDestination::Pid(pid.clone())
-            }
-            _ => panic!("system_logger was validated before publication"),
-        };
-        self.swap_system_logger_destination(next).into_term()
     }
 
     /// Whether one PID belongs to this VM's local identity domain.
@@ -272,24 +236,6 @@ impl SystemFlagState {
         )
     }
 
-    /// The current system-logger destination: `logger`, `undefined`, or a
-    /// local pid.
-    ///
-    /// Read by `erlang:system_info(system_logger)` and by the emulator's own
-    /// log path, which routes `{log, Level, Format, Args, Meta}` here rather
-    /// than through any Erlang-level logging API.
-    ///
-    /// OTP: `erl_trace.c::erts_get_system_logger`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `system_logger` `Mutex` is poisoned, i.e. a prior
-    /// holder of the lock panicked while holding it.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn system_logger(&self) -> dreamvm_term::Term {
-        self.system_logger_destination().into_term()
-    }
-
     /// Capture the exact rootless destination selected for a report or BIF.
     #[must_use]
     pub fn system_logger_destination(&self) -> SystemLoggerDestination {
@@ -297,25 +243,6 @@ impl SystemFlagState {
             .lock()
             .expect("system_logger lock poisoned")
             .clone()
-    }
-
-    /// Replace the VM's logical CPU topology and return its prior value.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `cpu_topology` `Mutex` is poisoned, i.e. a prior holder
-    /// of the lock panicked while holding it.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn swap_cpu_topology(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
-        let detached = dreamvm_term::OffHeapTerm::detach(value);
-        std::mem::replace(
-            &mut *self
-                .cpu_topology
-                .lock()
-                .expect("CPU topology lock poisoned"),
-            detached,
-        )
-        .into_term()
     }
 
     /// Borrow the revision of this VM's scalar flag publication order.
@@ -437,17 +364,6 @@ impl SystemFlagState {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl SystemLoggerDestination {
-    fn into_term(self) -> dreamvm_term::Term {
-        match self {
-            Self::Registered => dreamvm_term::Term::atom(erly_symbols::Atom::known("logger")),
-            Self::Disabled => dreamvm_term::Term::atom(erly_symbols::Atom::known("undefined")),
-            Self::Pid(pid) => dreamvm_term::Term::pid(pid),
-        }
-    }
-}
-
 /// Cookie store: VM-wide default + per-node overrides.
 ///
 /// Mirrors OTP's `auth` gen_server state: one default cookie returned by
@@ -460,20 +376,6 @@ pub struct CookieStore {
     pub default_cookie: String,
     /// Per-node cookie overrides written by `erlang:set_cookie/2`.
     pub per_node: HashMap<String, String>,
-}
-
-/// A custom `erl_tracer` module installed as a tracee's tracer.
-///
-/// The pair recorded by `erlang:trace(Pid, true, [{tracer, Module, State}])`:
-/// the behaviour module implementing `enabled/3` + `trace/5`, plus the immutable
-/// `TracerState` passed to every callback. See [`VmRegistries::module_tracers`].
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct ModuleTracer {
-    /// The tracer module implementing the `erl_tracer` behaviour.
-    pub module: erly_symbols::Atom,
-    /// The immutable `TracerState`, held off-heap so it survives across the
-    /// scheduler slots on which the callbacks run.
-    pub state: dreamvm_term::OffHeapTerm,
 }
 
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
@@ -869,18 +771,6 @@ pub struct VmRegistries {
     #[cfg(feature = "term-heap-kernel-migration")]
     system_profile_port_liveness: OnceLock<Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>>,
 
-    /// The registered system profiler target: `(ProfilerPid, Options)`.
-    ///
-    /// Set by `erlang:system_profile/2` (via `bif_system_profile_2`) and read by
-    /// `system_profile/0` plus the scheduler's profile-emit hooks
-    /// (`system_profile_target`). `None` is the disabled default (`undefined`
-    /// read-back).
-    ///
-    /// OTP analog: `system_profile` global in `erl_bif_trace.c`, set by
-    /// `system_profile_2` and read by `system_profile_get`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub system_profile: RwLock<Option<(dreamvm_term::Pid, dreamvm_term::OffHeapTerm)>>,
-
     /// The selected profile settings contain canonical identities and flags
     /// only. No process-owned term or heap coordinate crosses scheduler slots.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -944,43 +834,6 @@ pub struct VmRegistries {
     /// build the `[#{type=>scheduler, id=>Id, counters=>#{State=>Ns}}]` list,
     /// and cleared on `system_flag(microstate_accounting, reset)` and on enable.
     pub msacc_counters: std::sync::Mutex<HashMap<u32, crate::msacc::MsaccCounters>>,
-    /// Tracees whose tracer is an IP-tracer *port* rather than a process.
-    ///
-    /// Maps a traced process's `Pid` to the `Port` installed as its tracer via
-    /// `erlang:trace(Pid, true, [{tracer, Port}])` where `Port` is a
-    /// `dbg:trace_port(ip, ...)` IP tracer. The PCB `tracer` field holds an
-    /// `Option<Pid>` (a process tracer); a port tracer cannot be stored there,
-    /// so the association is recorded here and resolved by the trace-emit path
-    /// at the L7 seam (the scheduler owns both this registry, via the VM, and
-    /// the `PortTable` that holds the live `IpTracerPort`).
-    ///
-    /// This separation mirrors OTP's `ErtsTracer`, a tagged union that is
-    /// EITHER a pid OR a port (`erl_trace.h` `ErtsTracer`); DREAM keeps the
-    /// common process-tracer case on the PCB and tracks the rarer port-tracer
-    /// case in this side map so the PCB hot field stays a bare `Option<Pid>`.
-    ///
-    /// OTP analog: a process traced by `{tracer, Port}` carries a port-kind
-    /// `ErtsTracer` (`erl_bif_trace.c` accepts `is_internal_port(tracer)` in
-    /// the tracer-validation path).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub port_tracers: RwLock<HashMap<dreamvm_term::Pid, dreamvm_term::Port>>,
-
-    /// Maps a traced process's `Pid` to the custom `erl_tracer` MODULE installed
-    /// as its tracer via `erlang:trace(Pid, true, [{tracer, Module, State}])`.
-    ///
-    /// The PCB `tracer` field is an `Option<Pid>` (a process tracer); a module
-    /// tracer -- a `(Module, TracerState)` pair whose `enabled/3` + `trace/5`
-    /// callbacks receive each event -- cannot be stored there, so, exactly like
-    /// [`Self::port_tracers`], the association is recorded here and resolved by
-    /// the trace-emit path. `TracerState` is held off-heap because the callbacks
-    /// run on later scheduler slots (as transient BEAM appliers), after the
-    /// installing process's arena may have collected.
-    ///
-    /// OTP analog: an `ErtsTracer` for a module tracer is the `{Module, State}`
-    /// term itself (`erl_trace.h`); DREAM keeps the module case in this side map
-    /// so the PCB hot field stays a bare `Option<Pid>`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub module_tracers: RwLock<HashMap<dreamvm_term::Pid, ModuleTracer>>,
 
     // -----------------------------------------------------------------------
     /// Set by the CLI when an interactive VM starts with `/dev/null` as stdin.
@@ -1476,10 +1329,7 @@ impl VmRegistries {
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            port_tracers: RwLock::new(HashMap::new()),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            module_tracers: RwLock::new(HashMap::new()),
+
             console_input_eof: AtomicBool::new(false),
             run_queue_observer: std::sync::Mutex::new(None),
         }
@@ -1507,7 +1357,6 @@ impl VmRegistries {
         let observer = self.run_queue_observer.lock().ok()?.clone()?;
         Some(observer())
     }
-
 
 }
 
@@ -1539,8 +1388,7 @@ impl Default for VmRegistries {
 
 thread_local! {
     /// The per-VM registries installed by the Scheduler driving the current
-    /// slot. `None` outside a slot. Standalone BIF and interpreter harnesses
-    /// use [`fallback_registries`] when they do not construct a scheduler.
+    /// slot. `None` outside a slot; off-slot observers retain an explicit VM.
     static CURRENT_VM: RefCell<Option<Arc<VmRegistries>>> = const { RefCell::new(None) };
 }
 
@@ -1575,9 +1423,8 @@ pub fn clear_current_vm() {
 /// state. A scheduler epilogue that installs its VM for one operation and then
 /// clears it is correct only while nothing outer was installed. Inside
 /// `Scheduler::run_entry`, something outer always is, so an unconditional clear
-/// silently un-installs it for the rest of the entry run, and every later
-/// registry read on that thread falls through to
-/// [`fallback_registries`]. Pair this with [`restore_current_vm`] instead.
+/// silently removes its exact authority for the rest of the entry run.
+/// Pair this with [`restore_current_vm`] instead.
 #[doc(hidden)]
 pub fn snapshot_current_vm() -> Option<Arc<VmRegistries>> {
     current_vm()
@@ -1601,51 +1448,39 @@ pub fn current_vm() -> Option<Arc<VmRegistries>> {
     CURRENT_VM.with(|c| c.borrow().clone())
 }
 
-/// Process-wide compatibility state for standalone BIF and interpreter tests.
+/// Resolve the exact VM installed for the running scheduler slot.
 ///
-/// This is not a runtime ownership root. Daemon, embedding, and async paths
-/// retain an explicit VM handle. Tests using this fallback share state and must
-/// serialize mutations or install a fresh current VM.
-#[doc(hidden)]
-pub fn fallback_registries() -> &'static Arc<VmRegistries> {
-    static FALLBACK: std::sync::OnceLock<Arc<VmRegistries>> = std::sync::OnceLock::new();
-    FALLBACK.get_or_init(|| Arc::new(VmRegistries::new()))
-}
-
-/// Resolve the slot-scoped VM, or standalone compatibility state when no
-/// scheduler context exists.
+/// Off-slot work must retain an explicit VM handle. This accessor never
+/// creates a registry or selects process-wide compatibility state.
 ///
-/// Production BIF dispatch runs with a current VM installed. Off-slot runtime
-/// work must use an explicit handle rather than relying on this fallback.
+/// # Panics
+///
+/// Panics when called without the required installed scheduler context.
 pub fn current_or_fallback() -> Arc<VmRegistries> {
-    current_vm().unwrap_or_else(|| Arc::clone(fallback_registries()))
+    current_vm().expect("VM registry access requires an installed scheduler context")
 }
 
-/// Run `f` against the current VM's registries (or the fallback) **without
-/// cloning the `Arc`**.
+/// Borrow the exact installed VM for the duration of one synchronous read.
 ///
-/// [`current_or_fallback`] clones the slot-scoped `Arc<VmRegistries>`, which is
-/// an atomic refcount RMW. That is fine for a once-per-BIF read, but it is
-/// ruinous on a genuinely hot path: the per-local-call trace gate
-/// (`any_call_count_active` + siblings) hit it three times PER CALL, and every
-/// scheduler threads share the VM's `Arc`, so the refcount cache line would
-/// ping-pong across cores. Reading the counter through a borrow keeps the line in shared state
-/// (a load never invalidates other cores' copies), so the gate scales flat.
+/// The borrow cannot escape the thread-local callback. No owner is cloned and
+/// no alternate registry is constructed.
 ///
-/// The borrow is confined to `f`; it never escapes the `with` closure, so no
-/// `Arc` clone is needed and no lifetime crosses the thread-local boundary.
+/// # Panics
+///
+/// Panics when called without the required installed scheduler context.
 pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmRegistries) -> R) -> R {
-    CURRENT_VM.with(|c| match c.borrow().as_ref() {
-        Some(vm) => f(vm),
-        None => f(fallback_registries()),
+    CURRENT_VM.with(|current| {
+        let current = current.borrow();
+        f(current
+            .as_ref()
+            .expect("VM registry access requires an installed scheduler context"))
     })
 }
 
 /// Snapshot the current VM's process spawn defaults.
 ///
-/// Scheduler slots always resolve through `CURRENT_VM`. The fallback preserves
-/// standalone interpreter tests that construct no scheduler; live runtimes do
-/// not share it.
+/// Requires the exact VM installed for the current scheduler slot. Off-slot
+/// observers use their retained VM's spawn-default owner directly.
 pub fn spawn_defaults_snapshot() -> dreamvm_process::SpawnDefaults {
     with_current_or_fallback(|vm| vm.spawn_defaults.get())
 }
