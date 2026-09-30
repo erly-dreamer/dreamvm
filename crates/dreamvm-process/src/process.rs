@@ -2851,19 +2851,6 @@ impl SpawnIntent {
         Self::BadFunTuple { tuple }
     }
 
-    /// Build the bad-arity child-exit intent with a heap-independent copy of
-    /// the original fun.
-    ///
-    /// The intent is installed on the child while the fun belongs to the
-    /// parent. It can outlive the parent's current scheduler slot, so retaining
-    /// the raw word would let the parent's next collection reclaim the fun
-    /// before the child constructs its `badarity` reason.
-    #[must_use]
-
-    /// Build the legacy bad-fun child-exit intent with a heap-independent copy
-    /// of the original `{Module, Function}` tuple.
-    #[must_use]
-
     /// The module atom this intent targets (when one applies). Used by
     /// the code server's purge orchestration to find processes pending
     /// dispatch into a soon-to-be-replaced module. `BadArityFun` and
@@ -4777,14 +4764,6 @@ impl CodePin {
         let _: &AtomIndex = module;
     }
 }
-
-/// Reversible parent-side state for one still-private child admission.
-#[doc(hidden)]
-#[must_use = "a prepared spawn parent must be applied or discarded"]
-
-/// Applied parent mutation that rolls back until child publication commits.
-#[doc(hidden)]
-#[must_use = "an applied spawn parent must commit with child publication"]
 
 /// One selected sequence-trace exit hop prepared without source mutation.
 
@@ -7779,10 +7758,6 @@ impl Process {
     pub fn rare_opt_mut(&mut self) -> Option<&mut ProcessRareState> {
         self.rare.as_deref_mut()
     }
-
-    /// Mutable access to the deferred pdict-write queue, materialising the cold
-    /// cluster on first real producer use (`rand:*`).
-    #[inline]
 
     /// The fiber park state, without materialising the cold cluster.
     /// `None` for every non-fiber process (and for a fiber not currently

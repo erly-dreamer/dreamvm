@@ -11671,7 +11671,6 @@ impl CrossSchedOutbox {
     }
 
     #[inline]
-    #[inline]
     fn post_routed_signal(&self, home: usize, routed: crate::RoutedPidSignal) -> bool {
         let Some(senders) = &self.routed_senders else {
             return false;

@@ -1291,7 +1291,6 @@ dependencies = [
 name = "dreamvm-bif-pg"
 version = "0.8.0-dev"
 dependencies = [
- "dreamvm-atom-table",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -1305,7 +1304,6 @@ dependencies = [
  "erly-pg-tokio",
  "erly-symbols",
  "inventory",
- "thiserror",
  "tokio",
 ]
 

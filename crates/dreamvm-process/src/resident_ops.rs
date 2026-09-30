@@ -6924,9 +6924,6 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Capture the mailbox state consumed only by optional alias diagnostics.
-    #[must_use]
-
     /// Whether one resident owns unfinished deferred message builders.
     #[must_use]
     pub fn has_deferred_message_builders(&self, pid: &Pid) -> bool {
@@ -7214,12 +7211,6 @@ impl<'a> ResidentOps<'a> {
         });
         self.backend.arm_pending_self_gc();
     }
-
-    /// Return one stored process-local I/O option.
-    #[must_use]
-
-    /// Return an owned snapshot of a process's I/O options.
-    #[must_use]
 
     /// Register a one-shot I/O reply completion slot on a process.
     pub fn register_io_reply_waiter(
@@ -7621,9 +7612,6 @@ impl<'a> ResidentOps<'a> {
         stats
     }
 
-    /// Return the native child types installed for this VM.
-    #[must_use]
-
     /// Return an owned snapshot of VM spawn defaults.
     #[must_use]
     pub fn spawn_defaults(&self) -> crate::SpawnDefaults {
@@ -7670,9 +7658,6 @@ impl<'a> ResidentOps<'a> {
     pub fn has_pending_trap_candidates(&self) -> bool {
         self.backend.has_pending_trap_candidates()
     }
-
-    /// Whether this scheduler has staged wake obligations.
-    #[must_use]
 
     /// Whether this scheduler has exact resident owner actions to settle.
     #[must_use]
@@ -7721,9 +7706,6 @@ impl<'a> ResidentOps<'a> {
     pub fn arm_pending_self_system_task(&mut self) {
         self.backend.arm_pending_self_system_task();
     }
-
-    /// Capture the process-control fields needed by `process_info`.
-    #[must_use]
 
     /// Capture the layer-6 fields combined with live interpreter state.
     #[must_use]
