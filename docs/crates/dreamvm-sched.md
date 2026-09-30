@@ -16,7 +16,10 @@ The crate has two build shapes:
   native process runtime without the interpreter, loader, code server, ETS,
   ports, distribution, or BIF crates. It retains the shared `dreamvm-gc`
   process-heap sizing dependency because `ProcessKernel` owns those limits in
-  both build shapes.
+  both build shapes. Typed native requests and host replies use the shared
+  `dreamvm-messaging` vocabulary without enabling BEAM runtime dependencies.
+  Native fiber work charges canonical reductions directly; port-backed trace
+  state remains exclusive to the BEAM build.
 
 The completed PID-layout and run-transfer tournaments are retained as
 historical performance reports. Their compiled candidate kernels and Cargo

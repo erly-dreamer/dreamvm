@@ -40123,7 +40123,7 @@ fn selected_trace4_endpoint(
 /// a dead, foreign, non-endpoint, or self tracer before trace/5 constructs an
 /// event. PID liveness is checked by the existing destination route admission;
 /// Port liveness is checked here against the exact local table.
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_builtin_tracer_destination(
     destination: &dreamvm_trace::registry::SelectedTraceDestination,
     tracee: &DreamPid,
@@ -40163,7 +40163,7 @@ fn selected_builtin_tracer_destination(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn prepare_single_selected_trace_port(
     table: &mut dreamvm_port::PortTable,
     port: &dreamvm_term::Port,
@@ -51972,10 +51972,12 @@ impl ProcessKernel {
         );
         drop(reason);
         let pid = prepared.pid.clone();
+        #[cfg(feature = "beam")]
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
+        #[cfg(feature = "beam")]
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pending_receive_trace))),
             &mut first,
@@ -53843,10 +53845,12 @@ impl ProcessKernel {
         } = selected;
         drop(retry);
         let pid = prepared.pid.clone();
+        #[cfg(feature = "beam")]
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
+        #[cfg(feature = "beam")]
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pending_receive_trace))),
             &mut first,
@@ -53934,10 +53938,12 @@ impl ProcessKernel {
         } = selected;
         drop(retry);
         let pid = prepared.pid.clone();
+        #[cfg(feature = "beam")]
         let pending_receive_trace = self.pending_selected_receive_traces.remove(&pid);
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
+        #[cfg(feature = "beam")]
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pending_receive_trace))),
             &mut first,
@@ -66746,7 +66752,7 @@ impl ProcessKernel {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
-        port_table: Option<&mut dreamvm_port::PortTable>,
+        #[cfg(feature = "beam")] port_table: Option<&mut dreamvm_port::PortTable>,
         observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(DreamPid, ExitReason)>) {
         use crate::host_attachment::{
@@ -67097,7 +67103,7 @@ impl ProcessKernel {
 
     fn drive_hosts(&mut self) -> bool {
         #[cfg(feature = "term-heap-kernel-migration")]
-        let (progressed, fatal_exits) = self.drive_rust_hosts_with(None, |_, _, _| {});
+        let (progressed, fatal_exits) = self.drive_rust_hosts_with(#[cfg(feature = "beam")] None, |_, _, _| {});
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let (progressed, fatal_exits) = self.drive_rust_hosts_with(|_, _, _| {});
         for (pid, reason) in fatal_exits {
@@ -67726,11 +67732,9 @@ impl ProcessKernel {
                     reason
                 };
                 drop(destination);
-                let scaled = reductions
-                    .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
-                    .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
-                    .unwrap_or(0) as u64;
-                process.reductions = process.reductions.saturating_add(scaled);
+                // Native fibers charge the canonical reduction count directly.
+                // The BEAM latency policy also uses identity cost scaling.
+                process.reductions = process.reductions.saturating_add(u64::from(reductions));
                 let incident = resumed.err();
                 (reason, incident)
             },
@@ -70062,12 +70066,12 @@ fn selected_native_gen_call_outcome(
     })
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
 fn atom_term(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static ASCII atom"))
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
 fn unwrap_ok_reply(reply: Term) -> Term {
     match reply.view() {
         ReprView::Tuple(elements) if elements.len() == 2 => elements[1].clone(),
