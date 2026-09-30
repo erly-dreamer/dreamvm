@@ -43,3 +43,19 @@ pub trait NifLoadProcessEnv {
     /// Stage a source-free message for post-callback settlement.
     fn nif_send_selected(&mut self, target: &Pid, msg: Arc<NifCallTermDocument>) -> bool;
 }
+
+/// Completed Rustler callback result retained before destination installation.
+///
+/// Documents carry detached semantic ownership. Retrying destination capacity
+/// does not invoke the callback again or replay its process effects.
+#[doc(hidden)]
+pub enum NifCallOutcome {
+    /// Install the callback's returned value.
+    Return(Arc<NifCallTermDocument>),
+    /// Raise the callback's explicit exception value.
+    Raise(Arc<NifCallTermDocument>),
+    /// Raise Rustler's explicit bad argument result.
+    BadArg,
+    /// Contain a Rust panic separately from an explicit bad argument result.
+    Panicked,
+}

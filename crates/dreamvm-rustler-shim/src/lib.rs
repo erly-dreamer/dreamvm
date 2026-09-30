@@ -2353,12 +2353,7 @@ pub mod __private {
     /// The caller installs the returned document exactly once. A caught Rust
     /// panic is distinguished from Rustler's explicit `BadArg` result.
     #[doc(hidden)]
-    pub enum SelectedNifCallOutcome {
-        Return(std::sync::Arc<super::SelectedCallTerm>),
-        Raise(std::sync::Arc<super::SelectedCallTerm>),
-        BadArg,
-        Panicked,
-    }
+    pub use dreamvm_bif_traits::NifCallOutcome as SelectedNifCallOutcome;
 
     /// Run one normal or admitted dirty NIF body over source-free arguments.
     ///
