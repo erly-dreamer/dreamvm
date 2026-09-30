@@ -9971,7 +9971,7 @@ impl ResidentMapUpdateHolder {
         let promoted_count = pair_count
             .checked_add(1)
             .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
-        if pair_count != 32
+        if pair_count < 32
             || !self.flat_promotion_hashes.is_empty()
             || !self.flat_promotion_roles.is_empty()
             || !self.flat_promotion_order.is_empty()
@@ -32203,7 +32203,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if candidate > pair_count {
             return Err(MapUpdateSettlementFailure::InvalidInstruction);
         }
-        if pair_count == 32 {
+        if pair_count >= 32 {
             let holder = self
                 .resident_map_update
                 .as_mut()
@@ -32223,7 +32223,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .resident_map_update
                 .as_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
-            if pair_count == 32 {
+            if pair_count >= 32 {
                 holder.stage = ResidentMapUpdateStage::PointFlatPromotionHash {
                     selection,
                     insertion: candidate,
@@ -32417,7 +32417,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.candidate_semantics.clear();
                 holder.clear_point_semantic_suffix()?;
                 holder.stage = match order {
-                    core::cmp::Ordering::Less if pair_count == 32 => {
+                    core::cmp::Ordering::Less if pair_count >= 32 => {
                         ResidentMapUpdateStage::PointFlatPromotionHash {
                             selection,
                             insertion: candidate,
@@ -32870,10 +32870,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let order = core::mem::take(&mut holder.flat_promotion_order);
                     match PreparedMapUpdateFlatPromotion::new(hashes, order, pair_count) {
                         Ok(promotion) => Some(promotion),
-                        Err((hashes, order)) => {
+                        Err((rejection, hashes, order)) => {
                             holder.flat_promotion_hashes = hashes;
                             holder.flat_promotion_order = order;
-                            return Err(MapUpdateSettlementFailure::StaleRequest);
+                            return if rejection
+                                == dreamvm_term::RegionSetMapUpdatePointRejection::Allocation
+                            {
+                                Ok(MapUpdateSettlementAction::Service {
+                                    allocation_retry: true,
+                                })
+                            } else {
+                                Err(MapUpdateSettlementFailure::StaleRequest)
+                            };
                         }
                     }
                 } else {
@@ -34478,7 +34486,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
         }
-}
+    }
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn start_or_resume_flat_map_update_query(

@@ -3963,10 +3963,42 @@ impl PreparedMapUpdateFlatPromotion {
         hashes: Vec<u64>,
         exact_order: Vec<usize>,
         pair_count: usize,
-    ) -> Result<Self, (Vec<u64>, Vec<usize>)> {
-        let promoted_count = pair_count.checked_add(1);
-        let mut seen = [false; 33];
-        let valid_order = promoted_count == Some(exact_order.len())
+    ) -> Result<Self, (RegionSetMapUpdatePointRejection, Vec<u64>, Vec<usize>)> {
+        Self::new_with_scratch_reservation(hashes, exact_order, pair_count, |scratch, count| {
+            scratch.try_reserve_exact(count)
+        })
+    }
+
+    fn new_with_scratch_reservation(
+        hashes: Vec<u64>,
+        exact_order: Vec<usize>,
+        pair_count: usize,
+        reserve: impl FnOnce(&mut Vec<bool>, usize) -> Result<(), std::collections::TryReserveError>,
+    ) -> Result<Self, (RegionSetMapUpdatePointRejection, Vec<u64>, Vec<usize>)> {
+        let Some(promoted_count) = pair_count.checked_add(1) else {
+            return Err((
+                RegionSetMapUpdatePointRejection::InvalidPoint,
+                hashes,
+                exact_order,
+            ));
+        };
+        if hashes.len() != pair_count || promoted_count != exact_order.len() {
+            return Err((
+                RegionSetMapUpdatePointRejection::InvalidPoint,
+                hashes,
+                exact_order,
+            ));
+        }
+        let mut seen = Vec::new();
+        if reserve(&mut seen, promoted_count).is_err() {
+            return Err((
+                RegionSetMapUpdatePointRejection::Allocation,
+                hashes,
+                exact_order,
+            ));
+        }
+        seen.resize(promoted_count, false);
+        let valid_order = promoted_count == exact_order.len()
             && exact_order.iter().all(|pair| {
                 let Some(slot) = seen.get_mut(*pair) else {
                     return false;
@@ -3978,7 +4010,11 @@ impl PreparedMapUpdateFlatPromotion {
                 true
             });
         if hashes.len() != pair_count || !valid_order {
-            return Err((hashes, exact_order));
+            return Err((
+                RegionSetMapUpdatePointRejection::InvalidPoint,
+                hashes,
+                exact_order,
+            ));
         }
         Ok(Self {
             hashes,
@@ -27996,7 +28032,7 @@ impl RegionSetOwner {
 
         struct CanonicalTokenSemantics {
             first_origin_one_based: usize,
-            ranks: [usize; 33],
+            ranks: Vec<usize>,
         }
 
         impl CanonicalTokenSemantics {
@@ -28061,7 +28097,7 @@ impl RegionSetOwner {
             .flat_promotion
             .as_ref()
             .ok_or(RegionSetMapUpdatePointRejection::InvalidPoint)?;
-        if pair_count != FLAT_MAP_LIMIT
+        if pair_count < FLAT_MAP_LIMIT
             || descriptor.pair_count != pair_count
             || insertion > pair_count
             || promotion.hashes.len() != pair_count
@@ -28079,7 +28115,11 @@ impl RegionSetOwner {
         let new_cold_len = origin_start
             .checked_add(replacement_pair_count)
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
-        let mut ranks = [usize::MAX; 33];
+        let mut ranks = Vec::new();
+        ranks
+            .try_reserve_exact(replacement_pair_count)
+            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+        ranks.resize(replacement_pair_count, usize::MAX);
         for (rank, pair) in promotion.exact_order.iter().copied().enumerate() {
             let slot = ranks
                 .get_mut(pair)
@@ -65968,6 +66008,31 @@ mod tests {
             ]
         );
         owner.close();
+    }
+
+    #[test]
+    fn large_flat_promotion_scratch_refusal_retains_inputs_for_retry() {
+        let hashes: Vec<u64> = (0..64).collect();
+        let order: Vec<usize> = (0..65).rev().collect();
+        let hash_capacity = hashes.capacity();
+        let order_capacity = order.capacity();
+        let (failure, hashes, order) =
+            PreparedMapUpdateFlatPromotion::new_with_scratch_reservation(
+                hashes,
+                order,
+                64,
+                |scratch, _| scratch.try_reserve_exact(usize::MAX),
+            )
+            .unwrap_err();
+        assert_eq!(failure, RegionSetMapUpdatePointRejection::Allocation);
+        assert_eq!(hashes, (0..64).collect::<Vec<u64>>());
+        assert_eq!(order, (0..65).rev().collect::<Vec<usize>>());
+        assert_eq!(hashes.capacity(), hash_capacity);
+        assert_eq!(order.capacity(), order_capacity);
+        let promotion = PreparedMapUpdateFlatPromotion::new(hashes, order, 64).unwrap();
+        let (hashes, order) = promotion.into_parts();
+        assert_eq!(hashes, (0..64).collect::<Vec<u64>>());
+        assert_eq!(order, (0..65).rev().collect::<Vec<usize>>());
     }
 
     #[test]
