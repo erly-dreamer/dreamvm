@@ -30,7 +30,6 @@ term-heap-kernel-migration = [
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-test-harness/term-heap-kernel-migration",
-    "rustler/term-heap-kernel-migration",
 ]
 # Expose the interpreter-to-JIT inversion point. `dreamvm-jit-cranelift`
 # depends on this crate and implements the hook; the top-level runtime registers

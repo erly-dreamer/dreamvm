@@ -16,19 +16,19 @@ dreamvm-rustler-macros = { path = "../dreamvm-rustler-macros" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", features = ["term-heap-kernel-migration"] }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # `init!` registers a module-keyed `ModuleNifInterception` so the wrapper's
 # `load_nif` on-load commits (there is no `.so` basename to key on). A rustler
 # crate depends only on `rustler`, so the type is reached through this shim.
-dreamvm-code-server = { path = "../dreamvm-code-server" }
-dreamvm-process = { path = "../dreamvm-process", optional = true }
+dreamvm-code-server = { path = "../dreamvm-code-server", features = ["term-heap-kernel-migration"] }
+dreamvm-process = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
 # A dirty `#[nif]` lowers to a dirty `#[bif]`, whose generated body references
 # `CancelToken` and tokio (the offload trap); the shim re-exports both through
 # `__private` so the facade rewrite resolves, exactly as `dreamvm-native` does.
-dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
 tokio = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
@@ -48,7 +48,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }
@@ -64,7 +64,7 @@ inventory = { workspace = true }
 # source-compatible high-level conversion module and root `SerdeTerm` wrapper.
 [features]
 big_integer = ["dep:num-bigint"]
-default = ["nif_version_2_15", "term-heap-kernel-migration"]
+default = ["nif_version_2_15"]
 # Upstream Rustler accepts this historical feature spelling. Its derives are
 # available unconditionally in both Rustler 0.37 and the DREAM shim.
 derive = []
@@ -73,16 +73,6 @@ nif_version_2_15 = ["nif_version_2_14"]
 nif_version_2_16 = ["nif_version_2_15"]
 nif_version_2_17 = ["nif_version_2_16"]
 serde = ["dep:serde"]
-# Internal runtime composition for the source-free selected callback arena.
-# Linked native crates do not select this directly; the owning scheduler does.
-term-heap-kernel-migration = [
-    "dreamvm-bif-erlang/term-heap-kernel-migration",
-    "dreamvm-code-server/term-heap-kernel-migration",
-    "dep:dreamvm-process",
-    "dreamvm-process/term-heap-kernel-migration",
-    "dreamvm-resources/term-heap-kernel-migration",
-]
-
 # Do not declare upstream's `allocator` feature: it installs an ERTS-backed
 # global allocator, which DREAM permanently declines rather than accepting as
 # an empty compatibility marker.

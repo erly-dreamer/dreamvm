@@ -140,8 +140,8 @@ where
     /// `ResourceArc<T>` or `&T` decoder accepts a retained
     /// resource binary just as it accepts the opaque resource reference.
     ///
-    /// Under `term-heap-kernel-migration`, a resource callback records the
-    /// selector's exact native-resource binary lease in its immutable semantic
+    /// A resource callback records the exact native-resource binary lease
+    /// in its immutable semantic
     /// document. It neither copies the bytes nor constructs a raw term. Sending
     /// that binary builds the resource-backed binary under the destination
     /// process owner, while the lease retains the allocation and generation.

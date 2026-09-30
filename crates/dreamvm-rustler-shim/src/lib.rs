@@ -84,8 +84,8 @@
 //! setup. It can use caller/local-pid inspection, atoms, references, portable
 //! ETF, registered-process lookup, and local-pid send. Destructors use a
 //! different process-independent environment. Resource process-down callbacks
-//! use the same bounded callback profile and operational monitor tokens. With
-//! `term-heap-kernel-migration`, that profile roots immutable semantic
+//! use the same bounded callback profile and operational monitor tokens.
+//! That profile roots immutable semantic
 //! documents for atoms, booleans, integers, finite floats, unit and tuples,
 //! UTF-8 strings and whole binaries, local pids, references, decoded ETF
 //! subtrees, resource references, and resource-backed binaries. Dynamic
@@ -2036,7 +2036,7 @@ pub mod __private {
     /// Exact process-environment types emitted by normal Rustler NIF glue.
     #[doc(hidden)]
     pub mod bif_traits {
-        #[cfg(feature = "term-heap-kernel-migration")]
+        
         pub use dreamvm_bif_traits::{
             BifArgs, BifCostFn, BifCostModel, BifRegistration, NativeCall, NativeOutcome,
             ExceptionSpec, NativeCallInstallRejection,
@@ -2084,7 +2084,7 @@ pub mod __private {
 
     /// Exact process registration vocabulary emitted by `#[bif]`.
     #[doc(hidden)]
-    #[cfg(feature = "term-heap-kernel-migration")]
+    
     pub mod process {
         pub use dreamvm_process::__dreamvm_selected_process_bif;
         pub use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};
