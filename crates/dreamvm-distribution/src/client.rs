@@ -1572,6 +1572,21 @@ impl PeerConnection {
         self.send_exit2_preencoded(from, to, reason_etf, None).await
     }
 
+    /// Queue a canonical group-leader control on this exact peer connection.
+    ///
+    /// The leader and target are identity handles; this operation needs no
+    /// detached term conversion. Connection quarantine, frame admission, and
+    /// output accounting share the ordinary control-message transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn send_group_leader(&mut self, leader: &DreamPid, target: &DreamPid) -> Result<(), DistError> {
+        self.ensure_routable()?;
+        self.dispatch_control(DistMessage::GroupLeader {
+            from: leader.to_erly(),
+            to: target.to_erly(),
+        })
+    }
+
     /// Publish one already encoded selected `DOP_EXIT2` control operation.
     ///
     /// The node coordinator uses this after converting the reason and optional

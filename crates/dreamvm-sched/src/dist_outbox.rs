@@ -120,6 +120,12 @@ impl DistOutbox<'_> {
         self.kernel.state_mut().take_pending_dist_unlinks()
     }
 
+    /// Claim identity-only remote group-leader controls.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn take_group_leaders(&mut self) -> Vec<dreamvm_process::PendingDistGroupLeader> {
+        self.kernel.state_mut().take_pending_dist_group_leaders()
+    }
+
     /// Claim exit signals parked by `erlang:exit/2` against a remote target.
     pub fn take_exits(&mut self) -> Vec<PendingDistExit> {
         self.kernel.state_mut().take_pending_dist_exits()

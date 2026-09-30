@@ -3625,6 +3625,27 @@ impl DreamNode {
         }
     }
 
+    /// Publish an identity-only group-leader control through the exact peer.
+    ///
+    /// An unavailable peer is a successful best-effort no-op to the issuing
+    /// BIF, as specified by OTP's `erts_internal_group_leader_2`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn send_group_leader(
+        &mut self,
+        peer: &NodeName,
+        leader: &DreamPid,
+        target: &DreamPid,
+    ) -> Result<bool, NodeCoordError> {
+        let Some(peer) = self.pool.get_mut(peer) else {
+            return Ok(false);
+        };
+        peer.conn
+            .send_group_leader(leader, target)
+            .map_err(NodeCoordError::Transport)?;
+        Ok(true)
+    }
+
     /// Send `erlang:exit/2` to a remote process ALIAS (a reference), routed
     /// through `DOP_ALTACT_SIG_SEND`. The alias-target sibling of
     /// [`send_exit2`](Self::send_exit2).

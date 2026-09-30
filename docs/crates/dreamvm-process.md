@@ -2118,6 +2118,9 @@ leader before selecting `true`; queued target-exit retirement publishes the
 same receipt without a second result owner. Reference detachment uses the
 issuing call's complete root inventory before request publication.
 
-Outbound remote group-leader control publication remains the next required
-consumer join; a typed dispatch refusal currently exposes that incomplete
-boundary instead of reporting a successful mutation.
+Remote group-leader operations reserve a rootless canonical identity control
+and the calling VM's automatic-connect admission before installing `true`.
+The distribution driver claims that same operation from every worker home and
+encodes `DOP_GROUP_LEADER` on the exact peer connection. A nondistributed VM or
+unavailable peer is a successful no-op, matching OTP's remote control contract.
+An external target naming this VM raises `badarg` instead of naming a resident.

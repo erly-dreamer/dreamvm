@@ -1945,6 +1945,8 @@ pub(crate) enum WorkerDistOp {
     #[cfg(feature = "term-heap-kernel-migration")]
     Sends(Vec<DetachedOwnedDistSend>),
     Demonitors(Vec<PendingDistDemonitor>),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    GroupLeaders(Vec<dreamvm_process::PendingDistGroupLeader>),
     Exits(Vec<PendingDistExit>),
     SpawnRequests(Vec<PendingDistSpawnRequest>),
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -2217,6 +2219,11 @@ impl DreamNode {
         if admit_later_outbound {
             flush_pending_off_vm_remote_channel_demonitors(self, scheduler).await;
             flush_pending_dist_demonitors(self, scheduler).await;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let pending = scheduler.dist_outbox().take_group_leaders();
+                flush_dist_group_leaders(self, pending, scheduler).await;
+            }
             flush_pending_dist_exits(self, scheduler).await;
             flush_pending_dist_spawn_requests(self, scheduler).await;
             flush_pending_dist_spawn_req_replies(self, scheduler).await;
@@ -3275,6 +3282,31 @@ fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler
             link_exit: true,
         });
         scheduler.dist_inbox_notify().notify_one();
+    }
+}
+
+/// Publish remote group-leader controls through the current peer owner.
+///
+/// The issuing process has already reserved its identity-only queue entry and
+/// exact automatic-connect admission. This batch survives the bounded worker
+/// channel transfer; transport failure retires the uncertain peer once.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) async fn flush_dist_group_leaders(
+    node: &mut DreamNode,
+    pending: Vec<dreamvm_process::PendingDistGroupLeader>,
+    scheduler: &mut Scheduler,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    drain_beam_connect_requests(node, scheduler).await;
+    let inbox = scheduler.dist_inbox_sender();
+    for entry in pending {
+        if let Err(error) = node.send_group_leader(&entry.target_node, &entry.leader, &entry.target)
+        {
+            quarantine_uncertain_connection(node, &entry.target_node, &inbox);
+            tracing::debug!(target: "dreamvm_node::group_leader", peer = %entry.target_node, %error, "group-leader control preparation failed; peer retired");
+        }
     }
 }
 

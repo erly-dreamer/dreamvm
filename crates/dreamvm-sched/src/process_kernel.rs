@@ -33863,34 +33863,114 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Commit the scalar fast-path result while the target owner lease is held.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_group_leader(
-        &mut self, task: &mut crate::Task<crate::LatencyPolicy>, heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        call: dreamvm_interp::ResidentProcessBifCall, leader: DreamPid, target: DreamPid,
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        leader: DreamPid,
+        target: DreamPid,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
-        let yes = self.context.state.atom_table().intern("true").map_err(|_| Failure::TerminalInstall)?;
-        let no = self.context.state.atom_table().intern("false").map_err(|_| Failure::TerminalInstall)?;
-        let badarg = self.context.state.atom_table().intern("badarg").map_err(|_| Failure::TerminalInstall)?;
-        if target.local_parts(self.context.state.identity_domain()).is_none() {
-            // Remote control publication is a separate distribution transaction.
-            return Err(Failure::Dispatch);
+        let yes = self
+            .context
+            .state
+            .atom_table()
+            .intern("true")
+            .map_err(|_| Failure::TerminalInstall)?;
+        let no = self
+            .context
+            .state
+            .atom_table()
+            .intern("false")
+            .map_err(|_| Failure::TerminalInstall)?;
+        let badarg = self
+            .context
+            .state
+            .atom_table()
+            .intern("badarg")
+            .map_err(|_| Failure::TerminalInstall)?;
+        if target
+            .local_parts(self.context.state.identity_domain())
+            .is_none()
+        {
+            let node = target.node_atom();
+            let target_node = erly_symbols::NodeName::parse(node.as_str()).ok();
+            if !self.context.state.has_distribution_identity()
+                || node.as_str() == "nonode@nohost"
+                || target_node.is_none()
+            {
+                task.interp
+                    .finish_direct_process_bif_return_atom(heap_scope, call, &yes)?;
+                return Ok(RunningSelectedProcessBifSettlement::Continue);
+            }
+            let target_node =
+                target_node.expect("the exact canonical node was parsed before admission");
+            let vm = self.vm_registries.as_deref().ok_or(Failure::Dispatch)?;
+            let connect = if vm.connected_node_entry(&node).is_none() {
+                Some(
+                    vm.connect_state
+                        .prepare_auto_connect(target_node.clone())
+                        .map_err(|_| Failure::TerminalInstall)?,
+                )
+            } else {
+                None
+            };
+            let operation = self
+                .context
+                .state
+                .prepare_dist_group_leader(target_node, leader, target)
+                .map_err(|_| Failure::TerminalInstall)?;
+            task.interp
+                .finish_direct_process_bif_return_atom(heap_scope, call, &yes)?;
+            if let Some(connect) = connect {
+                connect.commit();
+            }
+            self.context.state.commit_dist_group_leader(operation);
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         if target == self.process().pid {
-            task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &yes)?;
+            task.interp
+                .finish_direct_process_bif_return_atom(heap_scope, call, &yes)?;
             self.process_mut().group_leader = Some(leader);
         } else {
             let mut call = Some(call);
             let result = self.context.with_resident_mut(&target, |process| {
-                let active = !matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited);
+                let active = !matches!(
+                    process.status,
+                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                );
                 let change = active && !process.has_pending_signals();
-                task.interp.finish_direct_process_bif_return_atom(heap_scope, call.take().expect("one target lease owns the terminal"), if change { &yes } else if active { &no } else { &badarg })?;
-                if change { process.group_leader = Some(leader); }
+                task.interp.finish_direct_process_bif_return_atom(
+                    heap_scope,
+                    call.take().expect("one target lease owns the terminal"),
+                    if change {
+                        &yes
+                    } else if active {
+                        &no
+                    } else {
+                        &badarg
+                    },
+                )?;
+                if change {
+                    process.group_leader = Some(leader);
+                }
                 Ok::<(), Failure>(())
             });
             match result {
                 Some(result) => result?,
                 None => {
-                    let live = self.context.state.prepare_resident_delivery_route(&target).map_err(|_| Failure::Dispatch)?.is_some();
-                    task.interp.finish_direct_process_bif_return_atom(heap_scope, call.take().expect("a missing target has not consumed the terminal"), if live { &no } else { &badarg })?;
+                    let live = self
+                        .context
+                        .state
+                        .prepare_resident_delivery_route(&target)
+                        .map_err(|_| Failure::Dispatch)?
+                        .is_some();
+                    task.interp.finish_direct_process_bif_return_atom(
+                        heap_scope,
+                        call.take()
+                            .expect("a missing target has not consumed the terminal"),
+                        if live { &no } else { &badarg },
+                    )?;
                 }
             }
         }

@@ -433,6 +433,7 @@ pub use table::{
 #[doc(hidden)]
 pub use table::{
     SelectedOwnerExitRoutePrepareError, PendingOwnedDistSend, PreparedDistNameMonitorBindFailure, PreparedDistRelationshipNoproc,
+    PendingDistGroupLeader,
     PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
     PreparedResidentCallTraceFailure, PreparedResidentDeliveryRoute,
     PreparedResidentExitTraceFailure, PreparedResidentPortExit, PreparedResidentPortExitCommit,

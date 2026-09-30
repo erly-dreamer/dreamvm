@@ -4815,6 +4815,10 @@ fn selected_group_leader_request<'call>(caller: &Pid, call: &mut NativeCall<'cal
         (Ok(Ok(_)), Ok(Ok(_))) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
         _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
+    if !signal && !process.is_local_pid(&target) && process.is_local_node(&target.node_atom()) {
+        // An external PID naming this VM is not an internal resident PID.
+        return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+    }
     if signal {
         let reference = args.with_term_ref(2, |value| value.with_ordinary_ref(Clone::clone));
         if !process.is_local_pid(&target) || !matches!(reference, Ok(Ok(Some(ref reference))) if process.accepts_group_leader_reference(reference)) {

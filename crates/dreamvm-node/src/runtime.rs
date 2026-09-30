@@ -666,6 +666,10 @@ impl DistributionRuntime {
                     let inbox = scheduler.dist_inbox_sender();
                     crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                WorkerDistOp::GroupLeaders(batch) => {
+                    crate::driver::flush_dist_group_leaders(&mut self.node, batch, scheduler).await;
+                }
                 WorkerDistOp::Exits(batch) => {
                     let inbox = scheduler.dist_inbox_sender();
                     crate::driver::flush_dist_exits(&mut self.node, batch, &inbox).await;
@@ -759,6 +763,10 @@ impl DistributionRuntime {
                 WorkerDistOp::Demonitors(batch) => {
                     let inbox = scheduler.dist_inbox_sender();
                     crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                WorkerDistOp::GroupLeaders(batch) => {
+                    crate::driver::flush_dist_group_leaders(&mut self.node, batch, scheduler).await;
                 }
                 WorkerDistOp::Exits(batch) => {
                     let inbox = scheduler.dist_inbox_sender();
@@ -987,6 +995,12 @@ fn publish_worker_ops(
     let demonitors = scheduler.dist_outbox().take_demonitors();
     if !demonitors.is_empty() {
         publish!(WorkerDistOp::Demonitors(demonitors));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let controls = scheduler.dist_outbox().take_group_leaders();
+        if !controls.is_empty() { publish!(WorkerDistOp::GroupLeaders(controls)); }
     }
 
     let exits = scheduler.dist_outbox().take_exits();

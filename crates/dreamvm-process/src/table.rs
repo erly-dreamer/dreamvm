@@ -624,6 +624,32 @@ pub struct PreparedOwnedDistSendAdmission {
     purpose: Option<PendingOwnedDistSendPurpose>,
 }
 
+/// One allocation-admitted, rootless remote group-leader control operation.
+///
+/// The canonical identities travel unchanged to the peer encoder. Admission
+/// reserves the current outbox slot before the issuing call returns `true`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PendingDistGroupLeader {
+    /// The node that owns the target process.
+    pub target_node: NodeName,
+    /// Canonical leader identity, the `From` field of `DOP_GROUP_LEADER`.
+    pub leader: Pid,
+    /// Canonical target identity, the `To` field of `DOP_GROUP_LEADER`.
+    pub target: Pid,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingDistGroupLeader {
+    fn assert_gc_field_contract(&self) {
+        let Self { target_node, leader, target } = self;
+        let _: &NodeName = target_node;
+        let _: &Pid = leader;
+        let _: &Pid = target;
+    }
+}
+
 /// Allocation-complete queue admission for one selected remote `exit/2`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -2529,6 +2555,9 @@ pub struct ProcessState {
     /// `pending_dist_links`; drained via
     /// [`ProcessTable::take_pending_dist_exits`].
     pub pending_dist_exits: Vec<PendingDistExit>,
+    /// Identity-only group-leader controls awaiting the node driver.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_dist_group_leaders: Vec<PendingDistGroupLeader>,
 
     #[cfg(feature = "term-heap-kernel-migration")]
     pub pending_dist_link_exits: OwnedBatchQueue<PendingDistLinkExit>,
@@ -7814,6 +7843,8 @@ impl ProcessState {
             pending_dist_demonitors: OwnedBatchQueue::new(),
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_dist_group_leaders: Vec::new(),
 
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_dist_link_exits: OwnedBatchQueue::new(),
@@ -8476,6 +8507,30 @@ impl ProcessState {
             payload,
             purpose,
         });
+    }
+
+    /// Reserve a rootless group-leader control before its scalar terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_dist_group_leader(
+        &mut self, target_node: NodeName, leader: Pid, target: Pid,
+    ) -> Result<PendingDistGroupLeader, ()> {
+        self.pending_dist_group_leaders.try_reserve(1).map_err(|_| ())?;
+        Ok(PendingDistGroupLeader { target_node, leader, target })
+    }
+
+    /// Publish one admitted identity-only control without allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_dist_group_leader(&mut self, operation: PendingDistGroupLeader) {
+        self.pending_dist_group_leaders.push(operation);
+    }
+
+    /// Claim the pending group-leader controls in their original order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_pending_dist_group_leaders(&mut self) -> Vec<PendingDistGroupLeader> {
+        std::mem::take(&mut self.pending_dist_group_leaders)
     }
 
     /// Reserve one exact selected remote-exit queue slot before source build.
@@ -9778,6 +9833,8 @@ impl ProcessState {
         drop(self.pending_dist_demonitors.drain());
         self.pending_dist_links.clear();
         self.pending_dist_exits.clear();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.pending_dist_group_leaders.clear();
 
         #[cfg(feature = "term-heap-kernel-migration")]
         drop(self.pending_dist_link_exits.drain());
@@ -11955,6 +12012,8 @@ impl ProcessState {
             pending_dist_demonitors,
             pending_dist_links,
             pending_dist_exits,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_dist_group_leaders,
             pending_dist_link_exits,
             pending_dist_relationship_noprocs,
             pending_dist_unlinks,
@@ -12005,6 +12064,10 @@ impl ProcessState {
         let _: &OwnedBatchQueue<PendingDistDemonitor> = pending_dist_demonitors;
         let _: &Vec<PendingDistLink> = pending_dist_links;
         let _: &Vec<PendingDistExit> = pending_dist_exits;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Vec<PendingDistGroupLeader> = pending_dist_group_leaders;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: fn(&PendingDistGroupLeader) = PendingDistGroupLeader::assert_gc_field_contract;
 
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &OwnedBatchQueue<PendingDistLinkExit> = pending_dist_link_exits;
@@ -12572,6 +12635,8 @@ impl ProcessTable {
         drop(self.pending_dist_demonitors.drain());
         self.pending_dist_links.clear();
         self.pending_dist_exits.clear();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.pending_dist_group_leaders.clear();
 
         #[cfg(feature = "term-heap-kernel-migration")]
         drop(self.pending_dist_link_exits.drain());
