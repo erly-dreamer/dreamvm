@@ -90,7 +90,6 @@ struct GenServerInbound {
 /// Scheduler-to-task events. A terminal event carries the exact reason while
 /// ordinary sender closure remains the fallback for VM-wide shutdown.
 enum GenServerInboundEvent {
-
     Message(PendingMessage<dreamvm_term::OwnedTerm>),
 
     Exit(dreamvm_term::OwnedTerm),
@@ -232,7 +231,6 @@ impl<R> ChildInitFailureReason for R where
 }
 
 impl InitFailureReason for EtfTerm {
-
     type ChildBootReason = dreamvm_nif::OwnedTerm;
 
     fn from_etf(reason: EtfTerm) -> Self {
@@ -436,7 +434,6 @@ where
     G: GenServer,
     R: ChildInitFailureReason,
 {
-
     let trap_exit = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit)) {
         Ok(trap_exit) => trap_exit,
         Err(payload) => {
@@ -586,7 +583,7 @@ pub(crate) trait HostedDriver: Send + 'static {
         timer: &mut ReceiveTimeout,
         pid: &DreamPid,
         state: Self::State,
-    ) -> Served<Self::State>;
+    ) -> impl Future<Output = Served<Self::State>> + Send;
 
     fn run_continue(
         tx: &mut DreamSubstrateTx,
@@ -884,7 +881,7 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         state.reply_router.bind_pid(&pid.to_erly());
     }
 
-    fn started(
+    async fn started(
         _tx: &mut DreamSubstrateTx,
         _timer: &mut ReceiveTimeout,
         _pid: &DreamPid,
@@ -1250,7 +1247,6 @@ where
         result = initialization => result,
     };
     if init_cancelled(&cancel_rx) {
-
         if let Ok(Err(reason)) = result {
             reason.retire();
         }
@@ -1866,7 +1862,7 @@ async fn drive_inner<D: HostedDriver>(
     let (mut tx, atom_table) = wiring.into_substrate(&pid);
     let mut timer = ReceiveTimeout::new();
 
-    state = match D::started(&mut tx, &mut timer, &pid, state) {
+    state = match D::started(&mut tx, &mut timer, &pid, state).await {
         Served::Continue(next) | Served::Hibernate(next) => next,
         Served::SubstrateClosed(state) => {
             D::shutdown(&mut tx, &pid, state);
@@ -1980,7 +1976,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
     let (mut tx, atom_table) = wiring.into_substrate(&pid);
     let mut timer = ReceiveTimeout::new();
 
-    let (mut state, mut hibernate_now) = match D::started(&mut tx, &mut timer, &pid, state) {
+    let (mut state, mut hibernate_now) = match D::started(&mut tx, &mut timer, &pid, state).await {
         Served::Continue(next) => (next, false),
         Served::Hibernate(next) => (next, true),
         Served::SubstrateClosed(state) => {
@@ -2136,8 +2132,21 @@ async fn serve_one_facade_owned<G: RawGenServer>(
     match delivery {
         OpenGenServerDelivery::Call { msg, from } => {
             let caller = from.caller().to_erly();
-            let request = dreamvm_etf::owned_to_etf(msg)
-                .expect("a classified selected call payload is valid ETF");
+            let request = match dreamvm_etf::owned_to_etf(msg) {
+                Ok(request) => request,
+                Err(error) => {
+                    drop(from);
+                    return stop_for_term_conversion::<G>(
+                        tx,
+                        pid,
+                        "raw_call_conversion_error",
+                        error,
+                        state.inner,
+                        state.reply_router,
+                    )
+                    .await;
+                }
+            };
             let call = raw::Call {
                 caller,
                 request,

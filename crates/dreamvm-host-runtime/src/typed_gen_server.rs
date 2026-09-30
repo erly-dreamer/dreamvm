@@ -595,7 +595,6 @@ struct TypedReplySink {
 }
 
 impl TypedReplySink {
-
     fn reply<R: Encode + Send + 'static>(self, reply: R) {
         let mut tx =
             self.host_op_tx
@@ -615,7 +614,6 @@ pub struct TypedReplyContext {
 }
 
 impl TypedReplyContext {
-
     fn defer<R: Encode + Send + 'static>(self, reply: TypedDeferredReply<R>) {
         self.router.spawn(self.reply_to, reply);
     }
@@ -693,7 +691,10 @@ pub enum TypedCallDispatch<S> {
         request: OwnedTerm,
     },
 
-    DefaultBadCall { state: S, request: OwnedTerm },
+    DefaultBadCall {
+        state: S,
+        request: OwnedTerm,
+    },
 }
 
 struct SelectedTypedReply {
@@ -744,7 +745,6 @@ where
     R::Reply: Send + 'static,
     S: HandleCall<R>,
 {
-
     fn dispatch_owned(
         mut state: S,
         request: OwnedTerm,
@@ -781,7 +781,6 @@ where
     S: HandleCall<Head>,
     Tail: CallSet<S>,
 {
-
     fn dispatch_owned(
         mut state: S,
         request: OwnedTerm,
@@ -808,7 +807,6 @@ where
 }
 
 impl<S> CallSet<S> for NoMessage {
-
     fn dispatch_owned(
         state: S,
         request: OwnedTerm,
@@ -1070,7 +1068,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
         state.reply_router.service_pid = Some(pid.clone());
     }
 
-    fn started(
+    async fn started(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
         pid: &DreamPid,
@@ -1084,7 +1082,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
             let mut context = ServiceContext::new(&reply_router);
             service.started(&mut context)
         };
-        apply_action(tx, timer, pid, reply_router, service, action)
+        apply_action(tx, timer, pid, reply_router, service, action).await
     }
 
     fn run_continue(
@@ -1518,7 +1516,7 @@ async fn serve_typed_owned<T: TypedGenServer>(
                     service.handle_foreign_cast(message, &mut context)
                 }
             };
-            apply_action(tx, timer, pid, reply_router, service, action)
+            apply_action(tx, timer, pid, reply_router, service, action).await
         }
         OpenGenServerDelivery::Info(message) => {
             let action = match decode_selected_owned::<T::Info>(message) {
@@ -1533,7 +1531,7 @@ async fn serve_typed_owned<T: TypedGenServer>(
                     service.handle_foreign_info(message, &mut context)
                 }
             };
-            apply_action(tx, timer, pid, reply_router, service, action)
+            apply_action(tx, timer, pid, reply_router, service, action).await
         }
         OpenGenServerDelivery::System {
             request,
@@ -1566,6 +1564,7 @@ async fn serve_typed_owned<T: TypedGenServer>(
                         service,
                         TypedAction::Stop { reason },
                     )
+                    .await
                 }
                 _ => {
                     drop((request, from));
@@ -1623,21 +1622,24 @@ async fn apply_call_dispatch<T: TypedGenServer>(
             reason,
             reply,
         } => {
-            let fenced = tx
-                .begin_hosted_exit_owned(pid.to_erly(), reason.clone())
-                .is_ok();
-            let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = ServiceContext::new(&reply_router);
-                state.terminate(reason, &mut context)
-            }));
+            // The reply precedes source admission on this same ordered lane.
+            // Closing the resident first would reject its ordinary reply.
             if let Some(reply) = reply {
                 reply.publish(tx);
             }
-            if fenced {
-                let _ = tx.complete_hosted_exit_owned(pid.to_erly());
-            }
+            let fenced = tx
+                .prepare_hosted_exit_owned(pid.to_erly(), reason.clone())
+                .await
+                .is_ok();
+            let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut context = ServiceContext::terminal(&reply_router);
+                state.terminate(reason, &mut context)
+            }));
             if let Err(payload) = termination {
                 std::panic::resume_unwind(payload);
+            }
+            if fenced {
+                let _ = tx.complete_hosted_exit_owned(pid.to_erly());
             }
             Served::Stopped
         }
@@ -1676,7 +1678,7 @@ async fn apply_call_dispatch<T: TypedGenServer>(
     }
 }
 
-fn apply_action<T: TypedGenServer>(
+async fn apply_action<T: TypedGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
     pid: &DreamPid,
@@ -1705,17 +1707,18 @@ fn apply_action<T: TypedGenServer>(
         }),
         TypedAction::Stop { reason } => {
             let fenced = tx
-                .begin_hosted_exit_owned(pid.to_erly(), reason.clone())
+                .prepare_hosted_exit_owned(pid.to_erly(), reason.clone())
+                .await
                 .is_ok();
             let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = ServiceContext::new(&reply_router);
+                let mut context = ServiceContext::terminal(&reply_router);
                 service.terminate(reason, &mut context)
             }));
-            if fenced {
-                let _ = tx.complete_hosted_exit_owned(pid.to_erly());
-            }
             if let Err(payload) = termination {
                 std::panic::resume_unwind(payload);
+            }
+            if fenced {
+                let _ = tx.complete_hosted_exit_owned(pid.to_erly());
             }
             Served::Stopped
         }
