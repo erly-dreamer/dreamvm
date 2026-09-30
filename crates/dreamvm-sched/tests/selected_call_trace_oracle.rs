@@ -247,6 +247,31 @@ fn run_dream_function(function: &str) -> String {
     drive_dream_function(&mut scheduler, &entry, function)
 }
 
+fn diagnostic_owned_shape(value: &dreamvm_term::OwnedTerm) -> String {
+    struct Shape(Vec<String>);
+    impl dreamvm_term::OwnedTermVisitor for Shape {
+        type Error = Infallible;
+        fn visit(&mut self, event: dreamvm_term::OwnedTermVisitEvent) -> Result<(), Self::Error> {
+            use dreamvm_term::OwnedTermVisitEvent as Event;
+            self.0.push(match event {
+                Event::Atom(atom) => atom.as_str().to_owned(),
+                Event::Small(value) => value.to_string(),
+                Event::Nil => "[]".to_owned(),
+                Event::BeginTuple { arity } => format!("tuple({arity})"),
+                Event::BeginCons => "cons".to_owned(),
+                Event::End => "end".to_owned(),
+                _ => "value".to_owned(),
+            });
+            Ok(())
+        }
+    }
+    let mut shape = Shape(Vec::new());
+    match value.clone().visit_consuming(&mut shape) {
+        Ok(()) => format!("{:?}", shape.0),
+        Err(_) => "unavailable".to_owned(),
+    }
+}
+
 fn exception_diagnostic(error: &dreamvm_interp::InterpError) -> String {
     let (reason, top_frame) = match error {
         dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
@@ -281,7 +306,15 @@ fn exception_diagnostic(error: &dreamvm_interp::InterpError) -> String {
         }
         _ => (None, None),
     };
-    format!("{reason:?}:{top_frame:?}:{error:?}")
+    let shapes = match error {
+        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => format!(
+            "reason={},stack={}",
+            diagnostic_owned_shape(exception.reason()),
+            diagnostic_owned_shape(exception.stacktrace()),
+        ),
+        _ => String::new(),
+    };
+    format!("{reason:?}:{top_frame:?}:{shapes}:{error:?}")
 }
 
 fn drive_dream_function(
