@@ -2237,16 +2237,20 @@ impl PendingSelectedPortTrace {
                     work_charged,
                 } => {
                     self.encoding = Some(session);
-                    SelectedPortTraceAdvance::Pending { work_charged }
+                    SelectedPortTraceAdvance::Pending { work_charged, disposition: SelectedPortTracePending::Work }
                 }
                 Progress::NeedCapacity {
                     mut session,
                     work_charged,
                     required,
                 } => {
-                    let _ = session.reserve_work_capacity(required);
+                    let disposition = if session.reserve_work_capacity(required).is_ok() {
+                        SelectedPortTracePending::Work
+                    } else {
+                        SelectedPortTracePending::ResourceRefusal
+                    };
                     self.encoding = Some(session);
-                    SelectedPortTraceAdvance::Pending { work_charged }
+                    SelectedPortTraceAdvance::Pending { work_charged, disposition }
                 }
                 Progress::Ready {
                     encoded,
@@ -2257,7 +2261,7 @@ impl PendingSelectedPortTrace {
                     } else {
                         self.second = Some(encoded);
                     }
-                    SelectedPortTraceAdvance::Pending { work_charged }
+                    SelectedPortTraceAdvance::Pending { work_charged, disposition: SelectedPortTracePending::Work }
                 }
                 Progress::Failed {
                     source,
@@ -2276,7 +2280,7 @@ impl PendingSelectedPortTrace {
             match self.prepare_flatten() {
                 Ok(flatten) => self.flatten = Some(flatten),
                 Err(dreamvm_etf::SelectedEtfEncodeFailure::Capacity) => {
-                    return SelectedPortTraceAdvance::Pending { work_charged: 0 };
+                    return SelectedPortTraceAdvance::Pending { work_charged: 0, disposition: SelectedPortTracePending::ResourceRefusal };
                 }
                 Err(error) => {
                     return SelectedPortTraceAdvance::Fatal {
@@ -2323,7 +2327,7 @@ impl PendingSelectedPortTrace {
             self.flatten = None;
             SelectedPortTraceAdvance::Ready { work_charged }
         } else {
-            SelectedPortTraceAdvance::Pending { work_charged }
+            SelectedPortTraceAdvance::Pending { work_charged, disposition: SelectedPortTracePending::Work }
         }
     }
 
@@ -2600,9 +2604,18 @@ impl PendingSelectedPortTrace {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedPortTracePending {
+    /// Bounded encoding or flattening work advanced the retained event.
+    Work,
+    /// Storage admission refused before any event publication.
+    ResourceRefusal,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedPortTraceAdvance {
     Pending {
         work_charged: usize,
+        disposition: SelectedPortTracePending,
     },
     Ready {
         work_charged: usize,

@@ -1659,7 +1659,7 @@ pub(crate) enum RunningResidentExceptionFromSequenceSettlement {
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum RunningOrdinarySendTraceAdvance {
     Ready(crate::task::PendingResidentOrdinarySendTrace, usize),
-    Retry(crate::task::PendingResidentOrdinarySendTrace, usize),
+    Retry(crate::task::PendingResidentOrdinarySendTrace, usize, crate::task::SelectedPortTracePending),
     Unsupported,
 }
 
@@ -13212,6 +13212,111 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_>
     }
 }
 
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct RustlerNormalProcessEnv<'borrow, 'task, 'heap, 'scope> {
+    base: ResidentNifInitProcessEnv<'borrow, 'scope>,
+    task: &'borrow std::cell::RefCell<&'task mut crate::Task<crate::LatencyPolicy>>,
+    heap: &'borrow mut dreamvm_gc::ProcessTermScope<'heap>,
+    ports: &'borrow mut dreamvm_port::PortTable,
+    failure: Option<dreamvm_interp::SelectedSendFailure>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct RustlerNormalTimeslice<'borrow, 'task> {
+    task: &'borrow std::cell::RefCell<&'task mut crate::Task<crate::LatencyPolicy>>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_resources::NativeLoadTimeslice for RustlerNormalTimeslice<'_, '_> {
+    fn consume_timeslice(&mut self, percent: i32) -> bool {
+        let mut task = self.task.borrow_mut();
+        task.interp.charge_resident_nif_init_reductions(percent.clamp(1, 100) as u32 * 40);
+        task.interp.fcalls <= 0
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_bif_traits::NifLoadProcessEnv for RustlerNormalProcessEnv<'_, '_, '_, '_> {
+    fn make_ref(&mut self) -> dreamvm_term::Ref { self.base.make_ref() }
+    fn decode_nif_external_term_selected(&mut self, data: &[u8], safe: bool)
+        -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)>
+    { self.base.decode_nif_external_term_selected(data, safe) }
+    fn self_pid(&self) -> dreamvm_term::Pid { self.base.self_pid() }
+    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain { self.base.local_pid_domain() }
+    fn intern_atom_utf8(&mut self, name: &str)
+        -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+    { self.base.intern_atom_utf8(name) }
+    fn intern_atom_latin1(&mut self, bytes: &[u8])
+        -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+    { self.base.intern_atom_latin1(bytes) }
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom>
+    { self.base.existing_atom_latin1(bytes) }
+    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid>
+    { self.base.canonical_local_pid(pid) }
+    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool
+    { self.base.is_process_alive(pid) }
+    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid>
+    { self.base.whereis(name) }
+    fn nif_send_selected(&mut self, target: &dreamvm_term::Pid,
+        source: Arc<dreamvm_bif_traits::NifCallTermDocument>) -> bool
+    {
+        if self.failure.is_some() || self.base.resident.process().has_pending_fatal_exit()
+            || self.base.canonical_local_pid(target).is_none()
+        { return false; }
+        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&source) {
+            Ok(recipe) => recipe,
+            Err(failure) => {
+                let (owned, rejection, incident) = failure.into_parts();
+                let resource = incident.is_none() && matches!(rejection,
+                    Some(dreamvm_nif::SelectedEncodeRejection::Storage)
+                    | Some(dreamvm_nif::SelectedEncodeRejection::Plan(
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                        | dreamvm_term::RegionSetTermBuildRejection::Capacity)));
+                drop(owned);
+                drop(incident);
+                if !resource { self.failure = Some(dreamvm_interp::SelectedSendFailure::Detach); }
+                return false;
+            }
+        };
+        let (reply, receipt) = std::sync::mpsc::channel();
+        let mut pending = crate::task::PendingResidentSend::rustler_nif(target.clone(), recipe, reply);
+        loop {
+            let mut disposition = crate::task::SelectedPortTracePending::ResourceRefusal;
+            let settled = {
+                let mut task = self.task.borrow_mut();
+                self.base.resident.settle_running_selected_send_with_progress(
+                    &mut **task, self.heap, self.ports, pending, &mut disposition)
+            };
+            match settled {
+                RunningResidentSendSettlement::Installed(crate::task::PendingResidentSendOutcome::RustlerNifComplete) => {
+                    return match receipt.try_recv() {
+                        Ok(sent) => sent,
+                        Err(_) => {
+                            self.failure = Some(dreamvm_interp::SelectedSendFailure::Publication);
+                            false
+                        }
+                    };
+                }
+                RunningResidentSendSettlement::Retry(next) => match disposition {
+                    crate::task::SelectedPortTracePending::Work => pending = next,
+                    crate::task::SelectedPortTracePending::ResourceRefusal => {
+                        next.reject_rustler_nif();
+                        return false;
+                    }
+                },
+                RunningResidentSendSettlement::Fatal(failure) => {
+                    self.failure = Some(failure);
+                    return false;
+                }
+                RunningResidentSendSettlement::Installed(_) => {
+                    self.failure = Some(dreamvm_interp::SelectedSendFailure::Publication);
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelScope<'scope> {
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -14811,7 +14916,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .as_mut()
             .expect("one port route owns its event");
         match port_event.advance(4_096) {
-            crate::task::SelectedPortTraceAdvance::Pending { work_charged } => {
+            crate::task::SelectedPortTraceAdvance::Pending { work_charged, .. } => {
                 task.interp
                     .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                 return RunningResidentMaterialization::Retry(pending);
@@ -19003,8 +19108,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
-        mut pending: crate::task::PendingResidentSend,
+        pending: crate::task::PendingResidentSend,
     ) -> RunningResidentSendSettlement {
+        let mut disposition = crate::task::SelectedPortTracePending::ResourceRefusal;
+        self.settle_running_selected_send_with_progress(task, heap_scope, port_table, pending, &mut disposition)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_send_with_progress(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        mut pending: crate::task::PendingResidentSend,
+        disposition: &mut crate::task::SelectedPortTracePending,
+    ) -> RunningResidentSendSettlement {
+        *disposition = crate::task::SelectedPortTracePending::ResourceRefusal;
         use crate::task::{
             PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendPayload,
             PendingResidentSeqTraceSend,
@@ -20245,7 +20364,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                     ordinary[index] = next;
                 }
-                RunningOrdinarySendTraceAdvance::Retry(next, work_charged) => {
+                RunningOrdinarySendTraceAdvance::Retry(next, work_charged, observed) => {
+                    *disposition = observed;
                     task.interp
                         .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                     ordinary[index] = next;
@@ -20426,6 +20546,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 recipe,
                             },
                             0,
+                            crate::task::SelectedPortTracePending::ResourceRefusal,
                         );
                     }
                 };
@@ -20439,6 +20560,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             recipe: failure.into_recipe(),
                         },
                         0,
+                        crate::task::SelectedPortTracePending::ResourceRefusal,
                     ),
                 }
             }
@@ -20462,8 +20584,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             SelectedPortTraceAdvance::Ready { work_charged } => {
                 RunningOrdinarySendTraceAdvance::Ready(Trace::Port(event), work_charged)
             }
-            SelectedPortTraceAdvance::Pending { work_charged } => {
-                RunningOrdinarySendTraceAdvance::Retry(Trace::Port(event), work_charged)
+            SelectedPortTraceAdvance::Pending { work_charged, disposition } => {
+                RunningOrdinarySendTraceAdvance::Retry(Trace::Port(event), work_charged, disposition)
             }
             SelectedPortTraceAdvance::Fatal { .. } => RunningOrdinarySendTraceAdvance::Unsupported,
         }
@@ -20725,7 +20847,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             match Self::advance_selected_ordinary_send_trace(context, port_table.as_deref(), state)
             {
                 RunningOrdinarySendTraceAdvance::Ready(next, _) => ordinary[index] = next,
-                RunningOrdinarySendTraceAdvance::Retry(next, _) => {
+                RunningOrdinarySendTraceAdvance::Retry(next, _, _) => {
                     ordinary[index] = next;
                     return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                         completion,
@@ -37443,16 +37565,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Ok(RunningSelectedProcessBifSettlement::Trap { call, future, publication: None });
             }
             let caller = self.process().pid.clone();
-            let mut timeslice = ResidentNifInitTimeslice { interp: &mut task.interp };
-            let mut env = ResidentNifInitProcessEnv { caller, resident: self, effects: Vec::new() };
+            let task_loan = std::cell::RefCell::new(&mut *task);
+            let mut timeslice = RustlerNormalTimeslice { task: &task_loan };
+            let mut env = RustlerNormalProcessEnv {
+                base: ResidentNifInitProcessEnv { caller, resident: self, effects: Vec::new() },
+                task: &task_loan, heap: heap_scope, ports: port_table, failure: None,
+            };
             let outcome = dreamvm_resources::with_loaded_resource_call(
                 Some(invocation.capability.clone()), || {
                     dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
                         (invocation.selected.callback)(&mut env, &mut timeslice, &invocation.arguments)
                     })
                 });
-            let effects = env.into_effects();
-            task.interp.finish_resident_rustler_call_invocation(&call, invocation, outcome, effects)?;
+            let failure = env.failure.take();
+            drop(env);
+            drop(timeslice);
+            drop(task_loan);
+            task.interp.finish_resident_rustler_call_invocation(&call, invocation, outcome, Vec::new())?;
+            if failure.is_some() { return Err(ResidentStatelessBifFailure::Dispatch); }
             return Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                 resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
             });
