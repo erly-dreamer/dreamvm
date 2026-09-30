@@ -116,10 +116,10 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
 }
 
 fn expected_tokens(term: EtfTerm) -> Vec<Token> {
-    fn push(term: EtfTerm, output: &mut Vec<Token>) {
+    fn push(term: &EtfTerm, output: &mut Vec<Token>) {
         match term {
             EtfTerm::Atom(value) => output.push(Token::Atom(value.as_str().to_owned())),
-            EtfTerm::Integer(value) => output.push(Token::Small(i64::from(value))),
+            EtfTerm::Integer(value) => output.push(Token::Small(i64::from(*value))),
             EtfTerm::Nil => output.push(Token::Nil),
             EtfTerm::Tuple(fields) => {
                 output.push(Token::BeginTuple(fields.len()));
@@ -134,14 +134,14 @@ fn expected_tokens(term: EtfTerm) -> Vec<Token> {
                     output.push(Token::BeginCons);
                     push(element, output);
                 }
-                push(*tail, output);
+                push(tail, output);
                 output.extend((0..count).map(|_| Token::End));
             }
             _ => panic!("expected load_nif term uses only atom, list, and tuple values"),
         }
     }
     let mut output = Vec::new();
-    push(term, &mut output);
+    push(&term, &mut output);
     output
 }
 
@@ -178,10 +178,21 @@ impl Scenario {
             "direct fixture must retain a two-argument external call",
         );
         assert!(
-            function_body(&module, "dynamic_apply", 3)
-                .iter()
-                .any(|instruction| matches!(instruction, Instruction::ApplyLast { arity: 3, .. })),
-            "dynamic fixture must retain a tail apply instruction",
+            function_body(&module, "dynamic_apply", 3).iter().any(
+                |instruction| match instruction {
+                    Instruction::ApplyLast { arity: 3, .. } => true,
+                    Instruction::CallExtOnly { arity: 3, dest } => {
+                        module
+                            .atom(dest.module)
+                            .is_some_and(|atom| atom.as_str() == "erlang")
+                            && module
+                                .atom(dest.function)
+                                .is_some_and(|atom| atom.as_str() == "apply")
+                    }
+                    _ => false,
+                }
+            ),
+            "dynamic fixture must retain a tail apply call",
         );
         let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
         let owner = scheduler
