@@ -37260,9 +37260,45 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::root_inventory::{RunningResidentRustlerCallDetachFailure as Failure,
             RunningResidentRustlerCallDetachOutcome as Outcome};
         use dreamvm_interp::ResidentStatelessBifFailure;
+        if task.interp.resident_rustler_call_needs_documents(&call)? {
+            let progress = task.interp.advance_resident_rustler_call_documents(&call);
+            let work = match progress {
+                Ok((_, work)) => work,
+                Err((failure, work)) => {
+                    task.interp.charge_selected_rustler_call_work(work);
+                    return Err(failure);
+                }
+            };
+            task.interp.charge_selected_rustler_call_work(work);
+            return Ok(RunningSelectedProcessBifSettlement::Yield {
+                resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
+            });
+        }
+        if task.interp.resident_rustler_call_callback_ready(&call)? {
+            let invocation = task.interp.take_resident_rustler_call_invocation(&call)?;
+            if invocation.selected.schedule != dreamvm_bif_traits::BifSchedule::Normal {
+                // Dirty admission must park before the worker can send through
+                // its caller-home route. It cannot execute on this scheduler.
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+            let caller = self.process().pid.clone();
+            let mut timeslice = ResidentNifInitTimeslice { interp: &mut task.interp };
+            let mut env = ResidentNifInitProcessEnv { caller, resident: self, effects: Vec::new() };
+            let outcome = dreamvm_resources::with_loaded_resource_call(
+                Some(invocation.capability.clone()), || {
+                    dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                        (invocation.selected.callback)(&mut env, &mut timeslice, &invocation.arguments)
+                    })
+                });
+            let effects = env.into_effects();
+            task.interp.finish_resident_rustler_call_invocation(&call, invocation, outcome, effects)?;
+            return Ok(RunningSelectedProcessBifSettlement::Yield {
+                resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
+            });
+        }
         if !task.interp.resident_rustler_call_needs_detach(&call)? {
-            // Document and callback settlement joins this same purpose next.
-            // The internal admission marker never becomes a user result.
+            // Terminal preparation consumes the retained actual outcome next;
+            // the internal admission marker never becomes a user result.
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();

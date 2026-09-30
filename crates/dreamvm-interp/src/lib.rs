@@ -232,6 +232,8 @@ mod code_service;
 mod selected_rustler_call;
 #[cfg(feature = "term-heap-kernel-migration")]
 use selected_rustler_call::ResidentRustlerCallHolder;
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use selected_rustler_call::ResidentRustlerCallInvocation;
 // Not gated on `test-observability`. `ProcessBifCtx` names this module in a
 // field that scheduler crates fill in with a struct literal, and a struct's
 // field set may not depend on a feature its constructors cannot observe. See

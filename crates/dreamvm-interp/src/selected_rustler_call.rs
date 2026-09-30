@@ -28,6 +28,7 @@ pub(super) enum ResidentRustlerCallStage {
     },
     CallbackRunning,
     CallbackComplete {
+        arguments: Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>,
         outcome: dreamvm_bif_traits::NifCallOutcome,
         effects: std::collections::VecDeque<ResidentNifInitEffect>,
     },
@@ -230,6 +231,166 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err((ResidentStatelessBifFailure::StaleRequest, cohort));
         }
         holder.stage = ResidentRustlerCallStage::Detached(cohort);
+        Ok(())
+    }
+}
+
+/// Move-only invocation borrowed from one retained Rustler call holder.
+/// It contains immutable argument documents and the exact resource capability,
+/// never a resident word or scheduler term lease.
+#[doc(hidden)]
+pub struct ResidentRustlerCallInvocation {
+    pub selected: dreamvm_process::process_bif::SelectedRustlerCall,
+    pub capability: dreamvm_resources::LoadedResourceCallCapability,
+    pub arguments: Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>,
+}
+
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Identify source-document work without withdrawing a callback outcome.
+    #[doc(hidden)]
+    pub fn resident_rustler_call_needs_documents(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        Ok(matches!(self.resident_rustler_call_mut(call)?.stage,
+            ResidentRustlerCallStage::Detached(_) | ResidentRustlerCallStage::Documents { .. }))
+    }
+
+    /// Identify a callback that has not entered its body.
+    #[doc(hidden)]
+    pub fn resident_rustler_call_callback_ready(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        Ok(matches!(self.resident_rustler_call_mut(call)?.stage,
+            ResidentRustlerCallStage::CallbackReady { .. }))
+    }
+
+    /// Advance one bounded source-document slice without repeating the callback.
+    #[doc(hidden)]
+    pub fn advance_resident_rustler_call_documents(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<(bool, usize), (ResidentStatelessBifFailure, usize)> {
+        use dreamvm_bif_traits::{NifLoadTermDocumentProgress as Progress,
+            NifLoadTermDocumentCapacityRequest as Capacity,
+            NifLoadTermDocumentSessionRejection as Rejection,
+            NifLoadTermDocumentRejection as DocumentRejection};
+        let holder = self.resident_rustler_call_mut(call).map_err(|failure| (failure, 0))?;
+        if let ResidentRustlerCallStage::Detached(cohort) = &holder.stage {
+            let count = cohort.len();
+            let mut sources = std::collections::VecDeque::new();
+            let mut arguments = Vec::new();
+            sources.try_reserve_exact(count)
+                .map_err(|_| (ResidentStatelessBifFailure::HolderAllocation, 0))?;
+            arguments.try_reserve_exact(count)
+                .map_err(|_| (ResidentStatelessBifFailure::HolderAllocation, 0))?;
+            let ResidentRustlerCallStage::Detached(cohort) = core::mem::replace(
+                &mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
+            else { unreachable!("the exact source cohort is checked before transfer") };
+            sources.extend(cohort.into_terms());
+            holder.stage = ResidentRustlerCallStage::Documents { sources, session: None, arguments };
+            return Ok((false, 0));
+        }
+        if matches!(holder.stage, ResidentRustlerCallStage::CallbackReady { .. }) {
+            return Ok((true, 0));
+        }
+        let ResidentRustlerCallStage::Documents { sources, session, arguments } = &mut holder.stage
+        else { return Err((ResidentStatelessBifFailure::StaleRequest, 0)); };
+        if session.is_none() {
+            match sources.pop_front() {
+                Some(source) => *session = Some(OwnedTermDocumentSession::new(source)),
+                None => {
+                    if arguments.len() != holder.selected.arity as usize {
+                        return Err((ResidentStatelessBifFailure::StaleRequest, 0));
+                    }
+                    let arguments = core::mem::take(arguments);
+                    holder.stage = ResidentRustlerCallStage::CallbackReady { arguments };
+                    return Ok((true, 0));
+                }
+            }
+        }
+        let active = session.take().expect("a document slice retains its exact source session");
+        match active.resume(64) {
+            Progress::Pending { session: active, work_charged } => {
+                *session = Some(active);
+                Ok((false, work_charged))
+            }
+            Progress::NeedCapacity { session: active, request, work_charged } => {
+                match request {
+                    Capacity::CursorWork(required) => match active.reserve_cursor_capacity(required) {
+                        Ok(active) => { *session = Some(active); Ok((false, work_charged)) }
+                        Err(failure) => {
+                            *session = Some(failure.session);
+                            Err((ResidentStatelessBifFailure::HolderAllocation, work_charged))
+                        }
+                    },
+                    Capacity::DocumentWork(_) => {
+                        *session = Some(active);
+                        Err((ResidentStatelessBifFailure::HolderAllocation, work_charged))
+                    }
+                }
+            }
+            Progress::Ready { source, document, work_charged } => {
+                let node = document.root();
+                // Argument storage is admitted before withdrawing the cohort.
+                arguments.push(std::sync::Arc::new(dreamvm_bif_traits::NifCallTermDocument::Bounded {
+                    document: std::sync::Arc::new(document), node,
+                }));
+                drop(source);
+                Ok((false, work_charged))
+            }
+            Progress::Failed { source, rejection, work_charged } => {
+                // Restore the source to its already admitted seat before rejection.
+                sources.push_front(source);
+                let failure = match rejection {
+                    Rejection::Storage | Rejection::Document(DocumentRejection::Storage) =>
+                        ResidentStatelessBifFailure::HolderAllocation,
+                    _ => ResidentStatelessBifFailure::Dispatch,
+                };
+                Err((failure, work_charged))
+            }
+        }
+    }
+
+    /// Withdraw exactly one callback; replay cannot enter its body again.
+    #[doc(hidden)]
+    pub fn take_resident_rustler_call_invocation(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<ResidentRustlerCallInvocation, ResidentStatelessBifFailure> {
+        let holder = self.resident_rustler_call_mut(call)?;
+        if !matches!(holder.stage, ResidentRustlerCallStage::CallbackReady { .. }) {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let ResidentRustlerCallStage::CallbackReady { arguments } = core::mem::replace(
+            &mut holder.stage, ResidentRustlerCallStage::CallbackRunning)
+        else { unreachable!("the callback phase is checked before withdrawal") };
+        Ok(ResidentRustlerCallInvocation {
+            selected: holder.selected, capability: holder.capability.clone(), arguments,
+        })
+    }
+
+    /// Retain the actual callback outcome and staged sends before any result build.
+    #[doc(hidden)]
+    pub fn finish_resident_rustler_call_invocation(
+        &mut self,
+        call: &ResidentProcessBifCall,
+        invocation: ResidentRustlerCallInvocation,
+        outcome: dreamvm_bif_traits::NifCallOutcome,
+        effects: Vec<ResidentNifInitEffect>,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self.resident_rustler_call_mut(call)?;
+        if !matches!(holder.stage, ResidentRustlerCallStage::CallbackRunning)
+            || invocation.arguments.len() != holder.selected.arity as usize
+            || invocation.selected.callback as usize != holder.selected.callback as usize
+            || invocation.selected.schedule != holder.selected.schedule
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        holder.stage = ResidentRustlerCallStage::CallbackComplete {
+            arguments: invocation.arguments, outcome, effects: effects.into(),
+        };
         Ok(())
     }
 }
