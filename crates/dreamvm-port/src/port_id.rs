@@ -12,11 +12,23 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Default)]
 struct SelectedLivePorts {
     ids: HashSet<u64>,
     reserved: usize,
+    max_ports: u32,
     close_observer: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Default for SelectedLivePorts {
+    fn default() -> Self {
+        Self {
+            ids: HashSet::new(),
+            reserved: 0,
+            max_ports: crate::PortTable::DEFAULT_MAX_PORTS,
+            close_observer: None,
+        }
+    }
 }
 
 /// Capacity for one unpublished port. Only its PortTable can publish it.
@@ -99,7 +111,36 @@ impl PortIdGenerator {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[must_use]
     pub fn selected_port_count(&self) -> usize {
-        self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ids.len()
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ids
+            .len()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_max_ports(&self) -> u32 {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_ports
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn set_selected_max_ports(&self, limit: u32) {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_ports = limit;
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_at_port_limit(&self) -> bool {
+        let state = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.ids.len().saturating_add(state.reserved) >= state.max_ports as usize
     }
 
     /// Attach the VM receiver cleanup before any BEAM port can open.
@@ -119,14 +160,23 @@ impl PortIdGenerator {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn reserve_selected_port_live(
         &self,
-    ) -> Result<SelectedPortLiveReservation, std::collections::TryReserveError> {
+    ) -> Result<SelectedPortLiveReservation, crate::ResidentPortOpenError> {
         let mut state = self
             .live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let additional = state.reserved + 1;
-        state.ids.try_reserve(additional)?;
-        state.reserved += 1;
+        if state.ids.len().saturating_add(state.reserved) >= state.max_ports as usize {
+            return Err(crate::ResidentPortOpenError::SystemLimit);
+        }
+        let additional = state
+            .reserved
+            .checked_add(1)
+            .ok_or(crate::ResidentPortOpenError::SystemLimit)?;
+        state
+            .ids
+            .try_reserve(additional)
+            .map_err(|_| crate::ResidentPortOpenError::SystemLimit)?;
+        state.reserved = additional;
         Ok(SelectedPortLiveReservation {
             live: Some(Arc::clone(&self.live)),
         })

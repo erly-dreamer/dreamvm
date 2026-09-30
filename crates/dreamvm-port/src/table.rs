@@ -1551,10 +1551,11 @@ pub struct PortTable {
     /// default). On Linux with `ulimit -n = 524288`, OTP probes at 524288, so
     /// `DEFAULT_MAX_PORTS` mirrors that value.
     ///
-    /// `system_info(port_limit)` reads this field directly, and the BEAM-facing
+    /// `system_info(port_limit)` reads the same configured authority, and the BEAM-facing
     /// open path consults [`Self::at_port_limit`] before opening, so `+Q`
     /// wiring, reporting, and the `system_limit` cap share a single source of
     /// truth.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     max_ports: u32,
     /// Busy-port suspend events pending delivery to `system_monitor`.
     ///
@@ -2090,6 +2091,7 @@ impl PortTable {
             id_gen,
             pending_messages: Arc::new(AtomicUsize::new(0)),
             data_notify,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             max_ports: Self::DEFAULT_MAX_PORTS,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             busy_suspends: Vec::new(),
@@ -2203,7 +2205,10 @@ impl PortTable {
 
     /// The configured port limit (reported by `system_info(port_limit)`).
     pub fn max_ports(&self) -> u32 {
-        self.max_ports
+        #[cfg(feature = "term-heap-kernel-migration")]
+        { self.id_gen.selected_max_ports() }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        { self.max_ports }
     }
 
     /// Snapshot every occupied port slot for the crash dump (`=port:<Id>`).
@@ -2289,10 +2294,13 @@ impl PortTable {
 
     /// Set the maximum port count (from `+Q` / `configure_vm_flags`).
     ///
-    /// Must be called before any `open_port`; changing it after ports exist
-    /// is safe: the limit takes effect on the next open attempt.
+    /// Existing ports and admitted reservations survive a lower limit.
+    /// The next admission observes the new ceiling across all scheduler homes.
     pub fn set_max_ports(&mut self, limit: u32) {
-        self.max_ports = limit;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.id_gen.set_selected_max_ports(limit);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        { self.max_ports = limit; }
     }
 
     /// Total number of ports occupying a slot in the table: OS spawn ports plus
@@ -2315,7 +2323,10 @@ impl PortTable {
     /// OTP: a full port table makes `create_port` return NULL, and
     /// `erts_open_driver` returns `SYSTEM_LIMIT`.
     pub fn at_port_limit(&self) -> bool {
-        self.occupied_slots() >= self.max_ports as usize
+        #[cfg(feature = "term-heap-kernel-migration")]
+        { self.id_gen.selected_at_port_limit() }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        { self.occupied_slots() >= self.max_ports as usize }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2469,7 +2480,7 @@ impl PortTable {
             })?;
         #[cfg(feature = "term-heap-kernel-migration")]
         let live_reservation = self.id_gen.reserve_selected_port_live().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "port liveness storage exhausted")
+            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "port admission capacity exhausted")
         })?;
         let dream_id = self
             .identity_domain
@@ -2547,7 +2558,7 @@ impl PortTable {
             })?;
         #[cfg(feature = "term-heap-kernel-migration")]
         let live_reservation = self.id_gen.reserve_selected_port_live().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "port liveness storage exhausted")
+            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "port admission capacity exhausted")
         })?;
         let dream_id = self
             .identity_domain
@@ -7171,6 +7182,8 @@ mod tests {
         let mut table = PortTable::new(VmIdentityDomain::new());
         let owner = make_pid(&table, 1);
         let live_on_sibling = table.id_generator();
+        table.set_max_ports(1);
+        assert_eq!(live_on_sibling.selected_max_ports(), 1);
 
         let identity = table
             .prepare_selected_port_open(
@@ -7188,6 +7201,8 @@ mod tests {
         assert_eq!(identity.table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
+        assert!(matches!(live_on_sibling.reserve_selected_port_live(),
+            Err(crate::ResidentPortOpenError::SystemLimit)));
         drop(identity);
         assert_eq!(table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
@@ -7217,6 +7232,10 @@ mod tests {
         assert!(live_on_sibling.selected_port_is_live(key));
         assert_eq!(live_on_sibling.selected_port_count(), 1);
         assert_eq!(table.vm_port_count(), 1);
+        assert!(matches!(live_on_sibling.reserve_selected_port_live(),
+            Err(crate::ResidentPortOpenError::SystemLimit)));
+        table.set_max_ports(0);
+        assert_eq!(table.is_port_open(&port), Ok(true));
         let info = table
             .selected_info_snapshot(key, Some(crate::ResidentPortInfoItem::Name))
             .expect("port-info snapshot")
@@ -7230,6 +7249,10 @@ mod tests {
             .expect("selected close retires opaque data");
         assert!(!live_on_sibling.selected_port_is_live(key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
+        table.set_max_ports(1);
+        let reservation = live_on_sibling.reserve_selected_port_live()
+            .expect("close releases the shared admission seat");
+        drop(reservation);
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

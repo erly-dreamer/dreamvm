@@ -550,10 +550,11 @@ The shared port identity generator retains the committed live set across
 scheduler-local tables. `system_info(port_count)` reads that set, excluding
 unpublished reservations; committed close and table destruction retire IDs
 through the same owner. `system_info(port_limit)` reads the configured ceiling,
-which scheduler siblings inherit from their primary table.
+which lives beside the shared ID set and reservation count.
 
-Admission currently compares that ceiling against each local table's occupied
-slots. The VM-wide aggregate ceiling is not yet enforced across simultaneous
-opens on different scheduler homes. The shared count is an observation of live
-identity authority, not a second admission counter. Cross-home aggregate port
-admission remains a correctness gap before final runtime acceptance.
+Admission checks committed IDs plus unpublished reservations against that
+ceiling under the same lock that reserves an ID seat. Scheduler homes cannot
+independently admit past the VM limit. Publication exchanges one reservation
+for one committed ID; cancellation releases its seat. Lowering the ceiling
+preserves existing ports and already admitted reservations, and blocks later
+admissions until capacity is available. The public count excludes reservations.
