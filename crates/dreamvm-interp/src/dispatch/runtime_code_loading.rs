@@ -12,15 +12,12 @@ use dreamvm_term::{Pid, ReprView, Term};
 
 use crate::{ModuleActivationRetryOperation, ProcessBifCtx, RuntimeBifResult};
 
-/// Read the exact callable map and canonical registry without loading a module.
+/// Read ordinary module visibility from the exact code-server publication.
+///
+/// Slot dispatch snapshots can retain deleted generations. Hidden direct
+/// activations are executable owners but do not publish ordinary loaded code.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_code_visibility(
-    modules: Option<
-        &std::collections::HashMap<
-            dreamvm_term::AtomIndex,
-            std::sync::Arc<ActivatedExecutionModule>,
-        >,
-    >,
     code_server: Option<&std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     query: dreamvm_process::process_bif::SelectedCodeVisibilityQuery,
 ) -> Result<
@@ -31,55 +28,22 @@ pub(crate) fn selected_code_visibility(
     use dreamvm_process::process_bif::{
         SelectedCodeVisibilityQuery as Query, SelectedCodeVisibilitySnapshot as Snapshot,
     };
-    let server = code_server.map(|server| {
-        server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    });
+    let server = code_server
+        .ok_or(ExceptionSpec::SystemLimit)?
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(match query {
-        Query::ModuleLoaded(module) => {
-            let registered = server
-                .as_ref()
-                .is_some_and(|server| server.iter().any(|(name, _)| name == &module));
-            Snapshot::Boolean(if registered {
-                server
-                    .as_ref()
-                    .is_some_and(|server| server.is_curr_loaded(&module))
-            } else {
-                modules.is_some_and(|modules| modules.keys().any(|name| name.atom() == &module))
-            })
-        }
-        Query::CheckOldCode(module) => Snapshot::Boolean(
-            server
-                .as_ref()
-                .is_some_and(|server| server.has_old_code(&module)),
-        ),
+        Query::ModuleLoaded(module) => Snapshot::Boolean(server.is_curr_loaded(&module)),
+        Query::CheckOldCode(module) => Snapshot::Boolean(server.has_old_code(&module)),
         Query::Loaded => {
-            let capacity = modules
-                .map_or(0, |modules| modules.len())
-                .checked_add(server.as_ref().map_or(0, |server| server.iter().count()))
-                .ok_or(ExceptionSpec::SystemLimit)?;
             let mut names = Vec::new();
             names
-                .try_reserve_exact(capacity)
+                .try_reserve_exact(server.len())
                 .map_err(|_| ExceptionSpec::SystemLimit)?;
-            if let Some(modules) = modules {
-                names.extend(modules.keys().filter_map(|name| {
-                    let registered = server.as_ref().is_some_and(|server| {
-                        server
-                            .iter()
-                            .any(|(registered, _)| registered == name.atom())
-                    });
-                    (!registered).then(|| name.atom().clone())
-                }));
-            }
-            if let Some(server) = server.as_ref() {
-                names.extend(server.iter().filter_map(|(name, _)| {
-                    (server.is_curr_loaded(name) || server.has_old_code(name)).then(|| name.clone())
-                }));
-            }
+            names.extend(server.iter().filter_map(|(name, _)| {
+                (server.is_curr_loaded(name) || server.has_old_code(name)).then(|| name.clone())
+            }));
             names.sort_unstable();
-            names.dedup();
             Snapshot::Modules(names)
         }
     })

@@ -44,6 +44,84 @@ fn atom(name: &str) -> Term {
     Term::atom(Atom::known(name))
 }
 
+/// Enumerate native process identities in immutable pages of at most 256 rows.
+/// Pass the returned continuation to `dreamvm:native_info/1` to resume the same
+/// snapshot. Later process starts and exits do not change its remaining rows.
+///
+/// stability: experimental
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "dreamvm", name = "native_info", arity = 0, cost = 1, wants_process = true)]
+pub fn bif_native_info_0_selected<'call>(
+    caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    stage_native_info(caller, call, args, process, dreamvm_process::process_bif::SelectedNativeInfoQuery::Enumerate)
+}
+
+/// Read native-only process metadata, or resume an immutable enumeration.
+/// Dead, foreign, and ordinary BEAM PIDs return `undefined`. Malformed,
+/// closed, wrong-type, and foreign-VM continuations raise `badarg`.
+///
+/// stability: experimental
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "dreamvm", name = "native_info", arity = 1, cost = 1, wants_process = true)]
+pub fn bif_native_info_1_selected<'call>(
+    caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    use dreamvm_process::process_bif::{SelectedNativeInfoQuery as Query, SelectedNativeInfoSnapshot};
+    let parsed = args.with_term_ref(0, |value| {
+        if let Some(pid) = value.with_pid(Clone::clone)? { return Ok(Some(Query::Pid(pid))); }
+        if value.tuple_arity()? != Some(3) { return Ok(None); }
+        let tag = value.with_tuple_element(0, |tag| tag.as_atom())?.transpose()?;
+        if !matches!(tag, Some(Some(ref tag)) if tag.as_str() == "$dreamvm_native_info_cont") { return Ok(None); }
+        let retained = value.with_tuple_element(1, |value| value.retain_resource())?.transpose()?;
+        let Some(Some(retained)) = retained else { return Ok(None); };
+        let Ok(snapshot) = dreamvm_resources::Resource::<SelectedNativeInfoSnapshot>::from_resource_ref(&retained) else { return Ok(None); };
+        let valid = snapshot.with_value(|snapshot| snapshot.belongs_to(process.native_info_identity_domain())).unwrap_or(false);
+        if !valid { return Ok(None); }
+        let offset = value.with_tuple_element(2, |value| value.as_small())?;
+        let Some(Some(offset)) = offset else { return Ok(None); };
+        let Ok(offset) = usize::try_from(offset) else { return Ok(None); };
+        Ok::<_, RegionSetTermProjectionRejection>(Some(Query::Continue { snapshot, offset }))
+    });
+    let query = match parsed {
+        Ok(Ok(Some(query))) => query,
+        Ok(Ok(None)) => return call.raise(ExceptionSpec::Badarg).expect("invalid native-info input leaves the exception terminal available"),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return call.raise(ExceptionSpec::SystemLimit).expect("native-info allocation refusal leaves the exception terminal available");
+        }
+        _ => return call.raise(ExceptionSpec::RustPanic).expect("failed native-info projection leaves the exception terminal available"),
+    };
+    stage_native_info(caller, call, args, process, query)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn stage_native_info<'call>(
+    caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+    query: dreamvm_process::process_bif::SelectedNativeInfoQuery,
+) -> NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call.raise(ExceptionSpec::RustPanic).expect("mismatched native-info caller leaves the exception terminal available");
+    }
+    let outcome = call.return_atom(args, Atom::known("ok")).unwrap_or_else(|rejection| {
+        let exception = match rejection {
+            NativeCallInstallRejection::Allocation
+            | NativeCallInstallRejection::Build(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ) => ExceptionSpec::SystemLimit,
+            _ => ExceptionSpec::RustPanic,
+        };
+        call.raise(exception).expect("refused native-info terminal remains available")
+    });
+    if matches!(&outcome, NativeOutcome::Return(_)) {
+        process.select_native_info(query).expect("one process BIF stages at most one effect");
+    }
+    outcome
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_get_state_target(args: BifArgs<'_>) -> Result<Pid, ()> {
     args.with_term_ref(0, |target| target.with_pid(Clone::clone))

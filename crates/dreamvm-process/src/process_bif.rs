@@ -387,6 +387,45 @@ pub enum SelectedSystemInfoQuery {
     Identity(SelectedSystemInfoIdentityQuery),
 }
 
+/// Immutable point-in-time native enumeration owned by its continuation resource.
+#[doc(hidden)]
+pub struct SelectedNativeInfoSnapshot {
+    domain: dreamvm_term::VmIdentityDomain,
+    rows: Vec<(Pid, erly_symbols::Atom)>,
+}
+
+impl SelectedNativeInfoSnapshot {
+    /// Seal already admitted scalar rows in canonical PID order.
+    pub fn new(domain: dreamvm_term::VmIdentityDomain, mut rows: Vec<(Pid, erly_symbols::Atom)>) -> Self {
+        rows.sort_unstable_by(|a, b| a.0.to_erly().cmp(&b.0.to_erly()));
+        Self { domain, rows }
+    }
+
+    /// Check the exact VM domain before a continuation can be resumed.
+    pub fn belongs_to(&self, domain: &dreamvm_term::VmIdentityDomain) -> bool {
+        &self.domain == domain
+    }
+
+    /// Borrow immutable rows while the typed resource remains open.
+    pub fn rows(&self) -> &[(Pid, erly_symbols::Atom)] { &self.rows }
+}
+
+/// Closed diagnostic request, independent of generated native execution.
+#[doc(hidden)]
+pub enum SelectedNativeInfoQuery {
+    /// Collect this VM's native identities into one immutable paged snapshot.
+    Enumerate,
+    /// Observe one exact local native process, or return `undefined`.
+    Pid(Pid),
+    /// Resume the exact immutable resource without another resident scan.
+    Continue {
+        /// Type-checked retained snapshot owner.
+        snapshot: dreamvm_resources::Resource<SelectedNativeInfoSnapshot>,
+        /// Validated nonnegative scalar position into that snapshot.
+        offset: usize,
+    },
+}
+
 /// One purpose-bound post-call effect selected by a lexical process BIF.
 ///
 /// After panic and terminal validation, the scheduler prepares every required
@@ -409,6 +448,8 @@ pub enum SelectedProcessBifEffect {
     SystemFlag(SelectedSystemFlag),
     /// Return one static interpreter build capability.
     SystemInfo(SelectedSystemInfoQuery),
+    /// Settle one DREAM-native diagnostic under the exact running owner.
+    NativeInfo(SelectedNativeInfoQuery),
     /// Read or replace the caller's canonical sequential-trace token.
     SeqTrace(SelectedSeqTraceOperation),
     /// Publish or deactivate one process alias after its exact return installs.
@@ -1603,6 +1644,20 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Stage one closed native diagnostic after the lexical terminal validates.
+    #[doc(hidden)]
+    pub fn select_native_info(&mut self, query: SelectedNativeInfoQuery) -> Result<(), ()> {
+        if self.effect.is_some() { return Err(()); }
+        self.effect = Some(SelectedProcessBifEffect::NativeInfo(query));
+        Ok(())
+    }
+
+    /// Borrow only the exact VM identity needed to validate a continuation.
+    #[doc(hidden)]
+    pub fn native_info_identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
+        self.residents.identity_domain()
+    }
+
     /// Stage one validated operation on the caller's sequential token.
     #[doc(hidden)]
     pub fn select_seq_trace(&mut self, operation: SelectedSeqTraceOperation) -> Result<(), ()> {
@@ -2034,6 +2089,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::SystemFlag(_)
                     | SelectedProcessBifEffect::SystemInfo(_)
+                    | SelectedProcessBifEffect::NativeInfo(_)
                     | SelectedProcessBifEffect::SeqTrace(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)

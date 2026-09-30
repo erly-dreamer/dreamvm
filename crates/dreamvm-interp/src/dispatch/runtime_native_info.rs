@@ -604,3 +604,61 @@ mod tests {
         assert_eq!(cont2, atom("$end_of_natives"), "the walk terminates");
     }
 }
+
+
+/// Ready caller build and the operation-observed work charged at settlement.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub struct SelectedNativeInfoBuild {
+    /// Allocation-complete semantic result plan, retaining any continuation.
+    pub plan: dreamvm_term::PreparedTermBuildPlan,
+    /// Extra reductions, before the active scheduler policy multiplier.
+    pub extra_reductions: u32,
+}
+
+/// Prepare one immutable native enumeration page without a resident scan.
+///
+/// `visited` is the initial scan work when supplied. Continuations charge only
+/// snapshot rows copied into their page. Offsets beyond the snapshot produce
+/// an empty page and the end marker, preserving the diagnostic API contract.
+///
+/// # Errors
+/// Returns `badarg` for a closed snapshot, `system_limit` for allocation or
+/// capacity refusal, and a runtime failure for an invalid build invariant.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn prepare_selected_native_info_page(
+    snapshot: &dreamvm_resources::Resource<dreamvm_process::process_bif::SelectedNativeInfoSnapshot>,
+    offset: usize,
+    visited: Option<u32>,
+) -> Result<SelectedNativeInfoBuild, dreamvm_bif_traits::ExceptionSpec> {
+    use dreamvm_bif_traits::ExceptionSpec;
+    snapshot.with_value(|value| {
+        let rows = value.rows();
+        let end = offset.saturating_add(NATIVE_INFO_PAGE).min(rows.len());
+        let page = rows.get(offset..end).unwrap_or(&[]);
+        let extra_reductions = visited.unwrap_or_else(|| u32::try_from(page.len()).unwrap_or(u32::MAX));
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let mut list = builder.nil()?;
+            for (pid, kind) in page.iter().rev() {
+                let pid = builder.pid(pid.clone())?;
+                let kind = builder.atom(kind.clone())?;
+                let entry = builder.tuple(&[pid, kind])?;
+                list = builder.cons(entry, list)?;
+            }
+            let continuation = if end >= rows.len() {
+                builder.atom(Atom::known("$end_of_natives"))?
+            } else {
+                let tag = builder.atom(Atom::known(CONT_TAG))?;
+                let resource = builder.resource(snapshot.as_resource_ref())?;
+                let offset = builder.small(i64::try_from(end).map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Capacity)?)?;
+                builder.tuple(&[tag, resource, offset])?
+            };
+            let result = builder.tuple(&[list, continuation])?;
+            builder.select_result(result)
+        }).map_err(|rejection| match rejection {
+            dreamvm_term::RegionSetTermBuildRejection::Allocation
+            | dreamvm_term::RegionSetTermBuildRejection::Capacity => ExceptionSpec::SystemLimit,
+            _ => ExceptionSpec::RustPanic,
+        })?;
+        Ok(SelectedNativeInfoBuild { plan, extra_reductions })
+    }).map_err(|_| ExceptionSpec::Badarg)?
+}

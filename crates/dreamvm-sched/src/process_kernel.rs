@@ -35085,6 +35085,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | dreamvm_process::SelectedProcessBifEffect::ProcessFlag(_)
             | dreamvm_process::SelectedProcessBifEffect::SystemFlag(_)
             | dreamvm_process::SelectedProcessBifEffect::SystemInfo(_)
+            | dreamvm_process::SelectedProcessBifEffect::NativeInfo(_)
             | dreamvm_process::SelectedProcessBifEffect::SeqTrace(_)
             | dreamvm_process::SelectedProcessBifEffect::LinkAttempt { .. }
             | dreamvm_process::SelectedProcessBifEffect::UnlinkAttempt { .. } => {

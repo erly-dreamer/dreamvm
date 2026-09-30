@@ -814,9 +814,13 @@ caller-owned scan through ordinary owner exit.
 
 The selected `module_loaded/1`, `loaded/0`, and `check_old_code/1`
 providers borrow one visibility callback from the exact interpreter context.
-It observes the published callable map and canonical code-server generations.
+It observes canonical code-server current and logically visible old generations.
 Pending-only code and reporting-only preload classifications do not imply
-callability. `loaded/0` includes logically visible old-only generations.
+callability. Slot dispatch snapshots can retain deleted owners and therefore
+do not decide these queries. Ordinary preload publication commits through the
+same current-generation transaction; hidden direct activation explicitly grants
+no ordinary code-query visibility. `loaded/0` includes logically visible
+old-only generations. An absent code-server capability returns `system_limit`.
 Its fallible canonical atom snapshot is built on the caller heap through the
 existing native return builder; these queries create no registry or module
 owner and perform no code mutation.

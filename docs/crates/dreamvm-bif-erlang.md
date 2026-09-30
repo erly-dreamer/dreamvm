@@ -17,7 +17,7 @@ services that call these BIFs.
 The selected module visibility providers live in `visibility`: `module_loaded/1`
 and `check_old_code/1` validate atom arguments, while `loaded/0` returns the
 published current and logically visible old module names. A borrowed exact
-interpreter callback supplies canonical identities; the existing native call
+interpreter callback reads the canonical code server and supplies identities; the existing native call
 builder constructs the result on the caller heap. Snapshot allocation failure
 is `system_limit`, and neither query changes code-server state.
 
@@ -77,6 +77,16 @@ selected composition. Its valid atom and tuple query forms fail explicitly
 until the same producer is extended to close that reader. This bounded static
 family is not evidence of complete `system_info/1` compatibility, and has no
 raw fallback or alternative information store.
+
+The lexical `dreamvm:native_info/{0,1}` producers stage one closed diagnostic
+request: enumeration, PID lens, or a typed immutable resource continuation.
+Malformed, closed, wrong-type, and foreign-VM continuations fail before effect
+publication. Continuations retain scalar snapshot rows and no resident words;
+pages use the caller's prepared result plan and preserve the immutable walk.
+The ordered owner fanout, complete PID lens, canonical service metadata, and
+real-BEAM evidence are still unfinished. This producer/resource precursor is
+not accepted as a complete selected native diagnostic authority; the owning
+reader is retained until the complete producer and consumer replacement.
 
 ## Dispatch model
 
