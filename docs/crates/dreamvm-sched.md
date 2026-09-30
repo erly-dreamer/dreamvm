@@ -2563,7 +2563,11 @@ later payload and containment retries; admission refusal restores every exact
 frame before any process trace, port trace, sequential trace, or payload is
 published. The terminal commits the frozen process and port routes in order,
 then the sequential trace and payload. Rust-host sends use the same batch
-terminal when the scheduler supplies its port table. The built-in `erl_tracer`
+terminal when the scheduler supplies its port table. Destination build refusal
+at a VM or process-wide atom cap retires the unpublished hosted source and
+selects `system_limit` through the existing owner-exit transaction. Recoverable
+storage refusal retains the exact source for retry; source retirement panic
+keeps its normal containment precedence. The built-in `erl_tracer`
 module's process or local Port State uses this terminal; other module callbacks
 remain a selected trace terminal gap.
 

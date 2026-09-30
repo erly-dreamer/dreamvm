@@ -833,6 +833,8 @@ pub(crate) enum RustHostResidentSendSettlement {
 /// Result of one exact Rust-host source-build pass before common settlement.
 #[cfg(feature = "beam")]
 pub(crate) enum RustHostSendSourceSettlement {
+    SystemLimit,
+
     Ready(crate::task::PendingResidentSend),
     Retry(crate::host_attachment::PendingSelectedRustHostSend),
     Fatal {
@@ -845,6 +847,8 @@ pub(crate) enum RustHostSendSourceSettlement {
 /// Result of one durable Rust-host send drive pass.
 #[cfg(feature = "beam")]
 pub(crate) enum RustHostSelectedSendDrive {
+    SystemLimit,
+
     /// Ordinary trace, sequential trace, and payload publication completed.
     Installed,
     /// The exact holder was restored behind the HostOp cutoff.
@@ -931,6 +935,8 @@ impl EitherRustHostSource {
 
 #[cfg(feature = "beam")]
 enum RustHostSourceBuildPass {
+    SystemLimit,
+
     Ready(crate::task::PendingResidentSend),
     Retry(crate::host_attachment::PendingSelectedRustHostSendState),
     Fatal {
@@ -43701,8 +43707,45 @@ impl ProcessKernel {
                         RustHostOwnedBuildOutcome::Precommit {
                             owned,
                             plan,
-                            failure: _,
+                            failure,
                         } => {
+                            use crate::root_inventory::RustHostOwnedBuildPrecommitFailure;
+                            use dreamvm_term::{
+                                OwnedTermImportBatchPreparationRejection as ImportFailure,
+                                OwnedTermTermBuildPreparationRejection as BuildFailure,
+                                TermBuildPlanPreparationRejection as PlanFailure,
+                            };
+                            let atom_error = match &failure {
+                                RustHostOwnedBuildPrecommitFailure::Build(
+                                    BuildFailure::OwnedTerm(ImportFailure::AtomResolution(error)),
+                                )
+                                | RustHostOwnedBuildPrecommitFailure::Build(BuildFailure::Plan(
+                                    PlanFailure::AtomResolution(error),
+                                )) => Some(error),
+                                _ => None,
+                            };
+                            if matches!(atom_error, Some(
+                                dreamvm_atom_table::AtomTableError::CapExceeded { .. }
+                                | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
+                            )) {
+                                // A hard atom cap cannot recover on another scheduling pass.
+                                // Retire the unpublished source once before selecting its exit.
+                                if let Some(incident) = retire_selected_send_values((owned, plan)) {
+                                    return RustHostSourceBuildPass::Fatal {
+                                        failure: Failure::Publication,
+                                        retirement_incident: true,
+                                        incident: Some(incident),
+                                    };
+                                }
+                                if prior_retirement_incident {
+                                    return RustHostSourceBuildPass::Fatal {
+                                        failure: Failure::Publication,
+                                        retirement_incident: true,
+                                        incident: None,
+                                    };
+                                }
+                                return RustHostSourceBuildPass::SystemLimit;
+                            }
                             return RustHostSourceBuildPass::Retry(
                                 PendingSelectedRustHostSendState::Build {
                                     preflight,
@@ -43835,6 +43878,7 @@ impl ProcessKernel {
         });
         lease.finish();
         match prepared {
+            Ok(RustHostSourceBuildPass::SystemLimit) => RustHostSendSourceSettlement::SystemLimit,
             Ok(RustHostSourceBuildPass::Ready(pending)) => {
                 RustHostSendSourceSettlement::Ready(pending)
             }
@@ -57314,6 +57358,9 @@ impl ProcessKernel {
             | PendingSelectedRustHostSendState::Detaching { .. }) => {
                 let pending = PendingSelectedRustHostSend::from_state_for(purpose, build);
                 match self.prepare_rust_host_selected_send_source(&pid, directory, key, pending) {
+                    RustHostSendSourceSettlement::SystemLimit => {
+                        return RustHostSelectedSendDrive::SystemLimit;
+                    }
                     RustHostSendSourceSettlement::Ready(pending) => {
                         PendingSelectedRustHostSendState::Prepared(pending)
                     }
@@ -64715,6 +64762,24 @@ impl ProcessKernel {
         #[cfg(feature = "beam")]
         if let Some((pid, directory, key)) = self.selected_rust_host_send_identity() {
             match self.drive_rust_host_selected_send(port_table, &pid, directory, key) {
+                RustHostSelectedSendDrive::SystemLimit => {
+                    let selected = self
+                        .select_owned_replacement_host_exit(
+                            &pid,
+                            OwnedTerm::portable_atom(erly_symbols::Atom::known("system_limit")),
+                        )
+                        .expect("an atom-cap terminal retains exact Rust-host authority");
+                    match selected {
+                        ResidentTerminalStart::Ready(selected) => {
+                            self.finish_selected_resident_terminal(selected)
+                        }
+                        ResidentTerminalStart::Prepared(prepared) => {
+                            self.finish_prepared_selected_resident_terminal(prepared)
+                        }
+                        ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+                    }
+                    progressed = true;
+                }
                 RustHostSelectedSendDrive::Installed | RustHostSelectedSendDrive::Retry => {
                     progressed = true;
                 }
