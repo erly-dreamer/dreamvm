@@ -10,7 +10,7 @@ description = "Runtime coordination and process routing for Erlang distribution"
 default = ["term-heap-kernel-migration"]
 test-observability = ["dreamvm-process/test-observability"]
 term-heap-kernel-migration = [
-    "dreamvm-bif-erlang/term-heap-kernel-migration",
+
     "dreamvm-distribution/term-heap-kernel-migration",
 ]
 

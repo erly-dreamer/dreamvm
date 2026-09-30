@@ -20,28 +20,27 @@ use std::io::{self, Write};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalNodeContainer, NativeCall,
     NativeCallInstallRejection, NativePinned, TermIntegerSignMagnitude, TermNumber, TermRef,
     TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent,
     TermRefWalkVisit,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::Class;
 use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::{ProcessBifContext, process_bif::SelectedAtomInternRejection};
-#[cfg(feature = "term-heap-kernel-migration")]
+
+use dreamvm_term::format_float_scientific;
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
-use dreamvm_term::format_float_scientific;
 use erly_file_host_core::posix::io_error_to_posix;
 
 /// OTP's `ERTS_MAX_TUPLE_SIZE` -- the largest arity any tuple may have.
@@ -54,13 +53,13 @@ use erly_file_host_core::posix::io_error_to_posix;
 /// an enormous allocation. DREAM mirrors that cap.
 const ERTS_MAX_TUPLE_SIZE: i64 = (1 << 24) - 1;
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 thread_local! {
     static TEST_SELECTED_MAP_SIZE_INVOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Take the selected `map_size/1` body invocation count on this test thread.
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub fn test_take_selected_map_size_invocations() -> usize {
     TEST_SELECTED_MAP_SIZE_INVOCATIONS.with(|invocations| invocations.replace(0))
@@ -83,7 +82,7 @@ pub fn test_take_selected_map_size_invocations() -> usize {
 /// owning value. The tail word is validated with the cons cell, but its
 /// term class and value are unconstrained, matching OTP's acceptance of
 /// improper lists.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "hd", arity = 1, cost = 1)]
 pub fn bif_hd_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -116,7 +115,6 @@ pub fn bif_hd_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hd_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -135,7 +133,6 @@ fn selected_hd_install_failure<'call>(
     selected_hd_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_hd_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -161,7 +158,7 @@ fn selected_hd_exception<'call>(
 /// owning value. The head word is validated with the cons cell, but its
 /// term class and value are unconstrained. The returned tail is likewise not
 /// required to be a list, matching OTP's acceptance of improper lists.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "tl", arity = 1, cost = 1)]
 pub fn bif_tl_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -194,7 +191,6 @@ pub fn bif_tl_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tl_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -213,7 +209,6 @@ fn selected_tl_install_failure<'call>(
     selected_tl_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tl_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -244,7 +239,7 @@ fn selected_tl_exception<'call>(
 /// long list therefore no longer occupies a scheduler thread for an unbounded
 /// stretch: it yields at slice boundaries and other processes run in between.
 /// Selected lexical `erlang:length/1` admission.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "length",
@@ -270,15 +265,13 @@ const LENGTH_REDUCTIONS_PER_SLICE: i64 = 4_000;
 const LENGTH_CELLS_PER_SLICE: i64 = LENGTH_CELLS_PER_REDUCTION * LENGTH_REDUCTIONS_PER_SLICE;
 
 /// Intern one of the fixed atoms in `length/1`'s synthesised error frame.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn start_length() -> YieldingBifStart {
     YieldingBifStart::new(LengthSeed)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct LengthSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for LengthSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -309,14 +302,12 @@ impl YieldingBifSeed for LengthSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct LengthContinuation {
     original: YieldingRootId,
     cursor: YieldingRootId,
     count: i64,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl LengthContinuation {
     fn reductions_since(&self, already_charged: i64) -> u32 {
         (self.count / LENGTH_CELLS_PER_REDUCTION - already_charged)
@@ -347,7 +338,6 @@ impl LengthContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for LengthContinuation {
     fn resume(
         &mut self,
@@ -408,7 +398,7 @@ impl YieldingBifContinuation for LengthContinuation {
 /// inspects the tuple. The selected provider preserves that order, lends the
 /// requested child under the tuple projection borrow, and hands its exact
 /// owner-qualified pin to the destination-owned return terminal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "element", arity = 2, cost = 1)]
 pub fn bif_element_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -459,7 +449,6 @@ pub fn bif_element_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_element_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -478,7 +467,6 @@ fn selected_element_install_failure<'call>(
     selected_element_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_element_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -501,7 +489,7 @@ fn selected_element_exception<'call>(
 /// The tuple projection reads only the resident tuple header and returns its
 /// arity through the rootless small-integer terminal. Non-tuples retain the
 /// ordinary `badarg` behavior of the fixed `Bif1` instruction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "tuple_size", arity = 1, cost = 1)]
 pub fn bif_tuple_size_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -535,7 +523,6 @@ pub fn bif_tuple_size_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tuple_size_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -554,7 +541,6 @@ fn selected_tuple_size_install_failure<'call>(
     selected_tuple_size_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tuple_size_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -576,7 +562,7 @@ fn selected_tuple_size_exception<'call>(
 ///
 /// OTP source: `bif.c` `delete_element_2` (line 3134).
 /// Deleting the only element returns the empty tuple `{}`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum SelectedDeleteElementRejection {
     SystemLimit,
     Install(NativeCallInstallRejection),
@@ -585,7 +571,7 @@ enum SelectedDeleteElementRejection {
 
 /// Retain every field except the one-based selected index, then build one
 /// destination tuple. OTP accepts only a small index within a nonempty tuple.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "delete_element", arity = 2, cost = 1)]
 pub fn bif_delete_element_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -671,7 +657,6 @@ pub fn bif_delete_element_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_delete_element_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -690,7 +675,6 @@ fn selected_delete_element_install_failure<'call>(
     selected_delete_element_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_delete_element_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -715,7 +699,7 @@ fn selected_delete_element_exception<'call>(
 /// OTP source: `bif.c` `insert_element_3` (line 3100).
 /// Insert one resident value between tuple fields under the caller's selected
 /// destination owner. OTP accepts a small one-based position through arity + 1.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "insert_element", arity = 3, cost = 1)]
 pub fn bif_insert_element_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -804,7 +788,6 @@ pub fn bif_insert_element_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_insert_element_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -827,7 +810,7 @@ fn selected_insert_element_exception<'call>(
 /// OTP source: `erts/emulator/beam/bif.c` `append_element_2` (line 3073):
 /// `if (is_not_tuple(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);` then copies the
 /// tuple's elements and writes `BIF_ARG_2` as the final element.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum SelectedAppendElementRejection {
     Badarg,
     SystemLimit,
@@ -837,7 +820,7 @@ enum SelectedAppendElementRejection {
 
 /// Copy a resident tuple's fields in order and append the second argument
 /// under one destination-owned return transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "append_element", arity = 2, cost = 1)]
 pub fn bif_append_element_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -904,7 +887,6 @@ pub fn bif_append_element_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_append_element_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -923,7 +905,6 @@ fn selected_append_element_install_failure<'call>(
     selected_append_element_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_append_element_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -946,7 +927,7 @@ fn selected_append_element_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/bif.c::setelement_3` validates a small
 /// index and tuple before making a shallow copy with one replaced field.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum SelectedSetelementRejection {
     SystemLimit,
     Install(NativeCallInstallRejection),
@@ -956,7 +937,7 @@ enum SelectedSetelementRejection {
 /// Build a shallow tuple copy with one replacement under the selected caller
 /// destination. The source fields and replacement retain separate lexical
 /// roots until the result is installed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "setelement", arity = 3, cost = 1)]
 pub fn bif_setelement_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1046,7 +1027,6 @@ pub fn bif_setelement_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_setelement_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1065,7 +1045,6 @@ fn selected_setelement_install_failure<'call>(
     selected_setelement_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_setelement_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1087,7 +1066,7 @@ fn selected_setelement_exception<'call>(
 /// Build `make_tuple/2` from the resident initial value in one destination
 /// transaction. OTP accepts only a small, nonnegative arity through its
 /// `make_tuple_2` BIF, even when a bignum has the same numeric value.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_tuple", arity = 2, cost = 1)]
 pub fn bif_make_tuple2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1123,7 +1102,6 @@ pub fn bif_make_tuple2_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_make_tuple_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1142,7 +1120,6 @@ fn selected_make_tuple_install_failure<'call>(
     selected_make_tuple_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_make_tuple_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1160,7 +1137,7 @@ fn selected_make_tuple_exception<'call>(
 /// or `InitList` is not a proper list of `{pos_integer(), term()}` pairs.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:7661-7665` (spec; BIF body in C).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_make_tuple_pair_position(
     pair: TermRef<'_>,
     arity: usize,
@@ -1181,7 +1158,7 @@ fn selected_make_tuple_pair_position(
 /// walks the full proper list and overwrites duplicate positions in order.
 /// Two lexical passes keep pin storage bounded by the result arity even when
 /// a valid InitList repeats one position arbitrarily many times.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_tuple", arity = 3, cost = 1)]
 pub fn bif_make_tuple3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1352,7 +1329,7 @@ pub fn bif_make_tuple3_selected<'call>(
 /// The resident classifier exposes the exact map pair count without walking
 /// either flat-map or HAMT storage. A non-map remains pinned only long enough
 /// for the destination-owned `badmap` terminal to commit.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_size", arity = 1, cost = 1)]
 pub fn bif_map_size_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1390,7 +1367,6 @@ pub fn bif_map_size_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_map_size_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1409,7 +1385,6 @@ fn selected_map_size_install_failure<'call>(
     selected_map_size_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_map_size_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1434,7 +1409,7 @@ fn selected_map_size_exception<'call>(
 /// A map argument is intercepted before stateless dispatch and resolved by the
 /// resident map-query authority. The registered body owns only OTP's non-map
 /// `badmap` fallback; reaching it with a map is a dispatch invariant failure.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_get", arity = 2, cost = 1)]
 pub fn bif_map_get_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1465,7 +1440,6 @@ pub fn bif_map_get_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_map_get_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1484,7 +1458,6 @@ fn selected_map_get_install_failure<'call>(
     selected_map_get_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_map_get_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1508,7 +1481,7 @@ fn selected_map_get_exception<'call>(
 /// A map argument is intercepted before stateless dispatch and resolved by the
 /// resident map-query authority. The registered body owns only OTP's non-map
 /// `badmap` fallback; reaching it with a map is a dispatch invariant failure.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_map_key", arity = 2, cost = 1)]
 pub fn bif_is_map_key_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1539,7 +1512,6 @@ pub fn bif_is_map_key_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_map_key_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1558,7 +1530,6 @@ fn selected_is_map_key_install_failure<'call>(
     selected_is_map_key_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_map_key_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1577,7 +1548,7 @@ fn selected_is_map_key_exception<'call>(
 /// so `max(1, 1.0)` returns `1` -- numerically-equal numbers compare equal and
 /// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `max_2`:
 /// `CMP_LT(A, B) ? B : A`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "max",
@@ -1602,7 +1573,7 @@ pub fn bif_max_selected<'call>(
 /// so `min(1, 1.0)` returns `1` -- numerically-equal numbers compare equal and
 /// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `min_2`:
 /// `CMP_GT(A, B) ? B : A`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "min",
@@ -1632,7 +1603,7 @@ pub fn bif_min_selected<'call>(
 /// spelling is checked. This is strict Boolean AND rather than short-circuit
 /// `andalso`: a non-Boolean right operand raises `badarg` even when the left
 /// operand is `false`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "and", arity = 2, cost = 1)]
 pub fn bif_and_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1688,7 +1659,6 @@ pub fn bif_and_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_and_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1707,7 +1677,6 @@ fn selected_and_install_failure<'call>(
     selected_and_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_and_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1731,7 +1700,7 @@ fn selected_and_exception<'call>(
 /// spelling is checked. This is strict Boolean OR rather than short-circuit
 /// `orelse`: a non-Boolean right operand raises `badarg` even when the left
 /// operand is `true`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "or", arity = 2, cost = 1)]
 pub fn bif_or_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1787,7 +1756,6 @@ pub fn bif_or_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_or_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1806,7 +1774,6 @@ fn selected_or_install_failure<'call>(
     selected_or_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_or_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1829,7 +1796,7 @@ fn selected_or_exception<'call>(
 /// Only the canonical atoms `true` and `false` are booleans. Their inverse is
 /// installed through the destination-owned immediate boolean terminal; every
 /// other atom and term class raises `badarg`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "not", arity = 1, cost = 1)]
 pub fn bif_not_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1866,7 +1833,6 @@ pub fn bif_not_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_not_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1885,7 +1851,6 @@ fn selected_not_install_failure<'call>(
     selected_not_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_not_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1904,7 +1869,7 @@ fn selected_not_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::xor_2`.
 /// Selected strict Boolean XOR over two lexical atom projections.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "xor", arity = 2, cost = 1)]
 pub fn bif_xor_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1954,7 +1919,7 @@ pub fn bif_xor_selected<'call>(
 /// OTP's C BIF returns the atom `badarg` for an invalid class or stacktrace;
 /// valid arguments raise with the caller's exact reason and provided trace.
 /// A storage fault is an internal invariant failure, not an OTP badarg.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedRaise3Decision {
@@ -1967,7 +1932,6 @@ pub enum SelectedRaise3Decision {
     StorageFault,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_raise_frame_class(
     frame: TermRef<'_>,
     ordinal: usize,
@@ -1977,7 +1941,6 @@ fn selected_raise_frame_class(
         .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_raise_location_valid(
     frame: TermRef<'_>,
     ordinal: usize,
@@ -1988,7 +1951,6 @@ fn selected_raise_location_valid(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_raise_frame_valid(
     frame: TermRef<'_>,
 ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
@@ -2026,7 +1988,6 @@ fn selected_raise_frame_valid(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_raise_stacktrace_syntax(
     trace: TermRef<'_>,
 ) -> Result<Option<(usize, bool)>, RegionSetTermProjectionRejection> {
@@ -2068,7 +2029,7 @@ fn selected_raise_stacktrace_syntax(
 /// syntax check, including proper list termination). The selected interpreter
 /// consumes this decision at every call site before installing the existing
 /// two-root re-raise exception product.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn selected_raise_3_decision(args: BifArgs<'_>) -> SelectedRaise3Decision {
     let class = match args.with_term_ref(0, |value| value.as_atom()) {
@@ -2096,7 +2057,7 @@ pub fn selected_raise_3_decision(args: BifArgs<'_>) -> SelectedRaise3Decision {
 ///
 /// The interpreter preempts this row after using `selected_raise_3_decision`.
 /// Reaching the body means the exact reason/trace roots lost their owner.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "raise", arity = 3, cost = 1)]
 pub fn bif_raise_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2127,7 +2088,7 @@ pub fn bif_raise_3_selected<'call>(
 /// internal VM domain or the retained node of their external incarnation.
 /// DREAM-native resources are internal OTP references without exposed
 /// identity authority, so their node comes from the current process's VM.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "node",
@@ -2166,7 +2127,6 @@ pub fn bif_node_1_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_node_1_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -2185,7 +2145,6 @@ fn selected_node_1_install_failure<'call>(
     selected_node_1_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_node_1_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -2209,7 +2168,7 @@ fn selected_node_1_exception<'call>(
 ///
 /// OTP `dist.c::nodes` uses a set of `int` flags: `visible`, `hidden`,
 /// `this`, `not_connected` (for `known`). DREAM mirrors that with a struct.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Default)]
 struct NodeSelection {
     visible: bool,
@@ -2228,7 +2187,7 @@ struct NodeSelection {
 /// - `am_known`     -> `visible = hidden = not_connected = this = 1`
 /// - `am_this`      -> `this = 1`
 /// - `am_connected` -> `visible = hidden = 1`
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn apply_node_type_atom(name: &str, sel: &mut NodeSelection) -> bool {
     match name {
         "visible" => sel.visible = true,
@@ -2244,7 +2203,6 @@ fn apply_node_type_atom(name: &str, sel: &mut NodeSelection) -> bool {
     true
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "nodes",
@@ -2263,7 +2221,6 @@ pub fn bif_nodes_0_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "nodes",
@@ -2287,7 +2244,6 @@ pub fn bif_nodes_1_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "nodes",
@@ -2341,20 +2297,17 @@ pub fn bif_nodes_2_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Default)]
 struct NodesInfo {
     connection_id: bool,
     node_type: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct NodesSeed {
     has_type: bool,
     info: Option<NodesInfo>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for NodesSeed {
     fn root_seed_count(&self) -> usize {
         if self.has_type { 2 } else { 1 }
@@ -2391,7 +2344,6 @@ impl YieldingBifSeed for NodesSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct NodesContinuation {
     type_cursor: Option<YieldingRootId>,
     type_initialized: bool,
@@ -2404,7 +2356,6 @@ struct NodesContinuation {
     cursor: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for NodesContinuation {
     fn resume(
         &mut self,
@@ -2597,7 +2548,7 @@ impl YieldingBifContinuation for NodesContinuation {
 ///
 /// OTP source: `erts/emulator/beam/bif.c::system_flag_2` and
 /// `erl_gc.c::erts_max_heap_size`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "system_flag",
@@ -2633,7 +2584,6 @@ pub fn bif_system_flag_2_selected<'call>(
     outcome
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_system_flag_projection<T>(
     value: Result<T, RegionSetTermProjectionRejection>,
 ) -> Result<T, ExceptionSpec> {
@@ -2643,7 +2593,6 @@ fn selected_system_flag_projection<T>(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_system_flag_plan(
     args: BifArgs<'_>,
 ) -> Result<dreamvm_process::process_bif::SelectedSystemFlag, ExceptionSpec> {
@@ -2728,7 +2677,9 @@ fn selected_system_flag_plan(
             // after detaching this argument and before prior-result admission.
             "cpu_topology" => Flag::CpuTopology { value_argument: 1 },
             // Support is probed by the exact scheduler owner before policy validation.
-            "scheduler_bind_type" => Flag::SchedulerBindType(selected_system_flag_projection(value.as_atom())?),
+            "scheduler_bind_type" => {
+                Flag::SchedulerBindType(selected_system_flag_projection(value.as_atom())?)
+            }
             "microstate_accounting" => Flag::MicrostateAccounting(match atom()?.as_str() {
                 "true" => Some(true),
                 "false" => Some(false),
@@ -2777,7 +2728,7 @@ fn selected_system_flag_plan(
 /// The body installs the fixed result before selecting its rootless scheduling
 /// effect. Direct ProcessBIF settlement consumes both once, so returning to the
 /// process resumes after this call rather than invoking it again.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "yield",
@@ -2839,7 +2790,7 @@ pub fn bif_yield_0_selected<'call>(
 /// identity domain and installs the reference in the caller's destination.
 /// A rejected destination build leaves the minted value unobservable; the
 /// shared counter may skip that value without violating reference uniqueness.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "make_ref",
@@ -2901,7 +2852,7 @@ pub fn bif_make_ref_0_selected<'call>(
 // ---------------------------------------------------------------------------
 
 /// Install the selected fail-closed terminal for an impossible pdict body.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_pdict_misroute<'call>(
     call: &mut NativeCall<'call>,
     mfa: &'static str,
@@ -2921,7 +2872,7 @@ fn selected_pdict_misroute<'call>(
 /// bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `get_0`.
 /// Selected lexical registration for `erlang:get/0`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 0, cost = 1)]
 pub fn bif_get_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2935,7 +2886,7 @@ pub fn bif_get_0_selected<'call>(
 /// IR-lowering `BifRef` and BEAM-compat bookkeeping (see the section comment).
 /// OTP source: `erts/emulator/beam/erl_process_dict.c` `get_1`.
 /// Selected lexical registration for `erlang:get/1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get", arity = 1, cost = 1)]
 pub fn bif_get_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2949,7 +2900,7 @@ pub fn bif_get_1_selected<'call>(
 /// bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `put_2`.
 /// Selected lexical registration for `erlang:put/2`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "put", arity = 2, cost = 1)]
 pub fn bif_put_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2963,7 +2914,7 @@ pub fn bif_put_2_selected<'call>(
 /// for BEAM-compat bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `erase_0`.
 /// Selected lexical registration for `erlang:erase/0`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 0, cost = 1)]
 pub fn bif_erase_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2977,7 +2928,7 @@ pub fn bif_erase_0_selected<'call>(
 /// and registered for BEAM-compat bookkeeping only (see the section comment).
 /// OTP source: `erts/emulator/beam/erl_process_dict.c` `erase_1`.
 /// Selected lexical registration for `erlang:erase/1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "erase", arity = 1, cost = 1)]
 pub fn bif_erase_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2991,7 +2942,7 @@ pub fn bif_erase_1_selected<'call>(
 /// bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `get_keys_0`.
 /// Selected lexical registration for `erlang:get_keys/0`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 0, cost = 1)]
 pub fn bif_get_keys_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -3005,7 +2956,7 @@ pub fn bif_get_keys_0_selected<'call>(
 /// bookkeeping only (see the section comment). OTP source:
 /// `erts/emulator/beam/erl_process_dict.c` `get_keys_1`.
 /// Selected lexical registration for `erlang:get_keys/1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "get_keys", arity = 1, cost = 1)]
 pub fn bif_get_keys_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -3026,7 +2977,7 @@ pub fn bif_get_keys_1_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/bif.c::make_fun_3` and
 /// `erts/emulator/beam/erl_vm.h::MAX_ARG`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_fun", arity = 3, cost = 1)]
 pub fn bif_make_fun_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -3090,7 +3041,7 @@ pub fn bif_make_fun_3_selected<'call>(
 ///
 /// Raises `error:badarg` on non-fun arguments. The selected path projects only
 /// source-free fun metadata, then builds the byte list in one return terminal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "fun_to_list", arity = 1, cost = 1)]
 pub fn bif_fun_to_list_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -3132,7 +3083,6 @@ pub fn bif_fun_to_list_1_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_fun_to_list_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -3141,7 +3091,6 @@ fn selected_fun_to_list_exception<'call>(
         .expect("a rejected fun_to_list return leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_fun_display_bytes(metadata: &dreamvm_term::RegionSetFunMetadata) -> Option<Vec<u8>> {
     let module = metadata.module().atom().as_str();
     let capacity = match metadata.kind() {
@@ -3178,7 +3127,6 @@ fn selected_fun_display_bytes(metadata: &dreamvm_term::RegionSetFunMetadata) -> 
     Some(bytes)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_fun_append_i32(bytes: &mut Vec<u8>, value: i32) {
     if value < 0 {
         bytes.push(b'-');
@@ -3186,7 +3134,6 @@ fn selected_fun_append_i32(bytes: &mut Vec<u8>, value: i32) {
     selected_fun_append_u32(bytes, value.unsigned_abs());
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_fun_append_u32(bytes: &mut Vec<u8>, mut value: u32) {
     let mut digits = [0_u8; 10];
     let mut start = digits.len();
@@ -3201,7 +3148,6 @@ fn selected_fun_append_u32(bytes: &mut Vec<u8>, mut value: u32) {
     bytes.extend_from_slice(&digits[start..]);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_fun_append_atom(bytes: &mut Vec<u8>, atom: &str) {
     if atom.is_empty() {
         bytes.extend_from_slice(b"''");
@@ -3251,12 +3197,10 @@ fn selected_fun_append_atom(bytes: &mut Vec<u8>, atom: &str) {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_fun_latin1_lower(ch: char) -> bool {
     matches!(ch as u32, 0x61..=0x7a | 0xdf..=0xff) && ch != '\u{f7}'
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_fun_latin1_upper(ch: char) -> bool {
     matches!(ch as u32, 0x41..=0x5a | 0xc0..=0xde) && ch != '\u{d7}'
 }
@@ -3333,7 +3277,7 @@ fn monotonic_time_ns() -> i64 {
 
 /// Install one exact clock integer, including values outside the immediate
 /// range, without constructing a detached VM term.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_clock_integer<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -3355,7 +3299,7 @@ fn selected_clock_integer<'call>(
 /// OTP's `erl_time_sup.c::monotonic_time_1` admits the common symbolic units
 /// directly and traps other positive integer frequencies to
 /// `erlang:convert_time_unit/3`. Both paths floor the exact result.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 1, cost = 1)]
 pub fn bif_monotonic_time_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -3379,7 +3323,7 @@ pub fn bif_monotonic_time_1_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_time_sup.c` (`monotonic_time_0` in
 /// `bif.c` dispatches to `erts_get_monotonic_time`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 0, cost = 1)]
 pub fn bif_monotonic_time_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -3403,12 +3347,10 @@ pub fn bif_monotonic_time_0_selected<'call>(
 // resolves to the same unit (`erts_internal:perf_counter_unit() = 1000000000`).
 const NATIVE_TIME_UNIT: i64 = 1_000_000_000;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ClockSeed {
     native_ticks: i64,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for ClockSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -3443,7 +3385,6 @@ impl YieldingBifSeed for ClockSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum ClockPhase {
     Init,
@@ -3454,7 +3395,6 @@ enum ClockPhase {
     Return,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ClockContinuation {
     unit: YieldingRootId,
     ticks: i64,
@@ -3467,7 +3407,6 @@ struct ClockContinuation {
     result: Vec<u64>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ClockContinuation {
     const SLICE: usize = 64;
 
@@ -3621,7 +3560,6 @@ impl ClockContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for ClockContinuation {
     fn resume(
         &mut self,
@@ -3667,7 +3605,7 @@ fn os_system_time_ns() -> i64 {
 /// OTP source: `erl_time_sup.c` `system_time_0` -- returns `mtime + offset` in
 /// native units. DREAM reports OS wall-clock nanoseconds directly (native unit
 /// == nanosecond), which is the value `system_time/0` denotes.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 0, cost = 1)]
 pub fn bif_system_time_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -3682,7 +3620,7 @@ pub fn bif_system_time_0_selected<'call>(
 /// bignum frequencies and results. Invalid units raise `badarg`.
 ///
 /// OTP source: `erl_time_sup.c::system_time_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 1, cost = 1)]
 pub fn bif_system_time_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -3708,7 +3646,7 @@ pub fn bif_system_time_1_selected<'call>(
 /// undef.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::os_system_time_0`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "system_time", arity = 0, cost = 1)]
 pub fn bif_os_system_time_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -3725,7 +3663,7 @@ pub fn bif_os_system_time_0_selected<'call>(
 /// computes that exact floor result from one native clock sample.
 ///
 /// OTP source: `erts/emulator/beam/erl_time_sup.c::os_system_time_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "system_time", arity = 1, cost = 1)]
 pub fn bif_os_system_time_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -3755,7 +3693,7 @@ pub fn bif_os_system_time_1_selected<'call>(
 /// Selected `erlang:posixtime_to_universaltime/1` accepts an exact signed
 /// 64-bit integer, including bignums in that range, and builds the calendar
 /// tuple directly in the destination region.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "posixtime_to_universaltime",
@@ -3787,7 +3725,6 @@ pub fn bif_erlang_posixtime_to_universaltime_1_selected<'call>(
     crate::time_calendar::selected_datetime_result(call, args, selected_posix_utc_fields(seconds))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_posix_seconds(value: TermIntegerSignMagnitude) -> Option<i64> {
     match value {
         TermIntegerSignMagnitude::Nonnegative(magnitude) => i64::try_from(magnitude).ok(),
@@ -3799,7 +3736,6 @@ fn selected_posix_seconds(value: TermIntegerSignMagnitude) -> Option<i64> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_posix_utc_fields(seconds: i64) -> [i64; 6] {
     let days = seconds.div_euclid(86_400);
     let within_day = seconds.rem_euclid(86_400);
@@ -3822,7 +3758,7 @@ fn selected_posix_utc_fields(seconds: i64) -> [i64; 6] {
 /// OTP's `seconds_to_univ` uses truncating signed divisions when the year is
 /// negative. The proleptic civil-date helper differs by one day at the signed
 /// 64-bit minimum, so preserve the emulator arithmetic for negative seconds.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn otp_negative_days_to_civil(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let mut year = (10_000 * days + 14_780) / 3_652_425;
@@ -3840,7 +3776,7 @@ fn otp_negative_days_to_civil(days: i64) -> (i64, i64, i64) {
     )
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_posix_time_tests {
     use super::*;
 
@@ -3888,7 +3824,7 @@ mod selected_posix_time_tests {
 /// Convert a borrowed UTC calendar tuple through the host timezone and build
 /// the local calendar in the destination region. No owning term leaves the
 /// argument cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "universaltime_to_localtime",
@@ -3928,7 +3864,6 @@ pub fn bif_erlang_universaltime_to_localtime_1_selected<'call>(
     crate::time_calendar::selected_datetime_result(call, args, local)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_calendar_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -3938,7 +3873,7 @@ fn selected_calendar_exception<'call>(
 }
 
 /// Preserve the earlier chrono conversion on hosts without `localtime_r`.
-#[cfg(all(feature = "term-heap-kernel-migration", not(unix)))]
+#[cfg(not(unix))]
 fn selected_utc_to_local_fields_nonunix(
     fields: (i64, u32, u32, u32, u32, u32),
 ) -> Option<[i64; 6]> {
@@ -4021,7 +3956,7 @@ fn days_to_civil(z: i64) -> (i64, u32, u32) {
 ///
 /// OTP source: `erts/emulator/sys/unix/erl_unix_sys_ddll.c` /
 /// `erts/emulator/beam/erl_bif_info.c::os_perf_counter_0`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "perf_counter", arity = 0, cost = 1)]
 pub fn bif_os_perf_counter_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -4047,7 +3982,7 @@ pub fn bif_os_perf_counter_0_selected<'call>(
 /// notification here. No real consumer needs it at v0.5.
 ///
 /// OTP source: `erl_time_sup.c` `time_offset_0` / `get_time_offset`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 0, cost = 1)]
 pub fn bif_time_offset_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -4063,7 +3998,7 @@ pub fn bif_time_offset_0_selected<'call>(
 /// division.
 ///
 /// OTP source: `erl_time_sup.c::time_offset_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 1, cost = 1)]
 pub fn bif_time_offset_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -4074,7 +4009,6 @@ pub fn bif_time_offset_1_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 0, cost = 1)]
 pub fn bif_unique_integer_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -4099,7 +4033,7 @@ pub fn bif_unique_integer_0_selected<'call>(
 /// `erlang:unique_integer/1` accepts a proper list of `positive` and
 /// `monotonic` modifiers. Repeats do not change the shared per-VM source.
 /// OTP source: `erlang.erl` `unique_integer/1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 1, cost = 1)]
 pub fn bif_unique_integer_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -4108,10 +4042,8 @@ pub fn bif_unique_integer_1_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(UniqueIntegerSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct UniqueIntegerSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for UniqueIntegerSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -4139,13 +4071,11 @@ impl YieldingBifSeed for UniqueIntegerSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct UniqueIntegerContinuation {
     modifiers: YieldingRootId,
     outcome: UniqueIntegerOutcome,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum UniqueIntegerOutcome {
     Validating,
     Value(i64),
@@ -4153,7 +4083,6 @@ enum UniqueIntegerOutcome {
     SystemLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for UniqueIntegerContinuation {
     fn resume(
         &mut self,
@@ -4223,7 +4152,7 @@ impl YieldingBifContinuation for UniqueIntegerContinuation {
 /// reports `[]` for its name. External funs report their stored target MFA.
 ///
 /// OTP source: `erl_bif_info.c` `fun_info_mfa_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "fun_info_mfa",
@@ -4275,7 +4204,6 @@ pub fn bif_fun_info_mfa_1_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_fun_info_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -4297,7 +4225,7 @@ fn selected_fun_info_exception<'call>(
 /// wrapper owns `fun_info/1` and its property ordering.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::fun_info_2`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "fun_info",
@@ -4396,7 +4324,6 @@ pub fn bif_fun_info_2_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedFunInfoValue {
     Atom(erly_symbols::Atom),
     Small(i64),
@@ -4406,12 +4333,10 @@ enum SelectedFunInfoValue {
     Environment(usize),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedFunInfoEnvironmentSeed {
     environment_len: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedFunInfoEnvironmentSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -4443,7 +4368,6 @@ impl YieldingBifSeed for SelectedFunInfoEnvironmentSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedFunInfoEnvironmentContinuation {
     fun: YieldingRootId,
     list: YieldingRootId,
@@ -4451,7 +4375,6 @@ struct SelectedFunInfoEnvironmentContinuation {
     child: Option<YieldingRootId>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedFunInfoEnvironmentContinuation {
     fn advance(
         &mut self,
@@ -4503,7 +4426,6 @@ impl SelectedFunInfoEnvironmentContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedFunInfoEnvironmentContinuation {
     fn resume(
         &mut self,
@@ -4526,7 +4448,7 @@ impl YieldingBifContinuation for SelectedFunInfoEnvironmentContinuation {
 
 /// Selected `erlang:'++'/2` entry. The continuation owns its source roots and
 /// copies only bounded chunks into the destination process heap.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "++",
@@ -4541,15 +4463,12 @@ pub fn bif_append_op_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(AppendSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const APPEND_ROOT_CHUNK: usize = 64;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const APPEND_CELLS_PER_SLICE: usize = 4_096;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct AppendSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for AppendSeed {
     fn root_seed_count(&self) -> usize {
         4
@@ -4592,14 +4511,12 @@ impl YieldingBifSeed for AppendSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum AppendPhase {
     Left,
     Reverse,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct AppendContinuation {
     left: YieldingRootId,
     cursor: YieldingRootId,
@@ -4613,7 +4530,6 @@ struct AppendContinuation {
     charged: u64,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl AppendContinuation {
     fn flush(
         &mut self,
@@ -4682,7 +4598,6 @@ impl AppendContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for AppendContinuation {
     fn resume(
         &mut self,
@@ -4762,7 +4677,7 @@ impl YieldingBifContinuation for AppendContinuation {
 /// Both operands must be proper lists. Surviving elements keep their source
 /// order; integer and floating-point values compare distinctly. OTP's
 /// `erl_bif_lists.c::subtract_set_build` similarly counts exact RHS keys.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "--",
@@ -4781,7 +4696,7 @@ pub fn bif_subtract_op_selected<'call>(
 ///
 /// Both spellings use the same retained-root continuation and exact equality.
 /// OTP registers both entries in `erts/emulator/beam/bif.tab`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "subtract",
@@ -4796,15 +4711,12 @@ pub fn bif_subtract_2_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(SubtractSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const SUBTRACT_WORK_PER_SLICE: usize = 128;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const SUBTRACT_BUILD_CHUNK: usize = 64;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SubtractSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SubtractSeed {
     fn root_seed_count(&self) -> usize {
         4
@@ -4850,7 +4762,6 @@ impl YieldingBifSeed for SubtractSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SubtractPhase {
     Left,
@@ -4879,13 +4790,11 @@ enum SubtractPhase {
     Badarg,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SubtractGroup {
     key: YieldingRootId,
     remaining: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SubtractContinuation {
     original: YieldingRootId,
     left_cursor: YieldingRootId,
@@ -4902,7 +4811,6 @@ struct SubtractContinuation {
     reductions_pending: u32,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SubtractContinuation {
     fn charge_work(&mut self) {
         self.work_remainder += 1;
@@ -5228,7 +5136,6 @@ impl SubtractContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SubtractContinuation {
     fn resume(
         &mut self,
@@ -5265,7 +5172,7 @@ impl YieldingBifContinuation for SubtractContinuation {
 /// OTP source: `erts/emulator/beam/bif.c` `tuple_to_list_1`.
 /// The OTP implementation walks the tuple backwards building a list via CONS
 /// to avoid a reverse pass; DREAM does the same by iterating in reverse.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum SelectedTupleToListRejection {
     Badarg,
     SystemLimit,
@@ -5274,7 +5181,6 @@ enum SelectedTupleToListRejection {
     Invariant,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "tuple_to_list", arity = 1, cost = 1)]
 pub fn bif_tuple_to_list_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5355,7 +5261,7 @@ pub fn bif_tuple_to_list_selected<'call>(
 /// resident return-build transaction. As in OTP 29.0.5, improper and non-list
 /// inputs raise `badarg`, and arities above `ERTS_MAX_TUPLE_SIZE` are rejected
 /// before tuple construction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_tuple", arity = 1, cost = 1)]
 pub fn bif_list_to_tuple_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5427,7 +5333,6 @@ pub fn bif_list_to_tuple_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_list_to_tuple_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -5446,7 +5351,6 @@ fn selected_list_to_tuple_install_failure<'call>(
     selected_list_to_tuple_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_list_to_tuple_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -5478,7 +5382,7 @@ fn selected_list_to_tuple_exception<'call>(
 /// (`BYTE_SIZE(bitstring_size(BIF_ARG_1))` where `BYTE_SIZE(x) = x >> 3`).
 /// Selected lexical `erlang:size/1` returns tuple arity or whole bytes in a
 /// bitstring. OTP floors a partial final byte for this legacy combined BIF.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "size", arity = 1, cost = 1)]
 pub fn bif_size_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5517,7 +5421,6 @@ pub fn bif_size_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_size_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -5546,7 +5449,7 @@ fn selected_size_exception<'call>(
 /// payload or retaining storage authority. OTP's `NBYTES` law rounds a partial
 /// final byte upward, so byte-aligned binaries and non-byte-aligned bitstrings
 /// share this bounded scalar path.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "byte_size", arity = 1, cost = 1)]
 pub fn bif_byte_size_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5580,7 +5483,6 @@ pub fn bif_byte_size_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_byte_size_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -5599,7 +5501,6 @@ fn selected_byte_size_install_failure<'call>(
     selected_byte_size_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_byte_size_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -5629,7 +5530,7 @@ fn selected_byte_size_exception<'call>(
 /// contexts without copying their payload. Every admitted backing source is
 /// capped below the small-integer limit, so an out-of-range bit count is an
 /// internal invariant failure rather than a user-visible size policy.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bit_size", arity = 1, cost = 1)]
 pub fn bif_bit_size_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5663,7 +5564,6 @@ pub fn bif_bit_size_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_bit_size_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -5682,7 +5582,6 @@ fn selected_bit_size_install_failure<'call>(
     selected_bit_size_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_bit_size_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -5707,7 +5606,7 @@ fn selected_bit_size_exception<'call>(
 /// Selected `erlang:atom_to_list/1` projects canonical atom identity under
 /// the lexical argument loan and constructs Unicode codepoints in the caller's
 /// destination. OTP's `bif.c::atom_to_list_1` uses the same UTF-8 decoding.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_list", arity = 1, cost = 1)]
 pub fn bif_atom_to_list_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -5745,7 +5644,6 @@ pub fn bif_atom_to_list_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_atom_conversion_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -5764,26 +5662,21 @@ fn selected_atom_conversion_exception<'call>(
 // All atom conversion rows use the lexical process capability and the same
 // canonical node atom table.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const SELECTED_ATOM_MAX_CHARS: usize = 255;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const SELECTED_ATOM_MAX_UTF8_BYTES: usize = SELECTED_ATOM_MAX_CHARS * 4;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedAtomNamePush {
     Accepted,
     Invalid,
     Invariant,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedAtomName {
     bytes: [u8; SELECTED_ATOM_MAX_UTF8_BYTES],
     len: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedAtomName {
     fn new() -> Self {
         Self {
@@ -5826,7 +5719,7 @@ impl SelectedAtomName {
 /// `badarg`, while any 256th cons is `system_limit`. The complete name is
 /// validated before this body invokes the process-scoped canonical atom-table
 /// capability.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 // #[interp_override_ok]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -5844,7 +5737,6 @@ pub fn bif_list_to_atom_selected<'call>(
     selected_list_to_atom(call, args, process, false)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_list_to_atom<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -5927,7 +5819,6 @@ fn selected_list_to_atom<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_list_to_atom_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -5946,7 +5837,6 @@ fn selected_list_to_atom_install_failure<'call>(
     selected_list_to_atom_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_list_to_atom_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -5960,7 +5850,7 @@ fn selected_list_to_atom_exception<'call>(
 /// Validation follows `list_to_atom/1`, but a missing canonical name raises
 /// `badarg` without inserting it. OTP source: `bif.c::list_to_existing_atom_1`
 /// and `utils.c::erts_unicode_list_to_buf`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "list_to_existing_atom",
@@ -5981,7 +5871,6 @@ pub fn bif_list_to_existing_atom_selected<'call>(
 // erlang:integer_to_list/1
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_integer_text(
     args: BifArgs<'_>,
     radix_argument: Option<usize>,
@@ -6007,7 +5896,6 @@ fn selected_integer_text(
     Ok(integer.to_str_radix(radix).to_uppercase())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_integer_text_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -6016,7 +5904,6 @@ fn selected_integer_text_exception<'call>(
         .expect("rejected integer conversion leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_integer_list<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -6042,7 +5929,6 @@ fn selected_integer_list<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_list", arity = 1, cost = 1)]
 pub fn bif_integer_to_list_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6051,7 +5937,6 @@ pub fn bif_integer_to_list_1_selected<'call>(
     selected_integer_list(call, args, None)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_list", arity = 2, cost = 1)]
 pub fn bif_integer_to_list_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6064,7 +5949,6 @@ pub fn bif_integer_to_list_2_selected<'call>(
 // erlang:integer_to_binary/{1,2}
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_integer_binary<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -6083,7 +5967,6 @@ fn selected_integer_binary<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 1, cost = 1)]
 pub fn bif_integer_to_binary_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6092,7 +5975,6 @@ pub fn bif_integer_to_binary_1_selected<'call>(
     selected_integer_binary(call, args, None)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "integer_to_binary", arity = 2, cost = 1)]
 pub fn bif_integer_to_binary_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6120,7 +6002,7 @@ pub fn bif_integer_to_binary_2_selected<'call>(
 /// guards) the f64 carries no fractional precision to round; OTP defers to
 /// `snprintf("%.*f")` there, so we defer to Rust's `format!` (the same
 /// half-to-even glibc behaviour) to stay byte-identical on that path.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn format_fixed_round_away(f: f64, decimals: usize) -> String {
     // OTP: MAX_FLOAT = 1 << 53, MAX_DECIMALS = 19 (length of pow10v).
     const MAX_FLOAT: f64 = (1u64 << 53) as f64;
@@ -6186,7 +6068,7 @@ fn format_fixed_round_away(f: f64, decimals: usize) -> String {
 /// OTP falls back to `snprintf("%.*f")` (glibc, half-to-even) only for values
 /// above `2^53` or `decimals >= 19`, where the f64 has no fractional precision
 /// to round; `format!` matches that path, so it is retained there.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
     let mut s = format_fixed_round_away(f, decimals);
     if compact && decimals > 0 {
@@ -6248,7 +6130,7 @@ fn format_fixed_otp(f: f64, decimals: usize, compact: bool) -> String {
 ///
 /// `{decimals, N}` with N < 0 is a different path (`sys_double_to_chars_fast`)
 /// which returns -1 for negative input, so it always raises badarg.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy)]
 enum SelectedFloatFormat {
     Legacy,
@@ -6257,13 +6139,11 @@ enum SelectedFloatFormat {
     Scientific(i64),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedFloatOptions {
     format: SelectedFloatFormat,
     compact: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Default for SelectedFloatOptions {
     fn default() -> Self {
         Self {
@@ -6273,7 +6153,6 @@ impl Default for SelectedFloatOptions {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_option(
     value: TermRef<'_>,
     options: &mut SelectedFloatOptions,
@@ -6316,7 +6195,6 @@ fn selected_float_option(
     Ok(())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_options(args: BifArgs<'_>) -> Result<SelectedFloatOptions, ExceptionSpec> {
     let mut options = SelectedFloatOptions::default();
     let mut stopped_by = None;
@@ -6353,7 +6231,6 @@ fn selected_float_options(args: BifArgs<'_>) -> Result<SelectedFloatOptions, Exc
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_with_options(
     f: f64,
     options: SelectedFloatOptions,
@@ -6417,7 +6294,7 @@ fn selected_float_with_options(
 ///
 /// OTP source: `erts/emulator/beam/bif.c::float_to_binary_1`
 /// (delegates to `do_float_to_binary` with `opts = NIL`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_binary", arity = 1, cost = 1)]
 pub fn bif_float_to_binary_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6441,7 +6318,7 @@ pub fn bif_float_to_binary_1_selected<'call>(
 /// OTP source: `erts/emulator/beam/bif.c::do_float_to_charbuf` and
 /// `float_to_binary_2`. The lexical option walk validates the whole proper
 /// list before result publication.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_binary", arity = 2, cost = 1)]
 pub fn bif_float_to_binary_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6463,7 +6340,7 @@ pub fn bif_float_to_binary_2_selected<'call>(
 /// `erlang:float_to_list/1` -- equivalent to `float_to_list(F, [{scientific, 20}])`.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::float_to_list_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_list", arity = 1, cost = 1)]
 pub fn bif_float_to_list_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6489,12 +6366,10 @@ pub fn bif_float_to_list_1_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_scientific_20(args: BifArgs<'_>) -> Result<String, ExceptionSpec> {
     Ok(format_float_scientific(selected_float_value(args)?, 20))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_value(args: BifArgs<'_>) -> Result<f64, ExceptionSpec> {
     let float = args
         .with_term_ref(0, |value| value.as_number())
@@ -6506,14 +6381,12 @@ fn selected_float_value(args: BifArgs<'_>) -> Result<f64, ExceptionSpec> {
     Ok(float)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_with_options_args(args: BifArgs<'_>) -> Result<String, ExceptionSpec> {
     let float = selected_float_value(args)?;
     let options = selected_float_options(args)?;
     selected_float_with_options(float, options)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_format_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -6526,7 +6399,7 @@ fn selected_float_format_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/bif.c::do_float_to_charbuf` and
 /// `float_to_list_2`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float_to_list", arity = 2, cost = 1)]
 pub fn bif_float_to_list_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6561,7 +6434,7 @@ pub fn bif_float_to_list_2_selected<'call>(
 /// `intlist_to_buf` rejects a non-byte head or improper tail before the shared
 /// C-string parser sees the prefix. Source: `bif.c::list_to_float_1` and
 /// `utils.c::intlist_to_buf` in the pinned OTP emulator.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_float", arity = 1, cost = 1)]
 pub fn bif_list_to_float_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6652,7 +6525,7 @@ pub fn bif_list_to_float_1_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/bif.c::binary_to_float_1` and
 /// `erts/emulator/sys/unix/sys_float.c::sys_chars_to_double`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn parse_selected_float_c_string(bytes: &[u8]) -> Result<f64, ExceptionSpec> {
     let end = bytes
         .iter()
@@ -6719,7 +6592,7 @@ fn parse_selected_float_c_string(bytes: &[u8]) -> Result<f64, ExceptionSpec> {
 /// A partial bitstring or non-binary argument raises `badarg`. Parsing borrows
 /// the resident bytes; only comma normalization allocates before the result
 /// terminal is installed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_float", arity = 1, cost = 1)]
 pub fn bif_binary_to_float_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6785,7 +6658,7 @@ pub fn bif_binary_to_float_1_selected<'call>(
 /// passes through a bare bitstring if byte-aligned, otherwise delegates to
 /// `list_to_bitstring_bif` (which walks the iolist recursively via
 /// `erts_iolist_to_buf`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_binary", arity = 1, cost = 1)]
 pub fn bif_iolist_to_binary_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -6800,7 +6673,7 @@ pub fn bif_iolist_to_binary_1_selected<'call>(
 
 /// `erlang:iolist_to_iovec/1` follows OTP's byte-aligned iodata
 /// traversal and returns one binary segment for nonempty input.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_iovec", arity = 1, cost = 1)]
 pub fn bif_iolist_to_iovec_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -6814,7 +6687,7 @@ pub fn bif_iolist_to_iovec_selected<'call>(
 
 /// Count an iodata tree through the same rooted, yielding walk used for
 /// binary conversion, without allocating a destination binary.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_size", arity = 1, cost = 1)]
 pub fn bif_iolist_size_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -6849,7 +6722,7 @@ pub fn bif_iolist_size_selected<'call>(
 /// OTP source: `erts/emulator/beam/bif.c` `bump_reductions_1`.
 /// Charge OTP's capped extra reductions only after the selected terminal
 /// commits. OTP rejects bignums even when their numeric value is positive.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bump_reductions", arity = 1, cost = 1)]
 pub fn bif_bump_reductions_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -6865,12 +6738,10 @@ pub fn bif_bump_reductions_1_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BumpReductionsSeed {
     reductions: u32,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for BumpReductionsSeed {
     fn root_seed_count(&self) -> usize {
         0
@@ -6894,12 +6765,10 @@ impl YieldingBifSeed for BumpReductionsSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BumpReductionsContinuation {
     reductions: u32,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for BumpReductionsContinuation {
     fn resume(
         &mut self,
@@ -6936,7 +6805,7 @@ impl YieldingBifContinuation for BumpReductionsContinuation {
 // OTP's binary:list_to_bin/1, erlang:list_to_binary/1, and the list arm of
 // erlang:iolist_to_binary/1 enter list_to_bitstring_bif with Unit=8. Keep one
 // selected traversal and one destination terminal for these registrations.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn start_list_to_binary_selected() -> YieldingBifStart {
     YieldingBifStart::new(ListToBinarySeed {
         top_form: IolistTopForm::ListOnly,
@@ -6944,7 +6813,6 @@ pub(crate) fn start_list_to_binary_selected() -> YieldingBifStart {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn start_iolist_to_binary_selected() -> YieldingBifStart {
     YieldingBifStart::new(ListToBinarySeed {
         top_form: IolistTopForm::Iodata,
@@ -6952,7 +6820,6 @@ fn start_iolist_to_binary_selected() -> YieldingBifStart {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_binary", arity = 1, cost = 1)]
 pub fn bif_list_to_binary_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -6961,20 +6828,17 @@ pub fn bif_list_to_binary_1_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_list_to_binary_selected())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ListToBinarySeed {
     top_form: IolistTopForm,
     result_form: IolistResultForm,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IolistTopForm {
     ListOnly,
     Iodata,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IolistResultForm {
     Binary,
@@ -6983,7 +6847,6 @@ enum IolistResultForm {
     Size,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for ListToBinarySeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -7024,17 +6887,14 @@ impl YieldingBifSeed for ListToBinarySeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const LIST_TO_BINARY_WORK_PER_SLICE: usize = 32_000;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListToBinaryPhase {
     Size,
     Copy,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IolistPosition {
     Top,
@@ -7042,7 +6902,6 @@ enum IolistPosition {
     Tail,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 struct IolistFrame {
     root: YieldingRootId,
@@ -7051,7 +6910,6 @@ struct IolistFrame {
     binary: Option<(u64, u64)>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ListToBinaryContinuation {
     source: YieldingRootId,
     top_form: IolistTopForm,
@@ -7073,7 +6931,6 @@ struct ListToBinaryContinuation {
     output_bits: u64,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ListToBinaryContinuation {
     fn reductions(work: usize) -> u32 {
         u32::try_from(work.div_ceil(32)).expect("one iolist slice has bounded work")
@@ -7223,7 +7080,6 @@ impl ListToBinaryContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ListToBinaryContinuation {
     fn resume_inner(
         &mut self,
@@ -7500,7 +7356,6 @@ impl ListToBinaryContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for ListToBinaryContinuation {
     fn resume(
         &mut self,
@@ -7529,7 +7384,7 @@ impl YieldingBifContinuation for ListToBinaryContinuation {
 /// bitstring. Partial bytes concatenate MSB-first. The selected continuation
 /// retains exact list roots during the walk and keeps the completed output
 /// across a refused return terminal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "list_to_bitstring",
@@ -7569,7 +7424,7 @@ pub fn bif_list_to_bitstring_selected<'call>(
 /// 29.0.5: `bitstring_to_list(<<1,2,3:4>>)` -> `[1,2,<<3:4>>]`;
 /// `bitstring_to_list(<<5:4>>)` -> `[<<5:4>>]`;
 /// `bitstring_to_list(<<0:9>>)` -> `[0,<<0:1>>]`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "bitstring_to_list",
@@ -7584,10 +7439,8 @@ pub fn bif_bitstring_to_list_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(BitstringToListSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BitstringToListSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for BitstringToListSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -7620,10 +7473,8 @@ impl YieldingBifSeed for BitstringToListSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const BITSTRING_TO_LIST_BYTES_PER_SLICE: usize = 4096;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BitstringToListContinuation {
     source: YieldingRootId,
     acc: YieldingRootId,
@@ -7632,7 +7483,6 @@ struct BitstringToListContinuation {
     tail_installed: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl BitstringToListContinuation {
     fn resume_inner(
         &mut self,
@@ -7735,7 +7585,6 @@ impl BitstringToListContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for BitstringToListContinuation {
     fn resume(
         &mut self,
@@ -7767,7 +7616,7 @@ impl YieldingBifContinuation for BitstringToListContinuation {
 /// before any continuation is installed, matching OTP's up-front bitstring
 /// validation.
 /// Selected lexical `erlang:binary_to_list/1` admission.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_list",
@@ -7787,7 +7636,6 @@ const BINARY_TO_LIST_REDUCTIONS_PER_SLICE: usize = 4_000;
 const BINARY_TO_LIST_BYTES_PER_SLICE: usize =
     (BINARY_TO_LIST_REDUCTIONS_PER_SLICE + 1) * BINARY_TO_LIST_BYTES_PER_REDUCTION;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn start_binary_to_list() -> YieldingBifStart {
     YieldingBifStart::new(BinaryToListSeed {
         floor: 0,
@@ -7795,7 +7643,6 @@ fn start_binary_to_list() -> YieldingBifStart {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn start_binary_to_list_range(floor: usize, stop: usize) -> YieldingBifStart {
     YieldingBifStart::new(BinaryToListSeed {
         floor,
@@ -7803,13 +7650,11 @@ fn start_binary_to_list_range(floor: usize, stop: usize) -> YieldingBifStart {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BinaryToListSeed {
     floor: usize,
     remaining: Option<usize>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for BinaryToListSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -7841,7 +7686,6 @@ impl YieldingBifSeed for BinaryToListSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BinaryToListContinuation {
     binary: YieldingRootId,
     acc: YieldingRootId,
@@ -7849,7 +7693,6 @@ struct BinaryToListContinuation {
     remaining: Option<usize>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl BinaryToListContinuation {
     fn reductions_for(bytes: usize) -> u32 {
         bytes
@@ -7866,7 +7709,6 @@ impl BinaryToListContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for BinaryToListContinuation {
     fn resume(
         &mut self,
@@ -7926,7 +7768,7 @@ impl YieldingBifContinuation for BinaryToListContinuation {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_binary_to_list_tests {
     use core::num::NonZeroU64;
 
@@ -8283,7 +8125,7 @@ mod selected_binary_to_list_tests {
 /// - Stop < Start.
 /// Selected `erlang:binary_to_list/3` uses the `/1` retained-root chunk
 /// builder with a validated one-based inclusive range.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_list",
@@ -8336,71 +8178,6 @@ pub fn bif_binary_to_list_3_selected<'call>(
     }
 }
 
-/// Iolist accumulator.
-///
-/// A list whose elements may be bytes (0..=255), binaries, or nested
-/// iolists; the tail may be a binary (the `iodata` extension) or must be Nil
-/// for a strict iolist.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
-    let mut cells = 0;
-    collect_iolist_counted(term, buf, &mut cells)
-}
-
-/// [`collect_iolist`], additionally reporting the cons cells it visited.
-///
-/// The count mirrors OTP's yield counter for inverse callers that retain
-/// the raw collector. The selected size BIF uses the rooted walk above.
-///
-/// OTP's `erts_iolist_to_buf` (`erl_iolist.c`) walks this structure with an
-/// explicit `ESTACK`, pushing the tail and continuing into a nested head.
-/// This mirrors that exactly. The earlier shape walked the spine iteratively
-/// but recursed on nested heads, justified as "typical iolist depth is
-/// shallow" -- which is a claim about the callers, not about the input. A
-/// deeply nested iolist put its nesting on the scheduler thread's stack, and
-/// overflowing that aborts the OS process rather than raising anything a BEAM
-/// program can catch. OTP imposes no depth limit here, so neither can this.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn collect_iolist_counted(
-    term: &Term,
-    buf: &mut Vec<u8>,
-    cells: &mut u64,
-) -> Result<(), Exception> {
-    let mut pending: Vec<&Term> = Vec::new();
-    let mut cur = term;
-    loop {
-        match cur.view() {
-            ReprView::Cons(cell_h, cell_t) => {
-                *cells += 1;
-                match cell_h.view() {
-                    ReprView::Int(n) if (0..=255).contains(&n) => buf.push(n as u8),
-                    ReprView::Binary(bytes) => buf.extend_from_slice(bytes),
-                    ReprView::Cons(_, _) | ReprView::Nil => {
-                        pending.push(cell_t);
-                        cur = cell_h;
-                        continue;
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = cell_t;
-            }
-            // A terminal: `[]` ends this level, a binary is the `iodata`
-            // tail extension. OTP charges one yield-count tick here too.
-            ReprView::Nil | ReprView::Binary(_) => {
-                if let ReprView::Binary(bytes) = cur.view() {
-                    buf.extend_from_slice(bytes);
-                }
-                *cells += 1;
-                match pending.pop() {
-                    Some(next) => cur = next,
-                    None => return Ok(()),
-                }
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // erlang:display/1
 // ---------------------------------------------------------------------------
@@ -8418,7 +8195,7 @@ pub(crate) fn collect_iolist_counted(
 ///
 /// OTP source: `bif.c::display_1` calls `erts_printf("%.*T\n", INT_MAX, Term)`
 /// without inspecting its result, then returns `true`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "display",
@@ -8447,7 +8224,7 @@ pub fn bif_display_selected<'call>(
 /// are retried. Other host failures raise `badarg` with their POSIX cause in
 /// EEP-54 metadata and the original BIF arguments in the top stack frame.
 /// Terminal input failures also print OTP's diagnostic to stderr.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "display_string",
@@ -8483,7 +8260,6 @@ pub fn bif_display_string_2_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum DisplayStringDevice {
     Stdout,
@@ -8491,13 +8267,11 @@ enum DisplayStringDevice {
     Stdin,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct DisplayStringSeed {
     device: DisplayStringDevice,
     runtime: Option<tokio::runtime::Handle>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for DisplayStringSeed {
     fn root_seed_count(&self) -> usize {
         4
@@ -8543,7 +8317,6 @@ impl YieldingBifSeed for DisplayStringSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct DisplayStringContinuation {
     device: DisplayStringDevice,
     runtime: Option<tokio::runtime::Handle>,
@@ -8562,7 +8335,6 @@ struct DisplayStringContinuation {
     bytes: Vec<u8>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DisplayStringContinuation {
     fn resume_inner(
         &mut self,
@@ -8711,7 +8483,6 @@ impl DisplayStringContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for DisplayStringContinuation {
     fn resume(
         &mut self,
@@ -8731,7 +8502,6 @@ impl YieldingBifContinuation for DisplayStringContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct DisplayStringOutput {
     device: DisplayStringDevice,
     terminal: Option<std::fs::File>,
@@ -8739,7 +8509,6 @@ struct DisplayStringOutput {
     bytes: Vec<u8>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DisplayStringOutput {
     fn write(self) -> io::Result<()> {
         if let Some(error) = self.open_error {
@@ -8773,7 +8542,6 @@ to solve this you may need to enable legacy tiocsti\r\n\
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn display_string_error_text(error: &io::Error) -> String {
     let mut text = error.to_string();
     if let Some(errno) = error.raw_os_error() {
@@ -8785,12 +8553,10 @@ fn display_string_error_text(error: &io::Error) -> String {
     text
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct DisplayStringResumeRecipe {
     completion: dreamvm_error::DisplayStringCompletion,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for DisplayStringResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -8894,7 +8660,7 @@ mod display_write_tests {
 ///
 /// OTP source: `beam_bif_load.c::erts_internal_prepare_loading_2` and
 /// `beam_load.c::erts_prepare_loading`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "prepare_loading",
@@ -8974,7 +8740,6 @@ pub fn bif_prepare_loading_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_prepared_code_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -8990,7 +8755,7 @@ fn selected_prepared_code_exception<'call>(
 /// handle then returns `false`, while a second finish raises `badarg`.
 ///
 /// OTP source: `beam_bif_load.c::has_prepared_code_on_load_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "has_prepared_code_on_load",
@@ -9071,7 +8836,7 @@ pub fn bif_has_prepared_code_on_load_selected<'call>(
 /// The pinned OTP image returns its preload table in reverse build order.
 /// `erts_preloaded` in `erl_init.c` conses each `sys_preloaded()` entry, and
 /// the installed OTP 29.0.5 oracle fixes the resulting order below.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "pre_loaded", arity = 0, cost = 1)]
 pub fn bif_erlang_pre_loaded_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9150,7 +8915,7 @@ fn current_environment() -> std::sync::Arc<dreamvm_resources::env_store::EnvStor
 /// [`dreamvm_resources::env_store::EnvStore`]. VM construction seeds that
 /// table, and child processes spawned by `os:cmd` or ports inherit a snapshot.
 /// Neither reads nor writes go through the host C `environ` after construction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "env", arity = 0, cost = 10)]
 pub fn bif_os_env_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9176,7 +8941,6 @@ pub fn bif_os_env_0_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_env_charlist_bytes<'build>(
     builder: &mut dreamvm_bif_traits::NativeBuild<'_, 'build>,
     bytes: &[u8],
@@ -9196,7 +8960,6 @@ fn build_env_charlist_bytes<'build>(
     Ok(result)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_native_env_charlist<'build>(
     builder: &mut dreamvm_bif_traits::NativeBuild<'_, 'build>,
     value: &std::ffi::OsStr,
@@ -9216,28 +8979,10 @@ fn build_native_env_charlist<'build>(
 // os:getenv/{1,2}
 // ---------------------------------------------------------------------------
 
-/// `badarg` carrying OTP's `badopt` cause for an `os` BIF.
-///
-/// The cause selects a whole branch of `erl_kernel_errors:format_os_error/3`,
-/// so it decides WHICH arguments get an explanation, not just the wording:
-/// `os:set_signal/2` renders `*** argument 2: invalid signal handling option`
-/// under `badopt` and `*** argument 1: invalid signal name` without it. The two
-/// branches are mutually exclusive, so a missing cause does not merely lose a
-/// line -- it attributes the fault to the wrong argument.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn os_badopt() -> Exception {
-    let atom =
-        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
-    Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
-        (atom("cause"), atom("badopt")),
-        (atom("module"), atom("erl_kernel_errors")),
-    ]))
-}
-
 /// Decode one nested proper character list without constructing an owning term.
 /// Names reject `=` while values permit it; both reject NUL and invalid
 /// Unicode scalars, matching OTP's native environment conversion.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_env_string_arg(
     args: BifArgs<'_>,
     index: usize,
@@ -9319,7 +9064,7 @@ fn selected_env_string_arg(
 /// Selected `os:getenv/1` reads the VM environment.
 /// OTP's native filename conversion accepts nested proper character lists,
 /// including the empty list, and rejects binary names, NUL, and `=`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
 pub fn bif_os_getenv_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9367,7 +9112,6 @@ pub fn bif_os_getenv_1_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_os_getenv_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -9386,7 +9130,6 @@ fn selected_os_getenv_install_failure<'call>(
     selected_os_getenv_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_os_getenv_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -9408,7 +9151,7 @@ fn selected_os_getenv_exception<'call>(
 /// failure it raises `badarg`, otherwise returns `am_true`.  DREAM writes the
 /// VM-owned table instead of the C environ (see `bif_os_env_0` docs for why),
 /// matching the same argument validation and return value.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "putenv", arity = 2, cost = 10)]
 pub fn bif_os_putenv_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9439,7 +9182,7 @@ pub fn bif_os_putenv_2_selected<'call>(
 /// or not a node was removed, so `os_unsetenv` raises `badarg` only on key
 /// conversion failure and otherwise returns `am_true`.  DREAM matches: badarg
 /// on a bad key (non-string, or a key containing `=`), `true` otherwise.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "unsetenv", arity = 1, cost = 10)]
 pub fn bif_os_unsetenv_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9479,7 +9222,7 @@ pub fn bif_os_unsetenv_1_selected<'call>(
 /// destination. OTP's `os.erl` body delegates to `system_info(os_type)`; the
 /// selected runtime serves this existing BIF row directly until that general
 /// system-info query is a selected lexical provider.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "type", arity = 0, cost = 1)]
 pub fn bif_os_type_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9528,7 +9271,7 @@ pub fn bif_os_type_0_selected<'call>(
 /// `erts/emulator/sys/unix/sys.c::os_version`.
 /// Selected `os:version/0` uses the same host version source as the previous
 /// callback and installs the triple in the caller's destination.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "version", arity = 0, cost = 1)]
 pub fn bif_os_version_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9549,7 +9292,6 @@ pub fn bif_os_version_0_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_os_result_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -9578,7 +9320,7 @@ fn selected_os_result_exception<'call>(
 /// Same shape: `erlang:timestamp/0` in `erts/preloaded/src/erlang.erl`.
 /// Selected `os:timestamp/0` reads the same VM clock and builds OTP's
 /// `{MegaSecs, Secs, MicroSecs}` value in the caller's destination.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "timestamp", arity = 0, cost = 2)]
 pub fn bif_os_timestamp_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9617,7 +9359,7 @@ pub fn bif_os_timestamp_0_selected<'call>(
 /// Selected `os:getpid/0` builds the decimal process ID as a charlist. Each
 /// digit comes from the fixed-width OS PID, so no detached term or host string
 /// is needed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "getpid", arity = 0, cost = 1)]
 pub fn bif_os_getpid_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9659,7 +9401,7 @@ pub fn bif_os_getpid_0_selected<'call>(
 /// OTP sources: `erl_bif_os.c::os_set_signal_2` and platform
 /// `sys.c::erts_set_signal`. Windows rejects signal configuration, and Unix
 /// accepts only signals available on its platform.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "os", name = "set_signal", arity = 2, cost = 5)]
 pub fn bif_os_set_signal_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -9724,7 +9466,6 @@ pub fn bif_os_set_signal_2_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_os_signal_supported(signal: &str) -> bool {
     #[cfg(unix)]
     {
@@ -10030,7 +9771,7 @@ mod os_signal_watcher_tests {
 /// length, reject arithmetic overflow, reject a partial-byte subject, and
 /// finally check the byte range. Only then does the call prepare the opaque
 /// source recipe consumed by the destination build.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 3, cost = 1)]
 pub fn bif_binary_part_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -10039,7 +9780,6 @@ pub fn bif_binary_part_3_selected<'call>(
     selected_binary_part_3_body(call, args)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_binary_part_3_body<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -10078,7 +9818,7 @@ pub(crate) fn selected_binary_part_3_body<'call>(
 /// OTP validates the two-tuple wrapper before entering the common subject and
 /// scalar path. Tuple elements remain lexical loans and only their scalar
 /// integer classifications leave the callbacks.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 2, cost = 1)]
 pub fn bif_binary_part_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -10087,7 +9827,6 @@ pub fn bif_binary_part_2_selected<'call>(
     selected_binary_part_2_body(call, args)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_binary_part_2_body<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -10126,7 +9865,6 @@ pub(crate) fn selected_binary_part_2_body<'call>(
     selected_binary_part_return(call, args, byte_start, byte_len)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_part_access<T>(
     result: Result<Result<T, RegionSetTermProjectionRejection>, BifArgAccessRejection>,
 ) -> Result<T, ExceptionSpec> {
@@ -10144,7 +9882,6 @@ fn selected_binary_part_access<T>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_part_tuple_integer(
     args: BifArgs<'_>,
     index: usize,
@@ -10168,7 +9905,6 @@ fn selected_binary_part_tuple_integer(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_part_projection_failure(
     failure: RegionSetTermProjectionRejection,
 ) -> ExceptionSpec {
@@ -10182,7 +9918,6 @@ fn selected_binary_part_projection_failure(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_part_range(
     subject_bit_len: u64,
     mut byte_start: u64,
@@ -10214,7 +9949,6 @@ fn selected_binary_part_range(
     Some((byte_start, byte_len))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_part_start(start: TermIntegerSignMagnitude) -> Option<u64> {
     match start {
         TermIntegerSignMagnitude::Nonnegative(value) => Some(value),
@@ -10226,7 +9960,6 @@ fn selected_binary_part_start(start: TermIntegerSignMagnitude) -> Option<u64> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_part_return<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -10262,7 +9995,6 @@ fn selected_binary_part_return<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_part_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -10281,7 +10013,6 @@ fn selected_binary_part_install_failure<'call>(
     selected_binary_part_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_part_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -10304,7 +10035,7 @@ fn selected_binary_part_exception<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl::split_binary/2` (NIF stub);
 /// `erts/emulator/beam/binary.c::split_binary_2`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "split_binary", arity = 2, cost = 1)]
 pub fn bif_split_binary_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -10375,7 +10106,6 @@ pub fn bif_split_binary_2_selected<'call>(
 // A binary past the maximum UTF-8 byte extent cannot name an atom, even if
 // its contents are malformed; OTP checks that extent before decoding.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_to_atom<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -10522,7 +10252,7 @@ fn selected_binary_to_atom<'call>(
 /// Create an atom from a UTF-8 or Latin-1 resident binary after bounded
 /// decoding. The process capability admits the canonical name only after
 /// validation completes.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_atom",
@@ -10543,7 +10273,7 @@ pub fn bif_binary_to_atom_2_selected<'call>(
 ///
 /// Admission includes the allocate and nested call performed by OTP
 /// `erlang:binary_to_atom/1` before its two-argument conversion.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_atom",
@@ -10562,7 +10292,7 @@ pub fn bif_binary_to_atom_1_selected<'call>(
 
 /// Resolve a UTF-8 or Latin-1 binary against the process's canonical atom
 /// table without inserting a new name.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_existing_atom",
@@ -10584,7 +10314,7 @@ pub fn bif_binary_to_existing_atom_2_selected<'call>(
 ///
 /// Admission includes the allocate and nested call performed by OTP
 /// `erlang:binary_to_existing_atom/1` before its two-argument conversion.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_existing_atom",
@@ -10605,7 +10335,7 @@ pub fn bif_binary_to_existing_atom_1_selected<'call>(
 /// Selected `erlang:atom_to_binary/2` preserves OTP's atom-first validation
 /// and supports `utf8`, `unicode`, and `latin1`. The canonical atom's name is
 /// copied into a source-free byte buffer before destination installation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_binary", arity = 2, cost = 1)]
 pub fn bif_atom_to_binary_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -10701,7 +10431,7 @@ pub fn bif_atom_to_binary_2_selected<'call>(
 /// The real `erlang:list_to_integer/2` wrapper consumes this protocol and
 /// owns `error_info` as well as the big-integer fallback. The helper returns
 /// atoms as values on parse failure; it does not raise `badarg` itself.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "list_to_integer",
@@ -10719,16 +10449,14 @@ pub fn bif_erts_internal_list_to_integer_selected<'call>(
 }
 
 /// OTP 29 `big.c::digits_per_small_lookup` on its 64-bit word build.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const OTP_DIGITS_PER_SMALL: [u8; 35] = [
     59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
     12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
 ];
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedInternalListToIntegerSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedInternalListToIntegerSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -10764,7 +10492,6 @@ impl YieldingBifSeed for SelectedInternalListToIntegerSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum InternalIntegerPhase {
     Initial,
@@ -10772,7 +10499,6 @@ enum InternalIntegerPhase {
     Digits,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedInternalListToInteger {
     cursor: YieldingRootId,
     base_root: YieldingRootId,
@@ -10784,7 +10510,6 @@ struct SelectedInternalListToInteger {
     magnitude: u64,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedInternalListToInteger {
     fn atom(
         context: &mut YieldingResumeContext<'_>,
@@ -10823,7 +10548,6 @@ impl SelectedInternalListToInteger {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedInternalListToInteger {
     fn resume(
         &mut self,
@@ -10959,7 +10683,7 @@ fn digit_value(cp: i64, base: u32) -> Option<u32> {
 /// string:list_to_float("-1,5e2")   -> {-150.0,[]}
 /// string:list_to_float("3")        -> {error,no_float}
 /// ```
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "string",
     name = "list_to_float",
@@ -10976,10 +10700,8 @@ pub fn bif_string_list_to_float_1_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedStringListToFloatSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedStringListToFloatSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -11013,7 +10735,6 @@ impl YieldingBifSeed for SelectedStringListToFloatSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum StringFloatPhase {
     Sign,
@@ -11024,14 +10745,12 @@ enum StringFloatPhase {
     ExponentDigits,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum StringFloatResult {
     Error(&'static str),
     Number(f64, YieldingRootId),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedStringListToFloat {
     cursor: YieldingRootId,
     initial: bool,
@@ -11043,7 +10762,6 @@ struct SelectedStringListToFloat {
     result: Option<StringFloatResult>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedStringListToFloat {
     fn finish(&mut self, mut rest: YieldingRootId) {
         // OTP bif.c SAVE_E retains the cons whose head is the exponent marker.
@@ -11169,7 +10887,6 @@ impl SelectedStringListToFloat {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedStringListToFloat {
     fn resume(
         &mut self,
@@ -11205,7 +10922,7 @@ impl YieldingBifContinuation for SelectedStringListToFloat {
 /// With VM probes disabled, OTP ignores the tag value and returns
 /// `undefined`. DREAM has no VM probe substrate, so all selected tag getters
 /// and the setter share this exact fixed result.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_dt_undefined<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -11218,7 +10935,6 @@ fn selected_dt_undefined<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag", arity = 0, cost = 1)]
 pub fn bif_dt_get_tag_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11227,7 +10943,6 @@ pub fn bif_dt_get_tag_0_selected<'call>(
     selected_dt_undefined(call, args)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag_data", arity = 0, cost = 1)]
 pub fn bif_dt_get_tag_data_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11236,7 +10951,6 @@ pub fn bif_dt_get_tag_data_0_selected<'call>(
     selected_dt_undefined(call, args)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_put_tag", arity = 1, cost = 1)]
 pub fn bif_dt_put_tag_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11246,7 +10960,7 @@ pub fn bif_dt_put_tag_1_selected<'call>(
 }
 
 /// Selected lexical `erlang:dt_restore_tag/1` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_restore_tag", arity = 1, cost = 1)]
 pub fn bif_dt_restore_tag_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11273,7 +10987,7 @@ pub fn bif_dt_restore_tag_1_selected<'call>(
 }
 
 /// Selected lexical `erlang:dt_spread_tag/1` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_spread_tag", arity = 1, cost = 1)]
 pub fn bif_dt_spread_tag_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11301,7 +11015,7 @@ pub fn bif_dt_spread_tag_1_selected<'call>(
 
 /// The no-probe branch of OTP returns the original argument unchanged for
 /// both tag-data insertion helpers, including improper lists and non-iodata.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_dt_return_argument<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -11314,7 +11028,6 @@ fn selected_dt_return_argument<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "dt_prepend_vm_tag_data",
@@ -11328,7 +11041,6 @@ pub fn bif_dt_prepend_vm_tag_data_1_selected<'call>(
     selected_dt_return_argument(call, args)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_append_vm_tag_data", arity = 1, cost = 1)]
 pub fn bif_dt_append_vm_tag_data_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11337,7 +11049,6 @@ pub fn bif_dt_append_vm_tag_data_1_selected<'call>(
     selected_dt_return_argument(call, args)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_dt_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -11350,7 +11061,6 @@ fn selected_dt_exception<'call>(
 // Native coverage capability and mode queries
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_coverage_raise<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -11359,7 +11069,6 @@ fn selected_coverage_raise<'call>(
         .expect("coverage rejection leaves its exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_coverage_atom<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -11373,7 +11082,6 @@ fn selected_coverage_atom<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_coverage_argument_atom(
     args: BifArgs<'_>,
     index: usize,
@@ -11390,7 +11098,7 @@ fn selected_coverage_argument_atom(
 ///
 /// DREAM returns `false`, so OTP's `cover` module uses its form-patch path.
 /// OTP source: `erl_bif_coverage.c::code_coverage_support_0`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "code", name = "coverage_support", arity = 0, cost = 1)]
 pub fn bif_code_coverage_support_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11403,7 +11111,7 @@ pub fn bif_code_coverage_support_selected<'call>(
 ///
 /// Native instrumentation is unavailable. Setting an accepted mode does not
 /// change this value. OTP source: `erl_bif_coverage.c::code_get_coverage_mode_0`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "code", name = "get_coverage_mode", arity = 0, cost = 1)]
 pub fn bif_code_get_coverage_mode_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11416,7 +11124,7 @@ pub fn bif_code_get_coverage_mode_0_selected<'call>(
 ///
 /// A non-atom or unloaded module raises `badarg`. This query does not load
 /// code. OTP source: `erl_bif_coverage.c::code_get_coverage_mode_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "code",
     name = "get_coverage_mode",
@@ -11444,7 +11152,7 @@ pub fn bif_code_get_coverage_mode_1_selected<'call>(
 /// Raise `badarg`: DREAM has no natively instrumented module to query.
 ///
 /// OTP source: `erl_bif_coverage.c::code_get_coverage_2`, mode `NONE`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "code", name = "get_coverage", arity = 2, cost = 1)]
 pub fn bif_code_get_coverage_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11456,7 +11164,7 @@ pub fn bif_code_get_coverage_selected<'call>(
 /// Raise `badarg`: DREAM has no native coverage counters to reset.
 ///
 /// OTP source: `erl_bif_coverage.c::code_reset_coverage_1`, mode `NONE`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "code", name = "reset_coverage", arity = 1, cost = 1)]
 pub fn bif_code_reset_coverage_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -11471,7 +11179,7 @@ pub fn bif_code_reset_coverage_selected<'call>(
 /// `line_counters`. Other inputs raise `badarg`. The reported mode remains
 /// `none`. OTP source for mode admission:
 /// `erl_bif_coverage.c::code_set_coverage_mode_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "code", name = "set_coverage_mode", arity = 1, cost = 1)]
 pub fn bif_code_set_coverage_mode_selected<'call>(
     call: &mut NativeCall<'call>,

@@ -14,6 +14,11 @@ The crate owns BIF behavior and registration. It does not own bytecode
 dispatch, process scheduling, distribution driving, or the higher-level OTP
 services that call these BIFs.
 
+Canonical lexical providers and destination-owned native results are the
+ordinary runtime authority. The inverse owning-term providers and their
+selector are absent. Unrelated regular-expression FFI and observability
+features retain their existing boundaries.
+
 The selected module visibility providers live in `visibility`: `module_loaded/1`
 and `check_old_code/1` validate atom arguments, while `loaded/0` returns the
 published current and logically visible old module names. A borrowed exact
@@ -186,8 +191,8 @@ overlay. `BifEntryView` exposes the resolution provenance. `ProcessBifTable`
 uses the same overlay for both its process and environment poles and retains a
 parallel cold inspection view, leaving the hot slot as model plus body.
 
-Under `term-heap-kernel-migration`, the stateless table contains only the
-selected `dreamvm-bif-traits::BifRegistration`. Both dispatch and dynamic cost
+The ordinary stateless table contains only canonical
+`dreamvm-bif-traits::BifRegistration` rows. Both dispatch and dynamic cost
 evaluation borrow the same lexical `BifArgs` cohort, with no `[Term]` overload
 or shadow array. Dispatch validates synchronous terminal installation and
 isolates a body panic by staging `ExceptionSpec::RustPanic`. Invalid handles,

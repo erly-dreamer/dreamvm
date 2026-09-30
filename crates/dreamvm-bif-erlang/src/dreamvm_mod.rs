@@ -10,52 +10,47 @@
 //! `erlang:resource_info` to differentially match. It is a purely additive
 //! extension (pure-BEAM code never calls `dreamvm:*`).
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_bif_traits::EnvOps;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_bif_traits::NativeSpawnError;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeExitBuild, NativeOutcome,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::NativeOutcome;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     MailboxAwaitStart, MailboxMessagePath, MailboxMessageResumeContext, MailboxResumeContext,
     MailboxResumeDisposition, MailboxResumeRecipe, ResumeFailure as MailboxResumeFailure,
 };
 use dreamvm_resources::{resource_info_all, resource_info_one};
 use dreamvm_term::Pid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{OffHeapTerm, Term};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 use erly_symbols::Atom;
-
-/// An untabled, content-addressed atom term from a first-party name. No interner
-/// (the name is compile-time / registry data, bounded by the type set, never by
-/// input), so it needs no atom table.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom(name: &str) -> Term {
-    Term::atom(Atom::known(name))
-}
 
 /// Enumerate native process identities in immutable pages of at most 256 rows.
 /// Pass the returned continuation to `dreamvm:native_info/1` to resume the same
 /// snapshot. Later process starts and exits do not change its remaining rows.
 ///
 /// stability: experimental
-#[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "dreamvm", name = "native_info", arity = 0, cost = 1, wants_process = true)]
+
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm",
+    name = "native_info",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_native_info_0_selected<'call>(
-    caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
     process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
-    stage_native_info(caller, call, args, process, dreamvm_process::process_bif::SelectedNativeInfoQuery::Enumerate)
+    stage_native_info(
+        caller,
+        call,
+        args,
+        process,
+        dreamvm_process::process_bif::SelectedNativeInfoQuery::Enumerate,
+    )
 }
 
 /// Read native-only process metadata, or resume an immutable enumeration.
@@ -63,66 +58,117 @@ pub fn bif_native_info_0_selected<'call>(
 /// closed, wrong-type, and foreign-VM continuations raise `badarg`.
 ///
 /// stability: experimental
-#[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "dreamvm", name = "native_info", arity = 1, cost = 1, wants_process = true)]
+
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm",
+    name = "native_info",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
 pub fn bif_native_info_1_selected<'call>(
-    caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
     process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
-    use dreamvm_process::process_bif::{SelectedNativeInfoQuery as Query, SelectedNativeInfoSnapshot};
+    use dreamvm_process::process_bif::{
+        SelectedNativeInfoQuery as Query, SelectedNativeInfoSnapshot,
+    };
     let parsed = args.with_term_ref(0, |value| {
-        if let Some(pid) = value.with_pid(Clone::clone)? { return Ok(Some(Query::Pid(pid))); }
-        if value.tuple_arity()? != Some(3) { return Ok(None); }
-        let tag = value.with_tuple_element(0, |tag| tag.as_atom())?.transpose()?;
-        if !matches!(tag, Some(Some(ref tag)) if tag.as_str() == "$dreamvm_native_info_cont") { return Ok(None); }
-        let retained = value.with_tuple_element(1, |value| value.retain_resource())?.transpose()?;
-        let Some(Some(retained)) = retained else { return Ok(None); };
-        let Ok(snapshot) = dreamvm_resources::Resource::<SelectedNativeInfoSnapshot>::from_resource_ref(&retained) else { return Ok(None); };
-        let valid = snapshot.with_value(|snapshot| snapshot.belongs_to(process.native_info_identity_domain())).unwrap_or(false);
-        if !valid { return Ok(None); }
+        if let Some(pid) = value.with_pid(Clone::clone)? {
+            return Ok(Some(Query::Pid(pid)));
+        }
+        if value.tuple_arity()? != Some(3) {
+            return Ok(None);
+        }
+        let tag = value
+            .with_tuple_element(0, |tag| tag.as_atom())?
+            .transpose()?;
+        if !matches!(tag, Some(Some(ref tag)) if tag.as_str() == "$dreamvm_native_info_cont") {
+            return Ok(None);
+        }
+        let retained = value
+            .with_tuple_element(1, |value| value.retain_resource())?
+            .transpose()?;
+        let Some(Some(retained)) = retained else {
+            return Ok(None);
+        };
+        let Ok(snapshot) =
+            dreamvm_resources::Resource::<SelectedNativeInfoSnapshot>::from_resource_ref(&retained)
+        else {
+            return Ok(None);
+        };
+        let valid = snapshot
+            .with_value(|snapshot| snapshot.belongs_to(process.native_info_identity_domain()))
+            .unwrap_or(false);
+        if !valid {
+            return Ok(None);
+        }
         let offset = value.with_tuple_element(2, |value| value.as_small())?;
-        let Some(Some(offset)) = offset else { return Ok(None); };
-        let Ok(offset) = usize::try_from(offset) else { return Ok(None); };
+        let Some(Some(offset)) = offset else {
+            return Ok(None);
+        };
+        let Ok(offset) = usize::try_from(offset) else {
+            return Ok(None);
+        };
         Ok::<_, RegionSetTermProjectionRejection>(Some(Query::Continue { snapshot, offset }))
     });
     let query = match parsed {
         Ok(Ok(Some(query))) => query,
-        Ok(Ok(None)) => return call.raise(ExceptionSpec::Badarg).expect("invalid native-info input leaves the exception terminal available"),
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("invalid native-info input leaves the exception terminal available");
+        }
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
         | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
-            return call.raise(ExceptionSpec::SystemLimit).expect("native-info allocation refusal leaves the exception terminal available");
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("native-info allocation refusal leaves the exception terminal available");
         }
-        _ => return call.raise(ExceptionSpec::RustPanic).expect("failed native-info projection leaves the exception terminal available"),
+        _ => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("failed native-info projection leaves the exception terminal available");
+        }
     };
     stage_native_info(caller, call, args, process, query)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn stage_native_info<'call>(
-    caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
     process: &mut dreamvm_process::ProcessBifContext<'_>,
     query: dreamvm_process::process_bif::SelectedNativeInfoQuery,
 ) -> NativeOutcome<'call> {
     if process.current_pid() != Some(caller) {
-        return call.raise(ExceptionSpec::RustPanic).expect("mismatched native-info caller leaves the exception terminal available");
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("mismatched native-info caller leaves the exception terminal available");
     }
-    let outcome = call.return_atom(args, Atom::known("ok")).unwrap_or_else(|rejection| {
-        let exception = match rejection {
-            NativeCallInstallRejection::Allocation
-            | NativeCallInstallRejection::Build(
-                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
-            ) => ExceptionSpec::SystemLimit,
-            _ => ExceptionSpec::RustPanic,
-        };
-        call.raise(exception).expect("refused native-info terminal remains available")
-    });
+    let outcome = call
+        .return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|rejection| {
+            let exception = match rejection {
+                NativeCallInstallRejection::Allocation
+                | NativeCallInstallRejection::Build(
+                    RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+                ) => ExceptionSpec::SystemLimit,
+                _ => ExceptionSpec::RustPanic,
+            };
+            call.raise(exception)
+                .expect("refused native-info terminal remains available")
+        });
     if matches!(&outcome, NativeOutcome::Return(_)) {
-        process.select_native_info(query).expect("one process BIF stages at most one effect");
+        process
+            .select_native_info(query)
+            .expect("one process BIF stages at most one effect");
     }
     outcome
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_get_state_target(args: BifArgs<'_>) -> Result<Pid, ()> {
     args.with_term_ref(0, |target| target.with_pid(Clone::clone))
         .map_err(|_| ())?
@@ -130,7 +176,6 @@ fn selected_get_state_target(args: BifArgs<'_>) -> Result<Pid, ()> {
         .ok_or(())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_get_state_timeout(args: BifArgs<'_>) -> Result<Option<u64>, ()> {
     args.with_term_ref(1, |timeout| {
         if let Some(milliseconds) = timeout.as_small() {
@@ -144,7 +189,6 @@ fn selected_get_state_timeout(args: BifArgs<'_>) -> Result<Option<u64>, ()> {
     .map_err(|_| ())?
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_selected_get_state_undefined<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     roots: dreamvm_term::TermBuildRootCohort<'build>,
@@ -156,7 +200,6 @@ fn build_selected_get_state_undefined<'build>(
     builder.select_result(value)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_selected_get_state_busy<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     roots: dreamvm_term::TermBuildRootCohort<'build>,
@@ -168,7 +211,6 @@ fn build_selected_get_state_busy<'build>(
     builder.select_result(value)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_selected_get_state_interrupted<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     roots: dreamvm_term::TermBuildRootCohort<'build>,
@@ -180,7 +222,6 @@ fn build_selected_get_state_interrupted<'build>(
     builder.select_result(value)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_selected_get_state_invalid_reply<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     roots: dreamvm_term::TermBuildRootCohort<'build>,
@@ -200,10 +241,8 @@ fn build_selected_get_state_invalid_reply<'build>(
     builder.select_result(result)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedGetStateMailboxRecipe;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl MailboxResumeRecipe for SelectedGetStateMailboxRecipe {
     fn resume_message(
         self: Box<Self>,
@@ -263,7 +302,7 @@ impl MailboxResumeRecipe for SelectedGetStateMailboxRecipe {
 /// unrelated mailbox message.
 ///
 /// stability: experimental
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_native",
     name = "get_state",
@@ -305,7 +344,7 @@ pub fn bif_dreamvm_native_get_state_1_selected<'call>(
 /// `infinity`.
 ///
 /// stability: experimental
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_native",
     name = "get_state",
@@ -350,7 +389,6 @@ pub fn bif_dreamvm_native_get_state_2_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_resource_info_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -359,7 +397,6 @@ fn selected_resource_info_exception<'call>(
         .expect("a rejected resource_info call leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_resource_info_install_failure<'call>(
     call: &mut NativeCall<'call>,
     rejection: NativeCallInstallRejection,
@@ -387,7 +424,7 @@ fn selected_resource_info_install_failure<'call>(
 /// with the same resource label contribute to one count.
 ///
 /// stability: candidate
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 0, cost = 1)]
 pub fn bif_dreamvm_resource_info_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -417,7 +454,7 @@ pub fn bif_dreamvm_resource_info_0_selected<'call>(
 /// identity. A non-atom is `badarg` and never enters the resource registry.
 ///
 /// stability: candidate
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 1, cost = 1)]
 pub fn bif_dreamvm_resource_info_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -473,7 +510,7 @@ pub fn bif_dreamvm_resource_info_1_selected<'call>(
 ///
 /// stability: experimental -- the map is still growing (the `08-observability.md`
 /// wait-profile fields are not in it yet), so the shape is not settled.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "dreamvm",
     name = "blocking_pool_info",
@@ -510,218 +547,3 @@ pub fn bif_dreamvm_blocking_pool_info_0_selected<'call>(
 // ---------------------------------------------------------------------------
 // dreamvm:spawn_native -- the daemon's native-child front door (v0.8)
 // ---------------------------------------------------------------------------
-
-/// `dreamvm:native_types/0` -- every native child type this binary can spawn.
-///
-/// A list of atoms, the key set `dreamvm:spawn_native/2,3` accepts. Empty on a
-/// node with no native host installed (a plain `dreamvm` daemon with no
-/// compiled-in native crates), which is the honest answer, not an error.
-///
-/// stability: experimental
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "dreamvm",
-    name = "native_types",
-    arity = 0,
-    cost = 1,
-    wants_env = true
-)]
-pub fn bif_dreamvm_native_types_0(env: &mut dyn EnvOps) -> Result<Term, Exception> {
-    let mut list = Term::nil();
-    for ty in env.native_types().iter().rev() {
-        list = Term::cons(atom(ty), list);
-    }
-    Ok(list)
-}
-
-/// `dreamvm:spawn_native/2` -- start a native (Rust) child process, linked to
-/// the caller. `dreamvm:spawn_native/3` additionally registers a name.
-///
-/// ```erlang
-/// {ok, Pid} = dreamvm:spawn_native(my_planner, InitArgs).
-/// {ok, Pid} = dreamvm:spawn_native(my_planner, InitArgs, planner).
-/// ```
-///
-/// This is THE user-facing door onto every native-process substrate v0.8 built:
-/// before it, the gen_server / supervisor / async / thread homes were reachable
-/// only from the Rust embedding API's own in-process `Scheduler`, so an Elixir
-/// or Erlang app running in the shipped daemon could not put a Rust process in
-/// its supervision tree at all.
-///
-/// It is `start_link`-shaped on purpose -- the child is linked to the caller
-/// INSIDE the spawn factory, before the reply is sent -- so it drops straight
-/// into an OTP supervisor's child spec:
-///
-/// ```elixir
-/// %{id: :planner, start: {:dreamvm, :spawn_native, [:my_planner, [], :planner]}}
-/// ```
-///
-/// Errors follow the OTP start contract rather than raising: `{error,
-/// {already_started, Pid}}` on a name collision, `{error, Reason}` on an `init`
-/// failure. Two conditions DO raise, because they are caller bugs rather than
-/// start failures: a non-atom type (`badarg`), and an unknown type
-/// (`{unknown_native_type, Type, Known}` -- the message names every type the
-/// binary registers, because the cause is a typo or a native crate that was
-/// never linked in). A node with no native host installed answers `notsup`.
-/// Fiber homes acknowledge body init before returning success. Their body runs
-/// on later scheduler slots while an off-scheduler bridge waits, so the
-/// scheduler thread never blocks. The daemon's pre-relocation boot phase is the
-/// one explicit exception: the design forbids polling a fiber before the
-/// scheduler reaches its final OS thread, so boot-time fiber children
-/// acknowledge after pid/name/link creation and begin running after relocation.
-///
-/// stability: experimental
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "dreamvm",
-    name = "spawn_native",
-    arity = 2,
-    cost = 100,
-    wants_env = true
-)]
-pub fn bif_dreamvm_spawn_native_2(
-    env: &mut dyn EnvOps,
-    native_type: Term,
-    init_args: Term,
-) -> Result<NativeOutcome, Exception> {
-    spawn_native(env, native_type, init_args, None)
-}
-
-/// `dreamvm:spawn_native/3` -- [`bif_dreamvm_spawn_native_2`] with a registered
-/// name, applied to the child atomically BEFORE its `init` runs (OTP's
-/// `gen:init_it` contract).
-///
-/// stability: experimental
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "dreamvm",
-    name = "spawn_native",
-    arity = 3,
-    cost = 100,
-    wants_env = true
-)]
-pub fn bif_dreamvm_spawn_native_3(
-    env: &mut dyn EnvOps,
-    native_type: Term,
-    init_args: Term,
-    name: Term,
-) -> Result<NativeOutcome, Exception> {
-    let name = name
-        .as_atom()
-        .ok_or_else(Exception::badarg_no_interner)?
-        .atom()
-        .clone();
-    spawn_native(env, native_type, init_args, Some(name))
-}
-
-/// The shared body of `spawn_native/2,3`.
-///
-/// The first production consumer of the `Env` facade: `self_pid` names the link
-/// target, `native_spawner` reaches the installed C1 seam, and (for the named
-/// form) `whereis` answers OTP's `{already_started, Pid}` before a request is
-/// ever issued.
-///
-/// Returns a TRAP, never a synchronous pid: the child factory needs
-/// `&mut Scheduler`, which only exists at a slot boundary, and this BIF is
-/// running INSIDE a slot. See `dreamvm_bif_traits::NativeSpawner`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn spawn_native(
-    env: &mut dyn EnvOps,
-    native_type: Term,
-    init_args: Term,
-    name: Option<Atom>,
-) -> Result<NativeOutcome, Exception> {
-    let ty = native_type
-        .as_atom()
-        .ok_or_else(Exception::badarg_no_interner)?
-        .atom()
-        .as_str()
-        .to_owned();
-
-    // The name defaults to the TYPE atom: a native child type is a singleton
-    // service unless the caller says otherwise, which is what a supervision-tree
-    // entry wants. Two `spawn_native/2`s of one type therefore collide, exactly
-    // as two `start_link`s of a named gen_server do -- pass a name to /3 for
-    // multiple instances.
-    let name = name.unwrap_or_else(|| Atom::known(&ty));
-
-    // OTP's gen:init_it checks the name BEFORE starting anything. Answering here
-    // (rather than letting the factory's register fail) means a collision costs
-    // no spawn and no scheduler round-trip.
-    if let Some(existing) = env.whereis(&name) {
-        return Ok(NativeOutcome::Return(error_tuple(Term::tuple2(
-            atom("already_started"),
-            Term::pid(existing),
-        ))));
-    }
-
-    let init_args = OffHeapTerm::detach(&init_args);
-    let spawn = match env.request_native_spawn(&ty, init_args, Some(name)) {
-        Ok(spawn) => spawn,
-        Err(NativeSpawnError::NotSupported) => {
-            return Ok(NativeOutcome::Return(error_tuple(atom("notsup"))));
-        }
-        Err(NativeSpawnError::UnknownType { requested, known }) => {
-            let known_list = known
-                .iter()
-                .rev()
-                .fold(Term::nil(), |acc, k| Term::cons(atom(k), acc));
-            return Err(Exception::error(Term::tuple3(
-                atom("unknown_native_type"),
-                atom(&requested),
-                known_list,
-            )));
-        }
-        Err(NativeSpawnError::SchedulerGone) => {
-            return Ok(NativeOutcome::Return(error_tuple(atom("shutdown"))));
-        }
-    };
-
-    // Park the caller. The scheduler drains the request at its next slot
-    // boundary, runs the factory under `&mut Scheduler`, and answers here.
-    let fut: std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-    > = Box::pin(await_native_spawn(spawn));
-    Ok(NativeOutcome::Trap(fut))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-async fn await_native_spawn(
-    spawn: dreamvm_bif_traits::NativeSpawnFuture,
-) -> Result<Term, Exception> {
-    // The VM polls this future from a synchronous scheduler drive. Disable
-    // Tokio's cooperative budget for the receiver while preserving its normal
-    // wake behavior for off-slot callers that await it directly.
-    Ok(match tokio::task::unconstrained(spawn).await {
-        Ok(pid) => Term::tuple2(atom("ok"), Term::pid(pid)),
-        Err(reason) => error_tuple(reason.into_term()),
-    })
-}
-
-/// `{error, Reason}` -- the OTP start-function failure shape.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn error_tuple(reason: Term) -> Term {
-    Term::tuple2(atom("error"), reason)
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_spawn_returns_the_exact_factory_reason() {
-        let reason = Term::tuple2(atom("rejected"), Term::int(17));
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tx.send(Err(OffHeapTerm::detach(&reason)))
-            .expect("receiver remains live");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("runtime builds");
-        let spawn: dreamvm_bif_traits::NativeSpawnFuture =
-            Box::pin(async move { rx.await.expect("native spawn producer remains live") });
-        let reply = runtime
-            .block_on(await_native_spawn(spawn))
-            .expect("native spawn reply is a value");
-        assert_eq!(reply, error_tuple(reason));
-    }
-}

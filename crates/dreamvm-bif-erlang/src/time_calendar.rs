@@ -44,9 +44,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 #[cfg(not(unix))]
 use chrono::TimeZone;
 use chrono::{Datelike, Local, Timelike, Utc};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermRef};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::RegionSetTermProjectionRejection;
 
 // ---------------------------------------------------------------------------
@@ -180,7 +180,7 @@ fn monotonic_now_us() -> i64 {
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:5082` (NIF stub);
 /// real body in `erts/emulator/beam/bif.c` `now_0`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "now", arity = 0, cost = 2)]
 pub fn bif_erlang_now_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -202,7 +202,7 @@ pub fn bif_erlang_now_0_selected<'call>(
 /// OTP source: `erlang:timestamp/0` is defined in `erlang.erl` as
 /// `erlang:now()` conceptually but without the strictly-increasing patch;
 /// the BEAM emulator exposes it via a separate NIF stub.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "timestamp", arity = 0, cost = 2)]
 pub fn bif_erlang_timestamp_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -211,7 +211,6 @@ pub fn bif_erlang_timestamp_0_selected<'call>(
     selected_timestamp_result(call, args, os_system_time_us())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_timestamp_result<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -240,7 +239,7 @@ fn selected_timestamp_result<'call>(
 ///
 /// OTP source: `bif.c` `date_0` (NIF stub in `erlang.erl:5093`). Uses the
 /// host's timezone via `chrono::Local`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "date", arity = 0, cost = 1)]
 pub fn bif_erlang_date_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -270,7 +269,7 @@ pub fn bif_erlang_date_0_selected<'call>(
 ///
 /// OTP source: `bif.c` `time_0` (NIF stub in `erlang.erl:5095`). Uses the
 /// host's timezone via `chrono::Local`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time", arity = 0, cost = 1)]
 pub fn bif_erlang_time_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -300,7 +299,7 @@ pub fn bif_erlang_time_0_selected<'call>(
 ///
 /// OTP source: `bif.c` `localtime_0` (NIF stub in `erlang.erl:5097`). Uses
 /// `chrono::Local` for the host timezone.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "localtime", arity = 0, cost = 1)]
 pub fn bif_erlang_localtime_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -329,7 +328,7 @@ pub fn bif_erlang_localtime_0_selected<'call>(
 ///
 /// OTP source: `bif.c` `universaltime_0` (NIF stub in `erlang.erl:5099`).
 /// Returns the current wall-clock time as a nested tuple in UTC.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "universaltime", arity = 0, cost = 1)]
 pub fn bif_erlang_universaltime_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -350,7 +349,6 @@ pub fn bif_erlang_universaltime_0_selected<'call>(
     )
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_datetime_result<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -383,7 +381,7 @@ pub(crate) fn selected_datetime_result<'call>(
 ///
 /// OTP's `erlang.erl` /1 wrapper calls the /2 BIF with `undefined`, which
 /// passes `tm_isdst = -1` to the host `mktime` conversion.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "localtime_to_universaltime",
@@ -404,7 +402,7 @@ pub fn bif_erlang_localtime_to_universaltime_1_selected<'call>(
 /// Invalid datetime tuples and unrecognized hints raise `badarg`.
 /// The selected provider passes the hint to host `mktime` through
 /// `time_calendar_ffi`, including forced DST and nonexistent local times.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "localtime_to_universaltime",
@@ -439,7 +437,6 @@ pub fn bif_erlang_localtime_to_universaltime_2_selected<'call>(
     selected_localtime_to_universaltime(call, args, hint)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_localtime_to_universaltime<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -594,7 +591,7 @@ fn zone_offsets_for_year(year: i32) -> (i32, i32) {
 /// as [`civil_to_days`]. Verified against OTP:
 /// `erlang:universaltime_to_posixtime({{1970,1,1},{0,0,0}}) = 0`,
 /// `erlang:universaltime_to_posixtime({{2023,11,14},{22,13,20}}) = 1700000000`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "universaltime_to_posixtime",
@@ -634,7 +631,6 @@ pub fn bif_erlang_universaltime_to_posixtime_1_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_calendar_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -643,7 +639,6 @@ fn selected_calendar_exception<'call>(
         .expect("rejected calendar result leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_datetime_fields(
     datetime: TermRef<'_>,
 ) -> Result<Option<(i64, u32, u32, u32, u32, u32)>, RegionSetTermProjectionRejection> {
@@ -681,7 +676,6 @@ pub(crate) fn selected_datetime_fields(
     )))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_calendar_triplet(
     tuple: TermRef<'_>,
     min: [i64; 3],
@@ -720,7 +714,7 @@ fn posix_to_utc_fields(secs: i64) -> [i64; 6] {
 
 /// Selected `erlang:is_builtin/3` projects only immediate atom and small
 /// operands. OTP accepts negative small arities and returns `false` for them.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_builtin", arity = 3, cost = 1)]
 pub fn bif_erlang_is_builtin_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -766,33 +760,5 @@ pub fn bif_erlang_is_builtin_3_selected<'call>(
         Err(rejection) => call
             .raise(crate::arith::selected_install_exception(rejection))
             .expect("rejected is_builtin result leaves the terminal available"),
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-
-    // -- civil_to_days round-trip --
-
-    #[test]
-    fn civil_to_days_epoch() {
-        assert_eq!(civil_to_days(1970, 1, 1), 0);
-    }
-
-    #[test]
-    fn civil_to_days_round_trip() {
-        use crate::stdlib::days_to_civil_pub;
-        // Spot-check a handful of known dates.
-        for &(y, m, d) in &[
-            (1970i64, 1u32, 1u32),
-            (2023, 11, 14),
-            (2000, 2, 29),  // leap year
-            (1969, 12, 31), // day -1
-        ] {
-            let days = civil_to_days(y, m, d);
-            let (ry, rm, rd) = days_to_civil_pub(days);
-            assert_eq!((ry, rm, rd), (y, m, d), "round-trip for {y}-{m:02}-{d:02}");
-        }
     }
 }

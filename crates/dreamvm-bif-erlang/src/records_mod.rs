@@ -29,15 +29,13 @@
 //! OTP source: `lib/stdlib/src/records.erl`, `lib/stdlib/src/io_lib.erl`
 //! (`write_record/4`), OTP 29.0.5.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_failure<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -46,7 +44,6 @@ fn selected_failure<'call>(
         .expect("a rejected record call leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_projection_failure(rejection: RegionSetTermProjectionRejection) -> ExceptionSpec {
     match rejection {
         RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
@@ -54,7 +51,6 @@ fn selected_projection_failure(rejection: RegionSetTermProjectionRejection) -> E
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_access_failure(rejection: BifArgAccessRejection) -> ExceptionSpec {
     match rejection {
         BifArgAccessRejection::Projection(rejection) => selected_projection_failure(rejection),
@@ -62,7 +58,6 @@ fn selected_access_failure(rejection: BifArgAccessRejection) -> ExceptionSpec {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_install_failure(rejection: NativeCallInstallRejection) -> ExceptionSpec {
     match rejection {
         NativeCallInstallRejection::Allocation
@@ -75,7 +70,7 @@ fn selected_install_failure(rejection: NativeCallInstallRejection) -> ExceptionS
 
 /// `records:get_module(Record) -> module()`.
 /// Invalid records raise `badarg`, as in pinned OTP 29.0.5.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "records", name = "get_module", arity = 1, cost = 1)]
 pub fn bif_records_get_module_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -96,7 +91,7 @@ pub fn bif_records_get_module_selected<'call>(
 }
 
 /// `records:get_name(Record) -> atom()`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "records", name = "get_name", arity = 1, cost = 1)]
 pub fn bif_records_get_name_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -120,7 +115,7 @@ pub fn bif_records_get_name_selected<'call>(
 ///
 /// Declaration order, which is the order `NativeRecord::fields` preserves and
 /// the order `write_record/4` prints.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "records", name = "get_field_names", arity = 1, cost = 1)]
 pub fn bif_records_get_field_names_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -159,7 +154,7 @@ pub fn bif_records_get_field_names_selected<'call>(
 }
 
 /// `records:is_exported(Record) -> boolean()`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "records", name = "is_exported", arity = 1, cost = 1)]
 pub fn bif_records_is_exported_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -183,7 +178,7 @@ pub fn bif_records_is_exported_selected<'call>(
 ///
 /// An absent field is `badarg`, matching OTP: `records:get(y, #test:a{x = 1})`
 /// raises rather than answering `undefined`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "records", name = "get", arity = 2, cost = 1)]
 pub fn bif_records_get_selected<'call>(
     call: &mut NativeCall<'call>,

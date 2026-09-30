@@ -26,7 +26,7 @@ test-observability = [
 [dependencies]
 num-bigint = { workspace = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", features = ["term-heap-kernel-migration"] }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 # Embedded archive metadata is rendered through the same `#file_info{}`
 # marshalling and option semantics as the on-disk prim_file surface.

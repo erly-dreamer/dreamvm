@@ -41,182 +41,12 @@
 //! no timestamp option was given, OTP still uses the default NOW form. So the
 //! emitter always appends a timestamp, defaulting to `TRACE_TS_NOW`.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_trace::flags as trace_flags;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_trace::message::timestamp_term;
 use erly_symbols::Atom;
 
 use crate::vm_registries::VmRegistries;
 
-/// Intern a named atom term.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom(s: &str) -> Term {
-    Term::atom(Atom::from_utf8(s.as_bytes()).expect("static profile atom"))
-}
-
-/// Resolve the timestamp-type bit selected by the `system_profile/2` option
-/// list. OTP defaults to the NOW (`{MS,S,US}`) form when no timestamp option is
-/// present; `monotonic_timestamp` / `strict_monotonic_timestamp` select the
-/// alternate forms (`erl_bif_trace.c:3843-3850`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn ts_type_from_options(options: &Term) -> u32 {
-    let mut cur = options.clone();
-    while let ReprView::Cons(head, cell_t) = cur.view() {
-        if let ReprView::Atom(a) = head.view() {
-            match a.atom().as_str() {
-                "monotonic_timestamp" => return trace_flags::TRACE_TS_MONOTONIC,
-                "strict_monotonic_timestamp" => return trace_flags::TRACE_TS_STRICT_MONOTONIC,
-                "timestamp" => return trace_flags::TRACE_TS_NOW,
-                _ => {}
-            }
-        }
-        let tail = cell_t.clone();
-        cur = tail;
-    }
-    // Default: the NOW triple form (OTP `erts_system_profile_ts_type` default).
-    trace_flags::TRACE_TS_NOW
-}
-
-/// True if `options` requests the given activity atom (e.g. `runnable_procs`,
-/// `scheduler`). The option list is a flat list of atoms.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn options_request(options: &Term, activity: &str) -> bool {
-    let mut cur = options.clone();
-    while let ReprView::Cons(head, cell_t) = cur.view() {
-        if let ReprView::Atom(a) = head.view()
-            && a.atom().as_str() == activity
-        {
-            return true;
-        }
-        let tail = cell_t.clone();
-        cur = tail;
-    }
-    false
-}
-
-/// Build the timestamp term for a profile message. Always present (the profile
-/// tuple has a dedicated timestamp slot), defaulting to the NOW form.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn profile_timestamp(ts_type: u32) -> Term {
-    timestamp_term(ts_type).unwrap_or_else(|| {
-        // `ts_type` is always one of the three valid forms here, so this branch
-        // is unreachable in practice; fall back to NOW defensively.
-        timestamp_term(trace_flags::TRACE_TS_NOW).expect("NOW timestamp form is always buildable")
-    })
-}
-
-/// `true` if a profiler is registered with `runnable_procs` requested. The
-/// scheduler checks this before building the (possibly non-trivial) `{M,F,A}`
-/// `where` term, so the hot path pays nothing when no profiler is attached.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn runnable_procs_active(vm: &VmRegistries) -> bool {
-    // Cheap gate first: the common case (no profiler attached) pays one relaxed
-    // atomic load instead of an RwLock read + two clones. Called per schedule
-    // event, so this is the hot one.
-    if !crate::trace::system_profile_is_active_on(vm) {
-        return false;
-    }
-    crate::trace::system_profile_target_on(vm)
-        .map(|(_, opts)| options_request(&opts, "runnable_procs"))
-        .unwrap_or(false)
-}
-
-/// Emit a `runnable_procs` profile message:
-/// `{profile, Pid, Activity, Where, Ts}`.
-///
-/// `activity` is `"active"` or `"inactive"`. `where_term` is the process's
-/// current `{M, F, A}` tuple, or the integer `0` when no current MFA is
-/// resolvable (OTP's `am_undefined` -> `make_small(0)` fallback). The caller
-/// builds `where_term`; passing the `undefined` atom is normalised to `0` here
-/// so a scheduler that has only `mfa_term_at_ip` (which yields `undefined`) gets
-/// the OTP-faithful `0`.
-///
-/// No-op unless a profiler is registered and `runnable_procs` was requested.
-///
-/// OTP: `erts/emulator/beam/erl_trace.c::profile_runnable_proc`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn emit_runnable_proc(
-    vm: &VmRegistries,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    pid: &dreamvm_term::Pid,
-    activity: &str,
-    where_term: Term,
-) {
-    if !crate::trace::system_profile_is_active_on(vm) {
-        return;
-    }
-    let Some((profiler, options)) = crate::trace::system_profile_target_on(vm) else {
-        return;
-    };
-    if !options_request(&options, "runnable_procs") {
-        return;
-    }
-    // Normalise the `undefined` atom to the integer 0 (OTP's no-MFA form).
-    let where_term = match where_term.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "undefined" => Term::int(0),
-        _ => where_term,
-    };
-    let ts = profile_timestamp(ts_type_from_options(&options));
-    let Some(pid) = table.resident_pid(pid) else {
-        return;
-    };
-    let msg = Term::tuple(vec![
-        atom("profile"),
-        Term::pid(pid),
-        atom(activity),
-        where_term,
-        ts,
-    ]);
-    // The profiler is VM-wide and may live on a sibling scheduler. Routed
-    // delivery also wakes it when it is parked on `receive`.
-    table.deliver_routed(&profiler, msg);
-}
-
-/// Emit a `scheduler` profile message:
-/// `{profile, scheduler, SchedulerId, Activity, ActiveCount, Ts}`.
-///
-/// `activity` is `"active"` or `"inactive"`. `active_count` is the number of
-/// schedulers currently active after this transition.
-///
-/// No-op unless a profiler is registered and `scheduler` was requested.
-///
-/// OTP: `erts/emulator/beam/erl_trace.c::profile_scheduler`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn emit_scheduler(
-    vm: &VmRegistries,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    scheduler_id: u32,
-    activity: &str,
-    active_count: u32,
-) {
-    if !crate::trace::system_profile_is_active_on(vm) {
-        return;
-    }
-    let Some((profiler, options)) = crate::trace::system_profile_target_on(vm) else {
-        return;
-    };
-    if !options_request(&options, "scheduler") {
-        return;
-    }
-    let ts = profile_timestamp(ts_type_from_options(&options));
-    let msg = Term::tuple(vec![
-        atom("profile"),
-        atom("scheduler"),
-        Term::int(scheduler_id as i64),
-        atom(activity),
-        Term::int(active_count as i64),
-        ts,
-    ]);
-    // Scheduler activity is VM-wide; the registered profiler need not be
-    // resident on this scheduler.
-    table.deliver_routed(&profiler, msg);
-}
-
 /// Canonical current function retained without a process heap or code pointer.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug)]
 pub struct SelectedProfileMfa {
     /// Module atom.
@@ -228,7 +58,7 @@ pub struct SelectedProfileMfa {
 }
 
 /// An OTP system-profile edge, retained through destination refusal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug)]
 pub enum SelectedProfileKind {
     /// A process became runnable or ceased to be runnable.
@@ -260,7 +90,7 @@ pub enum SelectedProfileKind {
 
 /// Source-free profile event. OTP resolves its target when dispatching the
 /// queued system message, so no receiver is captured with this edge.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug)]
 pub struct SelectedProfileEvent {
     /// Event body, captured at the transition.
@@ -271,7 +101,6 @@ pub struct SelectedProfileEvent {
     pub timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedProfileEvent {
     /// Resolve the current receiver and apply OTP's source equals receiver
     /// self-drop rule. A closed target is cleared by the LiveSet or PortTable
@@ -348,7 +177,7 @@ impl SelectedProfileEvent {
 }
 
 /// Capture one process edge only when that OTP profile class is enabled.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use]
 pub fn selected_runnable_process_event(
     vm: &VmRegistries,
@@ -367,7 +196,7 @@ pub fn selected_runnable_process_event(
 /// Capture the caller transition around an immediate port driver callback.
 /// OTP emits this pair only when both `runnable_procs` and `exclusive` are set
 /// (`io.c::try_imm_drv_call` / `finalize_imm_drv_call`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use]
 pub fn selected_exclusive_process_event(
     vm: &VmRegistries,
@@ -385,7 +214,7 @@ pub fn selected_exclusive_process_event(
 }
 
 /// Capture one scheduler edge only when that OTP profile class is enabled.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use]
 pub fn selected_scheduler_event(
     vm: &VmRegistries,
@@ -406,7 +235,7 @@ pub fn selected_scheduler_event(
 }
 
 /// Capture one port runnable edge, sourced by the sole PortTable owner.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use]
 pub fn selected_runnable_port_event(
     vm: &VmRegistries,
@@ -422,7 +251,7 @@ pub fn selected_runnable_port_event(
 }
 
 /// Snapshot one selected port activity edge at the Port worker source.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use]
 pub fn selected_runnable_port_timestamp(
     vm: &VmRegistries,
@@ -430,7 +259,6 @@ pub fn selected_runnable_port_timestamp(
     selected_timestamp_for(vm, |config| config.runnable_ports)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_timestamp_for(
     vm: &VmRegistries,
     enabled: impl FnOnce(&crate::vm_registries::SelectedSystemProfileConfig) -> bool,
@@ -460,7 +288,6 @@ fn selected_timestamp_for(
     Some(vm.capture_selected_system_profile_stamp(flag))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_profile_activity<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     active: bool,
@@ -468,7 +295,6 @@ fn selected_profile_activity<'build>(
     builder.atom(Atom::known(if active { "active" } else { "inactive" }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_profile_timestamp<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
@@ -498,7 +324,7 @@ fn selected_profile_timestamp<'build>(
 }
 
 /// Refusal while creating the same profile tuple as versioned ETF for a Port.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Debug)]
 pub enum SelectedProfilePortEncodeError {
     /// Source-free ETF writer refused the fixed event.
@@ -507,7 +333,6 @@ pub enum SelectedProfilePortEncodeError {
     Storage,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedProfileEvent {
     /// Prepare one exact OTP profile tuple for `write_sys_msg_to_port` routing.
     /// No driver output is visible until the scheduler's port-batch terminal.
@@ -615,7 +440,6 @@ impl SelectedProfileEvent {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_activity_atom(active: bool) -> Atom {
     Atom::known(if active { "active" } else { "inactive" })
 }

@@ -22,30 +22,27 @@
 //! handled inline by building a throw-away automaton on each call, the same
 //! cost as the naive scan but with correct multi-pattern semantics.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::Arc;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use aho_corasick::Anchored;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use aho_corasick::{MatchKind, automaton::Automaton, nfa::noncontiguous::NFA};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude, TermRef, TermRefListItem,
     TermRefListVisit,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::MagicPayload;
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_longest_common_tests {
     use core::num::NonZeroU64;
 
@@ -217,7 +214,10 @@ mod selected_longest_common_tests {
         }
     }
 
-    fn make_continuation(direction: CommonDirection, lengths: &[usize]) -> LongestCommonContinuation {
+    fn make_continuation(
+        direction: CommonDirection,
+        lengths: &[usize],
+    ) -> LongestCommonContinuation {
         LongestCommonContinuation {
             direction,
             list: root(lengths.len()),
@@ -368,7 +368,7 @@ mod selected_longest_common_tests {
 ///
 /// OTP reference: `erts/emulator/beam/erl_bif_binary.c` `create_bmdata`
 /// (~line 879) and `create_acdata` (~line 700).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone)]
 struct CompiledPattern {
     /// Compiled automaton.  `MatchKind::LeftmostLongest` matches OTP's
@@ -396,7 +396,6 @@ struct CompiledPattern {
     tag: &'static str,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl CompiledPattern {
     /// Build from one or more non-empty byte patterns.
     ///
@@ -429,7 +428,7 @@ impl CompiledPattern {
 
 /// Compile an OTP-shaped pattern under the current VM's magic-reference
 /// identity and install the tagged pair in one resident return transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "compile_pattern", arity = 1, cost = 1)]
 pub fn bif_binary_compile_pattern_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -477,7 +476,6 @@ pub fn bif_binary_compile_pattern_1_selected<'call>(
 // binary:split/{2,3}
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedSplitOptions {
     lo: usize,
     hi: usize,
@@ -489,7 +487,7 @@ struct SelectedSplitOptions {
 /// OTP checks each scope when it appears, before inspecting later options or
 /// compiling the pattern. An improper tail after a nonempty option spine is
 /// accepted by `parse_split_opts_list` in erl_bif_binary.c.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_split_options(
     options: TermRef<'_>,
     size: usize,
@@ -567,7 +565,7 @@ fn selected_split_options(
 
 /// A split owns only scalar match offsets while the subject and result list
 /// stay in the process's complete root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct SplitSeed {
     size: usize,
     options: SelectedSplitOptions,
@@ -575,7 +573,6 @@ struct SplitSeed {
     scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SplitSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -624,7 +621,6 @@ impl YieldingBifSeed for SplitSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SplitContinuation {
     subject: YieldingRootId,
     result: YieldingRootId,
@@ -641,7 +637,6 @@ struct SplitContinuation {
     prefix_done: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SplitContinuation {
     fn finish_search(&mut self) {
         self.building = true;
@@ -717,7 +712,6 @@ impl SplitContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SplitContinuation {
     fn resume(
         &mut self,
@@ -777,7 +771,6 @@ impl YieldingBifContinuation for SplitContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_split_body<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -825,7 +818,6 @@ fn selected_split_body<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "split", arity = 2, cost = 1)]
 pub fn bif_binary_split_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -834,7 +826,6 @@ pub fn bif_binary_split_2_selected<'call>(
     selected_split_body(call, args, false)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "split", arity = 3, cost = 1)]
 pub fn bif_binary_split_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -847,7 +838,6 @@ pub fn bif_binary_split_3_selected<'call>(
 // binary:match/{2,3}
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_match_scope_item(option: TermRef<'_>) -> Result<(u64, i64), ExceptionSpec> {
     if option
         .tuple_arity()
@@ -901,7 +891,6 @@ fn selected_match_scope_item(option: TermRef<'_>) -> Result<(u64, i64), Exceptio
         })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_match_scope(
     options: TermRef<'_>,
     size: usize,
@@ -959,7 +948,6 @@ fn selected_match_scope(
     Ok((lo, hi))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_match_pattern(pattern: TermRef<'_>) -> Result<Arc<CompiledPattern>, ExceptionSpec> {
     if pattern
         .bitstring_bit_len()
@@ -1069,14 +1057,13 @@ fn selected_match_pattern(pattern: TermRef<'_>) -> Result<Arc<CompiledPattern>, 
 /// OTP's AC path charges one reduction for ten examined bytes. A resume
 /// visits at most one exact resident window and keeps the NFA state across
 /// windows, including the candidate that may still grow to a longer match.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const MATCH_BYTES_PER_REDUCTION: usize = 10;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const MATCH_REDUCTIONS_PER_SLICE: usize = 4_000;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const MATCH_BYTES_PER_SLICE: usize = MATCH_BYTES_PER_REDUCTION * MATCH_REDUCTIONS_PER_SLICE;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum MatchWindow {
     Continue {
         consumed: usize,
@@ -1090,7 +1077,7 @@ enum MatchWindow {
 /// The closure captures `StateID`, whose type is public through the
 /// Automaton trait but not nameable from this crate. It owns only the compiled
 /// NFA, state, and scalar offsets; the subject remains in the process root.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_match_scanner(
     compiled: Arc<CompiledPattern>,
 ) -> Result<Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>, ExceptionSpec> {
@@ -1128,14 +1115,12 @@ fn selected_match_scanner(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct MatchSeed {
     lo: usize,
     hi: usize,
     scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for MatchSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -1166,7 +1151,6 @@ impl YieldingBifSeed for MatchSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct MatchContinuation {
     subject: YieldingRootId,
     cursor: usize,
@@ -1174,7 +1158,6 @@ struct MatchContinuation {
     scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl MatchContinuation {
     fn complete(
         context: &mut YieldingResumeContext<'_>,
@@ -1198,7 +1181,6 @@ impl MatchContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for MatchContinuation {
     fn resume(
         &mut self,
@@ -1226,7 +1208,6 @@ impl YieldingBifContinuation for MatchContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_match_body<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1263,7 +1244,6 @@ fn selected_match_body<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 2, cost = 1)]
 pub fn bif_binary_match_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1272,7 +1252,6 @@ pub fn bif_binary_match_2_selected<'call>(
     selected_match_body(call, args, false)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "match", arity = 3, cost = 1)]
 pub fn bif_binary_match_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1287,7 +1266,7 @@ pub fn bif_binary_match_3_selected<'call>(
 
 /// Global search keeps only scalar match offsets outside the process heap.
 /// The subject and the growing result list stay in exact resident root slots.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct MatchesSeed {
     lo: usize,
     hi: usize,
@@ -1295,7 +1274,6 @@ struct MatchesSeed {
     scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for MatchesSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -1340,7 +1318,6 @@ impl YieldingBifSeed for MatchesSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct MatchesContinuation {
     subject: YieldingRootId,
     result: YieldingRootId,
@@ -1353,7 +1330,6 @@ struct MatchesContinuation {
     remaining: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl MatchesContinuation {
     fn finish_search(&mut self) {
         self.building = true;
@@ -1396,7 +1372,6 @@ impl MatchesContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for MatchesContinuation {
     fn resume(
         &mut self,
@@ -1452,7 +1427,6 @@ impl YieldingBifContinuation for MatchesContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_matches_body<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1496,7 +1470,6 @@ fn selected_matches_body<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 2, cost = 1)]
 pub fn bif_binary_matches_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1505,7 +1478,6 @@ pub fn bif_binary_matches_2_selected<'call>(
     selected_matches_body(call, args, false)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 3, cost = 1)]
 pub fn bif_binary_matches_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1520,19 +1492,16 @@ pub fn bif_binary_matches_3_selected<'call>(
 
 /// Maximum byte work in one selected copy resume. OTP charges one reduction
 /// per cache line copied; the fixed slice bounds work even for a huge result.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const COPY_BYTES_PER_SLICE: usize = 40_000;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const COPY_BYTES_PER_REDUCTION: usize = 64;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct CopySeed {
     source_len: usize,
     result_len: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for CopySeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -1562,7 +1531,6 @@ impl YieldingBifSeed for CopySeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct CopyContinuation {
     source: YieldingRootId,
     source_len: usize,
@@ -1570,7 +1538,6 @@ struct CopyContinuation {
     output: Vec<u8>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for CopyContinuation {
     fn resume(
         &mut self,
@@ -1634,7 +1601,6 @@ impl YieldingBifContinuation for CopyContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_copy_body<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1693,7 +1659,7 @@ fn selected_copy_body<'call>(
 }
 
 /// Copy one whole-byte binary into fresh destination storage.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 1, cost = 1)]
 pub fn bif_binary_copy_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1707,7 +1673,7 @@ pub fn bif_binary_copy_1_selected<'call>(
 /// Pinned OTP `erl_bif_binary.c::do_binary_copy` reads `N` through
 /// `term_to_Uint`. A value past that domain raises `badarg`; a result whose
 /// bit length reaches `ERTS_UINT_MAX` raises `system_limit` before allocation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "copy", arity = 2, cost = 1)]
 pub fn bif_binary_copy_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1720,7 +1686,6 @@ pub fn bif_binary_copy_2_selected<'call>(
 // binary:first/1, binary:last/1, binary:at/2
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedByteIndex {
     First,
@@ -1728,7 +1693,6 @@ enum SelectedByteIndex {
     At(usize),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_byte(
     args: BifArgs<'_>,
     index: SelectedByteIndex,
@@ -1757,7 +1721,6 @@ fn selected_binary_byte(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_byte_result<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1780,7 +1743,7 @@ fn selected_byte_result<'call>(
 }
 
 /// Read the first byte of one whole-byte, nonempty bitstring window.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "first", arity = 1, cost = 1)]
 pub fn bif_binary_first_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1790,7 +1753,7 @@ pub fn bif_binary_first_1_selected<'call>(
 }
 
 /// Read the last byte of one whole-byte, nonempty bitstring window.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "last", arity = 1, cost = 1)]
 pub fn bif_binary_last_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1800,7 +1763,7 @@ pub fn bif_binary_last_1_selected<'call>(
 }
 
 /// Read a zero-based byte position after OTP's `term_to_Uint` bound.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "at", arity = 2, cost = 1)]
 pub fn bif_binary_at_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1833,7 +1796,7 @@ pub fn bif_binary_at_2_selected<'call>(
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `binary:longest_common_prefix/1` admission.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "binary",
     name = "longest_common_prefix",
@@ -1850,35 +1813,30 @@ pub fn bif_binary_longest_common_prefix_1_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const COMMON_LOOP_FACTOR: usize = 10;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const COMMON_REDUCTIONS_PER_SLICE: usize = 4_000;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const COMMON_BITS_PER_SLICE: usize = COMMON_LOOP_FACTOR * COMMON_REDUCTIONS_PER_SLICE;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const COMMON_STRIDE_BYTES: usize = 64;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const COMMON_SETUP_CELLS_PER_SLICE: usize = 64_000;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum CommonDirection {
     Prefix,
     Suffix,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn start_longest_common(direction: CommonDirection) -> YieldingBifStart {
     YieldingBifStart::new(LongestCommonSeed { direction })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct LongestCommonSeed {
     direction: CommonDirection,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for LongestCommonSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -1911,7 +1869,6 @@ impl YieldingBifSeed for LongestCommonSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct LongestCommonContinuation {
     direction: CommonDirection,
     list: YieldingRootId,
@@ -1922,7 +1879,6 @@ struct LongestCommonContinuation {
     binary_index: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl LongestCommonContinuation {
     fn return_length(
         &self,
@@ -1984,7 +1940,6 @@ impl LongestCommonContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for LongestCommonContinuation {
     fn resume(
         &mut self,
@@ -2063,7 +2018,7 @@ impl YieldingBifContinuation for LongestCommonContinuation {
 /// This wrapper preserves the `binary` MFA for EEP-54 metadata while sharing
 /// the exact tuple gate and `erts_binary_part` validation path with
 /// `erlang:binary_part/2`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "part", arity = 2, cost = 1)]
 pub fn bif_binary_part_mod_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2077,7 +2032,7 @@ pub fn bif_binary_part_mod_2_selected<'call>(
 /// This wrapper preserves the `binary` MFA for EEP-54 metadata while sharing
 /// the exact `erts_binary_part` validation and opaque range build with
 /// `erlang:binary_part/3`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "part", arity = 3, cost = 1)]
 pub fn bif_binary_part_mod_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2105,7 +2060,7 @@ pub fn bif_binary_part_mod_3_selected<'call>(
 /// `binary:join(BinList, Separator) -> binary()`.
 ///
 /// Selected lexical `binary:join/2` admission.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "binary",
     name = "join",
@@ -2120,26 +2075,22 @@ pub fn bif_binary_join_2_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_binary_join())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const JOIN_BYTES_PER_REDUCTION: usize = 256;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const JOIN_LIST_CELLS_PER_REDUCTION: usize = 16;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const JOIN_LIST_CELL_UNITS: usize = JOIN_BYTES_PER_REDUCTION / JOIN_LIST_CELLS_PER_REDUCTION;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const JOIN_REDUCTIONS_PER_SLICE: usize = 4_000;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const JOIN_UNITS_PER_SLICE: usize = JOIN_BYTES_PER_REDUCTION * JOIN_REDUCTIONS_PER_SLICE;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn start_binary_join() -> YieldingBifStart {
     YieldingBifStart::new(BinaryJoinSeed)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BinaryJoinSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for BinaryJoinSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -2178,14 +2129,12 @@ impl YieldingBifSeed for BinaryJoinSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BinaryJoinCursor {
     root: YieldingRootId,
     len: usize,
     offset: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BinaryJoinContinuation {
     list: YieldingRootId,
     separator: YieldingRootId,
@@ -2200,7 +2149,6 @@ struct BinaryJoinContinuation {
     initialized: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum BinaryJoinTerminal {
     Badarg,
@@ -2208,7 +2156,6 @@ enum BinaryJoinTerminal {
     ReturnBinary,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl BinaryJoinContinuation {
     fn reductions_for(units: usize) -> u32 {
         units
@@ -2341,7 +2288,6 @@ impl BinaryJoinContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for BinaryJoinContinuation {
     fn resume(
         &mut self,
@@ -2527,14 +2473,14 @@ impl YieldingBifContinuation for BinaryJoinContinuation {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_binary_join_tests {
     use core::num::NonZeroU64;
     use std::collections::VecDeque;
 
     use super::{
-        BinaryJoinContinuation, BinaryJoinTerminal, JOIN_LIST_CELL_UNITS, JOIN_REDUCTIONS_PER_SLICE,
-        JOIN_UNITS_PER_SLICE,
+        BinaryJoinContinuation, BinaryJoinTerminal, JOIN_LIST_CELL_UNITS,
+        JOIN_REDUCTIONS_PER_SLICE, JOIN_UNITS_PER_SLICE,
     };
     use dreamvm_error::{
         YieldingBifContinuation, YieldingBifStep, YieldingBinaryWindowPairVisitor,
@@ -2708,9 +2654,7 @@ mod selected_binary_join_tests {
                 if self.refuse_binary_len_at == Some(index) {
                     self.refused_binary_len_root = Some(head);
                 }
-                return Ok(YieldingListCell::Cons {
-                    head,
-                });
+                return Ok(YieldingListCell::Cons { head });
             }
             Ok(if self.improper_tail {
                 YieldingListCell::Improper
@@ -3029,7 +2973,10 @@ mod selected_binary_join_tests {
         multi.refuse_term_once = true;
         let mut continuation = multi.make_continuation();
         let mut context = YieldingResumeContext::new(&mut multi);
-        assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
+        assert_yielded(
+            continuation.resume(&mut context).expect("refusal yields"),
+            1,
+        );
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         assert_eq!(continuation.output, b"a,b");
         assert!(matches!(
@@ -3046,7 +2993,10 @@ mod selected_binary_join_tests {
         single.refuse_root_once = true;
         let mut continuation = single.make_continuation();
         let mut context = YieldingResumeContext::new(&mut single);
-        assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
+        assert_yielded(
+            continuation.resume(&mut context).expect("refusal yields"),
+            1,
+        );
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         let Some(BinaryJoinTerminal::ReturnRoot(expected)) = continuation.pending_terminal else {
             panic!("singleton root must remain pending");
@@ -3062,7 +3012,10 @@ mod selected_binary_join_tests {
         invalid.refuse_badarg_once = true;
         let mut continuation = invalid.make_continuation();
         let mut context = YieldingResumeContext::new(&mut invalid);
-        assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
+        assert_yielded(
+            continuation.resume(&mut context).expect("refusal yields"),
+            1,
+        );
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         assert!(matches!(
             continuation.pending_terminal,
@@ -3101,7 +3054,10 @@ mod selected_binary_join_tests {
         destination.refuse_window_once = true;
         let mut continuation = destination.make_continuation();
         let mut context = YieldingResumeContext::new(&mut destination);
-        assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
+        assert_yielded(
+            continuation.resume(&mut context).expect("refusal yields"),
+            1,
+        );
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         assert_eq!(continuation.part.as_ref().map(|part| part.offset), Some(0));
         assert!(continuation.output.is_empty());
@@ -3154,12 +3110,10 @@ mod selected_binary_join_tests {
 //     to `return 1`).
 //   - Non-zero: minimum-width encoding, MSB first (big) or LSB first (little).
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct EncodeUnsignedSeed {
     has_endianness: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for EncodeUnsignedSeed {
     fn root_seed_count(&self) -> usize {
         if self.has_endianness { 2 } else { 1 }
@@ -3191,7 +3145,6 @@ impl YieldingBifSeed for EncodeUnsignedSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum EncodeUnsignedPhase {
     Init,
@@ -3201,7 +3154,6 @@ enum EncodeUnsignedPhase {
     SystemLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct EncodeUnsignedContinuation {
     integer: YieldingRootId,
     endianness: Option<YieldingRootId>,
@@ -3214,7 +3166,6 @@ struct EncodeUnsignedContinuation {
     return_copy: Vec<u8>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl EncodeUnsignedContinuation {
     const LIMBS_PER_SLICE: usize = 64;
     const BYTES_PER_SLICE: usize = Self::LIMBS_PER_SLICE * 8;
@@ -3379,7 +3330,6 @@ impl EncodeUnsignedContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for EncodeUnsignedContinuation {
     fn resume(
         &mut self,
@@ -3400,7 +3350,7 @@ impl YieldingBifContinuation for EncodeUnsignedContinuation {
 }
 
 /// Encode a nonnegative integer using OTP's default big-endian byte order.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 1, cost = 1)]
 pub fn bif_binary_encode_unsigned_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -3412,7 +3362,7 @@ pub fn bif_binary_encode_unsigned_1_selected<'call>(
 }
 
 /// Encode a nonnegative integer using the requested big or little byte order.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 2, cost = 1)]
 pub fn bif_binary_encode_unsigned_2_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -3438,12 +3388,10 @@ pub fn bif_binary_encode_unsigned_2_selected<'call>(
 //   - Result is always non-negative.  Fits in i64 -> `Repr::Int`; otherwise
 //     `Repr::BigInt` (via `Term::bigint_or_int`).
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct DecodeUnsignedSeed {
     has_endianness: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for DecodeUnsignedSeed {
     fn root_seed_count(&self) -> usize {
         if self.has_endianness { 2 } else { 1 }
@@ -3476,7 +3424,6 @@ impl YieldingBifSeed for DecodeUnsignedSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum DecodeUnsignedPhase {
     Init,
@@ -3488,7 +3435,6 @@ enum DecodeUnsignedPhase {
     SystemLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct DecodeUnsignedContinuation {
     binary: YieldingRootId,
     endianness: Option<YieldingRootId>,
@@ -3502,7 +3448,6 @@ struct DecodeUnsignedContinuation {
     limbs: Vec<u64>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DecodeUnsignedContinuation {
     const BYTES_PER_SLICE: usize = 512;
 
@@ -3687,7 +3632,6 @@ impl DecodeUnsignedContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for DecodeUnsignedContinuation {
     fn resume(
         &mut self,
@@ -3710,7 +3654,7 @@ impl YieldingBifContinuation for DecodeUnsignedContinuation {
 }
 
 /// Decode a whole-byte binary using OTP's default big-endian byte order.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 1, cost = 1)]
 pub fn bif_binary_decode_unsigned_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -3722,7 +3666,7 @@ pub fn bif_binary_decode_unsigned_1_selected<'call>(
 }
 
 /// Decode a whole-byte binary using the requested big or little byte order.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 2, cost = 1)]
 pub fn bif_binary_decode_unsigned_2_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -3758,7 +3702,7 @@ pub fn bif_binary_decode_unsigned_2_selected<'call>(
 /// OTP source: `lib/stdlib/src/binary.erl` `list_to_bin/1` (~line 427):
 /// `list_to_bin(_) -> erlang:nif_error(undef)` -- NIF delegating to
 /// `erlang:list_to_binary/1`'s C path.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "list_to_bin", arity = 1, cost = 1)]
 pub fn bif_binary_list_to_bin_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -3795,7 +3739,7 @@ pub fn bif_binary_list_to_bin_1_selected<'call>(
 /// Returns the common suffix length in bytes. OTP's
 /// `erl_bif_binary.c::binary_longest_common_suffix_1` calls the same bounded
 /// comparison as the prefix BIF, with reverse-byte order.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "binary",
     name = "longest_common_suffix",
@@ -3838,7 +3782,7 @@ pub fn bif_binary_longest_common_suffix_1_selected<'call>(
 /// `binary_referenced_byte_size_1` (~line 2508).
 ///
 /// Return the exact retained allocation size without borrowing binary bytes.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "binary", name = "referenced_byte_size", arity = 1, cost = 1)]
 pub fn bif_binary_referenced_byte_size_1_selected<'call>(
     call: &mut NativeCall<'call>,

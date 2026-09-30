@@ -44,68 +44,13 @@
 //! names the encoding follows `string_as_bin`.
 
 use dreamvm_bif_macro::bif;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome, TermRef,
     TermRefListItem, TermRefListVisit,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
-
-/// `erlang:decode_packet(Type, Bin, Options) -> {ok, Packet, Rest}
-///                                            | {more, Length}
-///                                            | {error, Reason}`
-///
-/// Type-dispatch + delegate to one of the per-type parsers below.
-///
-/// `Type` may be an atom (`raw`, `line`, `asn1`, `sunrm`, `cdr`, `fcgi`,
-/// `tpkt`, `ssl_tls`, `http`, `httph`, `http_bin`, `httph_bin`) or an integer
-/// (`0`, `1`, `2`, `4`).
-///
-/// OTP source: `erts/emulator/beam/erl_bif_port.c:decode_packet_3`
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(module = "erlang", name = "decode_packet", arity = 3, cost = 5)]
-pub fn bif_decode_packet_3(
-    type_term: Term,
-    bin_term: Term,
-    opts_term: Term,
-) -> Result<Term, Exception> {
-    // Decode the packet type -- atom or integer.
-    let ptype = match type_term.view() {
-        ReprView::Atom(a) => {
-            PacketType::from_atom(a.atom().as_str()).ok_or_else(Exception::badarg_no_interner)?
-        }
-        ReprView::Int(i) => PacketType::from_int(i).ok_or_else(Exception::badarg_no_interner)?,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // `Bin` must be a whole-byte binary. OTP guards `is_bitstring(BIF_ARG_2)`
-    // and then requires byte alignment to extract the bytes, so `[]` -- which
-    // is not a bitstring -- and a partial-byte bitstring are both `badarg`.
-    // Probed on the pinned OTP 29.0.5: `erlang:decode_packet(raw, [], [])` and
-    // `erlang:decode_packet(raw, <<1:4>>, [])` are both `error:badarg`.
-    // Accepting `[]` as an empty buffer meant a caller who reached for the
-    // charlist form got `{ok, <<>>, <<>>}` on DREAM and a crash on OTP.
-    //
-    // OTP source: `erts/emulator/beam/erl_bif_port.c` `decode_packet_3`.
-    let bytes: &[u8] = match bin_term.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // Parse options: packet_size, line_length, line_delimiter.
-    // OTP source: erl_bif_port.c:1517-1547.
-    let opts = parse_options(&opts_term, ptype)?;
-
-    Ok(packet_value_into_raw_term(
-        parse_packet(ptype, bytes, &opts),
-        bytes,
-    ))
-}
 
 /// Parse bytes into source-free packet roles before either terminal builds.
 fn parse_packet(ptype: PacketType, bytes: &[u8], opts: &Options) -> PacketValue {
@@ -134,7 +79,7 @@ fn parse_packet(ptype: PacketType, bytes: &[u8], opts: &Options) -> PacketValue 
 /// resident owner, then install the source-free result in one destination
 /// transaction. OTP validates type, bitstring/list classes, options, and
 /// finally whole-byte alignment in that order.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(module = "erlang", name = "decode_packet", arity = 3, cost = 5)]
 pub fn bif_decode_packet_3<'call>(
     call: &mut NativeCall<'call>,
@@ -163,7 +108,6 @@ pub fn bif_decode_packet_3<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_packet_arguments(args: BifArgs<'_>) -> Result<(PacketType, Options), ExceptionSpec> {
     let ptype = args
         .with_term_ref(0, |value| {
@@ -192,7 +136,6 @@ fn selected_packet_arguments(args: BifArgs<'_>) -> Result<(PacketType, Options),
     Ok((ptype, opts))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_option_pair(
     value: TermRef<'_>,
 ) -> Result<Option<(erly_symbols::Atom, i64)>, RegionSetTermProjectionRejection> {
@@ -211,7 +154,6 @@ fn selected_option_pair(
     Ok(Some((key, integer)))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_parse_options(value: TermRef<'_>, ptype: PacketType) -> Result<Options, ExceptionSpec> {
     let mut out = Options {
         packet_size: None,
@@ -267,7 +209,6 @@ fn selected_parse_options(value: TermRef<'_>, ptype: PacketType) -> Result<Optio
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_packet_value<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     value: PacketValue,
@@ -333,54 +274,6 @@ struct Options {
     delimiter: u8,
 }
 
-/// Walk the option list, recognising `{packet_size, N}`, `{line_length, N}`,
-/// and `{line_delimiter, B}` (the last only for `line`). Anything else is a
-/// badarg, matching OTP's `default: BIF_ERROR(BADARG)` in the option loop.
-///
-/// OTP treats `0` as "no limit" for both `packet_size` and `line_length`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn parse_options(opts: &Term, ptype: PacketType) -> Result<Options, Exception> {
-    let mut out = Options {
-        packet_size: None,
-        line_length: None,
-        delimiter: b'\n',
-    };
-    let mut cur = opts;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(out),
-            ReprView::Cons(head, tail) => {
-                let ReprView::Tuple(items) = head.view() else {
-                    return Err(Exception::badarg_no_interner());
-                };
-                if items.len() != 2 {
-                    return Err(Exception::badarg_no_interner());
-                }
-                let ReprView::Atom(key) = items[0].view() else {
-                    return Err(Exception::badarg_no_interner());
-                };
-                let ReprView::Int(val) = items[1].view() else {
-                    return Err(Exception::badarg_no_interner());
-                };
-                if val < 0 {
-                    return Err(Exception::badarg_no_interner());
-                }
-                let val = u32::try_from(val).map_err(|_| Exception::badarg_no_interner())? as usize;
-                match key.atom().as_str() {
-                    "packet_size" => out.packet_size = (val != 0).then_some(val),
-                    "line_length" => out.line_length = (val != 0).then_some(val),
-                    "line_delimiter" if ptype == PacketType::Line && val <= 255 => {
-                        out.delimiter = val as u8;
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
 /// Detached packet-result tree shared by the raw and resident terminals.
 ///
 /// HTTP byte strings use a flat byte-list role, so a long valid header does
@@ -432,34 +325,6 @@ impl PacketValue {
 
     fn nil() -> Self {
         Self::Nil
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn packet_value_into_raw_term(value: PacketValue, source: &[u8]) -> Term {
-    match value {
-        PacketValue::Atom(atom) => Term::atom(atom),
-        PacketValue::Integer(integer) => Term::int(integer),
-        PacketValue::Binary(bytes) => Term::binary(bytes),
-        PacketValue::InputRange { start, len } => {
-            let end = start.checked_add(len).expect("packet source range fits");
-            Term::binary(
-                source
-                    .get(start..end)
-                    .expect("packet source range remains in input")
-                    .to_vec(),
-            )
-        }
-        PacketValue::ByteList(bytes) => bytes.into_iter().rev().fold(Term::nil(), |tail, byte| {
-            Term::cons(Term::int(i64::from(byte)), tail)
-        }),
-        PacketValue::Tuple(fields) => Term::tuple(
-            fields
-                .into_iter()
-                .map(|field| packet_value_into_raw_term(field, source))
-                .collect(),
-        ),
-        PacketValue::Nil => Term::nil(),
     }
 }
 
@@ -1509,6 +1374,3 @@ fn more_known(total: usize) -> PacketValue {
 fn error_tuple(reason: PacketValue) -> PacketValue {
     PacketValue::tuple(vec![atom_named("error"), reason])
 }
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests;

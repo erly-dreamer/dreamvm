@@ -7,9 +7,8 @@
 //! helpers, matching the C NIF trap. The native walk retains source roots for
 //! exact error tails and builds its result in the caller's destination.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
@@ -41,7 +40,7 @@ use dreamvm_error::{
 // arm).
 
 /// Input binary encoding for the two primitive conversion NIFs.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, PartialEq)]
 enum InEnc {
     Utf8,
@@ -51,14 +50,14 @@ enum InEnc {
 /// Validate a bare codepoint (a list element). Returns `false` for the
 /// surrogate range and anything above the Unicode max -- those become an
 /// `{error, ...}` value, not a `badarg`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn codepoint_in_range(cp: i64) -> bool {
     (0..=0x10FFFF).contains(&cp) && !(0xD800..=0xDFFF).contains(&cp)
 }
 
 /// `utf8_len`: how many bytes the sequence starting with `b` occupies, or 0 if
 /// `b` is not a valid lead byte. (`erl_unicode.c` `utf8_len`.)
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn utf8_len(b: u8) -> usize {
     if b & 0x80 == 0 {
         1
@@ -77,7 +76,7 @@ fn utf8_len(b: u8) -> usize {
 /// is still a *valid prefix* of a longer sequence (`true` -> `incomplete`) or
 /// already malformed (`false` -> `error`). Mirrors `erl_unicode.c`
 /// `check_leftovers` (which returns 0 for "could still complete").
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn leftover_is_incomplete(src: &[u8]) -> bool {
     if src.is_empty() {
         return false;
@@ -97,7 +96,7 @@ fn leftover_is_incomplete(src: &[u8]) -> bool {
 }
 
 /// Result of decoding the single UTF-8 sequence at the head of a byte slice.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 enum DecodeOne {
     /// A valid codepoint of `len` bytes.
     Char(i64, usize),
@@ -111,7 +110,7 @@ enum DecodeOne {
 /// Decode the UTF-8 sequence at the start of `src`, applying OTP's exact
 /// validity rules (`erl_unicode.c` `analyze_utf8` / `copy_utf8_bin`):
 /// rejects overlong forms, the surrogate range, and codepoints above U+10FFFF.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn decode_one(src: &[u8]) -> DecodeOne {
     let b0 = src[0];
     if b0 & 0x80 == 0 {
@@ -187,7 +186,7 @@ fn decode_one(src: &[u8]) -> DecodeOne {
 ///
 /// OTP source: `erts/emulator/beam/erl_unicode.c` `unicode_bin_is_7bit_1`;
 /// `erts/emulator/beam/bif.tab` line 510.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "unicode", name = "bin_is_7bit", arity = 1, cost = 1)]
 pub fn bif_bin_is_7bit_1_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -196,10 +195,8 @@ pub fn bif_bin_is_7bit_1_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(BinIs7BitSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BinIs7BitSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for BinIs7BitSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -229,7 +226,6 @@ impl YieldingBifSeed for BinIs7BitSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BinIs7BitContinuation {
     source: YieldingRootId,
     length: Option<usize>,
@@ -237,7 +233,6 @@ struct BinIs7BitContinuation {
     result: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl BinIs7BitContinuation {
     fn resume_inner(
         &mut self,
@@ -277,7 +272,6 @@ impl BinIs7BitContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl BinIs7BitContinuation {
     fn publish(
         &self,
@@ -303,7 +297,6 @@ impl BinIs7BitContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for BinIs7BitContinuation {
     fn resume(
         &mut self,
@@ -322,20 +315,18 @@ impl YieldingBifContinuation for BinIs7BitContinuation {
 
 // The two conversion NIFs share one retained-root walk. The loaded OTP
 // unicode.beam owns /1 and /3; its /2 stubs are the only native boundary.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy)]
 enum SelectedUnicodeOutput {
     Binary,
     List,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedUnicodeSeed {
     input: InEnc,
     output: SelectedUnicodeOutput,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedUnicodeSeed {
     fn root_seed_count(&self) -> usize {
         3
@@ -383,7 +374,6 @@ impl YieldingBifSeed for SelectedUnicodeSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 struct SelectedUnicodeFrame {
     root: YieldingRootId,
@@ -394,7 +384,6 @@ struct SelectedUnicodeFrame {
     binary: Option<SelectedUnicodeBinary>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 struct SelectedUnicodeBinary {
     len: usize,
@@ -405,7 +394,6 @@ struct SelectedUnicodeBinary {
     carry_prefix_len: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedUnicodePhase {
     Walk,
@@ -416,21 +404,18 @@ enum SelectedUnicodePhase {
     PublishFastBinary,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedUnicodeReason {
     Error,
     Incomplete,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedUnicodeRest {
     Whole,
     Binary { start: usize, len: usize },
     CarryOnly(Vec<u8>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedUnicodeStop {
     reason: SelectedUnicodeReason,
     source: SelectedUnicodeRest,
@@ -438,7 +423,6 @@ struct SelectedUnicodeStop {
     carry_before_rest: Option<Vec<u8>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedUnicodeContinuation {
     input: InEnc,
     output_kind: SelectedUnicodeOutput,
@@ -460,7 +444,6 @@ struct SelectedUnicodeContinuation {
     fast_binary: Option<YieldingRootId>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_unicode_body<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -504,7 +487,7 @@ fn selected_unicode_body<'call>(
 }
 
 /// OTP's unicode:characters_to_binary/2 NIF, with a destination-owned result.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_binary", arity = 2, cost = 1)]
 pub fn bif_characters_to_binary_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -514,7 +497,7 @@ pub fn bif_characters_to_binary_2_selected<'call>(
 }
 
 /// OTP's unicode:characters_to_list/2 NIF, with a destination-owned result.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "unicode", name = "characters_to_list", arity = 2, cost = 1)]
 pub fn bif_characters_to_list_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -523,7 +506,6 @@ pub fn bif_characters_to_list_2_selected<'call>(
     selected_unicode_body(call, args, SelectedUnicodeOutput::List)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedUnicodeContinuation {
     fn reductions(work: usize) -> u32 {
         u32::try_from(work.div_ceil(32)).expect("one Unicode slice has bounded work")
@@ -1065,7 +1047,6 @@ impl SelectedUnicodeContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedUnicodeContinuation {
     fn resume(
         &mut self,

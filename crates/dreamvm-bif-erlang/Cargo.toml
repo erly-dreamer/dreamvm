@@ -7,9 +7,7 @@ license.workspace = true
 description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF implementations"
 
 [features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-]
+default = []
 
 # Compile exact-site native-boundary phase observations for focused maintainer
 # probes. Normal BIF builds omit both the dependency and recording calls.

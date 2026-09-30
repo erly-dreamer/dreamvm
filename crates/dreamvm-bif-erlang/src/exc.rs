@@ -4,17 +4,15 @@
 //! caller's frame. `error/2,3` may also replace that frame's arity with the
 //! supplied argument list.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, NativePinned, TermRef, TermRefListItem, TermRefListVisit,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::Class;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{LexicalTermClass, RegionSetTermProjectionRejection};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_raise_value<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -26,7 +24,7 @@ fn selected_raise_value<'call>(
 
 /// Raise the original reason and retain `Args` only when OTP would display
 /// it in the caller's top stacktrace frame.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 2, cost = 1)]
 pub fn bif_error_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -44,7 +42,6 @@ pub fn bif_error_2_selected<'call>(
         .expect("original reason and optional Args install a caller-frame exception")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_error_info_row(row: TermRef<'_>) -> Result<bool, RegionSetTermProjectionRejection> {
     if row.tuple_arity()? != Some(2) {
         return Ok(false);
@@ -64,7 +61,7 @@ fn selected_error_info_row(row: TermRef<'_>) -> Result<bool, RegionSetTermProjec
 
 /// OTP accepts only a proper list of valid `{error_info, Map}` rows. A later
 /// invalid row clears an earlier candidate; the final valid map wins.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_error_info_index(
     options: TermRef<'_>,
 ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
@@ -94,7 +91,6 @@ fn selected_error_info_index(
         .flatten())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_raise_read_failure<'call>(
     call: &mut NativeCall<'call>,
     allocation: bool,
@@ -108,7 +104,7 @@ fn selected_raise_read_failure<'call>(
 }
 
 /// Raise `error:Reason` with OTP's last valid EEP-54 map on the caller frame.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 3, cost = 1)]
 pub fn bif_error_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -185,7 +181,7 @@ pub fn bif_error_3_selected<'call>(
 }
 
 /// Raise the original resident reason with the live BEAM caller as top frame.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 1, cost = 1)]
 pub fn bif_error_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -195,7 +191,7 @@ pub fn bif_error_selected<'call>(
 }
 
 /// Raise the original resident throw value without a synthetic BIF frame.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "throw", arity = 1, cost = 1)]
 pub fn bif_throw_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -205,7 +201,7 @@ pub fn bif_throw_selected<'call>(
 }
 
 /// Raise the original resident exit reason without a synthetic BIF frame.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "exit", arity = 1, cost = 1)]
 pub fn bif_exit_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -215,7 +211,7 @@ pub fn bif_exit_selected<'call>(
 }
 
 /// Keep OTP's genuine `erlang:nif_error/1` frame and original reason.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nif_error", arity = 1, cost = 1)]
 pub fn bif_nif_error_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -226,7 +222,7 @@ pub fn bif_nif_error_1_selected<'call>(
 }
 
 /// Keep OTP's genuine `erlang:nif_error/2` frame with both arguments.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "nif_error", arity = 2, cost = 1)]
 pub fn bif_nif_error_2_selected<'call>(
     call: &mut NativeCall<'call>,

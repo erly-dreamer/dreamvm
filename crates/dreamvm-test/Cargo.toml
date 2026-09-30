@@ -12,7 +12,7 @@ default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
     "dreamvm-test-harness/runtime",
     "dreamvm-node/term-heap-kernel-migration",
-    "dreamvm-bif-erlang/term-heap-kernel-migration",
+
 ]
 [dependencies]
 dreamvm = { path = "../dreamvm", default-features = false }

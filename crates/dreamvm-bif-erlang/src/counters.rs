@@ -52,7 +52,6 @@ use std::collections::{HashMap, TryReserveError};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermIntegerSignMagnitude, TermRef,
@@ -66,7 +65,7 @@ thread_local! {
         const { std::cell::RefCell::new(([0; 6], [0; 6], 0, 0)) };
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn selected_test_row(function: &str, arity: u32) -> Option<usize> {
     match (function, arity) {
         ("new", 2) => Some(0),
@@ -79,7 +78,7 @@ fn selected_test_row(function: &str, arity: u32) -> Option<usize> {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 pub(crate) fn record_selected_counters_cost(module: &str, function: &str, arity: u32) {
     if module != "counters" {
         return;
@@ -91,14 +90,14 @@ pub(crate) fn record_selected_counters_cost(module: &str, function: &str, arity:
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn record_selected_counters_body(row: usize) {
     SELECTED_COUNTERS_TEST_OBSERVATION.with(|observation| {
         observation.borrow_mut().1[row] += 1;
     });
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn record_selected_counters_construction() {
     SELECTED_COUNTERS_TEST_OBSERVATION.with(|observation| {
         observation.borrow_mut().2 += 1;
@@ -123,7 +122,7 @@ pub fn test_take_selected_counters_observation() -> ([u64; 6], [u64; 6], u64, u6
 }
 
 /// Exercise exact fixed-`ok` admission against every selected counters mutator.
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub fn test_selected_fixed_ok_mutation_admission() {
     selected_test_support::fixed_ok_admission_precedes_every_selected_counter_mutation();
@@ -355,12 +354,12 @@ enum IntegerSignMagnitude {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArgumentRejection {
     Badarg,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     Badarith,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     BadOption,
     SystemLimit,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     Invariant,
 }
 
@@ -432,7 +431,6 @@ fn put_arg(value: IntegerSignMagnitude) -> Result<i64, ArgumentRejection> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_projection_rejection(
     rejection: dreamvm_term::RegionSetTermProjectionRejection,
 ) -> ArgumentRejection {
@@ -444,7 +442,6 @@ fn selected_projection_rejection(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_access_rejection(rejection: BifArgAccessRejection) -> ArgumentRejection {
     match rejection {
         BifArgAccessRejection::Projection(rejection) => selected_projection_rejection(rejection),
@@ -454,7 +451,6 @@ fn selected_access_rejection(rejection: BifArgAccessRejection) -> ArgumentReject
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_integer(
     args: BifArgs<'_>,
     index: usize,
@@ -473,7 +469,6 @@ fn selected_integer(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_backend(term: TermRef<'_>) -> Result<Backend, ArgumentRejection> {
     let atom = term
         .as_atom()
@@ -482,7 +477,6 @@ fn selected_backend(term: TermRef<'_>) -> Result<Backend, ArgumentRejection> {
     Backend::from_name(atom.as_str()).ok_or(ArgumentRejection::Badarg)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_options(args: BifArgs<'_>) -> Result<Backend, ArgumentRejection> {
     args.with_term_ref(1, |options| {
         if options.is_nil() {
@@ -504,7 +498,6 @@ fn selected_options(args: BifArgs<'_>) -> Result<Backend, ArgumentRejection> {
     .map_err(selected_access_rejection)?
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_magic_reference<R>(
     term: TermRef<'_>,
     backend: Backend,
@@ -526,7 +519,6 @@ fn selected_magic_reference<R>(
     .ok_or(ArgumentRejection::Badarg)?
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn with_selected_counters<R>(
     args: BifArgs<'_>,
     read: impl for<'allocation> FnOnce(
@@ -556,7 +548,6 @@ fn with_selected_counters<R>(
     .map_err(selected_access_rejection)?
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_exception<'call>(
     call: &mut NativeCall<'call>,
     rejection: ArgumentRejection,
@@ -572,7 +563,6 @@ fn selected_exception<'call>(
         .expect("counters validation leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_install_failure<'call>(
     call: &mut NativeCall<'call>,
     rejection: NativeCallInstallRejection,
@@ -606,7 +596,7 @@ fn try_new_counters(
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `counters:new/2` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "counters", name = "new", arity = 2, cost = 1)]
 pub fn bif_counters_new_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -646,7 +636,7 @@ pub fn bif_counters_new_selected<'call>(
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `counters:get/2` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "counters", name = "get", arity = 2, cost = 1)]
 pub fn bif_counters_get_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -679,7 +669,7 @@ pub fn bif_counters_get_selected<'call>(
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `counters:add/3` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "counters", name = "add", arity = 3, cost = 1)]
 pub fn bif_counters_add_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -713,7 +703,7 @@ pub fn bif_counters_add_selected<'call>(
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `counters:sub/3` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "counters", name = "sub", arity = 3, cost = 1)]
 pub fn bif_counters_sub_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -754,7 +744,7 @@ pub fn bif_counters_sub_selected<'call>(
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `counters:put/3` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "counters", name = "put", arity = 3, cost = 1)]
 pub fn bif_counters_put_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -788,7 +778,7 @@ pub fn bif_counters_put_selected<'call>(
 // ---------------------------------------------------------------------------
 
 /// Selected lexical `counters:info/1` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "counters", name = "info", arity = 1, cost = 1)]
 pub fn bif_counters_info_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -956,7 +946,7 @@ mod tests {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 mod selected_test_support {
     use super::*;
     use dreamvm_bif_traits::{

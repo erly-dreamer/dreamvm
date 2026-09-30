@@ -18,12 +18,11 @@
 //! OTP's `erts_shift` unifies left and right shift: a negative shift count
 //! flips direction.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermIntegerSignMagnitude, TermNumber,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
@@ -65,7 +64,7 @@ fn left_shift_width_fits(value: &NumBigInt, amount: u64) -> bool {
 /// and `num_bigint` applies the same infinite two's-complement law as OTP's
 /// `big_band`. The destination owns normalization back to a small integer when
 /// the result permits it.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "band", arity = 2, cost = 2)]
 pub fn bif_band_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -123,14 +122,12 @@ pub fn bif_band_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedBandOperands {
     Integers(NumBigInt, NumBigInt),
     Badarith,
     InvariantMismatch,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_bitwise_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -139,7 +136,6 @@ fn selected_bitwise_exception<'call>(
         .expect("a rejected bitwise projection leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_bitwise_install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
     match rejection {
         NativeCallInstallRejection::Allocation
@@ -166,7 +162,7 @@ fn selected_bitwise_install_exception(rejection: NativeCallInstallRejection) -> 
 /// projected. `num_bigint` applies the same infinite two's-complement law as
 /// OTP's `big_bor`, and OR cannot produce a value wider than its widest valid
 /// operand.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bor", arity = 2, cost = 2)]
 pub fn bif_bor_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -224,7 +220,6 @@ pub fn bif_bor_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedBorOperands {
     Integers(NumBigInt, NumBigInt),
     Badarith,
@@ -246,7 +241,7 @@ enum SelectedBorOperands {
 /// Both operands are classified before either arbitrary-precision value is
 /// projected. This preserves OTP's badarith admission order without copying a
 /// valid bignum when the other operand is invalid.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bxor", arity = 2, cost = 2)]
 pub fn bif_bxor_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -307,7 +302,6 @@ pub fn bif_bxor_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedBxorOperands {
     Integers(NumBigInt, NumBigInt),
     Badarith,
@@ -329,7 +323,7 @@ enum SelectedBxorOperands {
 /// The operand is classified before its complete arbitrary-precision value is
 /// projected. `num_bigint` then applies the same infinite two's-complement law
 /// as OTP's `big_bnot`, and the destination owns canonical result construction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bnot", arity = 1, cost = 2)]
 pub fn bif_bnot_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -386,7 +380,6 @@ pub fn bif_bnot_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedBnotOperand {
     Integer(NumBigInt),
     Badarith,
@@ -409,7 +402,7 @@ enum SelectedBnotOperand {
 /// selected. Counts outside OTP's signed-small range retain OTP's bignum-count
 /// rules even when DREAM stores the numeric value inline. A nonzero effective
 /// left shift is checked against `BIG_ARITY_MAX` before the result is built.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bsl", arity = 2, cost = 2)]
 pub fn bif_bsl_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -418,7 +411,6 @@ pub fn bif_bsl_selected<'call>(
     selected_shift(call, args, false)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_shift<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -562,7 +554,6 @@ fn selected_shift<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_otp_shift_count(class: TermIntegerSignMagnitude) -> OtpShiftCount {
     match class {
         TermIntegerSignMagnitude::Nonnegative(value) if value <= OTP_SMALL_MAX as u64 => {
@@ -583,7 +574,6 @@ fn selected_otp_shift_count(class: TermIntegerSignMagnitude) -> OtpShiftCount {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedShiftPlan {
     ReturnArgument,
     ReturnSmall(i64),
@@ -612,7 +602,7 @@ enum SelectedShiftPlan {
 /// selected. Counts outside OTP's signed-small range retain OTP's bignum-count
 /// rules even when DREAM stores the numeric value inline. A nonzero effective
 /// left shift is checked against `BIG_ARITY_MAX` before the result is built.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bsr", arity = 2, cost = 2)]
 pub fn bif_bsr_selected<'call>(
     call: &mut NativeCall<'call>,

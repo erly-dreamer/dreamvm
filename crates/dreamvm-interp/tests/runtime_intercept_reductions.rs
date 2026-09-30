@@ -104,23 +104,25 @@ fn code_all_loaded_charges_the_registry_entries_scanned_from_real_beam() {
 #[test]
 fn atom_name_validation_and_existing_lookup_preserve_otp_precedence() {
     use dreamvm_error::Class;
-    use dreamvm_test_harness::{CallResult, Harness};
+    use dreamvm_test_harness::CallResult;
 
     fn atom(name: &str) -> Term {
         Term::Atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test atom"))
     }
-    fn invoke(harness: &Harness, function: &str, args: &[Term]) -> CallResult {
-        harness.call(
-            "runtime_intercept_reductions",
-            "invoke_erlang",
-            &[
-                atom(function),
-                Term::List {
-                    elements: args.to_vec(),
-                    tail: Box::new(Term::Nil),
-                },
-            ],
-        )
+    fn invoke(harness: &Vm, function: &str, args: &[Term]) -> CallResult {
+        CallResult {
+            result: harness.run_scheduled_etf(
+                "runtime_intercept_reductions",
+                "invoke_erlang",
+                &[
+                    atom(function),
+                    Term::List {
+                        elements: args.to_vec(),
+                        tail: Box::new(Term::Nil),
+                    },
+                ],
+            ),
+        }
     }
     fn chars(bytes: &[u8], tail: Term) -> Term {
         Term::List {
@@ -134,9 +136,9 @@ fn atom_name_validation_and_existing_lookup_preserve_otp_precedence() {
         assert_eq!(portable(exception.reason().clone()), atom(reason));
     }
 
-    let mut harness = Harness::new();
+    let mut harness = Vm::new();
     harness
-        .load_fixture("runtime_intercept_reductions")
+        .load_bytes(FIXTURE)
         .expect("real wrapper fixture loads");
     let absent = b"interp_atom_lookup_does_not_mint_a_name";
     raises(

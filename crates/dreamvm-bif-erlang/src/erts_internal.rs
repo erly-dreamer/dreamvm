@@ -48,30 +48,27 @@
 //! pinned `erts_internal.erl` and ERTS implementation remain the authority for
 //! argument validation, return shapes, and errors.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::any::Any;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Arc;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::atomic::AtomicI64;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome, TermRefListItem,
     TermRefListVisit,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingMapSnapshotBatchStep, YieldingMapSnapshotDirection, YieldingMapSnapshotId,
     YieldingMapSnapshotRole, YieldingMapSnapshotSeed, YieldingResumeContext, YieldingResumeFailure,
     YieldingRootId, YieldingRootSeed,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{ErasedResource, LexicalTermClass, ResourceRef};
 use erly_symbols::Atom;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_scalar_install_failure<'call>(
     call: &mut NativeCall<'call>,
     rejection: NativeCallInstallRejection,
@@ -109,7 +106,7 @@ fn selected_scalar_install_failure<'call>(
 // `Arc<AtomicsResource>`.
 
 /// Signed/unsigned mode for an atomics array.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AtomicsMode {
     Signed,
@@ -122,13 +119,12 @@ enum AtomicsMode {
 /// mode only affects the bounds exposed by `info/1` and how overflow wraps
 /// for unsigned -- both sign modes use the same two's-complement hardware
 /// wrap, so the storage is identical (OTP does the same).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct AtomicsResource {
     cells: Vec<AtomicI64>,
     mode: AtomicsMode,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl AtomicsResource {
     fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
         let erased: Arc<dyn ErasedResource> = self;
@@ -146,13 +142,11 @@ impl AtomicsResource {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[path = "atomics_selected.rs"]
 mod atomics_selected;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use atomics_selected::*;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ErasedResource for AtomicsResource {
     fn is_closed(&self) -> bool {
         false
@@ -172,28 +166,25 @@ impl ErasedResource for AtomicsResource {
 // ---------------------------------------------------------------------------
 
 /// OTP 29 `big.c::digits_per_small_lookup` for this target word size.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[cfg(target_pointer_width = "64")]
 const BINARY_DIGITS_PER_SMALL: [u8; 35] = [
     59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
     12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
 ];
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "32"))]
+#[cfg(target_pointer_width = "32")]
 const BINARY_DIGITS_PER_SMALL: [u8; 35] = [
     27, 17, 13, 11, 10, 9, 9, 8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5, 5, 5,
     5, 5, 5, 5, 5,
 ];
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const BINARY_INTEGER_WINDOW: usize = 512;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BinaryToIntegerSeed {
     base: u32,
     len: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for BinaryToIntegerSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -227,7 +218,6 @@ impl YieldingBifSeed for BinaryToIntegerSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum BinaryIntegerPhase {
     Sign,
@@ -235,14 +225,12 @@ enum BinaryIntegerPhase {
     Digits,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum BinaryIntegerTerminal {
     Atom(&'static str),
     Integer(i64),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct BinaryToIntegerContinuation {
     source: YieldingRootId,
     base: u32,
@@ -254,7 +242,6 @@ struct BinaryToIntegerContinuation {
     pending: Option<BinaryIntegerTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl BinaryToIntegerContinuation {
     fn publish(
         &self,
@@ -302,7 +289,6 @@ impl BinaryToIntegerContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for BinaryToIntegerContinuation {
     fn resume(
         &mut self,
@@ -387,7 +373,7 @@ impl YieldingBifContinuation for BinaryToIntegerContinuation {
 }
 
 /// Return OTP's internal small-integer parser protocol without owning bytes.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "binary_to_integer",
@@ -466,7 +452,7 @@ pub fn bif_erts_internal_binary_to_integer_selected<'call>(
 ///
 /// OTP source: `erts_internal_term_to_string_2` in `bif.c` and the `%T`
 /// renderer in `erl_printf_term.c`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "term_to_string",
@@ -519,7 +505,7 @@ pub fn bif_erts_internal_term_to_string_selected<'call>(
 /// The yielding comparison retains both arguments across bounded semantic work.
 /// Map order follows the comparison operators. Pinned OTP's exact-mode
 /// flat-map shortcut can instead depend on atom intern order.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "cmp_term",
@@ -567,7 +553,7 @@ pub fn bif_erts_internal_cmp_term_selected<'call>(
 ///
 /// OTP does not raise `badarg` for non-map inputs. This is a general type query,
 /// so every supported BEAM term returns a type atom.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "term_type", arity = 1, cost = 1)]
 pub fn bif_erts_internal_term_type_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -642,7 +628,7 @@ pub fn bif_erts_internal_term_type_selected<'call>(
 /// `pp_map/1` to display map internals.
 ///
 /// OTP source: `erts/emulator/beam/erl_map.c` `map_to_tuple_keys_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "map_to_tuple_keys",
@@ -670,12 +656,10 @@ pub fn bif_erts_internal_map_to_tuple_keys_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct MapKeysTupleSeed {
     pairs: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for MapKeysTupleSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -723,7 +707,6 @@ impl YieldingBifSeed for MapKeysTupleSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct MapKeysTupleContinuation {
     snapshot: YieldingMapSnapshotId,
     cursor: YieldingRootId,
@@ -732,7 +715,6 @@ struct MapKeysTupleContinuation {
     keys: Vec<YieldingRootId>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for MapKeysTupleContinuation {
     fn resume(
         &mut self,
@@ -797,7 +779,7 @@ impl YieldingBifContinuation for MapKeysTupleContinuation {
 /// BTreeMap); return an empty list so callers don't crash.
 ///
 /// OTP source: `erts/emulator/beam/erl_map.c` `map_hashmap_children_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "map_hashmap_children",
@@ -828,7 +810,7 @@ pub fn bif_erts_internal_map_hashmap_children_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/beam_bif_load.c::erts_internal_beamfile_chunk_2`;
 /// `erts/preloaded/src/erts_internal.erl` NIF stub.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "beamfile_chunk", arity = 2, cost = 5)]
 pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -952,7 +934,7 @@ pub fn bif_erts_internal_beamfile_chunk_selected<'call>(
 /// .beam file.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1139` NIF stub.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "beamfile_module_md5",
@@ -1044,7 +1026,7 @@ pub fn bif_erts_internal_beamfile_module_md5_selected<'call>(
 /// distinct dispatch paths.  See `dispatch_erts_internal_bif` in
 /// `dreamvm-interp` for the primary implementation.
 // #[interp_override_ok]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "erase_persistent_terms",
@@ -1092,7 +1074,7 @@ pub fn bif_erts_internal_erase_persistent_terms_selected<'call>(
 /// for one response from each normal scheduler. Dirty schedulers are excluded.
 ///
 /// OTP source: `erts/emulator/beam/erl_process.c`, auxiliary work initialization.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "no_aux_work_threads",
@@ -1107,7 +1089,8 @@ pub fn bif_erts_internal_no_aux_work_threads_selected<'call>(
     process: &mut dreamvm_process::process_bif::ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
     if process.current_pid() != Some(caller) {
-        return call.raise(ExceptionSpec::RustPanic)
+        return call
+            .raise(ExceptionSpec::RustPanic)
             .expect("auxiliary count retains its exception terminal");
     }
     let outcome = match call.return_atom(args, Atom::known("ok")) {
@@ -1115,9 +1098,11 @@ pub fn bif_erts_internal_no_aux_work_threads_selected<'call>(
         Err(rejection) => return selected_scalar_install_failure(call, rejection),
     };
     if matches!(&outcome, NativeOutcome::Return(_)) {
-        process.select_system_info(
-            dreamvm_process::process_bif::SelectedSystemInfoQuery::AuxWorkThreads,
-        ).expect("auxiliary count owns one exact VM query");
+        process
+            .select_system_info(
+                dreamvm_process::process_bif::SelectedSystemInfoQuery::AuxWorkThreads,
+            )
+            .expect("auxiliary count owns one exact VM query");
     }
     outcome
 }
@@ -1145,7 +1130,7 @@ pub fn bif_erts_internal_no_aux_work_threads_selected<'call>(
 /// OTP source: `erts/emulator/beam/dist.c::erts_internal_get_dflags_0`;
 /// `erts/emulator/beam/dist.h` for the `DFLAG_DIST_*` composites;
 /// `erts/preloaded/src/dist_util.erl:179` (the record definition and usage).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "get_dflags", arity = 0, cost = 1)]
 pub fn bif_erts_internal_get_dflags_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1226,7 +1211,7 @@ pub fn bif_erts_internal_get_dflags_selected<'call>(
 ///   `cr = erts_this_dist_entry->creation; if (cr == 0) ret = am_undefined;`
 /// Called by `dist_util.erl:697`; only reaches the distributed path in
 /// practice, at which point the real creation is always >= 1.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "get_creation", arity = 0, cost = 1)]
 pub fn bif_erts_internal_get_creation_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1320,7 +1305,7 @@ pub fn bif_erts_internal_get_creation_selected<'call>(
 /// `false` (the no-reference answer). It is NOT the relup path. OTP source:
 /// `erts/preloaded/src/erts_internal.erl:311` (`check_process_code/3`);
 /// `erts/emulator/beam/beam_bif_load.c::erts_check_process_code`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "check_process_code",
@@ -1347,7 +1332,7 @@ pub fn bif_erts_internal_check_process_code_selected<'call>(
 /// bypasses the intercept.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl::check_process_code/1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "check_process_code",
@@ -1399,7 +1384,7 @@ pub fn bif_erts_internal_check_process_code_self_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:820`;
 /// `erts/emulator/beam/erl_bif_info.c:5715`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "gather_alloc_histograms",
@@ -1425,7 +1410,7 @@ pub fn bif_erts_internal_gather_alloc_histograms_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:831`;
 /// `erts/emulator/beam/erl_bif_info.c:5721`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "gather_carrier_info",
@@ -1472,7 +1457,7 @@ pub fn bif_erts_internal_gather_carrier_info_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/dist.c::erts_internal_new_connection_1`;
 /// `erts/preloaded/src/erts_internal.erl:728` (spec).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "new_connection", arity = 1, cost = 1)]
 pub fn bif_erts_internal_new_connection_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1542,7 +1527,7 @@ pub fn bif_erts_internal_new_connection_selected<'call>(
 /// OTP source: `erts/emulator/beam/dist.c::erts_internal_abort_pending_connection_2`;
 /// `erts/preloaded/src/erts_internal.erl:734` (spec);
 /// `lib/kernel/src/net_kernel.erl:1885` (the strict `case` caller).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "abort_pending_connection",
@@ -1609,7 +1594,7 @@ pub fn bif_erts_internal_abort_pending_connection_selected<'call>(
 ///   (`erts_internal_create_dist_channel_3`);
 ///   `erts/preloaded/src/erts_internal.erl:867` (spec);
 ///   `erts/preloaded/src/erlang.erl:6078` (`setnode/3` caller).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "create_dist_channel",
@@ -1687,7 +1672,7 @@ pub fn bif_erts_internal_create_dist_channel_selected<'call>(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:375`
 /// (`wait_release_literal_area_switch/1`); triggered by
 /// `erts/emulator/beam/erl_bif_code.c` `release_literal_area_switch_helper`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "wait_release_literal_area_switch",
@@ -1725,7 +1710,7 @@ pub fn bif_erts_internal_wait_release_literal_area_switch_selected<'call>(
 ///   (`erts_internal_system_check_1`);
 ///   `erts/preloaded/src/erts_internal.erl:390` (NIF stub spec);
 ///   `lib/kernel/src/heart.erl:511` (caller -- calls `erts_internal:system_check(schedulers)`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_check", arity = 1, cost = 1)]
 pub fn bif_erts_internal_system_check_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1760,13 +1745,8 @@ pub fn bif_erts_internal_system_check_selected<'call>(
 /// public purge operations and exposes no such internal execution role.
 ///
 /// OTP source: `erts/emulator/beam/beam_bif_load.c::erts_internal_purge_module_2`.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "purge_module",
-    arity = 2,
-    cost = 1
-)]
+
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "purge_module", arity = 2, cost = 1)]
 pub fn bif_erts_internal_purge_module_selected<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
@@ -1782,7 +1762,7 @@ pub fn bif_erts_internal_purge_module_selected<'call>(
 /// Enabling from a disabled state resets the existing VM accounting epoch.
 ///
 /// OTP source: `erts/emulator/beam/bif.c::erts_internal_scheduler_wall_time_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "scheduler_wall_time",
@@ -1843,7 +1823,7 @@ pub fn bif_erts_internal_scheduler_wall_time_selected<'call>(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:745`
 /// (`system_flag_scheduler_wall_time/1` calls `kernel_refc:scheduler_wall_time/1`);
 /// `erts/emulator/beam/erl_bif_info.c:4166` (underlying C BIF).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "system_flag_scheduler_wall_time",
@@ -1928,7 +1908,7 @@ pub fn bif_erts_internal_system_flag_scheduler_wall_time_selected<'call>(
 /// `erts/emulator/beam/erl_bif_info.c:4356`
 /// (C `statistics(scheduler_wall_time, ...)` traps into this via
 /// `get_internal_state_blocked`).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "get_internal_state_blocked",
@@ -1979,7 +1959,7 @@ pub fn bif_erts_internal_get_internal_state_blocked_selected<'call>(
 /// (code reloads are handled atomically by the code server without dedicated
 /// background processes).  Returns `[]` as the old-priority keyword list.
 /// OTP source: `erts/preloaded/src/erts_internal.erl:564`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "set_code_and_literal_cleaner_prio",
@@ -2038,7 +2018,7 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:179` (spec + NIF stub);
 /// `erts/preloaded/src/erlang.erl:7986` (calling wrapper).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "open_port", arity = 2, cost = 5)]
 pub fn bif_erts_internal_open_port_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2062,7 +2042,7 @@ pub fn bif_erts_internal_open_port_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:195` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12065` (calling wrapper).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_connect", arity = 2, cost = 2)]
 pub fn bif_erts_internal_port_connect_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2085,7 +2065,7 @@ pub fn bif_erts_internal_port_connect_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_port.c::erts_internal_port_close_1`;
 /// `erts/preloaded/src/erlang.erl:12109` (calling wrapper).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_close", arity = 1, cost = 2)]
 pub fn bif_erts_internal_port_close_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2122,7 +2102,7 @@ pub fn bif_erts_internal_port_close_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:234` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12261` (calling wrapper).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 1, cost = 2)]
 pub fn bif_erts_internal_port_info_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2143,7 +2123,7 @@ pub fn bif_erts_internal_port_info_1_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:271` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12315` (calling wrapper).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 2, cost = 2)]
 pub fn bif_erts_internal_port_info_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2157,7 +2137,7 @@ pub fn bif_erts_internal_port_info_2_selected<'call>(
 /// signal-order replies. OTP's native code tests the port argument before the
 /// info item, so an absent atom or closed local port returns `undefined` even
 /// when the second argument is malformed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_port_info_off_slot<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -2246,7 +2226,7 @@ fn selected_port_info_off_slot<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:208` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12150` (calling wrapper).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_control", arity = 3, cost = 1)]
 pub fn bif_erts_internal_port_control_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2260,7 +2240,7 @@ pub fn bif_erts_internal_port_control_selected<'call>(
 
 /// The supported port drivers have no call callback; return OTP's raw
 /// `badarg` sentinel for the preloaded `erlang:port_call` wrapper.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_call", arity = 3, cost = 1)]
 pub fn bif_erts_internal_port_call_selected<'call>(
     call: &mut NativeCall<'call>,

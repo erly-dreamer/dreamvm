@@ -5,17 +5,15 @@
 //! `prim_tty:isatty/1` NIFs, plus a private `dreamvm_user_io:host_write/2`
 //! terminal for bytes the no-TTY server has already encoded.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::io::Write as _;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, NativeCall};
 use erly_io_lib::PrintableRange;
 
 // The selected no-TTY server calls this private BIF only after its BEAM
 // encoding path has produced one whole-byte binary. Ordinary io:* requests
 // keep their complete OTP BEAM bodies and io_request/io_reply protocol.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "dreamvm_user_io", name = "host_write", arity = 2, cost = 1)]
 pub fn bif_dreamvm_user_io_host_write_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -41,19 +39,16 @@ pub fn bif_dreamvm_user_io_host_write_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum HostSinkDevice {
     Stdout,
     Stderr,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct HostSinkSeed {
     device: HostSinkDevice,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::YieldingBifSeed for HostSinkSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -85,10 +80,8 @@ impl dreamvm_error::YieldingBifSeed for HostSinkSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const HOST_SINK_COPY_SLICE: usize = 32 * 1024;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct HostSinkContinuation {
     device: HostSinkDevice,
     source: dreamvm_error::YieldingRootId,
@@ -97,7 +90,6 @@ struct HostSinkContinuation {
     bytes: Vec<u8>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl HostSinkContinuation {
     fn resume_inner(
         &mut self,
@@ -167,7 +159,6 @@ impl HostSinkContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::YieldingBifContinuation for HostSinkContinuation {
     fn resume(
         &mut self,
@@ -185,12 +176,10 @@ impl dreamvm_error::YieldingBifContinuation for HostSinkContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct HostSinkResumeRecipe {
     completed: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for HostSinkResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -263,7 +252,7 @@ fn host_printable_range() -> PrintableRange {
 }
 
 /// Report the current VM's selected printable range as a caller-owned atom.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "io", name = "printable_range", arity = 0, cost = 1)]
 pub fn bif_io_printable_range_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -283,7 +272,7 @@ pub fn bif_io_printable_range_0_selected<'call>(
 }
 
 /// Query OTP's three standard descriptor names without detaching the argument.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "isatty", arity = 1, cost = 1)]
 pub fn bif_prim_tty_isatty_selected<'call>(
     call: &mut NativeCall<'call>,

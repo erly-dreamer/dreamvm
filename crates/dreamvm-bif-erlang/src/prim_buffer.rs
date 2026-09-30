@@ -25,24 +25,22 @@
 //! OTP's `wipe/1` is a BEAM function that calls `skip(Buf, size(Buf))`.
 
 use std::any::Any;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 use dreamvm_term::{ErasedResource, ResourceRef};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_raise<'call>(
     call: &mut NativeCall<'call>,
     reason: ExceptionSpec,
@@ -51,7 +49,6 @@ fn selected_raise<'call>(
         .expect("one prim_buffer BIF installs at most one terminal")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_install_error(rejection: NativeCallInstallRejection) -> ExceptionSpec {
     match rejection {
         NativeCallInstallRejection::Allocation
@@ -63,7 +60,6 @@ fn selected_install_error(rejection: NativeCallInstallRejection) -> ExceptionSpe
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_access_error(rejection: BifArgAccessRejection) -> ExceptionSpec {
     match rejection {
         BifArgAccessRejection::Projection(
@@ -86,7 +82,6 @@ fn selected_access_error(rejection: BifArgAccessRejection) -> ExceptionSpec {
 /// separate from the Mutex guarding the buffer bytes. `false` = unlocked,
 /// `true` = locked (OTP: `0` / `1`).
 struct PrimBufferResource {
-    #[cfg(feature = "term-heap-kernel-migration")]
     selected: Mutex<SelectedBufferState>,
     /// Advisory lock mirroring OTP's `external_lock` atomic.
     /// `false` = unlocked, `true` = locked.
@@ -96,7 +91,6 @@ struct PrimBufferResource {
 impl PrimBufferResource {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            #[cfg(feature = "term-heap-kernel-migration")]
             selected: Mutex::new(SelectedBufferState::default()),
             external_lock: AtomicBool::new(false),
         })
@@ -108,13 +102,11 @@ impl PrimBufferResource {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedBufferSegment {
     backing: Arc<[u8]>,
     offset: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Default)]
 struct SelectedBufferState {
     queue: VecDeque<SelectedBufferSegment>,
@@ -123,7 +115,6 @@ struct SelectedBufferState {
     generation: u64,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PreparedBufferAppend {
     next_len: usize,
     next_generation: u64,
@@ -131,7 +122,6 @@ struct PreparedBufferAppend {
     direct: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedBufferState {
     fn prepare_flush(&mut self) -> Result<Option<Arc<[u8]>>, YieldingResumeFailure> {
         if self.accumulator.is_empty() {
@@ -270,7 +260,7 @@ impl ErasedResource for PrimBufferResource {
 ///
 /// OTP source: `prim_buffer_nif.c` `new_nif`.
 /// Construct the OTP buffer resource at the selected destination.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "new", arity = 0, cost = 1)]
 pub fn bif_prim_buffer_new_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -297,7 +287,7 @@ pub fn bif_prim_buffer_new_selected<'call>(
 /// OTP source: `prim_buffer_nif.c` `size_nif` --
 /// `total_size = enif_ioq_size(queue) + accumulated_bytes`.
 /// Read the exact resource's byte count without copying its contents.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "size", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_size_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -349,7 +339,7 @@ pub fn bif_prim_buffer_size_selected<'call>(
 /// `copy_from_queue` then `enif_ioq_deq`.
 /// Copy a stable prefix in bounded slices, install its binary at the caller
 /// destination, then remove those exact bytes under the same resource lock.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "copying_read", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_copying_read_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -358,10 +348,8 @@ pub fn bif_prim_buffer_copying_read_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferReadSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferReadSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for PrimBufferReadSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -399,7 +387,6 @@ impl YieldingBifSeed for PrimBufferReadSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferReadContinuation {
     buffer: YieldingRootId,
     count: YieldingRootId,
@@ -412,7 +399,6 @@ struct PrimBufferReadContinuation {
     output: Vec<u8>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PrimBufferReadContinuation {
     fn reductions(work: usize) -> u32 {
         u32::try_from(work.div_ceil(32)).expect("one buffer read slice has bounded work")
@@ -585,7 +571,6 @@ impl PrimBufferReadContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for PrimBufferReadContinuation {
     fn resume(
         &mut self,
@@ -615,7 +600,7 @@ impl YieldingBifContinuation for PrimBufferReadContinuation {
 /// OTP's NIF accepts a flat, proper list of byte-aligned binaries. It
 /// validates and appends up to 64 list elements before scheduling the tail.
 /// A later bad element therefore leaves earlier complete chunks in the buffer.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "write", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_write_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -624,10 +609,8 @@ pub fn bif_prim_buffer_write_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferWriteSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferWriteSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for PrimBufferWriteSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -666,10 +649,8 @@ impl YieldingBifSeed for PrimBufferWriteSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const PRIM_BUFFER_WRITE_WORK_PER_SLICE: usize = 32_000;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferWriteContinuation {
     buffer: YieldingRootId,
     source: YieldingRootId,
@@ -683,7 +664,6 @@ struct PrimBufferWriteContinuation {
     elements: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PrimBufferWriteContinuation {
     fn reductions(work: usize) -> u32 {
         u32::try_from(work.div_ceil(32)).expect("one buffer write slice has bounded work")
@@ -860,7 +840,6 @@ impl PrimBufferWriteContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for PrimBufferWriteContinuation {
     fn resume(
         &mut self,
@@ -889,7 +868,7 @@ impl YieldingBifContinuation for PrimBufferWriteContinuation {
 /// OTP source: `prim_buffer_nif.c` `skip_nif` -- `enif_ioq_deq`.
 /// Remove bytes only after the fixed `ok` destination has been prepared.
 /// OTP accepts an unsigned 64-bit count and rejects any count past the end.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "skip", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_skip_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -898,10 +877,8 @@ pub fn bif_prim_buffer_skip_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferSkipSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferSkipSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for PrimBufferSkipSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -929,13 +906,11 @@ impl YieldingBifSeed for PrimBufferSkipSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferSkipContinuation {
     buffer: YieldingRootId,
     count: YieldingRootId,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for PrimBufferSkipContinuation {
     fn resume(
         &mut self,
@@ -952,7 +927,6 @@ impl YieldingBifContinuation for PrimBufferSkipContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PrimBufferSkipContinuation {
     fn resume_inner(
         &mut self,
@@ -1029,7 +1003,7 @@ impl PrimBufferSkipContinuation {
 /// `memchr` across the iovec segments.
 /// Scan the source iovec in bounded slices. OTP runs the same memchr search
 /// on a dirty CPU scheduler for buffers at least one MiB long.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "find_byte_index", arity = 2, cost = 1)]
 pub fn bif_prim_buffer_find_byte_index_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -1038,10 +1012,8 @@ pub fn bif_prim_buffer_find_byte_index_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferFindSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferFindSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for PrimBufferFindSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -1075,7 +1047,6 @@ impl YieldingBifSeed for PrimBufferFindSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferFindContinuation {
     buffer: YieldingRootId,
     needle: YieldingRootId,
@@ -1088,7 +1059,6 @@ struct PrimBufferFindContinuation {
     pending: Option<Option<usize>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PrimBufferFindContinuation {
     fn reset_scan(&mut self, generation: u64) {
         self.source_generation = Some(generation);
@@ -1211,7 +1181,6 @@ impl PrimBufferFindContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for PrimBufferFindContinuation {
     fn resume(
         &mut self,
@@ -1245,7 +1214,7 @@ impl YieldingBifContinuation for PrimBufferFindContinuation {
 /// Called by `prim_buffer:read_iovec/2` (which is called by
 /// `prim_file:read_line/1`) to obtain the head segment size before
 /// deciding whether to copy or extract a sub-binary.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "peek_head", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_peek_head_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -1254,10 +1223,8 @@ pub fn bif_prim_buffer_peek_head_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferPeekSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferPeekSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for PrimBufferPeekSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -1282,12 +1249,10 @@ impl YieldingBifSeed for PrimBufferPeekSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferPeekContinuation {
     buffer: YieldingRootId,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for PrimBufferPeekContinuation {
     fn resume(
         &mut self,
@@ -1304,7 +1269,6 @@ impl YieldingBifContinuation for PrimBufferPeekContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PrimBufferPeekContinuation {
     fn resume_inner(
         &mut self,
@@ -1369,7 +1333,7 @@ impl PrimBufferPeekContinuation {
 /// The lock is advisory and separate from the Mutex guarding the buffer
 /// bytes. Callers use it to serialise concurrent accessors that each hold
 /// a reference to the same buffer resource.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "try_lock", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_try_lock_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -1378,10 +1342,8 @@ pub fn bif_prim_buffer_try_lock_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferTryLockSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferTryLockSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for PrimBufferTryLockSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -1406,12 +1368,10 @@ impl YieldingBifSeed for PrimBufferTryLockSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimBufferTryLockContinuation {
     buffer: YieldingRootId,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for PrimBufferTryLockContinuation {
     fn resume(
         &mut self,
@@ -1428,7 +1388,6 @@ impl YieldingBifContinuation for PrimBufferTryLockContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PrimBufferTryLockContinuation {
     fn resume_inner(
         &mut self,
@@ -1483,7 +1442,7 @@ impl PrimBufferTryLockContinuation {
 /// OTP source: `prim_buffer_nif.c` `unlock_nif` --
 /// CAS(`external_lock`, 1 -> 0); raises `lock_order_violation` when the
 /// CAS fails (old value was 0, meaning the lock was already released).
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "unlock", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_unlock_selected<'call>(
     call: &mut NativeCall<'call>,

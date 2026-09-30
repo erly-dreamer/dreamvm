@@ -63,16 +63,15 @@ use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
     YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::{OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken};
 use dreamvm_term::{ErasedResource, ResourceRef};
 use rustix::termios::{self, OptionalActions, Termios};
@@ -317,10 +316,8 @@ struct ShellState {
 
 impl ShellState {
     fn new(fd_in: TtyFd, fd_out: TtyFd) -> Arc<Self> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         let original = termios::tcgetattr(fd_out.borrowed()).ok();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let original = None;
+
         Arc::new(Self {
             fd_in,
             fd_out,
@@ -431,7 +428,7 @@ impl Drop for ShellState {
 /// Pinned `tty_create_nif` rejects `stdin` and unknown atoms with `badarg`.
 /// `stdout` reads stdin and writes stdout; `stderr` reads stdin and writes
 /// stderr. No terminal mode changes until `tty_init/2`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_create", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_create_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -458,7 +455,6 @@ pub fn bif_prim_tty_tty_create_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tty_raise<'call>(
     call: &mut NativeCall<'call>,
     reason: ExceptionSpec,
@@ -467,7 +463,6 @@ fn selected_tty_raise<'call>(
         .expect("one prim_tty BIF installs one terminal")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tty_access(rejection: dreamvm_bif_traits::BifArgAccessRejection) -> ExceptionSpec {
     match rejection {
         dreamvm_bif_traits::BifArgAccessRejection::Projection(
@@ -477,7 +472,6 @@ fn selected_tty_access(rejection: dreamvm_bif_traits::BifArgAccessRejection) -> 
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tty_projection(
     rejection: dreamvm_term::RegionSetTermProjectionRejection,
 ) -> ExceptionSpec {
@@ -487,7 +481,6 @@ fn selected_tty_projection(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tty_state<R>(
     args: BifArgs<'_>,
     read: impl FnOnce(&ShellState) -> R,
@@ -515,7 +508,7 @@ fn selected_tty_state<R>(
 /// Validate the complete options map in bounded slices before applying any
 /// host mode change. The effect runs once on a blocking worker; its reply is
 /// retained by the resume recipe until the caller accepts the terminal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_init", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_init_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -524,10 +517,8 @@ pub fn bif_prim_tty_tty_init_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(TtyInitSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyInitSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for TtyInitSeed {
     fn root_seed_count(&self) -> usize {
         3
@@ -566,7 +557,6 @@ impl YieldingBifSeed for TtyInitSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyInitContinuation {
     resource: YieldingRootId,
     options: YieldingRootId,
@@ -578,7 +568,6 @@ struct TtyInitContinuation {
     input_raw: Option<bool>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl TtyInitContinuation {
     fn retry(
         error: YieldingResumeFailure,
@@ -603,7 +592,6 @@ impl TtyInitContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for TtyInitContinuation {
     fn resume(
         &mut self,
@@ -726,7 +714,6 @@ impl YieldingBifContinuation for TtyInitContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 enum TtyInitReply {
     Ok,
@@ -735,7 +722,6 @@ enum TtyInitReply {
     HostFailure,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tty_init_errno(error: rustix::io::Errno) -> TtyInitReply {
     let posix = erly_file_host_core::posix::io_error_to_posix(&std::io::Error::from_raw_os_error(
         error.raw_os_error(),
@@ -748,7 +734,7 @@ fn selected_tty_init_errno(error: rustix::io::Errno) -> TtyInitReply {
 
 /// One host effect, serialized with resource close and reinit. No destination
 /// work occurs here, so an install refusal can retry only the saved reply.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_tty_init_effect(state: &ShellState, input_raw: bool) -> TtyInitReply {
     let mut active = state
         .raw_active
@@ -804,12 +790,10 @@ fn selected_tty_init_effect(state: &ShellState, input_raw: bool) -> TtyInitReply
     TtyInitReply::Ok
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyInitResumeRecipe {
     reply: TtyInitReply,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for TtyInitResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -869,13 +853,13 @@ impl dreamvm_error::ResumeRecipe for TtyInitResumeRecipe {
 /// fd via `atom_stdin -> fileno(stdin)` etc.  `stdin` maps to `fd_in`;
 /// `stdout` and `stderr` map to `fd_out`. Any other value is `badarg`.
 /// Poll the named standard fd, as pinned `tty_is_open` does on Unix.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_is_open", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_is_open_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
     if let Err(reason) = selected_tty_state(args, |_| ()) {
         return selected_tty_raise(call, reason);
@@ -955,7 +939,7 @@ pub fn bif_prim_tty_tty_is_open_selected<'call>(
 /// collapsing the multi-column listing to an empty `"\n"`.
 /// Read terminal dimensions from the input fd, then the output fd if the
 /// first ioctl fails. A successful zero-by-zero response becomes `enotsup`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_window_size", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_window_size_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1018,7 +1002,7 @@ pub fn bif_prim_tty_tty_window_size_selected<'call>(
 /// `setlocale/1` NIF additionally validates the host's LC_CTYPE -- if
 /// it disagrees, the `prim_tty.erl` code falls back via its own logic.
 /// The pinned Unix NIF returns `utf8` without inspecting its argument.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_encoding", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_encoding_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1041,7 +1025,7 @@ pub fn bif_prim_tty_tty_encoding_selected<'call>(
 /// `prim_tty_nif.c` defines `PRIMITIVE_UTF8_CHECK`, so its Unix NIF calls
 /// `setlocale(LC_CTYPE, "")` and returns `primitive` without inspecting the
 /// argument. OTP's BEAM body then checks LC_ALL/LC_CTYPE/LANG itself.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "setlocale", arity = 1, cost = 1)]
 pub fn bif_prim_tty_setlocale_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -1055,12 +1039,10 @@ pub fn bif_prim_tty_setlocale_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtySetLocaleResumeRecipe {
     completed: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for TtySetLocaleResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -1102,7 +1084,7 @@ impl dreamvm_error::ResumeRecipe for TtySetLocaleResumeRecipe {
 /// Keep the exact argv[1] term as a source-free role for a later readiness
 /// message. The NIF accepts any term as its select token, even though OTP's
 /// ordinary reader passes a reference.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_select", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_select_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -1113,7 +1095,6 @@ pub fn bif_prim_tty_tty_select_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 struct TtySelectScope {
     owner: dreamvm_term::Pid,
@@ -1121,7 +1102,6 @@ struct TtySelectScope {
     runtime: tokio::runtime::Handle,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tty_select_scope() -> Option<TtySelectScope> {
     Some(TtySelectScope {
         owner: dreamvm_resources::async_bif::owning_pid_attribution()?,
@@ -1130,7 +1110,6 @@ fn selected_tty_select_scope() -> Option<TtySelectScope> {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 struct TtySelectArm {
     state: Arc<ShellState>,
@@ -1139,7 +1118,6 @@ struct TtySelectArm {
     scope: TtySelectScope,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl TtySelectArm {
     fn arm(self) {
         let Self {
@@ -1171,12 +1149,10 @@ impl TtySelectArm {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtySelectSeed {
     scope: Option<TtySelectScope>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for TtySelectSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -1205,14 +1181,12 @@ impl YieldingBifSeed for TtySelectSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtySelectContinuation {
     resource: YieldingRootId,
     token: YieldingRootId,
     scope: Option<TtySelectScope>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for TtySelectContinuation {
     fn resume(
         &mut self,
@@ -1257,12 +1231,10 @@ impl YieldingBifContinuation for TtySelectContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtySelectResumeRecipe {
     arm: Option<TtySelectArm>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for TtySelectResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -1306,7 +1278,7 @@ async fn await_readable(fd: BorrowedFd<'_>) -> bool {
 /// copies its flat binary elements. The worker receives only host-owned bytes.
 /// A malformed later group remains an error after earlier complete groups have
 /// reached the fd, as in `tty_write_nif` and `enif_inspect_iovec`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "write_nif", arity = 2, cost = 1)]
 pub fn bif_prim_tty_write_nif_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -1315,20 +1287,17 @@ pub fn bif_prim_tty_write_nif_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(TtyWriteSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const TTY_WRITE_SLICE_WORK: usize = 32 * 1024;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const TTY_WRITE_MAX_BYTES: usize = 32 * 1024 * 1024;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const TTY_WRITE_MAX_SEGMENTS: usize = 65_536;
 // Pinned OTP uses IOV_MAX when defined and UIO_MAXIOV otherwise.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const TTY_WRITE_MAX_IOV: usize = libc::UIO_MAXIOV as usize;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyWriteSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for TtyWriteSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -1361,7 +1330,6 @@ impl YieldingBifSeed for TtyWriteSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum TtyWriteEnd {
     Valid,
@@ -1370,14 +1338,12 @@ enum TtyWriteEnd {
     Limit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyWritePending {
     root: YieldingRootId,
     length: Option<usize>,
     bytes: Vec<u8>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyWriteContinuation {
     resource: YieldingRootId,
     iovec: YieldingRootId,
@@ -1388,7 +1354,6 @@ struct TtyWriteContinuation {
     end: Option<TtyWriteEnd>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl TtyWriteContinuation {
     fn retry(
         error: YieldingResumeFailure,
@@ -1516,7 +1481,6 @@ impl TtyWriteContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for TtyWriteContinuation {
     fn resume(
         &mut self,
@@ -1529,7 +1493,6 @@ impl YieldingBifContinuation for TtyWriteContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 enum TtyWriteReply {
     Ok,
@@ -1539,7 +1502,6 @@ enum TtyWriteReply {
     HostFailure,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn tty_write_effect(state: &ShellState, pieces: &[Vec<u8>], end: TtyWriteEnd) -> TtyWriteReply {
     for (group_index, group) in pieces.chunks(TTY_WRITE_MAX_IOV).enumerate() {
         let final_group = (group_index + 1) * TTY_WRITE_MAX_IOV >= pieces.len();
@@ -1609,12 +1571,10 @@ fn tty_write_effect(state: &ShellState, pieces: &[Vec<u8>], end: TtyWriteEnd) ->
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyWriteResumeRecipe {
     reply: TtyWriteReply,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for TtyWriteResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -1679,7 +1639,7 @@ impl dreamvm_error::ResumeRecipe for TtyWriteResumeRecipe {
 /// saved bytes before re-arming the one-shot watcher.
 /// Read once on OTP's dirty I/O boundary, then install the saved bytes before
 /// rearming readiness. The selected token is an exact owned argv[1] value.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "read_nif", arity = 3, cost = 1)]
 pub fn bif_prim_tty_read_nif_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -1690,12 +1650,10 @@ pub fn bif_prim_tty_read_nif_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyReadSeed {
     scope: Option<TtySelectScope>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for TtyReadSeed {
     fn root_seed_count(&self) -> usize {
         3
@@ -1725,7 +1683,6 @@ impl YieldingBifSeed for TtyReadSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyReadContinuation {
     resource: YieldingRootId,
     token: YieldingRootId,
@@ -1733,7 +1690,6 @@ struct TtyReadContinuation {
     scope: Option<TtySelectScope>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for TtyReadContinuation {
     fn resume(
         &mut self,
@@ -1771,10 +1727,9 @@ impl YieldingBifContinuation for TtyReadContinuation {
             scope,
         });
         let future = Box::pin(async move {
-            let reply =
-                tokio::task::spawn_blocking(move || tty_read_effect(&state, n_req))
-                    .await
-                    .unwrap_or(TtyReadReply::HostFailure);
+            let reply = tokio::task::spawn_blocking(move || tty_read_effect(&state, n_req))
+                .await
+                .unwrap_or(TtyReadReply::HostFailure);
             dreamvm_error::TrapCompletion::Resume(Box::new(TtyReadResumeRecipe { reply, arm }))
         });
         Ok(YieldingBifStep::Trap {
@@ -1784,7 +1739,6 @@ impl YieldingBifContinuation for TtyReadContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 enum TtyReadReply {
     Data(Vec<u8>),
@@ -1794,11 +1748,7 @@ enum TtyReadReply {
     HostFailure,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
-fn tty_read_effect(
-    state: &ShellState,
-    n_req: usize,
-) -> TtyReadReply {
+fn tty_read_effect(state: &ShellState, n_req: usize) -> TtyReadReply {
     let _guard = STDIN_READ_GATE
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -1829,13 +1779,11 @@ fn tty_read_effect(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TtyReadResumeRecipe {
     reply: TtyReadReply,
     arm: Option<TtySelectArm>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for TtyReadResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -1907,7 +1855,7 @@ impl dreamvm_error::ResumeRecipe for TtyReadResumeRecipe {
 /// macOS / FreeBSD also use 4. Windows uses 2 (UTF-16), but DREAM
 /// targets Unix only in v0.6.
 /// Report the pinned Unix wchar width in the selected caller destination.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "sizeof_wchar", arity = 0, cost = 1)]
 pub fn bif_prim_tty_sizeof_wchar_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1929,7 +1877,7 @@ pub fn bif_prim_tty_sizeof_wchar_selected<'call>(
 ///
 /// OTP source: `prim_tty_nif.c::isprint_nif`. The C NIF narrows the integer
 /// to a `char` and calls the host libc `isprint` in its active locale.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "isprint", arity = 1, cost = 1)]
 pub fn bif_prim_tty_isprint_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1983,7 +1931,7 @@ pub fn bif_prim_tty_isprint_selected<'call>(
 /// OTP-faithful `LC_CTYPE` locale, so the width comes from the SAME glibc tables
 /// the host's C BEAM uses -- not a Rust-side UAX#11 table, which disagrees with
 /// glibc on regional-indicator / heavy-heart / combining codepoints.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcwidth", arity = 1, cost = 1)]
 pub fn bif_prim_tty_wcwidth_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2036,7 +1984,7 @@ pub fn bif_prim_tty_wcwidth_selected<'call>(
 /// iolist, interprets complete native-endian `wchar_t` words, and calls libc
 /// `wcswidth`. A result of -1 becomes `{error, not_printable}`; otherwise the
 /// returned column count is wrapped in `{ok, Width}`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcswidth", arity = 1, cost = 1)]
 pub fn bif_prim_tty_wcswidth_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -2045,15 +1993,12 @@ pub fn bif_prim_tty_wcswidth_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(WcsWidthSeed))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const WCSWIDTH_WORK_PER_SLICE: usize = 32_000;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const WCSWIDTH_CHARS_PER_CHUNK: usize = 4096;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct WcsWidthSeed;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for WcsWidthSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -2088,7 +2033,6 @@ impl YieldingBifSeed for WcsWidthSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WcsFrameRole {
     Top,
@@ -2096,7 +2040,6 @@ enum WcsFrameRole {
     Tail,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 struct WcsFrame {
     root: YieldingRootId,
@@ -2104,7 +2047,6 @@ struct WcsFrame {
     binary: Option<(usize, usize)>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct WcsWidthContinuation {
     source: YieldingRootId,
     stack: Vec<WcsFrame>,
@@ -2117,7 +2059,6 @@ struct WcsWidthContinuation {
     terminated: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl WcsWidthContinuation {
     fn reductions(work: usize) -> u32 {
         u32::try_from(work.div_ceil(32)).expect("one wchar scan slice has bounded work")
@@ -2311,7 +2252,6 @@ impl WcsWidthContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for WcsWidthContinuation {
     fn resume(
         &mut self,
@@ -2335,7 +2275,7 @@ impl YieldingBifContinuation for WcsWidthContinuation {
 /// Select the process-wide host ncurses terminal database on a blocking
 /// worker. Pinned OTP calls setupterm(NULL, -1) and replaces the previous
 /// TERMINAL on every successful call; the audited FFI owns that lifecycle.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "setupterm_nif", arity = 0, cost = 1)]
 pub fn bif_prim_tty_setupterm_nif_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -2349,12 +2289,10 @@ pub fn bif_prim_tty_setupterm_nif_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SetuptermResumeRecipe {
     reply: Result<(), crate::termcap_ffi::TermcapFailure>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for SetuptermResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -2401,7 +2339,7 @@ impl dreamvm_error::ResumeRecipe for SetuptermResumeRecipe {
 /// wrappers. Retain that source and flatten it in bounded slices before
 /// entering ncurses on a blocking worker. The terminal retries only a saved
 /// source-free reply.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy)]
 enum TermcapLookupKind {
     Number,
@@ -2410,7 +2348,6 @@ enum TermcapLookupKind {
     Output,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetnum_nif", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tigetnum_nif_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -2421,7 +2358,6 @@ pub fn bif_prim_tty_tigetnum_nif_selected<'call>(
     )))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetflag_nif", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tigetflag_nif_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -2432,7 +2368,6 @@ pub fn bif_prim_tty_tigetflag_nif_selected<'call>(
     )))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetstr_nif", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tigetstr_nif_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -2443,7 +2378,6 @@ pub fn bif_prim_tty_tigetstr_nif_selected<'call>(
     )))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tputs_nif", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tputs_nif_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -2454,15 +2388,12 @@ pub fn bif_prim_tty_tputs_nif_selected<'call>(
     )))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const TERMCAP_INPUT_SLICE: usize = 32 * 1024;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const TERMCAP_INPUT_LIMIT: usize = 32 * 1024 * 1024;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TermcapLookupSeed(TermcapLookupKind);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for TermcapLookupSeed {
     fn root_seed_count(&self) -> usize {
         if matches!(self.0, TermcapLookupKind::Output) {
@@ -2506,7 +2437,6 @@ impl YieldingBifSeed for TermcapLookupSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TermcapLookupContinuation {
     kind: TermcapLookupKind,
     source: YieldingRootId,
@@ -2520,7 +2450,6 @@ struct TermcapLookupContinuation {
     params_done: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl TermcapLookupContinuation {
     fn resume_inner(
         &mut self,
@@ -2701,7 +2630,6 @@ impl TermcapLookupContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for TermcapLookupContinuation {
     fn resume(
         &mut self,
@@ -2718,7 +2646,6 @@ impl YieldingBifContinuation for TermcapLookupContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum TermcapLookupReply {
     Number(i32),
     Flag(bool),
@@ -2726,13 +2653,11 @@ enum TermcapLookupReply {
     Output(Vec<u8>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TermcapLookupResumeRecipe {
     reply: Arc<Result<TermcapLookupReply, crate::termcap_ffi::TermcapFailure>>,
     kind: TermcapLookupKind,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for TermcapLookupResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -2821,7 +2746,7 @@ impl dreamvm_error::ResumeRecipe for TermcapLookupResumeRecipe {
 /// Publish the host ncurses capability-name inventory in OTP's list order.
 /// The C NIF prepends each table row while scanning forward, so each result
 /// list is the reverse of the C array. Metadata strings are Latin-1 charlists.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tinfo_nif", arity = 0, cost = 1)]
 pub fn bif_prim_tty_tinfo_nif_selected<'call>(
     _call: &mut NativeCall<'call>,
@@ -2837,7 +2762,6 @@ pub fn bif_prim_tty_tinfo_nif_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_termcap_charlist<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     bytes: &[u8],
@@ -2850,7 +2774,6 @@ fn build_termcap_charlist<'build>(
     Ok(result)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_termcap_name_list<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     rows: &[crate::termcap_ffi::CapabilityName],
@@ -2870,12 +2793,10 @@ fn build_termcap_name_list<'build>(
     Ok(result)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct TinfoResumeRecipe {
     reply: Arc<Result<crate::termcap_ffi::CapabilityNames, crate::termcap_ffi::TermcapFailure>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for TinfoResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -2916,8 +2837,6 @@ impl dreamvm_error::ResumeRecipe for TinfoResumeRecipe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    use dreamvm_term::{ReprView, Term};
 
     #[test]
     fn selected_write_keeps_otp_iovec_error_boundary() {
@@ -2954,29 +2873,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn atom_true() -> Term {
-        Term::atom(erly_symbols::Atom::known("true"))
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn atom(s: &str) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn unwrap_ok_tuple(t: &Term) -> &Term {
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!("not a tuple: {t:?}");
-        };
-        assert_eq!(elems.len(), 2);
-        let ReprView::Atom(a) = elems[0].view() else {
-            panic!("first elem not atom");
-        };
-        assert_eq!(a.atom().as_str(), "ok");
-        &elems[1]
-    }
-
     #[test]
     fn onlcr_cooks_bare_newline_when_raw() {
         // The interactive result/prompt path: a lone `\n` becomes `\r\n` so the
@@ -3011,43 +2907,6 @@ mod tests {
             onlcr(b"plain", true),
             std::borrow::Cow::Borrowed(_)
         ));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn tty_create_with_unknown_atom_returns_enotsup() {
-        let r = bif_prim_tty_tty_create_inner(atom("not_a_real_fd")).expect("BIF return");
-        let ReprView::Tuple(elems) = r.view() else {
-            panic!("expected error tuple")
-        };
-        let ReprView::Atom(a) = elems[0].view() else {
-            panic!()
-        };
-        assert_eq!(a.atom().as_str(), "error");
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn tty_create_stdout_returns_resource() {
-        let r = bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return");
-        let inner = unwrap_ok_tuple(&r);
-        let ReprView::Resource(res) = inner.view() else {
-            panic!("expected resource")
-        };
-        assert!(res.type_name().contains("ShellState"));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn tty_encoding_returns_utf8() {
-        let tty =
-            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
-                .clone();
-        let enc = bif_prim_tty_tty_encoding_inner(tty).expect("BIF return");
-        let ReprView::Atom(a) = enc.view() else {
-            panic!()
-        };
-        assert_eq!(a.atom().as_str(), "utf8");
     }
 
     /// The selected BIF and this host's C BEAM both call libc `wcwidth(3)`
@@ -3088,42 +2947,6 @@ mod tests {
         }
     }
 
-    /// F1 fix: `tty_is_open/2` second argument is an atom (`stdin` | `stdout` |
-    /// `stderr`), not an integer.  OTP's `tty_get_fd` (prim_tty_nif.c:228-239)
-    /// resolves the atom to a raw fd; passing an integer is always `badarg`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn tty_is_open_stdout_atom_returns_true_for_live_resource() {
-        let tty =
-            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
-                .clone();
-        let r = bif_prim_tty_tty_is_open_inner(tty, atom("stdout")).expect("BIF return");
-        assert_eq!(r, atom_true());
-    }
-
-    /// `tty_is_open/2` with `stdin` atom returns `true` for a resource whose
-    /// `fd_in` is a live, open fd.
-    ///
-    /// The resource is constructed directly with `fd_in=1` (stdout) rather
-    /// than going through `tty_create(stdout)` which maps to `fd_in=0`. Process
-    /// stdin (fd 0) may be redirected to a closed pipe by cargo's test
-    /// harness under parallel load, causing `poll` to return POLLHUP; stdout
-    /// (fd 1) is never HUP'd in a test runner context.
-    ///
-    /// Storing the stream the handle was built on, rather than reading the
-    /// live process stdin on each call, is what makes this test deterministic:
-    /// the BIF polls the stored stdout, not the ambient process stdin (fd 0).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn tty_is_open_stdin_atom_returns_true_for_live_resource() {
-        // Build a ShellState on stdout for both directions so the test
-        // is not subject to parallel-load fd-0 POLLHUP (see doc above).
-        let state = ShellState::on_std(StdStream::Out, StdStream::Out);
-        let tty = Term::resource(state.into_resource_ref());
-        let r = bif_prim_tty_tty_is_open_inner(tty, atom("stdin")).expect("BIF return");
-        assert_eq!(r, atom_true());
-    }
-
     /// Direct proof that the accessor returns the input stream stored at
     /// `tty_create` time, not the live process stdin. This pins the stored
     /// stream through to the accessor.
@@ -3151,40 +2974,6 @@ mod tests {
             2,
             "fd_in() must return the stored input fd (2), not process stdin (0)"
         );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn tty_is_open_stderr_atom_returns_true_for_live_resource() {
-        let tty =
-            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
-                .clone();
-        let r = bif_prim_tty_tty_is_open_inner(tty, atom("stderr")).expect("BIF return");
-        assert_eq!(r, atom_true());
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn tty_is_open_integer_fd_returns_badarg() {
-        // Before the F1 fix, `Repr::Int(0)` was accepted; now it is `badarg`
-        // because OTP always passes an atom here.
-        let tty =
-            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
-                .clone();
-        let r = bif_prim_tty_tty_is_open_inner(tty.clone(), Term::int(0));
-        assert!(r.is_err(), "integer fd must be badarg, got {r:?}");
-        let r2 = bif_prim_tty_tty_is_open_inner(tty, Term::int(1));
-        assert!(r2.is_err(), "integer fd must be badarg, got {r2:?}");
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn tty_is_open_unknown_atom_returns_badarg() {
-        let tty =
-            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
-                .clone();
-        let r = bif_prim_tty_tty_is_open_inner(tty, atom("notatty"));
-        assert!(r.is_err(), "unknown atom must be badarg, got {r:?}");
     }
 
     /// PTY-based test: window_size against a real pseudoterminal whose
@@ -3316,7 +3105,7 @@ mod tests {
     /// notification can fire before epoll has registered interest, causing
     /// `readable()` to park indefinitely even though data is sitting in
     /// the pty buffer.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn select_then_read_round_trips_through_pty() {
         use std::os::fd::AsFd;
@@ -3368,7 +3157,7 @@ mod tests {
     /// Closing a pty master may surface EOF or EIO. The pinned Unix NIF
     /// returns `{error,closed}` for EOF and `{error,{read,eio}}` for EIO;
     /// neither path rearms `enif_select`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn selected_read_reports_closed_pty_without_data() {
         let Some((master, slave)) = open_nonblocking_pty() else {
@@ -3388,7 +3177,7 @@ mod tests {
     /// No data: the selected read on an empty pty returns `{ok, <<>>}` (the
     /// C `res = 0` EAGAIN fall-through) and requests a re-arm so the
     /// reader loop waits for the next select wake-up.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[test]
     fn selected_read_with_no_data_returns_empty() {
         let Some((master, slave)) = open_nonblocking_pty() else {

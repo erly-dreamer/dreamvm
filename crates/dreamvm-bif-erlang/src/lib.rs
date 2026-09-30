@@ -94,7 +94,7 @@
 // contain unsafe code.
 
 mod arith;
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub use arith::test_selected_arithmetic_boundary;
 mod binary_mod;
@@ -106,9 +106,9 @@ pub use canonical_bifs::CANONICAL_BIFS;
 mod checksum;
 mod cmp;
 mod counters;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod display_string_ffi;
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub use counters::test_selected_fixed_ok_mutation_admission;
 #[cfg(feature = "test-observability")]
@@ -116,12 +116,10 @@ pub use counters::test_selected_fixed_ok_mutation_admission;
 pub use counters::test_take_selected_counters_observation;
 pub mod debugger;
 mod decode_packet;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub mod dirty_rustler_vm;
+
 mod dispatch;
 mod dist_ctrl;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod dreamvm_build_info_selected;
 mod dreamvm_mod;
 mod dreamvm_test;
@@ -131,11 +129,9 @@ mod erts_internal;
 mod exc;
 pub mod export_registry;
 mod extensions;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod int_fast;
+
 pub(crate) mod io_format;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn owned_trap_reply(reply: dreamvm_term::DetachedTerm) -> dreamvm_error::TrapCompletion {
     match reply.into_owned() {
         Ok(reply) => {
@@ -145,10 +141,8 @@ fn owned_trap_reply(reply: dreamvm_term::DetachedTerm) -> dreamvm_error::TrapCom
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct OwnedTrapReplyFailure;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl dreamvm_error::ResumeRecipe for OwnedTrapReplyFailure {
     fn resume(
         self: Box<Self>,
@@ -164,13 +158,11 @@ impl dreamvm_error::ResumeRecipe for OwnedTrapReplyFailure {
 // VM-owned state named by `erlang:prepare_loading/2` reference handles.
 // `dreamvm-interp` receives the typed owner explicitly for `finish_loading/1`.
 pub mod lifecycle;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod magic_ref;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod math_constants_selected;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod math_libm_ffi;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod math_selected;
 pub mod msacc;
 mod numeric;
@@ -182,27 +174,27 @@ pub mod prim_tty;
 pub mod process;
 mod re;
 mod regex_registry;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod allocator;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub mod memory;
 pub mod scheduler_wall_time;
 pub mod seq_trace;
 pub(crate) mod stdlib;
 pub mod system_profile;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod term_printer;
 mod term_to_binary;
 mod termcap_ffi;
 pub(crate) mod time_calendar;
 #[cfg(unix)]
 mod time_calendar_ffi;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod time_units_selected;
 pub mod trace;
 mod type_tests;
 mod unicode;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub mod visibility;
 pub mod vm_registries;
 mod wcwidth_ffi;
@@ -217,7 +209,7 @@ mod zlib_mod;
 /// from every selected provider module before it walks the distributed
 /// inventory. `black_box` keeps these link-only references observable without
 /// constructing a duplicate dispatch table or calling a BIF body.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {
@@ -612,14 +604,13 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     core::hint::black_box(providers).len()
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub use stdlib::test_take_selected_map_size_invocations;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use stdlib::{SelectedRaise3Decision, selected_raise_3_decision};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub use dispatch::StatelessDispatchFault;
 pub use dispatch::{
     BIF_REGISTRY, BifAbiFingerprint, BifAbiFingerprintError, BifEntry, BifEntryView, BifFn,
@@ -627,8 +618,7 @@ pub use dispatch::{
 };
 pub use dreamvm_test::native_module_present;
 pub use export_registry::ExportRegistry;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use int_fast::IntFastOp;
+
 pub use lifecycle::{
     ConnectReq, ConnectedPeers, HaltAction, NetKernelStartOpts, NetKernelStartQueue,
     NetKernelStartReq, NetKernelStopError, NetKernelStopQueue, NetKernelStopReq, NetTicktimeReply,
@@ -636,9 +626,7 @@ pub use lifecycle::{
     connected_peers_snapshot, drain_net_kernel_start_requests, drain_net_kernel_stop_requests,
     get_default_cookie, request_net_kernel_start, request_net_kernel_stop,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use lifecycle::{parse_halt_options, parse_halt_status};
+
 /// The scheduler-callable OS-signal watcher arming used by `Env::trap_signal`.
 pub use stdlib::arm_signal_watcher;
 /// Wall-clock microseconds since the Unix epoch, honouring a test VM's virtual
@@ -648,9 +636,7 @@ pub use time_calendar::os_system_time_us;
 // `dreamvm-process` crate so sibling BIF providers can use them. Re-exported here
 // for backward compatibility with downstream consumers that referenced
 // `dreamvm_bif_erlang::ProcessBifFn`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dreamvm_process::{ProcessBifFn, ProcessBifRegistration};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use process::SELECTED_PROCESS_BIF_REGISTRY;
 pub use process::{
     CANCEL_TIMER_COST,
@@ -686,8 +672,7 @@ pub use process::{
     // tests (the BIF bodies route a `CrossSchedSignal` when the target is owned by
     // a sibling scheduler; the tests drive these primitives across two real tables).
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use process::{ENV_BIF_REGISTRY, PROCESS_BIF_REGISTRY};
+
 pub use vm_registries::{
     VmRegistries, clear_current_vm, current_vm, restore_current_vm, set_current_vm,
     snapshot_current_vm,
@@ -697,23 +682,9 @@ pub use vm_registries::{
 // lets native code use BEAM's portable hash; the encoding surface exposes the
 // same external-term options as `term_to_binary`.
 pub use dreamvm_etf::MinorVersion;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use phash2::{phash2, phash2_range};
-/// Rustler `Env::binary_to_term` compatibility plumbing.
-///
-/// DREAM-native BIFs should accept typed `dreamvm-nif` arguments. Runtime code
-/// that owns ETF bytes should use
-/// [`dreamvm_etf::binary_to_term_with_opts`] or
-/// [`dreamvm_etf::binary_to_term_used_with_opts`]; BEAM code should call
-/// `erlang:binary_to_term/1,2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub use term_to_binary::decode_nif_external_term;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use term_to_binary::decode_nif_external_term_selected;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use term_to_binary::{EncodeError, EncodeOptions, term_to_external};
 
 // Boot-time installer for the standard_io / standard_error default encoding
 // (`unicode` under a valid installed UTF-8 locale, else `latin1`). The daemon

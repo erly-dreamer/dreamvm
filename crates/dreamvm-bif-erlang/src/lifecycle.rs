@@ -82,20 +82,17 @@
 use std::sync::Mutex;
 
 use dreamvm_bif_macro::bif;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
+
 pub use dreamvm_resources::net_ticktime::{
     NetTicktimeReply, NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState,
 };
 use dreamvm_term::Pid;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{RegionSetListItem, RegionSetListVisit, RegionSetNumber, RegionSetTermRef};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
 
 use crate::vm_registries::current_or_fallback;
 
@@ -244,28 +241,6 @@ pub fn connected_peers_snapshot_on(vm: &crate::vm_registries::VmRegistries) -> C
     peers
 }
 
-/// Return the local node as a `Term::atom`.
-///
-/// Returns the live node atom when one has been seeded (distributed node);
-/// falls back to `nonode@nohost` for non-distributed nodes. Used by
-/// `nodes(this)` and `nodes(known)` in the BIF layer.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn local_node_term() -> dreamvm_term::Term {
-    use dreamvm_term::Term;
-    if let Some(a) = live_node_atom() {
-        Term::atom(a)
-    } else {
-        static NONODE: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-        let a = NONODE
-            .get_or_init(|| {
-                erly_symbols::Atom::from_utf8(b"nonode@nohost")
-                    .expect("nonode@nohost is valid atom")
-            })
-            .clone();
-        Term::atom(a)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Node flags store (for erlang:set_node_flag/2, erlang:get_node_flag/1)
 // ---------------------------------------------------------------------------
@@ -342,7 +317,7 @@ pub enum HaltAction {
 }
 
 /// OTP's selected halt argument failure, before any VM-wide effect is armed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectedHaltParseError {
     BadOptions,
@@ -355,7 +330,7 @@ pub enum SelectedHaltParseError {
 /// `bif.c::halt_2` accepts `flush_timeout` through `term_to_Uint32`. On
 /// 64-bit OTP that accepts every nonnegative small, truncating to 32 bits,
 /// and rejects bignums and `infinity`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub fn parse_selected_halt_options(
     options: RegionSetTermRef<'_>,
 ) -> Result<bool, SelectedHaltParseError> {
@@ -445,7 +420,7 @@ pub fn parse_selected_halt_options(
 }
 
 /// Parse OTP's nonnegative status, `abort`, or bounded Unicode slogan.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub fn parse_selected_halt_status(
     status: RegionSetTermRef<'_>,
 ) -> Result<HaltAction, SelectedHaltParseError> {
@@ -513,151 +488,6 @@ pub fn parse_selected_halt_status(
     Ok(HaltAction::SloganExit(slogan))
 }
 
-/// Parse and validate the `Status` argument to `erlang:halt/{1,2}`.
-///
-/// Implements OTP's `halt_2` argument semantics from
-/// `erts/emulator/beam/bif.c:4299`:
-///
-/// - Non-negative integer (small or bignum): accepted. Exit code is
-///   `(status & i32::MAX as u64) as i32`, matching OTP's
-///   `(int)(code & INT_MAX)` at bif.c:4340.
-/// - Atom `abort`: triggers `std::process::abort()`.
-/// - Charlist (list of valid Unicode scalar values): slogan form. OTP calls
-///   `erts_unicode_list_to_buf`; DREAM collects and encodes as UTF-8.
-///   Non-integer elements or invalid Unicode scalar values raise `badarg`.
-/// - Empty list `[]`: valid empty charlist, exits with code 1.
-/// - Anything else: `badarg`.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `halt_2`, lines 4339-4379.
-///
-/// `pub` so the layer-7 `erlang:halt` intercept can validate the status
-/// before routing the flush=true path through the scheduler's halt-drain.
-///
-/// # Errors
-///
-/// Returns `Err` with a `badarg` [`Exception`] for a negative integer or
-/// bignum, a charlist containing a non-integer element or a codepoint
-/// outside the valid Unicode scalar value range (surfaced from
-/// `collect_halt_charlist`), or any `status` shape other than integer,
-/// bignum, the atom `abort`, or a charlist/`[]`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn parse_halt_status(status: &Term) -> Result<HaltAction, Exception> {
-    match status.view() {
-        ReprView::Int(code) => {
-            let c = code;
-            if c < 0 {
-                return Err(Exception::badarg_no_interner());
-            }
-            // Mask to i32 range, matching OTP's `(int)(code & INT_MAX)`.
-            let exit_code = (c & i32::MAX as i64) as i32;
-            Ok(HaltAction::ExitCode(exit_code))
-        }
-        ReprView::BigInt(big) => {
-            // Positive bignum: take the value modulo 2^64 then mask to i32::MAX,
-            // matching OTP's `term_to_Uint_mask` (picks first digit) followed by
-            // `(int)(code & INT_MAX)`. Negative bignums raise badarg.
-            //
-            // OTP source: big.c:2352 `term_to_Uint_mask` + bif.c:4340.
-            use num_bigint::Sign;
-            if big.sign() == Sign::Minus {
-                return Err(Exception::badarg_no_interner());
-            }
-            // Extract the low 8 bytes of the bignum as little-endian.
-            let (_, bytes) = big.to_bytes_le();
-            let mut le8 = [0u8; 8];
-            let copy_len = bytes.len().min(8);
-            le8[..copy_len].copy_from_slice(&bytes[..copy_len]);
-            let low_word = u64::from_le_bytes(le8);
-            let exit_code = (low_word & i32::MAX as u64) as i32;
-            Ok(HaltAction::ExitCode(exit_code))
-        }
-        ReprView::Atom(a) if a.atom().as_str() == "abort" => Ok(HaltAction::Abort),
-        ReprView::Cons(_, _) | ReprView::Nil => {
-            // Charlist slogan. OTP uses erts_unicode_list_to_buf which accepts
-            // any valid Unicode scalar value (0..=0x10FFFF excluding surrogates).
-            // Non-integer elements or invalid codepoints -> badarg.
-            //
-            // OTP source: bif.c:4363-4377 (halt_2 charlist branch).
-            let slogan = collect_halt_charlist(status)?;
-            Ok(HaltAction::SloganExit(slogan))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-/// Parse `erlang:halt/2` options list, returning the effective `flush` flag.
-///
-/// Accepts:
-/// - `[]` -- no options. Returns `true` (OTP's default: `int flush = 1`).
-/// - `[{flush, true | false}]` -- flush flag. Value must be exactly `true` or
-///   `false`. The returned bool decides whether the halt drains pending io
-///   before exit (`true`) or exits immediately (`false`).
-/// - `[{flush_timeout, T}]` where T is `0..=2_147_483_647` or `infinity`.
-///   Validated for OTP compat. DREAM's halt-drain uses a fixed slot budget
-///   rather than a wall-clock timeout, so the value is accepted but does not
-///   tune the drain (see the scope doc's halt entry).
-///
-/// Unknown keys or malformed values raise `badarg`, matching OTP's
-/// `bad_options` label in `bif.c:4299`.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `halt_2` option-parsing loop
-/// (`int flush = 1; ... if (tp[1] == am_flush) { ... }`), lines 4302-4336.
-///
-/// # Errors
-///
-/// Returns `Err` with a `badarg` [`Exception`] if `options` is not a proper
-/// list, contains a non-2-tuple element, an unrecognized key, a `flush`
-/// value other than the atoms `true`/`false`, or a `flush_timeout` value
-/// other than a non-negative integer in `0..=2_147_483_647` or the atom
-/// `infinity`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn parse_halt_options(options: &Term) -> Result<bool, Exception> {
-    // OTP's `halt_2` initialises `int flush = 1` before the option loop.
-    let mut flush = true;
-    let mut cur = options;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                let opt = &cell_h;
-                match opt.view() {
-                    ReprView::Tuple(elems) if elems.len() == 2 => {
-                        match elems[0].view() {
-                            ReprView::Atom(a) if a.atom().as_str() == "flush" => {
-                                // Value must be exactly `true` or `false`.
-                                match elems[1].view() {
-                                    ReprView::Atom(b) if b.atom().as_str() == "true" => {
-                                        flush = true
-                                    }
-                                    ReprView::Atom(b) if b.atom().as_str() == "false" => {
-                                        flush = false
-                                    }
-                                    _ => return Err(Exception::badarg_no_interner()),
-                                }
-                            }
-                            ReprView::Atom(a) if a.atom().as_str() == "flush_timeout" => {
-                                // Value must be 0..=2_147_483_647 or `infinity`.
-                                // OTP: term_to_Uint32 (0..=4294967295). Erlang spec
-                                // says 0..2147483647; DREAM follows the spec.
-                                match elems[1].view() {
-                                    ReprView::Int(n) if (0..=2_147_483_647).contains(&n) => {}
-                                    ReprView::Atom(a) if a.atom().as_str() == "infinity" => {}
-                                    _ => return Err(Exception::badarg_no_interner()),
-                                }
-                            }
-                            _ => return Err(Exception::badarg_no_interner()),
-                        }
-                        cur = cell_t;
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    Ok(flush)
-}
-
 /// Best-effort flush of the Rust-side buffered stdout/stderr before an
 /// immediate `process::exit`.
 ///
@@ -684,7 +514,7 @@ fn flush_std_io() {
 ///
 /// The interpreter uses the scheduler terminal for the flushing integer path.
 /// These remaining paths are OTP's `_exit`, abort, and crash-dump exits.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub fn execute_selected_halt_immediate(action: HaltAction, flush: bool) -> ! {
     crate::prim_tty::force_restore_tty();
     match action {
@@ -742,7 +572,7 @@ pub fn execute_selected_halt_immediate(action: HaltAction, flush: bool) -> ! {
 /// `lib/kernel/src/dist_util.erl` (callers).
 /// DREAM's daemon owns node activation, so this BEAM handoff always raises
 /// `badarg` for an application caller on the selected runtime as well.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(module = "erlang", name = "setnode", arity = 2, cost = 2)]
 pub fn bif_setnode_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1052,7 +882,7 @@ pub fn drain_connect_requests_on(
 ///
 /// The internal result remains in milliseconds; OTP's `net_kernel.beam`
 /// converts its public result to seconds.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(
     module = "dreamvm_internal",
     name = "get_net_ticktime",
@@ -1086,7 +916,7 @@ pub fn bif_dreamvm_internal_get_net_ticktime_selected<'call>(
 }
 
 /// Queue a validated ticktime mutation only after the selected trap is armed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(
     module = "dreamvm_internal",
     name = "set_net_ticktime",
@@ -1122,7 +952,6 @@ pub fn bif_dreamvm_internal_set_net_ticktime_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_net_ticktime_u64(args: BifArgs<'_>, index: usize) -> Result<u64, ExceptionSpec> {
     match args
         .with_term_ref(index, |value| value.integer_sign_magnitude())
@@ -1134,12 +963,10 @@ fn selected_net_ticktime_u64(args: BifArgs<'_>, index: usize) -> Result<u64, Exc
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct NetTicktimeResumeRecipe {
     reply: NetTicktimeReply,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for NetTicktimeResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -1202,7 +1029,7 @@ impl ResumeRecipe for NetTicktimeResumeRecipe {
 /// surrogate, not an author-facing verb. Call `net_kernel:connect_node/1`.
 /// Queue a selected connection request after trap admission and retain its
 /// boolean answer until the caller's result can be published.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(
     module = "dreamvm_internal",
     name = "connect_node",
@@ -1241,7 +1068,6 @@ pub fn bif_dreamvm_internal_connect_node_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_connect_node_reply<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1262,12 +1088,10 @@ fn selected_connect_node_reply<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ConnectNodeResumeRecipe {
     connected: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for ConnectNodeResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -1661,7 +1485,7 @@ fn local_node_name_str() -> String {
 /// `lib/kernel/src/net_kernel.erl` `handle_call({disconnect, Node}, ...)`.
 /// Return the selected disconnect result after the accepted trap queues any
 /// live peer request. The loaded BEAM caller observes the same atom replies.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(module = "erlang", name = "disconnect_node", arity = 1, cost = 2)]
 pub fn bif_disconnect_node_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1692,7 +1516,6 @@ pub fn bif_disconnect_node_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_disconnect_node_reply<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1739,21 +1562,19 @@ fn selected_disconnect_node_reply<'call>(
 /// # Errors
 ///
 /// Raises `badarg` for an unrecognised flag or a non-boolean value.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy)]
 enum SelectedNodeFlag {
     Hidden,
     Listen,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SetNodeFlagResumeRecipe {
     vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
     flag: SelectedNodeFlag,
     value: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for SetNodeFlagResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -1824,7 +1645,7 @@ impl ResumeRecipe for SetNodeFlagResumeRecipe {
 }
 
 /// Set one DREAM distribution flag through an exact destination transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(module = "erlang", name = "set_node_flag", arity = 2, cost = 2)]
 pub fn bif_set_node_flag_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1879,7 +1700,7 @@ pub fn bif_set_node_flag_2_selected<'call>(
 ///
 /// Raises `badarg` for an unrecognised flag.
 /// Read one DREAM distribution flag through the selected lexical argument.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(module = "erlang", name = "get_node_flag", arity = 1, cost = 1)]
 pub fn bif_get_node_flag_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1934,7 +1755,7 @@ pub fn bif_get_node_flag_1_selected<'call>(
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/1` ->
 /// `lib/kernel/src/auth.erl` `set_cookie/1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_cookie_atom(
     args: BifArgs<'_>,
     index: usize,
@@ -1949,7 +1770,6 @@ fn selected_cookie_atom(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_cookie_string(atom: &erly_symbols::Atom) -> Result<String, ExceptionSpec> {
     let mut value = String::new();
     value
@@ -1960,7 +1780,7 @@ fn selected_cookie_string(atom: &erly_symbols::Atom) -> Result<String, Exception
 }
 
 /// Install the default cookie from one selected, source-free atom argument.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(module = "erlang", name = "set_cookie", arity = 1, cost = 1)]
 pub fn bif_set_cookie_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2036,7 +1856,7 @@ pub fn bif_set_cookie_1_selected<'call>(
 /// OTP source: `erts/preloaded/src/erlang.erl` `set_cookie/2` ->
 /// `lib/kernel/src/auth.erl` `set_cookie/2`.
 /// Set a selected node's override, or its default when it names this VM.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(module = "erlang", name = "set_cookie", arity = 2, cost = 1)]
 pub fn bif_set_cookie_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2129,7 +1949,7 @@ fn is_local_node(node_str: &str) -> bool {
 /// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/0` ->
 /// `lib/kernel/src/auth.erl` `get_cookie/0`.
 /// Read the VM's default distribution cookie into the selected destination.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(module = "erlang", name = "get_cookie", arity = 0, cost = 1)]
 pub fn bif_get_cookie_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2182,7 +2002,7 @@ pub fn bif_get_cookie_0_selected<'call>(
 /// OTP source: `erts/preloaded/src/erlang.erl` `get_cookie/1` ->
 /// `lib/kernel/src/auth.erl` `get_cookie/1`.
 /// Read one node's cookie through the selected destination owner.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[bif(module = "erlang", name = "get_cookie", arity = 1, cost = 1)]
 pub fn bif_get_cookie_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -2252,470 +2072,6 @@ pub fn bif_get_cookie_1_selected<'call>(
 // Charlist helper
 // ---------------------------------------------------------------------------
 
-/// Walk a proper charlist and collect it as a Rust `String`.
-///
-/// Returns `Err(badarg)` for:
-/// - Non-integer list elements.
-/// - Negative integers.
-/// - Codepoints that are not valid Unicode scalar values (surrogates
-///   0xD800..=0xDFFF, or values > 0x10FFFF).
-/// - Improper list tails (non-nil terminator).
-///
-/// Mirrors OTP's `erts_unicode_list_to_buf` used in the `erlang:halt` charlist
-/// path (`bif.c:4363`). Binaries are not accepted -- OTP halt only takes
-/// charlists, not binaries.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `halt_2`, lines 4363-4377.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn collect_halt_charlist(term: &Term) -> Result<String, Exception> {
-    let mut buf = String::new();
-    let mut cur = term;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                match cell_h.view() {
-                    ReprView::Int(cp) if cp >= 0 => match char::from_u32(cp as u32) {
-                        Some(ch) => buf.push(ch),
-                        None => return Err(Exception::badarg_no_interner()),
-                    },
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = cell_t;
-            }
-            // Improper list tail.
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    Ok(buf)
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-
-    fn atom_term(s: &'static str) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
-    }
-
-    /// Run `f` against a fresh per-test `VmRegistries` so each test owns its
-    /// own node pool / flags / disconnect queue / cookie store / `is_alive`
-    /// flag, installed via `set_current_vm`. The BIF read/write helpers route
-    /// through `current_or_fallback`, which resolves to this fresh Arc; the
-    /// thread-local is per-thread, so parallel test threads see two different
-    /// `Arc`s and no inter-test serialisation is needed. Replaces the former
-    /// `test_global_lock` now that every lifecycle static it guarded is per-VM.
-    fn with_test_vm<F: FnOnce()>(f: F) {
-        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        crate::vm_registries::set_current_vm(vm);
-        f();
-        crate::vm_registries::clear_current_vm();
-    }
-
-    #[test]
-    fn connect_requests_follow_the_current_vm_state() {
-        let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        seed_node_alive(&vm_a, true);
-        seed_node_alive(&vm_b, true);
-
-        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm_a));
-        let mut waiter_a = request_connect_node("same-peer@host").expect("A request");
-        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm_b));
-        let mut waiter_b = request_connect_node("same-peer@host").expect("B request");
-        crate::vm_registries::clear_current_vm();
-
-        let request_a = drain_connect_requests_on(&vm_a.connect_state)
-            .pop()
-            .expect("A queued request");
-        (request_a.reply.expect("A reply"))(true);
-        assert_eq!(waiter_a.try_recv(), Ok(true));
-        assert!(matches!(
-            waiter_b.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        assert_eq!(vm_b.connect_state.depth(), 1);
-    }
-
-    /// OTP's defaults with the `shortnames` name domain -- the option set
-    /// `net_kernel:start(Name, #{name_domain => shortnames})` produces.
-    fn shortnames_opts() -> NetKernelStartOpts {
-        NetKernelStartOpts {
-            longnames: false,
-            ..NetKernelStartOpts::default()
-        }
-    }
-
-    #[test]
-    fn net_kernel_start_queues_and_replies_are_vm_owned() {
-        let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        let mut waiter_a =
-            request_net_kernel_start(&vm_a.net_kernel_start_queue, "a", shortnames_opts())
-                .expect("A request");
-        let mut waiter_b = request_net_kernel_start(
-            &vm_b.net_kernel_start_queue,
-            "b",
-            NetKernelStartOpts::default(),
-        )
-        .expect("B request");
-
-        let requests_a = drain_net_kernel_start_requests(&vm_a.net_kernel_start_queue);
-        assert_eq!(requests_a.len(), 1);
-        assert_eq!(requests_a[0].name, "a");
-        assert!(!requests_a[0].opts.longnames);
-        assert!(vm_a.net_kernel_start_queue.is_empty());
-        assert_eq!(vm_b.net_kernel_start_queue.len(), 1);
-        assert!(matches!(
-            waiter_b.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-
-        let domain_a = dreamvm_term::VmIdentityDomain::new();
-        let domain_b = dreamvm_term::VmIdentityDomain::new();
-        let reply_a = domain_a.mint_pid(41, 0).expect("valid local pid");
-        requests_a
-            .into_iter()
-            .next()
-            .expect("A request")
-            .reply
-            .send(Ok(reply_a.clone()))
-            .expect("A waiter live");
-        let received_a = waiter_a
-            .try_recv()
-            .expect("A reply ready")
-            .expect("A start succeeded");
-        assert_eq!(received_a, reply_a);
-        assert_eq!(received_a.local_parts(&domain_a), Some((41, 0)));
-        assert_eq!(
-            received_a.local_parts(&domain_b),
-            None,
-            "the reply channel must retain the originating VM identity"
-        );
-
-        let requests_b = drain_net_kernel_start_requests(&vm_b.net_kernel_start_queue);
-        assert_eq!(requests_b.len(), 1);
-        assert_eq!(requests_b[0].name, "b");
-        assert!(requests_b[0].opts.longnames);
-    }
-
-    #[test]
-    fn net_kernel_start_reply_survives_current_vm_context_clear() {
-        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
-        let mut waiter =
-            request_net_kernel_start(&vm.net_kernel_start_queue, "ctx", shortnames_opts())
-                .expect("request");
-        crate::vm_registries::clear_current_vm();
-
-        let request = drain_net_kernel_start_requests(&vm.net_kernel_start_queue)
-            .pop()
-            .expect("queued request");
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let reply = domain.mint_pid(42, 0).expect("valid local pid");
-        request.reply.send(Ok(reply.clone())).expect("waiter live");
-        let received = waiter
-            .try_recv()
-            .expect("reply ready")
-            .expect("start succeeded");
-        assert_eq!(received, reply);
-        assert_eq!(
-            received.local_parts(&domain),
-            Some((42, 0)),
-            "clearing the routing context must not erase reply provenance"
-        );
-    }
-
-    #[test]
-    fn net_kernel_stop_queue_and_owner_gate_are_vm_owned() {
-        let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        seed_dynamic_distribution_stop_allowed(&vm_a, true);
-        assert!(dynamic_distribution_stop_allowed(&vm_a));
-        assert!(!dynamic_distribution_stop_allowed(&vm_b));
-
-        let mut reply =
-            request_net_kernel_stop(&vm_a.net_kernel_stop_queue).expect("A stop request");
-        assert_eq!(vm_a.net_kernel_stop_queue.len(), 1);
-        assert!(vm_b.net_kernel_stop_queue.is_empty());
-        let request = drain_net_kernel_stop_requests(&vm_a.net_kernel_stop_queue)
-            .pop()
-            .expect("A request");
-        request.reply.send(Ok(())).expect("live receiver");
-        assert!(matches!(reply.try_recv(), Ok(Ok(()))));
-    }
-
-    #[test]
-    fn distribution_reset_restores_bif_visible_nonode_state() {
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let vm = std::sync::Arc::new(
-            crate::vm_registries::VmRegistries::with_spawn_defaults_environment_and_identity(
-                std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
-                std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
-                domain.clone(),
-            ),
-        );
-        seed_node_alive(&vm, true);
-        seed_live_node(&vm, "active@host");
-        seed_node_creation(&vm, 17);
-        seed_dynamic_distribution_stop_allowed(&vm, true);
-        let visible = domain
-            .prepare_node_entry("visible@host".parse().unwrap())
-            .unwrap()
-            .commit_pending()
-            .publish_connection(11, dreamvm_term::VmNodeVisibility::Visible)
-            .unwrap();
-        let hidden = domain
-            .prepare_node_entry("hidden@host".parse().unwrap())
-            .unwrap()
-            .commit_pending()
-            .publish_connection(12, dreamvm_term::VmNodeVisibility::Hidden)
-            .unwrap();
-        assert_eq!(connected_peers_snapshot_on(&vm).visible.len(), 1);
-        assert_eq!(connected_peers_snapshot_on(&vm).hidden.len(), 1);
-        // The distribution owner retires its actual controllers before reset.
-        drop((visible, hidden));
-
-        reset_distribution_incarnation(&vm);
-
-        assert!(!vm.is_alive.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(vm.live_node.read().unwrap().is_none());
-        assert_eq!(
-            vm.node_creation.load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        assert!(!dynamic_distribution_stop_allowed(&vm));
-        let peers = connected_peers_snapshot_on(&vm);
-        assert!(peers.visible.is_empty() && peers.hidden.is_empty());
-    }
-
-    // ---- parse_halt_status ----
-
-    fn charlist_term(s: &str) -> Term {
-        // Build a proper charlist from the string's Unicode codepoints.
-        let mut acc = Term::nil();
-        for ch in s.chars().rev() {
-            acc = Term::cons(Term::from(ch as i64), acc);
-        }
-        acc
-    }
-
-    #[test]
-    fn parse_halt_status_exit_code_zero() {
-        // halt(0) -> ExitCode(0). OTP: erlang:halt(0) exits with code 0.
-        let result = parse_halt_status(&Term::from(0i64));
-        assert_eq!(result.unwrap(), HaltAction::ExitCode(0));
-    }
-
-    #[test]
-    fn parse_halt_status_exit_code_255() {
-        // halt(255) -> ExitCode(255). Common POSIX max (OS honors low 8 bits).
-        let result = parse_halt_status(&Term::from(255i64));
-        assert_eq!(result.unwrap(), HaltAction::ExitCode(255));
-    }
-
-    #[test]
-    fn parse_halt_status_accepts_large_int() {
-        // OTP accepts integers > 255 (bif.c:4340 masks with INT_MAX).
-        // halt(256) is valid per OTP; the OS truncates at the platform level.
-        let result = parse_halt_status(&Term::from(256i64));
-        assert_eq!(result.unwrap(), HaltAction::ExitCode(256));
-    }
-
-    #[test]
-    fn parse_halt_status_masks_to_i32_max() {
-        // Any non-negative integer is accepted; masked with i32::MAX.
-        // (i32::MAX + 1) & i32::MAX == 0.
-        let result = parse_halt_status(&Term::from(i32::MAX as i64 + 1));
-        assert_eq!(result.unwrap(), HaltAction::ExitCode(0));
-    }
-
-    #[test]
-    fn parse_halt_status_rejects_negative() {
-        // halt(-1) -> badarg. OTP: term_to_Uint_mask returns 0 for negatives.
-        let result = parse_halt_status(&Term::from(-1i64));
-        assert!(result.is_err(), "negative integer must be badarg");
-    }
-
-    #[test]
-    fn parse_halt_status_abort_atom() {
-        // halt(abort) -> Abort.
-        let result = parse_halt_status(&atom_term("abort"));
-        assert_eq!(result.unwrap(), HaltAction::Abort);
-    }
-
-    #[test]
-    fn parse_halt_status_rejects_non_abort_atom() {
-        // Only `abort` is a valid atom for halt; other atoms are badarg.
-        let result = parse_halt_status(&atom_term("stop"));
-        assert!(result.is_err(), "non-abort atom must be badarg");
-    }
-
-    #[test]
-    fn parse_halt_status_charlist_slogan() {
-        // halt("oops") -> SloganExit("oops"), exits with code 1.
-        // OTP: erts_exit(ERTS_DUMP_EXIT, ...) -> exit(1) after crash dump.
-        let result = parse_halt_status(&charlist_term("oops"));
-        assert_eq!(result.unwrap(), HaltAction::SloganExit("oops".to_owned()));
-    }
-
-    #[test]
-    fn parse_halt_status_empty_charlist() {
-        // halt([]) -> SloganExit(""). Empty list is a valid charlist in OTP.
-        let result = parse_halt_status(&Term::nil());
-        assert_eq!(result.unwrap(), HaltAction::SloganExit(String::new()));
-    }
-
-    #[test]
-    fn parse_halt_status_unicode_charlist() {
-        // OTP's erts_unicode_list_to_buf accepts any valid Unicode scalar value.
-        let result = parse_halt_status(&charlist_term("\u{263A}"));
-        assert_eq!(
-            result.unwrap(),
-            HaltAction::SloganExit("\u{263A}".to_owned())
-        );
-    }
-
-    #[test]
-    fn parse_halt_status_rejects_surrogate_codepoint() {
-        // Surrogates (0xD800..=0xDFFF) are not valid Unicode scalar values.
-        // OTP's erts_unicode_list_to_buf rejects them; DREAM must too.
-        let surrogate = Term::cons(Term::from(0xD800_i64), Term::nil());
-        let result = parse_halt_status(&surrogate);
-        assert!(result.is_err(), "surrogate codepoint must be badarg");
-    }
-
-    #[test]
-    fn parse_halt_status_rejects_non_integer_in_charlist() {
-        // A non-integer element in the charlist -> badarg.
-        let list = Term::cons(atom_term("not_an_int"), Term::nil());
-        let result = parse_halt_status(&list);
-        assert!(
-            result.is_err(),
-            "non-integer charlist element must be badarg"
-        );
-    }
-
-    #[test]
-    fn parse_halt_status_rejects_binary() {
-        // OTP halt_2 does not accept binaries -- only charlists and integers.
-        let result = parse_halt_status(&Term::binary(b"msg".to_vec()));
-        assert!(result.is_err(), "binary must be badarg for halt status");
-    }
-
-    #[test]
-    fn parse_halt_status_rejects_float() {
-        let result = parse_halt_status(&Term::float(1.5));
-        assert!(result.is_err(), "float must be badarg");
-    }
-
-    // ---- parse_halt_options ----
-
-    #[test]
-    fn parse_halt_options_empty_list_defaults_flush_true() {
-        // OTP `halt_2` initialises `int flush = 1`; an empty options list
-        // leaves it true.
-        assert!(
-            parse_halt_options(&Term::nil()).unwrap(),
-            "empty options must default to flush=true (OTP halt_2 default)"
-        );
-    }
-
-    #[test]
-    fn parse_halt_options_flush_true_returns_true() {
-        let opt = Term::tuple(vec![atom_term("flush"), atom_term("true")]);
-        let opts = Term::cons(opt, Term::nil());
-        assert!(parse_halt_options(&opts).unwrap());
-    }
-
-    #[test]
-    fn parse_halt_options_flush_false_returns_false() {
-        let opt = Term::tuple(vec![atom_term("flush"), atom_term("false")]);
-        let opts = Term::cons(opt, Term::nil());
-        assert!(
-            !parse_halt_options(&opts).unwrap(),
-            "{{flush, false}} must report flush=false so halt exits immediately"
-        );
-    }
-
-    #[test]
-    fn parse_halt_options_flush_timeout_integer_keeps_flush_default() {
-        let opt = Term::tuple(vec![atom_term("flush_timeout"), Term::from(5000i64)]);
-        let opts = Term::cons(opt, Term::nil());
-        // flush_timeout alone does not change the flush flag.
-        assert!(parse_halt_options(&opts).unwrap());
-    }
-
-    #[test]
-    fn parse_halt_options_flush_timeout_infinity_is_ok() {
-        let opt = Term::tuple(vec![atom_term("flush_timeout"), atom_term("infinity")]);
-        let opts = Term::cons(opt, Term::nil());
-        assert!(parse_halt_options(&opts).is_ok());
-    }
-
-    #[test]
-    fn parse_halt_options_rejects_flush_with_non_bool_value() {
-        // {flush, 42} -- value must be true or false.
-        let opt = Term::tuple(vec![atom_term("flush"), Term::from(42i64)]);
-        let opts = Term::cons(opt, Term::nil());
-        assert!(parse_halt_options(&opts).is_err());
-    }
-
-    #[test]
-    fn parse_halt_options_rejects_unknown_key() {
-        let opt = Term::tuple(vec![atom_term("unknown_opt"), atom_term("true")]);
-        let opts = Term::cons(opt, Term::nil());
-        assert!(
-            parse_halt_options(&opts).is_err(),
-            "unknown option key must be badarg"
-        );
-    }
-
-    #[test]
-    fn parse_halt_options_rejects_non_tuple_element() {
-        let opts = Term::cons(atom_term("not_a_tuple"), Term::nil());
-        assert!(parse_halt_options(&opts).is_err());
-    }
-
-    #[test]
-    fn parse_halt_options_rejects_non_list() {
-        assert!(parse_halt_options(&atom_term("flush")).is_err());
-    }
-
-    #[test]
-    fn connected_directory_is_reflected_in_reads_without_a_mirror() {
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let vm = std::sync::Arc::new(
-            crate::vm_registries::VmRegistries::with_spawn_defaults_environment_and_identity(
-                std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
-                std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
-                domain.clone(),
-            ),
-        );
-        crate::vm_registries::set_current_vm(vm.clone());
-        let visible = domain
-            .prepare_node_entry("visible_peer@host".parse().unwrap())
-            .unwrap()
-            .commit_pending()
-            .publish_connection(11, dreamvm_term::VmNodeVisibility::Visible)
-            .unwrap();
-        let hidden = domain
-            .prepare_node_entry("hidden_peer@host".parse().unwrap())
-            .unwrap()
-            .commit_pending()
-            .publish_connection(12, dreamvm_term::VmNodeVisibility::Hidden)
-            .unwrap();
-        assert!(read_visible_peers_bif().contains(&"visible_peer@host".to_owned()));
-        assert!(read_hidden_peers_bif().contains(&"hidden_peer@host".to_owned()));
-        assert_eq!(connected_peer_creation_bif("visible_peer@host"), Some(11));
-        assert_eq!(connected_peer_creation_bif("hidden_peer@host"), Some(12));
-        assert_eq!(connected_peer_creation_bif("disconnected@host"), None);
-        drop((visible, hidden));
-        assert!(connected_node_names().is_empty());
-        crate::vm_registries::clear_current_vm();
-    }
-}

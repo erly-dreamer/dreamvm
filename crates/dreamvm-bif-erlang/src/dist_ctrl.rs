@@ -11,10 +11,8 @@
 //! `dist_get_stat/1` raise `badarg`. A caller reaching them in DREAM has no
 //! custom transport to operate on.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_error<'call>(
     call: &mut NativeCall<'call>,
     reason: ExceptionSpec,
@@ -23,7 +21,6 @@ fn selected_error<'call>(
         .expect("a dist controller stub leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "dist_ctrl_input_handler",
@@ -37,7 +34,6 @@ pub fn bif_dist_ctrl_input_handler_2_selected<'call>(
     selected_error(call, ExceptionSpec::ErrorName("notsup"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dist_ctrl_put_data", arity = 2, cost = 1)]
 pub fn bif_dist_ctrl_put_data_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -46,7 +42,6 @@ pub fn bif_dist_ctrl_put_data_2_selected<'call>(
     selected_error(call, ExceptionSpec::Badarg)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dist_ctrl_get_data", arity = 1, cost = 1)]
 pub fn bif_dist_ctrl_get_data_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -55,7 +50,6 @@ pub fn bif_dist_ctrl_get_data_1_selected<'call>(
     selected_error(call, ExceptionSpec::ErrorName("notsup"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "dist_ctrl_get_data_notification",
@@ -69,7 +63,6 @@ pub fn bif_dist_ctrl_get_data_notification_1_selected<'call>(
     selected_error(call, ExceptionSpec::ErrorName("notsup"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dist_ctrl_get_opt", arity = 2, cost = 1)]
 pub fn bif_dist_ctrl_get_opt_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -78,7 +71,6 @@ pub fn bif_dist_ctrl_get_opt_2_selected<'call>(
     selected_error(call, ExceptionSpec::ErrorName("notsup"))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dist_ctrl_set_opt", arity = 3, cost = 1)]
 pub fn bif_dist_ctrl_set_opt_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -106,7 +98,7 @@ pub fn bif_dist_ctrl_set_opt_3_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/dist.c:4488` (`dist_get_stat_1`);
 /// `lib/kernel/src/dist_util.erl` `getstat/1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dist_get_stat", arity = 1, cost = 1)]
 pub fn bif_dist_get_stat_1_selected<'call>(
     call: &mut NativeCall<'call>,

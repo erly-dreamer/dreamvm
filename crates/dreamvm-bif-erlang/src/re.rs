@@ -206,7 +206,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use fancy_regex::{Captures, Regex};
 
@@ -217,7 +216,6 @@ use fancy_regex::{Captures, Regex};
 #[path = "re_pcre2.rs"]
 mod re_pcre2;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[path = "re_selected.rs"]
 mod selected;
 
@@ -244,7 +242,7 @@ impl Engine {
             Engine::Pcre2(p) => p.nsub(),
         }
     }
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn unicode(&self, fallback: bool) -> bool {
         match self {
             Self::Fancy(_) => fallback,
@@ -253,7 +251,6 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn newline(&self, fallback: NewlineConvention) -> Option<NewlineConvention> {
         match self {
             Self::Fancy(_) => Some(fallback),
@@ -262,7 +259,6 @@ impl Engine {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn crlf(&self, fallback: NewlineConvention) -> bool {
         matches!(
             self.newline(fallback),
@@ -339,7 +335,7 @@ impl CompiledRegex {
     /// Run `f` against the program for this `(notbol, noteol)` pair, building
     /// and caching it on first use. Capacity rejection is a resource failure;
     /// a variant outside the backend's subset raises `badarg`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn with_variant<R>(
         &self,
         notbol: bool,
@@ -1873,7 +1869,7 @@ fn resolve_named_capture<'t>(
 /// default regex backend is fancy-regex, so this preserves the existing
 /// backend-identifying result. The corpus records the OTP string divergence
 /// until the selected backend can provide PCRE2 parity.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "re", name = "version", arity = 0, cost = 1)]
 pub fn bif_re_version_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1904,7 +1900,7 @@ pub fn bif_re_version_0_selected<'call>(
 /// The compiled program remains usable while any term or running operation
 /// retains its payload. A same-VM ETF round trip recovers a live program;
 /// foreign or expired serialized references raise `badarg` when used.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "re", name = "compile", arity = 1, cost = 10)]
 pub fn bif_re_compile_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1916,7 +1912,7 @@ pub fn bif_re_compile_1_selected<'call>(
 /// Compile a pattern under the supplied options. The `export` option returns
 /// source and option metadata that `re:import/1` recompiles on this backend.
 /// Invalid options raise `badarg`; invalid patterns return `{error, Reason}`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "re", name = "compile", arity = 2, cost = 10)]
 pub fn bif_re_compile_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1928,7 +1924,7 @@ pub fn bif_re_compile_2_selected<'call>(
 /// Import exported source into a new compiled program in the current VM.
 /// Invalid exports or patterns raise `badarg`. This backend recompiles source
 /// and options instead of decoding another engine's native program image.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "re", name = "import", arity = 1, cost = 10)]
 pub fn bif_re_import_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1940,7 +1936,7 @@ pub fn bif_re_import_1_selected<'call>(
 /// Match a subject against source or a live compiled pattern. Offsets refer to
 /// original subject bytes. Compiled Unicode metadata controls charlist input;
 /// byte-mode patterns interpret every subject byte independently.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 2, cost = 10)]
 pub fn bif_re_run_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1953,7 +1949,7 @@ pub fn bif_re_run_2_selected<'call>(
 /// execute the loaded OTP wrappers and consume this same matching boundary.
 /// Input and result construction yield in bounded slices; engine work runs in
 /// the runtime's blocking worker pool. A runtime is required for engine work.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "re", name = "run", arity = 3, cost = 10)]
 pub fn bif_re_run_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1966,7 +1962,7 @@ pub fn bif_re_run_3_selected<'call>(
 /// must be a boolean describing the wrapper's subject validation state.
 /// Invalid booleans or options raise `badarg`; matching uses the same live
 /// compiled program as `re:run/3`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "re", name = "internal_run", arity = 4, cost = 10)]
 pub fn bif_re_internal_run_4_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1978,7 +1974,7 @@ pub fn bif_re_internal_run_4_selected<'call>(
 /// Return `{namelist, Names}` for a live compiled pattern. Names are binaries
 /// sorted by name; other keys, ordinary references and foreign capabilities
 /// raise `badarg`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "re", name = "inspect", arity = 2, cost = 1)]
 pub fn bif_re_inspect_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1994,7 +1990,8 @@ mod tests {
     fn selected_registry_program() -> Arc<CompiledRegex> {
         let flags = CompileFlags::default();
         let source = "(?<letter>a)".to_owned();
-        let engine = compile_engine(&source, &flags).unwrap_or_else(|_| panic!("fixture pattern compiles"));
+        let engine =
+            compile_engine(&source, &flags).unwrap_or_else(|_| panic!("fixture pattern compiles"));
         CompiledRegex::new(engine, source, flags)
     }
 

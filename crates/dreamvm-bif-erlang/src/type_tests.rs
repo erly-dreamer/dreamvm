@@ -8,17 +8,16 @@
 //! Boolean in the caller destination. Guard opcode classification shares the
 //! same BEAM-visible term families.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermRef,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{
     LexicalFunctionArityArgument, LexicalTermClass, RegionSetTermBuildRejection,
     RegionSetTermProjectionRejection,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -27,7 +26,6 @@ use erly_symbols::Atom;
 
 /// Return the process-wide cached atom `true` or `false`.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_class_test<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -53,7 +51,6 @@ fn selected_class_test<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_class_test_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -81,7 +78,7 @@ fn selected_class_test_exception<'call>(
 /// The lexical term class distinguishes both immediate and arbitrary-precision
 /// integers without projecting or copying their numeric value. Every other
 /// term class returns `false`; this type test never raises a user exception.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 1, cost = 1)]
 pub fn bif_is_integer_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -114,7 +111,6 @@ pub fn bif_is_integer_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_integer_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -133,7 +129,6 @@ fn selected_is_integer_install_failure<'call>(
     selected_is_integer_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_integer_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -157,7 +152,7 @@ fn selected_is_integer_exception<'call>(
 /// The lexical term class distinguishes atoms without projecting or copying
 /// their identity. Every other term class returns `false`; this type test never
 /// raises a user exception.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_atom", arity = 1, cost = 1)]
 pub fn bif_is_atom_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -190,7 +185,6 @@ pub fn bif_is_atom_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_atom_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -209,7 +203,6 @@ fn selected_is_atom_install_failure<'call>(
     selected_is_atom_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_atom_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -247,7 +240,7 @@ fn selected_is_atom_exception<'call>(
 /// OTP's predicate is shallow: nil and any cons root are lists regardless of
 /// whether the cons tail is proper. Every other term class returns `false`;
 /// this type test never raises a user exception.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_list", arity = 1, cost = 1)]
 pub fn bif_is_list_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -281,7 +274,6 @@ pub fn bif_is_list_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_list_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -300,7 +292,6 @@ fn selected_is_list_install_failure<'call>(
     selected_is_list_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_list_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -319,7 +310,7 @@ fn selected_is_list_exception<'call>(
 /// The lexical class identifies empty and nonempty tuples without projecting
 /// or copying their fields. Native records are a distinct term family and,
 /// like every other non-tuple class, return `false`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_tuple", arity = 1, cost = 1)]
 pub fn bif_is_tuple_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -353,7 +344,6 @@ pub fn bif_is_tuple_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_tuple_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -372,7 +362,6 @@ fn selected_is_tuple_install_failure<'call>(
     selected_is_tuple_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_tuple_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -392,7 +381,7 @@ fn selected_is_tuple_exception<'call>(
 /// including empty binaries and byte-length subbinaries at nonbyte backing
 /// offsets, return `true`; partial bitstrings and every nonbitstring return
 /// `false`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_binary", arity = 1, cost = 1)]
 pub fn bif_is_binary_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -426,7 +415,6 @@ pub fn bif_is_binary_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_binary_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -445,7 +433,6 @@ fn selected_is_binary_install_failure<'call>(
     selected_is_binary_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_binary_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -455,7 +442,7 @@ fn selected_is_binary_exception<'call>(
 }
 
 /// Selected lexical `erlang:is_pid/1` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_pid", arity = 1, cost = 1)]
 pub fn bif_is_pid_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -481,7 +468,7 @@ pub fn bif_is_pid_selected<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_reference_1`.
 
 /// Classify a selected lexical reference without materializing an owning term.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_reference", arity = 1, cost = 1)]
 pub fn bif_is_reference_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -528,7 +515,6 @@ pub fn bif_is_reference_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_reference_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -537,7 +523,6 @@ fn selected_is_reference_exception<'call>(
         .expect("a rejected is_reference terminal leaves the exception terminal available")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_port", arity = 1, cost = 1)]
 pub fn bif_is_port_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -546,7 +531,6 @@ pub fn bif_is_port_selected<'call>(
     selected_class_test(call, args, |class| class == LexicalTermClass::Port)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 1, cost = 1)]
 pub fn bif_is_function_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -575,7 +559,7 @@ pub fn bif_is_function_selected<'call>(
 /// OTP validates the arity operand before inspecting the candidate function.
 /// A nonnegative integer outside the callable range is valid but can never
 /// match, while a negative integer or noninteger raises `badarg`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 2, cost = 1)]
 pub fn bif_is_function_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -627,7 +611,6 @@ pub fn bif_is_function_2_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_function_2_projection_exception(
     rejection: RegionSetTermProjectionRejection,
 ) -> ExceptionSpec {
@@ -639,7 +622,6 @@ fn selected_is_function_2_projection_exception(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_function_2_access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
     match rejection {
         BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
@@ -652,7 +634,6 @@ fn selected_is_function_2_access_exception(rejection: BifArgAccessRejection) -> 
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_function_2_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -671,7 +652,6 @@ fn selected_is_function_2_install_failure<'call>(
     selected_is_function_2_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_function_2_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -688,7 +668,7 @@ fn selected_is_function_2_exception<'call>(
 /// Classify a selected lexical map without projecting or copying its pairs.
 /// The value-producing BIF and the interpreter's `IsMap` guard test use the
 /// same map class; this predicate never raises a user exception.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_map", arity = 1, cost = 1)]
 pub fn bif_is_map_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -735,7 +715,6 @@ pub fn bif_is_map_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_map_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -755,7 +734,7 @@ fn selected_is_map_exception<'call>(
 /// integers from finite floats without projecting or copying their values.
 /// Every other term class returns `false`; this type test never raises a user
 /// exception.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_number", arity = 1, cost = 1)]
 pub fn bif_is_number_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -789,7 +768,6 @@ pub fn bif_is_number_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_number_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -808,7 +786,6 @@ fn selected_is_number_install_failure<'call>(
     selected_is_number_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_number_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -822,7 +799,7 @@ fn selected_is_number_exception<'call>(
 /// OTP's `is_float_1` tests the term's float class and never raises for a
 /// valid argument. The selected projection borrows that class from the
 /// current process heap without copying the term.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_float", arity = 1, cost = 1)]
 pub fn bif_is_float_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -855,7 +832,6 @@ pub fn bif_is_float_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_float_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -874,7 +850,6 @@ fn selected_is_float_install_failure<'call>(
     selected_is_float_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_float_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -893,7 +868,7 @@ fn selected_is_float_exception<'call>(
 /// Atom classification alone is insufficient because every ordinary atom is
 /// a non-Boolean value. The identity projection admits only the canonical
 /// atoms `true` and `false`; every other atom and term class returns `false`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_boolean", arity = 1, cost = 1)]
 pub fn bif_is_boolean_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -927,7 +902,6 @@ pub fn bif_is_boolean_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_boolean_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -946,7 +920,6 @@ fn selected_is_boolean_install_failure<'call>(
     selected_is_boolean_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_boolean_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -968,7 +941,6 @@ fn selected_is_boolean_exception<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_bitstring_1` (line 209).
 /// Probed on OTP 29.0.5: `is_bitstring(<<5:3>>) = true`, `is_binary(<<5:3>>) = false`.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_bitstring", arity = 1, cost = 1)]
 pub fn bif_is_bitstring_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -999,7 +971,7 @@ pub fn bif_is_bitstring_selected<'call>(
 /// the candidate value. Exact integer comparisons borrow the rooted operands
 /// directly, so arbitrary-precision integers are never copied into an owned
 /// compatibility representation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 3, cost = 2)]
 pub fn bif_is_integer_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1099,7 +1071,6 @@ pub fn bif_is_integer_3_selected<'call>(
     )
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_integer_3_projection_exception(
     rejection: RegionSetTermProjectionRejection,
 ) -> ExceptionSpec {
@@ -1111,7 +1082,6 @@ fn selected_is_integer_3_projection_exception(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_integer_3_access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
     match rejection {
         BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
@@ -1124,7 +1094,6 @@ fn selected_is_integer_3_access_exception(rejection: BifArgAccessRejection) -> E
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_integer_3_return_bool<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1136,7 +1105,6 @@ fn selected_is_integer_3_return_bool<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_integer_3_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1155,7 +1123,6 @@ fn selected_is_integer_3_install_failure<'call>(
     selected_is_integer_3_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_integer_3_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1192,7 +1159,6 @@ const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_record_1`.
 /// OTP spec: `is_record(Term) -> boolean() when Term :: term()`.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 1, cost = 1)]
 pub fn bif_is_record_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1229,7 +1195,7 @@ pub fn bif_is_record_1_selected<'call>(
 /// OTP validates the tag atom before inspecting the subject. Tuple records
 /// use the weak arity-at-least-one leading-tag test; native records match only
 /// their canonical definition name.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 2, cost = 1)]
 pub fn bif_is_record_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1278,7 +1244,6 @@ pub fn bif_is_record_2_selected<'call>(
 ///   {foo,1}/foo/1.0 -> badarg; {foo,1}/foo/<bignum> -> badarg;
 ///   Tag=42 (with valid size) -> badarg.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedRecordThirdArgument {
     NativeName(Atom),
     TupleArity(i64),
@@ -1290,7 +1255,7 @@ enum SelectedRecordThirdArgument {
 /// OTP validates the tag first, then classifies the third argument, and only
 /// then inspects the subject. Atom selectors match native module and name;
 /// signed OTP-small selectors match tuple arity and leading tag.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 3, cost = 1)]
 pub fn bif_is_record_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1337,13 +1302,11 @@ pub fn bif_is_record_3_selected<'call>(
     selected_is_record_return(call, args, matched)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_record_tag(args: BifArgs<'_>) -> Result<Atom, ExceptionSpec> {
     selected_is_record_access(args.with_term_ref(1, |tag| tag.as_atom()))?
         .ok_or(ExceptionSpec::Badarg)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tuple_record_matches(
     term: TermRef<'_>,
     tag: &Atom,
@@ -1361,7 +1324,6 @@ fn selected_tuple_record_matches(
     Ok(leading_tag?.as_ref() == Some(tag))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_record_access<T>(
     result: Result<Result<T, RegionSetTermProjectionRejection>, BifArgAccessRejection>,
 ) -> Result<T, ExceptionSpec> {
@@ -1385,7 +1347,6 @@ fn selected_is_record_access<T>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_record_return<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1397,7 +1358,6 @@ fn selected_is_record_return<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_record_install_failure<'call>(
     call: &mut NativeCall<'call>,
     failure: NativeCallInstallRejection,
@@ -1416,7 +1376,6 @@ fn selected_is_record_install_failure<'call>(
     selected_is_record_exception(call, exception)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_is_record_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,

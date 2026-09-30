@@ -30,26 +30,15 @@
 //! `{Flags,Label,Serial,Sender,LastCnt}` tuple on the traced message opcodes;
 //! private reset stamps do not change that tuple.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{MsgToken, SeqTraceToken};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
     OwnedSeqTraceToken, ResidentSeqTraceReceiveRecipe, ResidentSeqTraceSendRecipe,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use erly_symbols::Atom;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::vm_registries::VmRegistries;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::vm_registries::current_or_fallback;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_flag(name: &str) -> Option<dreamvm_process::SeqTraceFlag> {
     use dreamvm_process::SeqTraceFlag as Flag;
     Some(match name {
@@ -63,7 +52,6 @@ fn selected_flag(name: &str) -> Option<dreamvm_process::SeqTraceFlag> {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_projection<T>(
     result: Result<T, dreamvm_term::RegionSetTermProjectionRejection>,
 ) -> Result<T, dreamvm_bif_traits::ExceptionSpec> {
@@ -76,7 +64,7 @@ fn selected_projection<T>(
 }
 
 /// Validate one token component operation through its exact lexical arguments.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn selected_seq_trace_operation(
     args: dreamvm_bif_traits::BifArgs<'_>,
@@ -135,7 +123,6 @@ pub fn selected_seq_trace_operation(
     .map_err(|_| ExceptionSpec::RustPanic)?
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_token_call<'call>(
     call: &mut dreamvm_bif_traits::NativeCall<'call>,
     args: dreamvm_bif_traits::BifArgs<'call>,
@@ -169,7 +156,7 @@ fn selected_token_call<'call>(
 /// Labels accept arbitrary terms. Serial components must be two signed OTP
 /// small integers. Clearing `sequential_trace_token` returns the prior whole
 /// token while preserving the process's counters.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "seq_trace",
@@ -187,7 +174,7 @@ pub fn bif_seq_trace_2_selected<'call>(
 }
 
 /// Read a sequential-trace component without creating a token.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "seq_trace_info",
@@ -204,7 +191,6 @@ pub fn bif_seq_trace_info_1_selected<'call>(
     selected_token_call(call, args, process, false)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_print_call<'call>(
     call: &mut dreamvm_bif_traits::NativeCall<'call>,
     args: dreamvm_bif_traits::BifArgs<'call>,
@@ -234,7 +220,7 @@ fn selected_print_call<'call>(
 ///
 /// Returns true whenever a token exists, even if its print flag is disabled
 /// or no system tracer is installed. Without a token, returns false.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "seq_trace_print",
@@ -255,7 +241,7 @@ pub fn bif_seq_trace_print_1_selected<'call>(
 ///
 /// A mismatch returns false and preserves the serial. A match advances the
 /// serial and returns true; the print flag controls event emission.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "seq_trace_print",
@@ -270,22 +256,6 @@ pub fn bif_seq_trace_print_2_selected<'call>(
     process: &mut dreamvm_process::ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     selected_print_call(call, args, process, true)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom(s: &str) -> Term {
-    Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn nil() -> Term {
-    Term::nil()
-}
-
-/// Encode a `serial` value as `{Prev, Curr}` tuple.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn serial_tuple(prev: i64, curr: i64) -> Term {
-    Term::tuple(vec![Term::int(prev), Term::int(curr)])
 }
 
 // ===========================================================================
@@ -304,92 +274,16 @@ fn serial_tuple(prev: i64, curr: i64) -> Term {
 // as `{seq_trace, Label, Info [, Timestamp]}`; `erts_get_system_seq_tracer` /
 // `erts_set_system_seq_tracer` (`erl_trace.c:449-490`) own the VM-global tracer.
 
-/// The kind of seq_trace event being emitted -- selects the type atom (`send`
-/// / `receive` / `print`) and gates on the matching token flag (the token's
-/// `send` / `recv` / `print` boolean).
-///
-/// OTP: `SEQ_TRACE_SEND` / `SEQ_TRACE_RECEIVE` / `SEQ_TRACE_PRINT` in
-/// `erl_trace.c::seq_trace_output_generic`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeqTraceType {
-    /// A token-carrying message was sent (gated on the token's `send` flag).
-    Send,
-    /// A token-carrying message was received (gated on the token's `recv` flag).
-    Receive,
-    /// `seq_trace:print/{1,2}` fired (gated on the token's `print` flag).
-    Print,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl SeqTraceType {
-    /// The OTP type atom name (`send` / `receive` / `print`).
-    fn atom_name(self) -> &'static str {
-        match self {
-            SeqTraceType::Send => "send",
-            SeqTraceType::Receive => "receive",
-            SeqTraceType::Print => "print",
-        }
-    }
-
-    /// Whether this event type is enabled on `token` (the matching flag bit).
-    fn enabled_on(self, token: &SeqTraceToken) -> bool {
-        match self {
-            SeqTraceType::Send => token.send,
-            SeqTraceType::Receive => token.recv,
-            SeqTraceType::Print => token.print,
-        }
-    }
-}
-
-/// Install `tracer` as the node-global system seq tracer (or clear it with
-/// `None`), returning the prior value.
-///
-/// Routed to by `erlang:system_flag(sequential_tracer, Pid | false)`, which is
-/// what `seq_trace:set_system_tracer/1` calls.
-///
-/// OTP source: `erl_trace.c::erts_set_system_seq_tracer` (line 449).
-///
-/// # Panics
-///
-/// Panics if `vm.system_seq_tracer`'s `RwLock` is poisoned, i.e. a prior
-/// holder of the lock panicked while holding it.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn set_system_seq_tracer(tracer: Option<Pid>) -> Option<Pid> {
-    let vm = current_or_fallback();
-    let mut slot = vm.system_seq_tracer.write().unwrap();
-    std::mem::replace(&mut *slot, tracer)
-}
-
-/// Read the node-global system seq tracer, or `None` when unset.
-///
-/// Routed to by `erlang:system_info(sequential_tracer)`, which is what
-/// `seq_trace:get_system_tracer/0` calls (it expects `false` for `None`).
-///
-/// OTP source: `erl_trace.c::erts_get_system_seq_tracer` (line 476).
-///
-/// # Panics
-///
-/// Panics if `vm.system_seq_tracer`'s `RwLock` is poisoned, i.e. a prior
-/// holder of the lock panicked while holding it.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn get_system_seq_tracer() -> Option<Pid> {
-    let vm = current_or_fallback();
-    vm.system_seq_tracer.read().unwrap().clone()
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 const SELECTED_SEQ_TRACE_SEND: i64 = 0x01;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const SELECTED_SEQ_TRACE_RECEIVE: i64 = 0x02;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const SELECTED_SEQ_TRACE_TIMESTAMP: i64 = 0x08;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const SELECTED_SEQ_TRACE_STRICT_MONOTONIC_TIMESTAMP: i64 = 0x10;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const SELECTED_SEQ_TRACE_MONOTONIC_TIMESTAMP: i64 = 0x20;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_timestamp_type(flags: i64) -> u32 {
     use dreamvm_trace::flags::{TRACE_TS_MONOTONIC, TRACE_TS_NOW, TRACE_TS_STRICT_MONOTONIC};
 
@@ -405,7 +299,7 @@ fn selected_timestamp_type(flags: i64) -> u32 {
 }
 
 /// Select print output against the exact VM while preserving both arbitrary roots.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn prepare_selected_print_event(
     sender: &Pid,
@@ -459,7 +353,7 @@ pub fn prepare_selected_print_event(
 /// OTP emits the receive event before unlinking the mailbox entry and resuming
 /// process execution. See `erts/emulator/beam/emu/msg_instrs.tab:144-225` and
 /// the JIT mirror in `beam_jit_common.cpp:1078-1167`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn prepare_selected_receive_event(
     vm: &VmRegistries,
@@ -503,7 +397,7 @@ pub fn prepare_selected_receive_event(
 /// and label as one source-conserving cohort. This gate consumes those roles,
 /// freezes the exact system tracer and timestamp, and fails closed if the
 /// prepared token lacks its exact sender identity.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn prepare_selected_send_event(
     vm: &VmRegistries,
@@ -542,202 +436,7 @@ pub fn prepare_selected_send_event(
     )))
 }
 
-/// Map the token's timestamp flags to the trace-flags TS-type the shared
-/// `timestamp_term` builder understands.
-///
-/// The three forms are mutually exclusive; `now` (`timestamp`) wins, then
-/// strict-monotonic, then monotonic. This is the same precedence
-/// `SeqTraceToken::to_token_tuple` encodes. Returns `0` when no TS flag is set
-/// (the event stays the 3-element `{seq_trace, Label, Info}` shape).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn token_ts_type(token: &SeqTraceToken) -> u32 {
-    use dreamvm_trace::flags as trace_flags;
-    if token.timestamp {
-        trace_flags::TRACE_TS_NOW
-    } else if token.strict_monotonic_timestamp {
-        trace_flags::TRACE_TS_STRICT_MONOTONIC
-    } else if token.monotonic_timestamp {
-        trace_flags::TRACE_TS_MONOTONIC
-    } else {
-        0
-    }
-}
-
-/// Build the seq_trace event message for `token`:
-///
-/// `{seq_trace, Label, {Type, {Lastcnt, Serial}, Sender, Receiver, Msg} [, Timestamp]}`
-///
-/// `sender` / `receiver` are the term forms (a pid, a registered-name atom, or
-/// `[]` for the print event's unused receiver slot). The optional trailing
-/// timestamp is appended when a TS flag is set on the token.
-///
-/// OTP source: `erl_trace.c::seq_trace_output_generic` -- builds
-/// `lastcnt_serial = TUPLE2(LASTCNT, SERIAL)` then
-/// `mess = TUPLE5(type_atom, lastcnt_serial, SENDER, receiver, msg)` and wraps
-/// it `{seq_trace, Label, mess [, Timestamp]}`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn build_seq_trace_event(
-    ty: SeqTraceType,
-    token: &SeqTraceToken,
-    sender: Term,
-    receiver: Term,
-    msg: Term,
-) -> Term {
-    // `{Lastcnt, Serial}` -- OTP's `SEQ_TRACE_T_LASTCNT` is our `serial_prev`,
-    // `SEQ_TRACE_T_SERIAL` our `serial_curr`.
-    let lastcnt_serial = serial_tuple(token.serial_prev, token.serial_curr);
-    let info = Term::tuple(vec![
-        atom(ty.atom_name()),
-        lastcnt_serial,
-        sender,
-        receiver,
-        msg,
-    ]);
-    let mut elems = vec![atom("seq_trace"), token.label.clone(), info];
-    if let Some(ts) = dreamvm_trace::message::timestamp_term(token_ts_type(token)) {
-        elems.push(ts);
-    }
-    Term::tuple(elems)
-}
-
-/// Emit a seq_trace event to the system seq tracer, if one is set and the
-/// event type is enabled on `token`.
-///
-/// This is the single chokepoint behind the `emit_seq_trace_send` /
-/// `_receive` / `_print` helpers. The event is delivered with
-/// `deliver_external` so a tracer parked in `receive` is woken.
-///
-/// OTP source: `erl_trace.c::seq_trace_output_generic` -- early-returns when
-/// the system tracer is NIL or the type flag is clear, then
-/// `send_to_tracer_nif_raw` delivers the message.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn emit_seq_trace_event(
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    ty: SeqTraceType,
-    token: &SeqTraceToken,
-    sender: Term,
-    receiver: Term,
-    msg: Term,
-) {
-    if !ty.enabled_on(token) {
-        return;
-    }
-    let Some(tracer) = get_system_seq_tracer() else {
-        return;
-    };
-    let event = build_seq_trace_event(ty, token, sender, receiver, msg);
-    table.deliver_external(&tracer, event);
-}
-
-/// Emit a `{seq_trace, Label, {send, {Lastcnt, Serial}, Sender, Receiver, Msg}}`
-/// event for a token-carrying send.
-///
-/// Called from the interpreter's send dispatch (`op_send`) and the
-/// `erlang:send/2,3` BIF AFTER `ProcessTable::deliver_send` has updated the
-/// sender's serial -- so `token` already carries the post-increment
-/// `{serial_prev, serial_curr}` OTP's event reports.
-///
-/// `sender` is the sending pid; `receiver` is the send target term (a pid or a
-/// registered-name atom -- OTP passes the resolved receiver). No-op unless the
-/// system seq tracer is set and the token's `send` flag is on.
-///
-/// OTP source: `bif.c::do_send` -> `seq_trace_update_serial` then
-/// `seq_trace_output(token, msg, SEQ_TRACE_SEND, receiver, p)`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn emit_seq_trace_send(
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    token: &SeqTraceToken,
-    sender: &dreamvm_term::Pid,
-    receiver: Term,
-    msg: Term,
-) {
-    let Some(sender) = table.resident_pid(sender) else {
-        return;
-    };
-    emit_seq_trace_event(
-        table,
-        SeqTraceType::Send,
-        token,
-        Term::pid(sender),
-        receiver,
-        msg,
-    );
-}
-
-/// Emit a `{seq_trace, Label, {receive, {Lastcnt, Serial}, Sender, Receiver, Msg}}`
-/// event for a token-carrying receive.
-///
-/// Called from `op_remove_message` AFTER `apply_inbound_seq_trace_token`
-/// installs the arrived token on the receiver -- so `token` carries the
-/// installed `{serial_prev, serial_curr}`.
-///
-/// The `Sender` slot is the token's `SEQ_TRACE_TOKEN_SENDER` (stamped at send
-/// time, carried across the dist wire), or `undefined` for a token that never
-/// recorded a sender. `receiver` is the receiving pid. No-op unless the system
-/// seq tracer is set and the token's `receive` flag is on.
-///
-/// OTP source: `msg_instrs.tab::remove_message` ->
-/// `seq_trace_output(token, msg, SEQ_TRACE_RECEIVE, c_p->common.id, c_p)`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn emit_seq_trace_receive(
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    token: &SeqTraceToken,
-    receiver: &dreamvm_term::Pid,
-    msg: Term,
-) {
-    let Some(receiver) = table.resident_pid(receiver) else {
-        return;
-    };
-    let sender = match &token.sender {
-        Some(p) => Term::pid(p.clone()),
-        None => atom("undefined"),
-    };
-    emit_seq_trace_event(
-        table,
-        SeqTraceType::Receive,
-        token,
-        sender,
-        Term::pid(receiver),
-        msg,
-    );
-}
-
-/// Apply sequential-trace token semantics after a native process removes one
-/// mailbox message.
-///
-/// Bytecode receive performs this work in `remove_message`. Native Rust hosts,
-/// fibers, and mailbox-await consumers remove messages outside the interpreter,
-/// so they call this helper after removing the term and its inline [`MsgToken`]
-/// together. Ordinary process `receive` tracing already fired when the message
-/// became visible in the mailbox. Removal preserves, resets, or installs the
-/// receiver's sequential-trace token and, for an installed token, emits the
-/// sequential `receive` event using the fields as they arrived.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn apply_native_receive_semantics(
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    receiver: &dreamvm_term::Pid,
-    msg: &Term,
-    token: MsgToken,
-) {
-    let arrived = match token {
-        MsgToken::Undefined => None,
-        MsgToken::Nil => {
-            table.reset_seq_trace_token(receiver);
-            None
-        }
-        MsgToken::Token(token) => {
-            let arrived = (*token).clone();
-            table.apply_inbound_seq_trace_token(receiver, *token);
-            Some(arrived)
-        }
-    };
-
-    if let Some(token) = arrived {
-        emit_seq_trace_receive(table, &token, receiver, msg.clone());
-    }
-}
-
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests {
     use super::{
         SELECTED_SEQ_TRACE_MONOTONIC_TIMESTAMP, SELECTED_SEQ_TRACE_RECEIVE,

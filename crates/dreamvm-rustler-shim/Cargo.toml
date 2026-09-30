@@ -16,7 +16,7 @@ dreamvm-rustler-macros = { path = "../dreamvm-rustler-macros" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", features = ["term-heap-kernel-migration"] }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

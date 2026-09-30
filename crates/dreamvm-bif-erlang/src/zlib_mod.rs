@@ -58,29 +58,28 @@
 //!     on `Z_NEED_DICT`.
 
 use std::any::Any;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use adler::{Adler32, adler32_slice};
 use std::os::raw::c_int;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::RegionSetTermProjectionRejection;
 
 use crate::zlib_deflate_ffi::{DeflateFlush, RawDeflate};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::zlib_deflate_ffi::{DeflateInitError, DeflateStepStatus};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::zlib_inflate_ffi::{InflateInitError, InflateStatus, RawInflate};
 
 use dreamvm_term::{ErasedResource, Pid, ResourceRef};
@@ -192,11 +191,9 @@ pub(crate) struct ZlibStreamResource {
     /// Selected `enqueue_nif/2` owns complete source-free byte chunks until a
     /// codec NIF consumes them. The FIFO is independent of the stream
     /// stream buffer and shares this resource's controller/state lifetime.
-    #[cfg(feature = "term-heap-kernel-migration")]
     selected_input: Mutex<VecDeque<SelectedZlibInputChunk>>,
     /// OTP's private progress stash owns one arbitrary term independent of
     /// the caller's heap. A selected setter detaches it before publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
     selected_stash: Mutex<Option<OwnedTerm>>,
     /// The controlling process, recorded at `open/0` and updated by
     /// `set_controlling_process/2`. `None` when the stream was opened off a
@@ -207,7 +204,6 @@ pub(crate) struct ZlibStreamResource {
     owner: Mutex<Option<Pid>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibInputChunk {
     bytes: Vec<u8>,
     offset: usize,
@@ -217,9 +213,9 @@ impl ZlibStreamResource {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(StreamState::Uninit),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_input: Mutex::new(VecDeque::new()),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_stash: Mutex::new(None),
             owner: Mutex::new(None),
         })
@@ -242,12 +238,12 @@ impl ErasedResource for ZlibStreamResource {
     fn force_close(&self) {
         if let Ok(mut g) = self.state.lock() {
             *g = StreamState::Closed;
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             self.selected_input
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clear();
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             self.selected_stash
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -270,7 +266,6 @@ fn caller_pid() -> Option<Pid> {
 // Streaming operations
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_zlib_raise<'call>(
     call: &mut NativeCall<'call>,
     reason: ExceptionSpec,
@@ -282,7 +277,7 @@ fn selected_zlib_raise<'call>(
 /// OTP's `open_nif/0` creates the resource for the preloaded `zlib:open/0`
 /// wrapper. Retain the exact caller as its initial controller before exposing
 /// the resource; every later stream operation checks that identity.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "open_nif",
@@ -314,7 +309,7 @@ pub fn bif_zlib_open_nif_selected<'call>(
 /// OTP's `close_nif/1` closes only a resource owned by the current process.
 /// Keep the state lock through result installation: a rejected destination
 /// leaves the resource open, so replay can retry the same close.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "close_nif",
@@ -380,7 +375,7 @@ pub fn bif_zlib_close_nif_selected<'call>(
 /// whose process has already exited. The argument checks precede the old
 /// controller check; a closed resource can still transfer ownership. Hold the
 /// controller lock through result installation so refusal leaves it unchanged.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "set_controller_nif",
@@ -438,7 +433,6 @@ pub fn bif_zlib_set_controller_nif_selected<'call>(
     outcome
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_zlib_resource(args: BifArgs<'_>) -> Result<ResourceRef, ExceptionSpec> {
     let resource = match args.with_term_ref(0, |term| term.retain_resource()) {
         Ok(Ok(Some(resource))) => resource,
@@ -456,7 +450,6 @@ fn selected_zlib_resource(args: BifArgs<'_>) -> Result<ResourceRef, ExceptionSpe
     Ok(resource)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_zlib_check_controller(stream: &ZlibStreamResource) -> Result<(), ExceptionSpec> {
     let Some(caller) = caller_pid() else {
         return Err(ExceptionSpec::RustPanic);
@@ -473,7 +466,6 @@ fn selected_zlib_check_controller(stream: &ZlibStreamResource) -> Result<(), Exc
     Ok(())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_zlib_int(args: BifArgs<'_>, index: usize) -> Result<c_int, ExceptionSpec> {
     match args.with_term_ref(index, |value| value.as_small()) {
         Ok(Some(value)) => c_int::try_from(value).map_err(|_| ExceptionSpec::Badarg),
@@ -486,7 +478,7 @@ fn selected_zlib_int(args: BifArgs<'_>, index: usize) -> Result<c_int, Exception
 /// Detachment is a complete root-inventory transaction. The detached owner
 /// remains in the continuation until an `ok` terminal installs, so retry
 /// cannot duplicate a store or lose the source.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "setStash_nif",
@@ -520,12 +512,10 @@ pub fn bif_zlib_set_stash_nif_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedZlibSetStashSeed { resource }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibSetStashSeed {
     resource: ResourceRef,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedZlibSetStashSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -554,14 +544,12 @@ impl YieldingBifSeed for SelectedZlibSetStashSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibSetStash {
     resource: ResourceRef,
     value_root: Option<YieldingRootId>,
     value: Option<OwnedTerm>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedZlibSetStash {
     fn resume(
         &mut self,
@@ -624,7 +612,7 @@ impl YieldingBifContinuation for SelectedZlibSetStash {
 /// Drop exactly one saved progress owner after the caller sees `ok`. OTP
 /// raises `error:error` if no stash exists; the resource need not be in an
 /// initialized codec state for this private operation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "clearStash_nif",
@@ -671,7 +659,7 @@ pub fn bif_zlib_clear_stash_nif_selected<'call>(
 /// The retained `OwnedTerm` remains in the resource until `clearStash_nif/1`;
 /// a destination refusal can therefore clone the same exact immutable owner
 /// and retry its one-root envelope without copying from a caller heap.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "getStash_nif",
@@ -697,12 +685,10 @@ pub fn bif_zlib_get_stash_nif_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedZlibGetStashSeed { resource }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibGetStashSeed {
     resource: ResourceRef,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedZlibGetStashSeed {
     fn root_seed_count(&self) -> usize {
         0
@@ -727,7 +713,6 @@ impl YieldingBifSeed for SelectedZlibGetStashSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibGetStash {
     resource: ResourceRef,
     /// Outer None means unsnapshotted; inner None is OTP's `empty` result.
@@ -735,7 +720,6 @@ struct SelectedZlibGetStash {
     snapshot: Option<Option<OwnedTerm>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedZlibGetStash {
     fn resume(
         &mut self,
@@ -791,7 +775,7 @@ impl YieldingBifContinuation for SelectedZlibGetStash {
 /// Private OTP initializer. Its numeric options have already passed the
 /// public wrapper's `arg_*/1` checks, but this NIF still validates C-int
 /// admission and zlib's own parameter combinations before mutating the stream.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "deflateInit_nif",
@@ -884,7 +868,7 @@ pub fn bif_zlib_deflate_init_nif_selected<'call>(
 /// and forwards exact numeric window bits and end-of-stream behavior here.
 /// Prepare the live libz stream before result installation, then commit it
 /// only after `ok` is visible to the caller.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "inflateInit_nif",
@@ -978,7 +962,7 @@ pub fn bif_zlib_inflate_init_nif_selected<'call>(
 /// Return the live inflate history window, as OTP's private NIF does.
 /// A cached preset dictionary is insufficient after decoding moves the
 /// window, so read the selected libz stream itself.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "inflateGetDictionary_nif",
@@ -1048,7 +1032,6 @@ pub fn bif_zlib_inflate_get_dictionary_nif_selected<'call>(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedZlibDictionaryKind {
     Deflate,
@@ -1058,7 +1041,7 @@ enum SelectedZlibDictionaryKind {
 /// The private dictionary NIFs inspect arbitrary iodata before calling
 /// libz. Retain that lexical graph and copy it in bounded slices, then hold
 /// the one libz result across destination refusal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_zlib_dictionary_start<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1074,7 +1057,6 @@ fn selected_zlib_dictionary_start<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "deflateSetDictionary_nif",
@@ -1089,7 +1071,6 @@ pub fn bif_zlib_deflate_set_dictionary_nif_selected<'call>(
     selected_zlib_dictionary_start(call, args, SelectedZlibDictionaryKind::Deflate)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "inflateSetDictionary_nif",
@@ -1104,13 +1085,11 @@ pub fn bif_zlib_inflate_set_dictionary_nif_selected<'call>(
     selected_zlib_dictionary_start(call, args, SelectedZlibDictionaryKind::Inflate)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibDictionarySeed {
     resource: ResourceRef,
     kind: SelectedZlibDictionaryKind,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedZlibDictionarySeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -1142,7 +1121,6 @@ impl YieldingBifSeed for SelectedZlibDictionarySeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedZlibDictionaryTerminal {
     Checksum(u32),
     Atom(&'static str),
@@ -1151,7 +1129,6 @@ enum SelectedZlibDictionaryTerminal {
     SystemLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibDictionary {
     resource: ResourceRef,
     kind: SelectedZlibDictionaryKind,
@@ -1161,7 +1138,6 @@ struct SelectedZlibDictionary {
     terminal: Option<SelectedZlibDictionaryTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedZlibDictionary {
     const WORK_PER_SLICE: usize = 32 * 1024;
 
@@ -1345,7 +1321,6 @@ impl SelectedZlibDictionary {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedZlibDictionary {
     fn resume(
         &mut self,
@@ -1381,7 +1356,7 @@ impl YieldingBifContinuation for SelectedZlibDictionary {
 /// nested iodata, and this continuation copies its binary into a source-free
 /// resource FIFO in bounded windows. A refused `ok` terminal leaves both the
 /// FIFO and the completed bytes unchanged for retry.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "enqueue_nif",
@@ -1413,12 +1388,10 @@ pub fn bif_zlib_enqueue_nif_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedZlibEnqueueSeed { resource }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibEnqueueSeed {
     resource: ResourceRef,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedZlibEnqueueSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -1450,7 +1423,6 @@ impl YieldingBifSeed for SelectedZlibEnqueueSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibEnqueue {
     resource: ResourceRef,
     iovec: YieldingRootId,
@@ -1460,14 +1432,12 @@ struct SelectedZlibEnqueue {
     failure: Option<SelectedZlibEnqueueFailure>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedZlibEnqueueFailure {
     Badarg,
     SystemLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedZlibInputPart {
     Unmeasured(YieldingRootId),
@@ -1478,7 +1448,6 @@ enum SelectedZlibInputPart {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedZlibEnqueue {
     const WORK_PER_SLICE: usize = 32_000;
 
@@ -1642,7 +1611,6 @@ impl SelectedZlibEnqueue {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedZlibEnqueue {
     fn resume(
         &mut self,
@@ -1664,7 +1632,7 @@ impl YieldingBifContinuation for SelectedZlibEnqueue {
 /// this NIF repeatedly while it returns `continue`. The continuation retains
 /// its completed result after the live zlib state advances, so destination
 /// refusal can retry without replaying compression or queue consumption.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "deflate_nif",
@@ -1724,13 +1692,11 @@ pub fn bif_zlib_deflate_nif_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedDeflateSeed {
     resource: ResourceRef,
     flush: DeflateFlush,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedDeflateSeed {
     fn root_seed_count(&self) -> usize {
         0
@@ -1756,21 +1722,18 @@ impl YieldingBifSeed for SelectedDeflateSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDeflateTerminal {
     Chunk { finished: bool, bytes: Vec<u8> },
     Atom(&'static str),
     Error(&'static str),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedDeflate {
     resource: ResourceRef,
     flush: DeflateFlush,
     terminal: Option<SelectedDeflateTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeflate {
     const CHUNK: usize = 8 * 1024;
 
@@ -1907,7 +1870,6 @@ impl SelectedDeflate {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedDeflate {
     fn resume(
         &mut self,
@@ -1934,7 +1896,7 @@ impl YieldingBifContinuation for SelectedDeflate {
 /// window. Keep the source-free queue and decoder under the resource lock,
 /// then retain the complete reply after any irreversible zlib step. A refused
 /// destination install retries the reply without consuming input twice.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "inflate_nif",
@@ -1985,12 +1947,10 @@ pub fn bif_zlib_inflate_nif_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedInflateSeed { resource }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedInflateSeed {
     resource: ResourceRef,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedInflateSeed {
     fn root_seed_count(&self) -> usize {
         0
@@ -2015,7 +1975,6 @@ impl YieldingBifSeed for SelectedInflateSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedInflateTerminal {
     Chunk { finished: bool, bytes: Vec<u8> },
     NeedDictionary { adler: u32, bytes: Vec<u8> },
@@ -2023,13 +1982,11 @@ enum SelectedInflateTerminal {
     Error(&'static str),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedInflate {
     resource: ResourceRef,
     terminal: Option<SelectedInflateTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedInflate {
     const INPUT_CHUNK: usize = 8 * 1024;
     const OUTPUT_CHUNK: usize = 16 * 1024;
@@ -2215,7 +2172,6 @@ impl SelectedInflate {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedInflate {
     fn resume(
         &mut self,
@@ -2242,14 +2198,13 @@ impl YieldingBifContinuation for SelectedInflate {
 /// `close/1`. The host end call frees zlib state even when it reports an error,
 /// so retain its result in a continuation until the return or exception
 /// terminal installs. A refused terminal never ends the stream a second time.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy)]
 enum SelectedZlibEndKind {
     Deflate,
     Inflate,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_zlib_end_nif<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -2283,7 +2238,6 @@ fn selected_zlib_end_nif<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "deflateEnd_nif",
@@ -2298,7 +2252,6 @@ pub fn bif_zlib_deflate_end_nif_selected<'call>(
     selected_zlib_end_nif(call, args, SelectedZlibEndKind::Deflate)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "inflateEnd_nif",
@@ -2313,13 +2266,11 @@ pub fn bif_zlib_inflate_end_nif_selected<'call>(
     selected_zlib_end_nif(call, args, SelectedZlibEndKind::Inflate)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibEndSeed {
     resource: ResourceRef,
     kind: SelectedZlibEndKind,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedZlibEndSeed {
     fn root_seed_count(&self) -> usize {
         0
@@ -2345,21 +2296,18 @@ impl YieldingBifSeed for SelectedZlibEndSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedZlibEndTerminal {
     Atom(&'static str),
     Error(&'static str),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibEnd {
     resource: ResourceRef,
     kind: SelectedZlibEndKind,
     terminal: Option<SelectedZlibEndTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedZlibEnd {
     fn compute(&mut self) {
         let stream = self
@@ -2459,7 +2407,6 @@ impl SelectedZlibEnd {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedZlibEnd {
     fn resume(
         &mut self,
@@ -2482,14 +2429,13 @@ impl YieldingBifContinuation for SelectedZlibEnd {
 /// Both reset NIFs drop queued input and progress stash even when libz reports
 /// an error. Retain the status across a refused terminal so a retry never
 /// resets the same live stream twice.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy)]
 enum SelectedZlibResetKind {
     Deflate,
     Inflate,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_zlib_reset_nif<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -2523,7 +2469,6 @@ fn selected_zlib_reset_nif<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "deflateReset_nif",
@@ -2538,7 +2483,6 @@ pub fn bif_zlib_deflate_reset_nif_selected<'call>(
     selected_zlib_reset_nif(call, args, SelectedZlibResetKind::Deflate)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "inflateReset_nif",
@@ -2553,13 +2497,11 @@ pub fn bif_zlib_inflate_reset_nif_selected<'call>(
     selected_zlib_reset_nif(call, args, SelectedZlibResetKind::Inflate)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibResetSeed {
     resource: ResourceRef,
     kind: SelectedZlibResetKind,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedZlibResetSeed {
     fn root_seed_count(&self) -> usize {
         0
@@ -2585,21 +2527,18 @@ impl YieldingBifSeed for SelectedZlibResetSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedZlibResetTerminal {
     Atom(&'static str),
     Error(&'static str),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedZlibReset {
     resource: ResourceRef,
     kind: SelectedZlibResetKind,
     terminal: Option<SelectedZlibResetTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedZlibReset {
     fn compute(&mut self) {
         let stream = self
@@ -2684,7 +2623,6 @@ impl SelectedZlibReset {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedZlibReset {
     fn resume(
         &mut self,
@@ -2708,7 +2646,7 @@ impl YieldingBifContinuation for SelectedZlibReset {
 /// saves that output in the resource stash after an ok result. The NIF itself
 /// changes only libz parameters and returns a status. Retain that status
 /// across destination refusal so replay cannot apply the change twice.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "zlib",
     name = "deflateParams_nif",
@@ -2752,14 +2690,12 @@ pub fn bif_zlib_deflate_params_nif_selected<'call>(
     }))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedDeflateParamsSeed {
     resource: ResourceRef,
     level: c_int,
     strategy: c_int,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for SelectedDeflateParamsSeed {
     fn root_seed_count(&self) -> usize {
         0
@@ -2786,14 +2722,12 @@ impl YieldingBifSeed for SelectedDeflateParamsSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedDeflateParamsTerminal {
     Atom(&'static str),
     Error(&'static str),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedDeflateParams {
     resource: ResourceRef,
     level: c_int,
@@ -2801,7 +2735,6 @@ struct SelectedDeflateParams {
     terminal: Option<SelectedDeflateParamsTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeflateParams {
     fn compute(&mut self) {
         let stream = self
@@ -2857,7 +2790,6 @@ impl SelectedDeflateParams {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for SelectedDeflateParams {
     fn resume(
         &mut self,

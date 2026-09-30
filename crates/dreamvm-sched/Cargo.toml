@@ -34,7 +34,7 @@ beam = [
     "dep:erly-etf",
     "dep:erly-io-lib",
     "dreamvm-rust-process/beam",
-    "dreamvm-bif-erlang/term-heap-kernel-migration",
+
     "dreamvm-test-harness/runtime",
 ]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module

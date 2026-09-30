@@ -21,12 +21,11 @@
 //! `rem/2`'s result sign follows the dividend (same as Rust `i64 %` and
 //! `BigInt %`).
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermIntegerSignMagnitude, TermNumber,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
@@ -35,7 +34,7 @@ use num_bigint::BigInt as NumBigInt;
 /// Convert a selected integer with OTP's word-at-a-time `big_to_double`
 /// rounding order. `num_traits::ToPrimitive` rounds the complete integer and
 /// can differ at a limb boundary.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn selected_bigint_to_f64(value: &NumBigInt) -> Option<f64> {
     let mut converted = 0.0;
     #[cfg(target_pointer_width = "64")]
@@ -109,7 +108,7 @@ fn int_to_f64(n: &NumBigInt) -> f64 {
 /// OTP source: `bif.c::erts_unary_plus` -- numeric identity.
 
 /// Selected `erlang:+/1` keeps the exact numeric argument and its identity.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 1, cost = 1)]
 pub fn bif_unary_plus_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -162,7 +161,7 @@ pub fn bif_unary_plus_selected<'call>(
 /// uses arbitrary precision so every small-width boundary promotes exactly,
 /// while Rust's unary float negation preserves OTP's signed-zero flip. The
 /// destination owns canonical result construction and small-integer demotion.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 1, cost = 2)]
 pub fn bif_neg_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -213,7 +212,6 @@ pub fn bif_neg_selected<'call>(
 ///
 /// OTP source: `erl_arith.c` line 80 (`sminus_2` calls `erts_mixed_minus`).
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedBinaryArithmetic {
     Add,
@@ -221,7 +219,6 @@ enum SelectedBinaryArithmetic {
     Multiply,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn apply_selected_binary_arithmetic(
     left: Option<TermNumber>,
     right: Option<TermNumber>,
@@ -261,7 +258,6 @@ fn apply_selected_binary_arithmetic(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_projection_exception(
     rejection: RegionSetTermProjectionRejection,
 ) -> ExceptionSpec {
@@ -273,7 +269,6 @@ pub(crate) fn selected_projection_exception(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
     match rejection {
         BifArgAccessRejection::Projection(rejection) => selected_projection_exception(rejection),
@@ -283,7 +278,6 @@ pub(crate) fn selected_access_exception(rejection: BifArgAccessRejection) -> Exc
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
     match rejection {
         NativeCallInstallRejection::Allocation
@@ -298,7 +292,6 @@ pub(crate) fn selected_install_exception(rejection: NativeCallInstallRejection) 
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_binary_arithmetic<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -335,7 +328,7 @@ fn selected_binary_arithmetic<'call>(
 }
 
 /// Selected lexical `erlang:+/2` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 2, cost = 2)]
 pub fn bif_add_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -345,7 +338,7 @@ pub fn bif_add_selected<'call>(
 }
 
 /// Selected lexical `erlang:-/2` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 2, cost = 2)]
 pub fn bif_sub_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -355,7 +348,7 @@ pub fn bif_sub_selected<'call>(
 }
 
 /// Selected lexical `erlang:*/2` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "*", arity = 2, cost = 2)]
 pub fn bif_mul_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -365,13 +358,13 @@ pub fn bif_mul_selected<'call>(
 }
 
 /// Exercise selected arithmetic semantics and typed terminal-failure mapping.
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub fn test_selected_arithmetic_boundary() {
     selected_test_support::exercise_selected_arithmetic_boundary();
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 mod selected_test_support {
     use super::*;
     use dreamvm_bif_traits::{
@@ -678,7 +671,6 @@ mod selected_test_support {
 /// failure path for out-of-range bignums. Division by zero and non-finite
 /// results raise `badarith`.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_division_operand(number: Option<TermNumber>) -> Result<f64, ExceptionSpec> {
     match number {
         Some(TermNumber::Integer(value)) => {
@@ -691,7 +683,7 @@ fn selected_division_operand(number: Option<TermNumber>) -> Result<f64, Exceptio
 
 /// Selected `erlang:'/2` uses the same finite OTP integer conversion as
 /// mixed arithmetic, then installs one floating-point result.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "/", arity = 2, cost = 2)]
 pub fn bif_float_div_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -749,7 +741,7 @@ pub fn bif_float_div_selected<'call>(
 /// copied, preserving OTP's up-front zero check. Both operands must then be
 /// integers before their complete values are projected. The destination owns
 /// canonical quotient construction and demotion back to a small integer.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "div", arity = 2, cost = 2)]
 pub fn bif_div_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -820,7 +812,6 @@ pub fn bif_div_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDivOperands {
     Integers(NumBigInt, NumBigInt),
     Badarith,
@@ -849,7 +840,7 @@ enum SelectedDivOperands {
 /// copied, preserving OTP's up-front integer-zero rejection. Both operands
 /// must then be integers before their complete values are projected. The
 /// destination owns canonical remainder construction and small demotion.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "rem", arity = 2, cost = 2)]
 pub fn bif_rem_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -920,7 +911,6 @@ pub fn bif_rem_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedRemOperands {
     Integers(NumBigInt, NumBigInt),
     Badarith,
@@ -945,7 +935,7 @@ enum SelectedRemOperands {
 /// Negative integers are rebuilt from their complete arbitrary-precision
 /// magnitude, while negative floats and negative zero are rebuilt as their
 /// positive IEEE value. Non-numbers raise `badarg`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "abs", arity = 1, cost = 1)]
 pub fn bif_abs_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -994,7 +984,6 @@ pub fn bif_abs_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_abs_number<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1013,7 +1002,6 @@ fn selected_abs_number<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_abs_return_argument<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1024,7 +1012,6 @@ fn selected_abs_return_argument<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_abs_return_built<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -1042,7 +1029,6 @@ fn selected_abs_return_built<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_abs_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1066,7 +1052,7 @@ fn selected_abs_exception<'call>(
 /// floats round toward positive infinity and build an exact integer in the
 /// destination, promoting to a bignum when needed. Non-numbers raise
 /// `badarg` as in OTP's `ceil_1`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "ceil", arity = 1, cost = 2)]
 pub fn bif_ceil_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1145,7 +1131,7 @@ pub fn bif_ceil_selected<'call>(
 /// copying an arbitrary-precision value. Float arguments are rounded toward
 /// negative infinity and rebuilt as an exact canonical integer in the
 /// destination. Non-numbers raise `badarg`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "floor", arity = 1, cost = 2)]
 pub fn bif_floor_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1222,7 +1208,7 @@ pub fn bif_floor_selected<'call>(
 /// Integer arguments use OTP's native-word limb conversion order before the
 /// destination builds one finite float. Non-numbers and integers outside the
 /// finite float range raise `badarg`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float", arity = 1, cost = 1)]
 pub fn bif_float_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1261,7 +1247,6 @@ pub fn bif_float_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -1290,7 +1275,7 @@ fn selected_float_exception<'call>(
 /// copying an arbitrary-precision value. Float arguments truncate toward zero
 /// and are rebuilt as an exact canonical integer in the destination.
 /// Non-numbers raise `badarg`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "trunc", arity = 1, cost = 2)]
 pub fn bif_trunc_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1378,7 +1363,7 @@ pub fn bif_trunc_selected<'call>(
 /// copying an arbitrary-precision value. Float arguments use Rust's C-compatible
 /// half-away-from-zero rounding and are rebuilt as an exact canonical integer
 /// in the destination. Non-numbers raise `badarg`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "round", arity = 1, cost = 2)]
 pub fn bif_round_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1441,7 +1426,6 @@ pub fn bif_round_selected<'call>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_float_integer_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,

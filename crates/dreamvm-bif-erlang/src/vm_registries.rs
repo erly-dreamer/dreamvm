@@ -33,7 +33,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -41,7 +41,6 @@ use std::sync::{Arc, RwLock};
 use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_trace::registry::SessionMap;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Default)]
 struct SelectedProfileDeliveryOrder {
     next: u64,
@@ -49,7 +48,7 @@ struct SelectedProfileDeliveryOrder {
 }
 
 /// Local destination of OTP system-profile events.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SelectedSystemProfileTarget {
     /// A live local BEAM process.
@@ -59,7 +58,7 @@ pub enum SelectedSystemProfileTarget {
 }
 
 /// OTP's three timestamp forms for a profile event.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectedSystemProfileTimestamp {
     /// Wall-clock `{MegaSeconds, Seconds, Microseconds}`.
@@ -71,7 +70,7 @@ pub enum SelectedSystemProfileTimestamp {
 }
 
 /// Heap-independent, VM-wide system-profile setting.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectedSystemProfileConfig {
     /// Exact local destination identity.
@@ -88,7 +87,6 @@ pub struct SelectedSystemProfileConfig {
     pub timestamp: SelectedSystemProfileTimestamp,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Default)]
 struct SelectedTraceSessionRetirements {
     pending: Vec<u64>,
@@ -98,13 +96,12 @@ struct SelectedTraceSessionRetirements {
 /// One allocation-free finalizer slot reserved before a selected trace
 /// session becomes visible. Dropping an unpublished handle releases the slot;
 /// dropping an armed handle enqueues its ID for scheduler-owned retirement.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub struct SelectedTraceSessionRetirementReservation {
     vm: std::sync::Weak<VmRegistries>,
     queued: AtomicBool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedTraceSessionRetirementReservation {
     /// Enqueue one final-handle retirement without acquiring the trace lock.
     pub fn enqueue(&self, id: u64) {
@@ -131,7 +128,6 @@ impl SelectedTraceSessionRetirementReservation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedTraceSessionRetirementReservation {
     fn drop(&mut self) {
         if self.queued.load(Ordering::Acquire) {
@@ -167,9 +163,9 @@ pub struct SystemFlagState {
     identity_domain: dreamvm_term::VmIdentityDomain,
     selected_setter: std::sync::Mutex<u64>,
     trace_control_word: std::sync::Mutex<u32>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     cpu_topology: std::sync::Mutex<dreamvm_term::OwnedTerm>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     cpu_topology_generation: AtomicU64,
 
     outstanding_system_requests_limit: AtomicUsize,
@@ -177,7 +173,6 @@ pub struct SystemFlagState {
 
 impl SystemFlagState {
     fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Self {
-
         Self {
             // `logger`, not `undefined`: the emulator boots with the kernel
             // `logger` process as its system logger and only ever leaves that
@@ -188,11 +183,11 @@ impl SystemFlagState {
             identity_domain,
             selected_setter: std::sync::Mutex::new(0),
             trace_control_word: std::sync::Mutex::new(0),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             cpu_topology: std::sync::Mutex::new(dreamvm_term::OwnedTerm::portable_atom(
                 erly_symbols::Atom::known("undefined"),
             )),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             cpu_topology_generation: AtomicU64::new(0),
 
             outstanding_system_requests_limit: AtomicUsize::new(64),
@@ -257,9 +252,12 @@ impl SystemFlagState {
     }
 
     /// Retain the canonical topology for processing outside its owner lock.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn cpu_topology_snapshot(&self) -> dreamvm_term::OwnedTerm {
-        self.cpu_topology.lock().expect("CPU topology lock poisoned").clone()
+        self.cpu_topology
+            .lock()
+            .expect("CPU topology lock poisoned")
+            .clone()
     }
 
     /// Prepare the prior topology outside its lock, then install and replace.
@@ -269,7 +267,7 @@ impl SystemFlagState {
     /// Installation must only publish its prepared terminal, without resource
     /// callbacks. Refusal returns the incoming owner for retirement outside
     /// every owner lock; success likewise returns the displaced owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn commit_cpu_topology_after<C, R, E>(
         &self,
         next: dreamvm_term::OwnedTerm,
@@ -470,9 +468,8 @@ pub struct VmRegistries {
     /// Final strong trace-session handles enqueue IDs here without taking the
     /// trace registry lock from a term destructor. Admission reserves one
     /// queue cell per armed handle before publishing the session.
-    #[cfg(feature = "term-heap-kernel-migration")]
     selected_trace_session_retirements: std::sync::Mutex<SelectedTraceSessionRetirements>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     selected_trace_session_retirement_wakers: std::sync::Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     /// The EPMD-assigned node creation counter.
     ///
@@ -763,30 +760,24 @@ pub struct VmRegistries {
     /// VM-bound liveness query used only while settling a selected legacy
     /// system-monitor receiver under the trace owner lock. The scheduler binds
     /// the same LiveSet that invokes receiver-close cleanup.
-    #[cfg(feature = "term-heap-kernel-migration")]
     system_monitor_receiver_liveness:
         OnceLock<Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>>,
 
     /// The sole PortTable owner's read-only live-port observation.
-    #[cfg(feature = "term-heap-kernel-migration")]
     system_profile_port_liveness: OnceLock<Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>>,
 
     /// The selected profile settings contain canonical identities and flags
     /// only. No process-owned term or heap coordinate crosses scheduler slots.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub system_profile: RwLock<Option<SelectedSystemProfileConfig>>,
 
     /// Unique source order across scheduler slots and selected port workers.
     /// Only captured profile events consume an ordinal.
-    #[cfg(feature = "term-heap-kernel-migration")]
     system_profile_capture_sequence: AtomicU64,
     /// Serializes timestamp sampling with ordinal assignment, like OTP's
     /// system-message queue lock around `write_ts` and enqueue.
-    #[cfg(feature = "term-heap-kernel-migration")]
     system_profile_capture_lock: std::sync::Mutex<()>,
     /// Global publication cursor. A canceled source leaves a tombstone so a
     /// surviving sibling scheduler never waits behind a dropped ordinal.
-    #[cfg(feature = "term-heap-kernel-migration")]
     system_profile_delivery: std::sync::Mutex<SelectedProfileDeliveryOrder>,
 
     /// Cheap "is any system_profile target registered" gate mirroring the
@@ -881,7 +872,7 @@ pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 impl VmRegistries {
     /// Assign one global order after a selected profile event is captured.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn capture_selected_system_profile_stamp(
         &self,
         timestamp_flag: u32,
@@ -901,7 +892,7 @@ impl VmRegistries {
     }
 
     /// Whether this source is the next OTP system-message publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn selected_system_profile_may_deliver(&self, sequence: u64) -> bool {
         let guard = self
             .system_profile_delivery
@@ -911,7 +902,7 @@ impl VmRegistries {
     }
 
     /// Commit the exact publication or dispatcher-side self-drop.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn commit_selected_system_profile_delivery(&self, sequence: u64) {
         let mut guard = self
             .system_profile_delivery
@@ -937,7 +928,7 @@ impl VmRegistries {
     }
 
     /// Retire a captured event whose sole source owner is being destroyed.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn cancel_selected_system_profile_delivery(&self, sequence: u64) {
         let mut guard = self
             .system_profile_delivery
@@ -976,13 +967,13 @@ impl VmRegistries {
     }
 
     /// Whether a tracer identity is an internal process of this VM.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn accepts_selected_trace_pid(&self, pid: &dreamvm_term::Pid) -> bool {
         pid.local_parts(&self.identity_domain).is_some()
     }
 
     /// Whether a tracer identity is an internal port of this VM.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn accepts_selected_trace_port(&self, port: &dreamvm_term::Port) -> bool {
         port.local_parts(&self.identity_domain).is_some()
     }
@@ -990,7 +981,7 @@ impl VmRegistries {
     /// Reserve the finalizer's queue cell before a session handle is built.
     /// This reserve includes every other live handle whose last drop may race
     /// this admission, so the finalizer itself never allocates.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn reserve_selected_trace_session_retirement(
         self: &Arc<Self>,
     ) -> Result<SelectedTraceSessionRetirementReservation, ()> {
@@ -1020,7 +1011,7 @@ impl VmRegistries {
 
     /// Pop one final-handle retirement. The caller drops this queue lock
     /// before acquiring the trace registry write lock.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn pop_selected_trace_session_retirement(&self) -> Option<u64> {
         self.selected_trace_session_retirements
             .lock()
@@ -1030,7 +1021,7 @@ impl VmRegistries {
     }
 
     /// Whether a later bounded scheduler pass still owes finalizer cleanup.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn has_pending_selected_trace_session_retirement(&self) -> bool {
         !self
             .selected_trace_session_retirements
@@ -1042,7 +1033,7 @@ impl VmRegistries {
 
     /// Wake each scheduler sibling after a final-handle callback enqueues
     /// cleanup. Registration happens at VM startup, outside a destructor.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn register_selected_trace_session_retirement_waker(
         &self,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -1117,7 +1108,7 @@ impl VmRegistries {
 
     /// Bind the scheduler's exact LiveSet before selected BEAM dispatch starts.
     /// The close observer uses that same publication owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn bind_system_monitor_receiver_liveness(
         &self,
         check: Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>,
@@ -1130,7 +1121,7 @@ impl VmRegistries {
 
     /// Query receiver liveness without exposing process or LiveSet authority.
     /// `None` means VM activation omitted the required scheduler binding.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
     pub fn system_monitor_receiver_is_alive(&self, pid: &dreamvm_term::Pid) -> Option<bool> {
         self.system_monitor_receiver_liveness
@@ -1140,7 +1131,7 @@ impl VmRegistries {
 
     /// Bind the sole PortTable owner's exact local-port liveness view before
     /// selected BEAM dispatch starts.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn bind_system_profile_port_liveness(
         &self,
         check: Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>,
@@ -1152,7 +1143,7 @@ impl VmRegistries {
     }
 
     /// Observe a local port through the bound PortTable authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
     pub fn system_profile_port_is_alive(&self, port: &dreamvm_term::Port) -> Option<bool> {
         self.system_profile_port_liveness
@@ -1263,11 +1254,11 @@ impl VmRegistries {
             live_node: RwLock::new(None),
             node_name_domain: std::sync::atomic::AtomicU8::new(0),
             trace: RwLock::new(SessionMap::default()),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_trace_session_retirements: std::sync::Mutex::new(
                 SelectedTraceSessionRetirements::default(),
             ),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_trace_session_retirement_wakers: std::sync::Mutex::new(Vec::new()),
             node_creation: std::sync::atomic::AtomicU32::new(0),
             node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
@@ -1315,16 +1306,16 @@ impl VmRegistries {
             selected_trace_pattern_generation: AtomicU64::new(1),
             system_seq_tracer: RwLock::new(None),
             system_monitor_features: AtomicUsize::new(0),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             system_monitor_receiver_liveness: OnceLock::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             system_profile_port_liveness: OnceLock::new(),
             system_profile: RwLock::new(None),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             system_profile_capture_sequence: AtomicU64::new(0),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             system_profile_capture_lock: std::sync::Mutex::new(()),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             system_profile_delivery: std::sync::Mutex::new(SelectedProfileDeliveryOrder::default()),
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
@@ -1357,10 +1348,9 @@ impl VmRegistries {
         let observer = self.run_queue_observer.lock().ok()?.clone()?;
         Some(observer())
     }
-
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_profile_order_tests {
     use super::VmRegistries;
 
@@ -1547,7 +1537,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_system_flag_tests {
     use super::SystemFlagState;
     use dreamvm_term::{OwnedTerm, VmIdentityDomain};
@@ -1556,20 +1546,30 @@ mod selected_system_flag_tests {
     fn trace_control_word_preparation_reenters_and_refusal_preserves_each_vm() {
         let a = SystemFlagState::new(VmIdentityDomain::new());
         let b = SystemFlagState::new(VmIdentityDomain::new());
-        let refused = a.commit_trace_control_word_after(7, |prior| {
-            assert_eq!(prior, 0);
-            assert_eq!(a.trace_control_word(), 0);
-            Err::<u32, _>("result preparation refused")
-        }, Ok);
+        let refused = a.commit_trace_control_word_after(
+            7,
+            |prior| {
+                assert_eq!(prior, 0);
+                assert_eq!(a.trace_control_word(), 0);
+                Err::<u32, _>("result preparation refused")
+            },
+            Ok,
+        );
         assert_eq!(refused, Err("result preparation refused"));
         let mut first = true;
-        let prior = a.commit_trace_control_word_after(9, |prior| {
-            if first {
-                first = false;
-                a.commit_trace_control_word_after(5, Ok::<_, ()>, Ok)?;
-            }
-            Ok::<_, ()>(prior)
-        }, Ok).unwrap();
+        let prior = a
+            .commit_trace_control_word_after(
+                9,
+                |prior| {
+                    if first {
+                        first = false;
+                        a.commit_trace_control_word_after(5, Ok::<_, ()>, Ok)?;
+                    }
+                    Ok::<_, ()>(prior)
+                },
+                Ok,
+            )
+            .unwrap();
         assert_eq!(prior, 5);
         assert_eq!(a.trace_control_word(), 9);
         assert_eq!(b.trace_control_word(), 0);

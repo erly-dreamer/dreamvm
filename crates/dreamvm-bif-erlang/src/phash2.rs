@@ -5,50 +5,16 @@
 //! BIF range, exception, and reduction-accounting contracts plus the
 //! Rust-callable service facade.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, NativeCall};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
     YieldingPortableHashAlgorithm, YieldingPortableHashStep, YieldingResumeContext,
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{Term, portable_hash};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const PORTABLE_HASH_WORK_PER_SLICE: u32 = 256;
 
-/// `erlang:phash2/1` as a Rust-callable service.
-///
-/// This facade accepts ordinary BEAM terms, including Rustler resources
-/// represented by magic references. Passing DREAM's legacy pointer-identity
-/// `ResourceRef` extension is a programming error; the BEAM BIF reports that
-/// case as `badarg`.
-///
-/// # Panics
-///
-/// Panics when `term` is an internal sentinel or the legacy DREAM-only
-/// `ResourceRef` representation, neither of which has an OTP portable hash.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn phash2(term: &Term) -> u32 {
-    portable_hash::phash2(term).expect("portable phash2 requires an ordinary BEAM term")
-}
-
-/// `erlang:phash2/2` as a Rust-callable service.
-///
-/// Returns `None` when `range` is outside `1..=2^32`.
-///
-/// # Panics
-///
-/// Panics for the non-BEAM term families documented by [`phash2`].
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn phash2_range(term: &Term, range: u64) -> Option<u32> {
-    portable_hash::phash2_range(term, range)
-        .expect("portable phash2 requires an ordinary BEAM term")
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum PortableHashResult {
     Hash2Default,
@@ -56,7 +22,6 @@ enum PortableHashResult {
     LegacyRange(YieldingRootId),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PortableHashResult {
     const fn algorithm(self) -> YieldingPortableHashAlgorithm {
         match self {
@@ -66,12 +31,10 @@ impl PortableHashResult {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PortableHashSeed {
     result: PortableHashSeedResult,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum PortableHashSeedResult {
     Hash2Default,
@@ -79,7 +42,6 @@ enum PortableHashSeedResult {
     LegacyRange,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for PortableHashSeed {
     fn root_seed_count(&self) -> usize {
         match self.result {
@@ -121,14 +83,12 @@ impl YieldingBifSeed for PortableHashSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum PortableHashTerminal {
     Return(u64),
     Badarg,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PortableHashContinuation {
     source: YieldingRootId,
     result: PortableHashResult,
@@ -137,7 +97,6 @@ struct PortableHashContinuation {
     pending_terminal: Option<PortableHashTerminal>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PortableHashContinuation {
     fn prepare_range(
         &mut self,
@@ -180,7 +139,6 @@ impl PortableHashContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for PortableHashContinuation {
     fn resume(
         &mut self,
@@ -241,13 +199,12 @@ impl YieldingBifContinuation for PortableHashContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn start_portable_hash(result: PortableHashSeedResult) -> YieldingBifStart {
     YieldingBifStart::new(PortableHashSeed { result })
 }
 
 /// Selected `erlang:phash2/1` through the resident yielding authority.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "phash2",
@@ -265,7 +222,7 @@ pub fn bif_phash2_1_selected<'call>(
 }
 
 /// Selected `erlang:phash2/2` through the resident yielding authority.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "phash2",
@@ -283,7 +240,7 @@ pub fn bif_phash2_2_selected<'call>(
 }
 
 /// Selected legacy `erlang:phash/2` through the resident yielding authority.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "phash",
@@ -298,28 +255,4 @@ pub fn bif_phash_2_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_portable_hash(
         PortableHashSeedResult::LegacyRange,
     ))
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rust_services_share_the_canonical_adapter() {
-        for term in [
-            Term::int(42),
-            Term::tuple2(Term::atom(erly_symbols::Atom::known("ok")), Term::int(-7)),
-            Term::binary(vec![1, 2, 3]),
-        ] {
-            let outcome = portable_hash::make_hash2(&term).unwrap();
-            assert_eq!(phash2(&term), outcome.hash & ((1u32 << 27) - 1));
-            assert_eq!(phash2_range(&term, 1u64 << 32), Some(outcome.hash));
-        }
-    }
-
-    #[test]
-    fn rust_service_rejects_invalid_ranges() {
-        assert_eq!(phash2_range(&Term::int(1), 0), None);
-        assert_eq!(phash2_range(&Term::int(1), (1u64 << 32) + 1), None);
-    }
 }

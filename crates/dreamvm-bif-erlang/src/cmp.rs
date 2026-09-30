@@ -11,9 +11,8 @@
 
 use std::cmp::Ordering;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, NativeCall};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
@@ -22,10 +21,8 @@ use dreamvm_error::{
 
 // Selected yielding comparison authority.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const COMPARISON_WORK_PER_SLICE: u32 = 64;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum ComparisonOperator {
     EquivalentEq,
@@ -41,14 +38,12 @@ enum ComparisonOperator {
     ExactOrder,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum ComparisonTerminal {
     Boolean(bool),
     Root(YieldingRootId),
     Integer(i64),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ComparisonOperator {
     const fn purpose(self) -> YieldingSemanticPurpose {
         match self {
@@ -108,10 +103,8 @@ impl ComparisonOperator {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ComparisonSeed(ComparisonOperator);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for ComparisonSeed {
     fn root_seed_count(&self) -> usize {
         2
@@ -142,14 +135,12 @@ impl YieldingBifSeed for ComparisonSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ComparisonContinuation {
     operator: ComparisonOperator,
     left: YieldingRootId,
     right: YieldingRootId,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for ComparisonContinuation {
     fn resume(
         &mut self,
@@ -196,27 +187,22 @@ impl YieldingBifContinuation for ComparisonContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn start_comparison(operator: ComparisonOperator) -> YieldingBifStart {
     YieldingBifStart::new(ComparisonSeed(operator))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn start_maximum() -> YieldingBifStart {
     start_comparison(ComparisonOperator::Maximum)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn start_minimum() -> YieldingBifStart {
     start_comparison(ComparisonOperator::Minimum)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn start_exact_order() -> YieldingBifStart {
     start_comparison(ComparisonOperator::ExactOrder)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "==",
@@ -233,7 +219,6 @@ pub fn bif_eq_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "=:=",
@@ -250,7 +235,6 @@ pub fn bif_exact_eq_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "/=",
@@ -267,7 +251,6 @@ pub fn bif_ne_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "=/=",
@@ -284,7 +267,6 @@ pub fn bif_exact_ne_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "<",
@@ -299,7 +281,6 @@ pub fn bif_lt_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(ComparisonOperator::Less))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = ">",
@@ -316,7 +297,6 @@ pub fn bif_gt_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "=<",
@@ -333,7 +313,6 @@ pub fn bif_lte_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = ">=",
