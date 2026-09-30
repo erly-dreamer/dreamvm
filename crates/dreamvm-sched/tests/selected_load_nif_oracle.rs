@@ -16,7 +16,8 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, ReprOwned, Term};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "apply_intercept_dispatch_test";
@@ -24,20 +25,24 @@ const DRIVE_BUDGET: usize = 100_000;
 const BAD_LIB_TEXT: &str = "load_nif/2 must be explicitly called from the NIF module. \
                             It cannot be called through apply/3.";
 
-fn atom(name: &str) -> Term {
-    Term::atom(Atom::known(name))
+fn atom(name: &str) -> EtfTerm {
+    EtfTerm::Atom(Atom::known(name))
 }
 
-fn charlist(value: &str) -> Term {
-    value.chars().rev().fold(Term::nil(), |tail, character| {
-        Term::cons(Term::int(i64::from(u32::from(character))), tail)
-    })
+fn charlist(value: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: value
+            .chars()
+            .map(|character| EtfTerm::Integer(i32::try_from(u32::from(character)).unwrap()))
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
+    }
 }
 
-fn dynamic_bad_lib() -> Term {
-    Term::tuple(vec![
+fn dynamic_bad_lib() -> EtfTerm {
+    EtfTerm::Tuple(vec![
         atom("error"),
-        Term::tuple(vec![atom("bad_lib"), charlist(BAD_LIB_TEXT)]),
+        EtfTerm::Tuple(vec![atom("bad_lib"), charlist(BAD_LIB_TEXT)]),
     ])
 }
 
@@ -106,30 +111,31 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
     value
         .visit_consuming(&mut visitor)
-        .expect("selected load_nif result has the expected portable shape");
+        .unwrap_or_else(|_| panic!("selected load_nif result has the expected portable shape"));
     visitor.0
 }
 
-fn expected_tokens(term: Term) -> Vec<Token> {
-    fn push(term: Term, output: &mut Vec<Token>) {
-        match term.into_repr_owned() {
-            ReprOwned::Atom(value) => {
-                output.push(Token::Atom(value.atom().as_str().to_owned()));
-            }
-            ReprOwned::Int(value) => output.push(Token::Small(value)),
-            ReprOwned::Nil => output.push(Token::Nil),
-            ReprOwned::Tuple(fields) => {
+fn expected_tokens(term: EtfTerm) -> Vec<Token> {
+    fn push(term: EtfTerm, output: &mut Vec<Token>) {
+        match term {
+            EtfTerm::Atom(value) => output.push(Token::Atom(value.as_str().to_owned())),
+            EtfTerm::Integer(value) => output.push(Token::Small(i64::from(value))),
+            EtfTerm::Nil => output.push(Token::Nil),
+            EtfTerm::Tuple(fields) => {
                 output.push(Token::BeginTuple(fields.len()));
                 for field in fields {
                     push(field, output);
                 }
                 output.push(Token::End);
             }
-            ReprOwned::Cons(head, tail) => {
-                output.push(Token::BeginCons);
-                push(head, output);
-                push(tail, output);
-                output.push(Token::End);
+            EtfTerm::List { elements, tail } => {
+                let count = elements.len();
+                for element in elements {
+                    output.push(Token::BeginCons);
+                    push(element, output);
+                }
+                push(*tail, output);
+                output.extend((0..count).map(|_| Token::End));
             }
             _ => panic!("expected load_nif term uses only atom, list, and tuple values"),
         }
@@ -232,7 +238,7 @@ fn selected_load_nif_routes_match_otp() {
     );
     assert_eq!(
         scenario.run("direct_load_nif_missing_class"),
-        expected_tokens(Term::tuple(vec![atom("load_failed"), atom("string")])),
+        expected_tokens(EtfTerm::Tuple(vec![atom("load_failed"), atom("string")])),
     );
 
     let Some(otp) = run_pinned_otp() else {
