@@ -58,6 +58,13 @@ table to mint the request reference and enqueue the exact scheduler-count
 reply messages before returning it. Keeping that step here avoids giving the
 storage crate process-mailbox authority.
 
+## Generated object inspection boundary
+
+The interpreter has no generated executable hook, factory, invocation,
+recursion continuation, or per-slot JIT selector. Offline object inspection
+uses its canonical cost model without installing another execution authority.
+Ordinary calls execute through the selected interpreter dispatch path.
+
 ## Process state
 
 `ProcessImpl<P>` contains the execution state that belongs to one BEAM process:
@@ -971,8 +978,11 @@ resident entry the enumeration actually visits, under the active policy
 multiplier. The point-lookup form also charges each dangling-import and
 NIF-interception entry copied into its node-wide metadata fields; a lookup that
 finds none keeps the call baseline. Pagination bounds the returned term but
-currently rescans the Store on each continuation, so each page charges its own
-complete scan.
+retains immutable observations of one captured exact-VM PID inventory. The
+ordered reads occur at each target owner ingress, rather than one simultaneous
+instant. The first page charges the captured inventory size; continuations
+charge the rows copied into that page. Completed page and PID lens observations
+are retained through destination allocation retries without another read.
 
 `erlang:apply/2,3` are specialised call instructions rather than ordinary
 BIFs. Their call transition costs one reduction through the normal CallExt

@@ -7187,7 +7187,7 @@ impl Scheduler {
                             operand_materialization_elapsed += elapsed;
                         }
                         let (call, invocation, effect) = completion.into_parts();
-                        match active_kernel.settle_running_direct_process_bif(
+                        match active_kernel.settle_running_process_bif_with_services(
                             task,
                             &mut heap_scope,
                             &slot.env.bifs.process_bif_table,
@@ -7195,6 +7195,7 @@ impl Scheduler {
                             call,
                             invocation,
                             effect,
+                            Arc::clone(slot.code_service),
                         ) {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::TraceDelivered(start)) => {

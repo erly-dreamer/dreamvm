@@ -579,11 +579,14 @@ pub enum ModuleStatusRequest {
 
 /// Normalized work accepted by the scheduler-owned code service.
 ///
-/// Each variant is one `code:*` call the interpreter has already validated:
+/// Each variant is validated code work or an exact VM metadata read:
 /// argument shapes are checked at the BIF boundary, so the scheduler receives
 /// typed values rather than raw terms.
 #[doc(hidden)]
 pub enum CodeServiceOperation {
+    /// Read exact VM code metadata for an ordered native-process observation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    NativeInfo(dreamvm_process::NativeResidentSnapshot),
     /// `code:ensure_loaded/1`.
     EnsureLoaded(Atom),
     /// `code:ensure_modules_loaded/1`.

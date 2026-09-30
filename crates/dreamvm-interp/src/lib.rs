@@ -105,17 +105,15 @@
 //! - `dreamvm-loader`: parses and validates `.beam` files into modules.
 //! - `dreamvm-gc`: collects garbage at the heap-handoff points the dispatcher
 //!   yields to.
-//! - `dreamvm-jit-cranelift`: the optional native-code backend; returns here
-//!   for unsupported instructions and observable paths.
+//! - `dreamvm-jit-cranelift`: offline object inspection uses the canonical
+//!   interpreter cost model; generated code has no runtime entry here.
 //!
 //! # Runtime stance
 //!
 //! The interpreter is safe Rust (`unsafe_code = "forbid"`) and runs on the
 //! scheduler thread. It is not sans-io: it mutates process state and calls into
-//! scheduler-owned services through [`ProcessBifCtx`]. The `unsafe-jit` feature
-//! exposes an inversion point for the optional JIT backend without adding a
-//! dependency on it; the `unsafe-arena` feature selects a performance-oriented
-//! term representation.
+//! scheduler-owned services through [`ProcessBifCtx`]. Generated executable
+//! hooks and parked native frames are not part of this runtime boundary.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -269,7 +267,8 @@ pub use dispatch::runtime_system_info::prepare_system_info_identity;
 #[doc(hidden)]
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dispatch::runtime_native_info::{
-    SelectedNativeInfoBuild, prepare_selected_native_info_page, resume_selected_native_info_page,
+    SelectedNativeInfoBuild, SelectedNativeInfoMetadata, prepare_selected_native_info_page,
+    resume_selected_native_info_page, resume_selected_native_info_lens,
 };
 
 #[doc(hidden)]
@@ -1674,66 +1673,7 @@ impl Default for SchedulerInfo {
 // ---------------------------------------------------------------------------
 
 impl ProcessBifCtx<'_> {
-    /// The context-reachable half of the native-resume world-quiet check: the
-    /// facts that live behind the `&mut` borrows this context already holds.
-    /// Returns `true` only when none would force this worker onto the normal
-    /// unwinding slot path:
-    ///
-    /// - a DUE timer on this worker's wheel (`peek_earliest_deadline <= now`):
-    ///   a far-future `gen_server:call` / receive-after timeout does NOT block,
-    ///   matching the scheduler-side R2c deadline gate. Re-evaluated against a
-    ///   live `now_ms` on every refill, so a timer coming due mid-batch is
-    ///   serviced within one slot of its deadline.
-    /// - a staged wake (`pending_wakeups`) or a pending trap candidate: work
-    ///   this worker must drain and dispatch through the normal path first.
-    /// - active port work (pending port messages, a live port, or an ip-tracer).
-    /// - a pending halt code (`init:stop` / `init:reboot`), read through the
-    ///   ctx's `&mut self.io.pending_halt` alias so the probe need not touch it.
-    ///
-    /// Scheduler-owned facts are intentionally not read here. Until an exact
-    /// lease-scoped Store selection supplies them, the scheduler half returns
-    /// false and native execution unwinds at the ordinary slot boundary.
-    #[cfg(feature = "unsafe-jit")]
-    #[inline]
-    pub fn fast_resume_ctx_quiet(&self) -> bool {
-        // `has_due_timer` reads the clock (a vDSO monotonic read) ONLY when a
-        // timer is on this worker's wheel, so the timer-free hot path pays no
-        // clock cost. Mirrors the scheduler-side gate's R2c deadline discipline.
-        if self.resident_ops.has_due_timer()
-            || {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    self.resident_ops.has_pending_wakeups()
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                {
-                    self.resident_ops.has_pending_resident_actions()
-                }
-            }
-            || self.resident_ops.has_pending_trap_candidates()
-        {
-            return false;
-        }
-        if self.port_table.as_ref().is_some_and(|pt| {
-            if pt.has_pending_messages() || !pt.is_empty() {
-                return true;
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                pt.has_ip_tracers()
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                false
-            }
-        }) {
-            return false;
-        }
-        if self.halt_request.as_ref().is_some_and(|h| h.is_some()) {
-            return false;
-        }
-        true
-    }
+
 
     /// Pid of the process running this slot, or `fallback` when no current
     /// process is installed (constructed / non-scheduler contexts).
@@ -1819,27 +1759,6 @@ fn is_port_down_for_ref(msg: &Term, mref: &dreamvm_term::Ref) -> bool {
     matches!(t[1].view(), ReprView::Ref(r) if r == mref)
 }
 
-/// Return true when native execution may skip interpreter observability hooks.
-///
-/// This is the single admission authority for local, external and process-aware
-/// JIT entry, and for resuming a parked typed recursion. Process tracing and
-/// `save_calls` come from the scheduler slot's cached process flags. The global
-/// checks are relaxed atomic loads (and alias tracing is a compile-time false in
-/// the default build), keeping the disabled path near-zero cost.
-#[cfg(feature = "unsafe-jit")]
-#[inline]
-pub fn native_jit_observability_admitted(
-    trace_flags: u32,
-    save_calls_depth: Option<usize>,
-) -> bool {
-    trace_flags == 0
-        && save_calls_depth.is_none()
-        && !dreamvm_resources::alias_trace::enabled()
-        && !dreamvm_bif_erlang::trace::any_call_profile_active()
-        && !dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
-        && !dreamvm_bif_erlang::debugger::attached()
-        && !dreamvm_bif_erlang::debugger::any_line_breakpoint()
-}
 
 // ---------------------------------------------------------------------------
 // Test-only ProcessBifCtx constructor
@@ -4043,15 +3962,6 @@ impl ExecutionModuleOwner {
             .expect("an executable atom locus was activated with its module")
     }
 
-    #[cfg(feature = "unsafe-jit")]
-    fn activated_arc_if_unleased(&self) -> Option<&Arc<ActivatedExecutionModule>> {
-        match &self.record.kind {
-            ExecutionModuleOwnerKind::Activated(module) => Some(module),
-            ExecutionModuleOwnerKind::Callable(_) | ExecutionModuleOwnerKind::PendingOnLoad(_) => {
-                None
-            }
-        }
-    }
 
     fn dispatch_borrow(&self) -> ExecutionModuleDispatchBorrow {
         ExecutionModuleDispatchBorrow(Arc::clone(&self.record))
@@ -4200,18 +4110,7 @@ impl ReturnFrame {
             .map(ExecutionModuleOwner::activated_module)
     }
 
-    /// Construct the local frame emitted by the direct-only native unwind.
-    #[cfg(feature = "unsafe-jit")]
-    #[doc(hidden)]
-    pub fn native_local(return_ip: usize, caller_y_top: usize, caller_stack_words: usize) -> Self {
-        Self {
-            return_ip,
-            return_module: None,
-            caller_y_top,
-            caller_stack_words,
-            return_trace: None,
-        }
-    }
+
 }
 
 /// Records the callee MFA + tracer for a frame that requested a `return_from`
@@ -13242,13 +13141,8 @@ impl NativeStatepointRootAuthority {
 /// Owner-minted proof that the current parked parent continuation contains no
 /// process-heap term words.
 ///
-/// [`NativeRecursionContinuation`] is the only current parked-parent shape. Its
-/// exhaustive detached-root assertion permits raw fixnums, code identity, and
-/// reconstruction metadata, including its `Arc` fields and `Vec<usize>` stack,
-/// but no process-heap term words, Rust stack, future, TLS, raw native frame,
-/// opaque host scan, or term-bearing spill. A future term-bearing parent must
-/// instead expose an exact compact process-owned `ExecutionWord` spill through
-/// the scheduler's versioned native-statepoint root segment.
+/// No generated executable entry or parked native parent exists in the
+/// current runtime composition.
 #[doc(hidden)]
 pub struct ParkedParentContinuationRootAuthority {
     _private: (),
@@ -14265,42 +14159,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// exactly as `call_time` snapshots the monotonic clock.
     pub alloc_words: u64,
 
-    /// Const-split JIT gate: whether THIS slot runs the `JIT = true` dispatch
-    /// monomorphization (the one carrying the leaf-JIT call hooks) or the
-    /// `JIT = false` one (byte-identical to the non-`unsafe-jit` interpreter
-    /// hot loop -- no hook code at all). Chosen once per slot by
-    /// [`Self::jit_pick_slot`] from the process's recent native-exec density,
-    /// so a pure message-passing process (a gen_server that never compiles a
-    /// leaf) settles on `false` within a few slots and pays ZERO per-call hook
-    /// cost, while a compute process keeps `true`. Default `true` (every
-    /// process starts optimistic). See `docs/perf/experiments/jit-net-win.md`.
-    #[cfg(feature = "unsafe-jit")]
-    pub jit_active: bool,
-    /// Count of native leaf-JIT runs (`LeafJitOutcome::Ran` / `Yielded`) during
-    /// the CURRENT slot. Bumped ONLY in those two hook arms -- never on the
-    /// never-JIT hot path -- and reset to 0 at each slot start by
-    /// [`Self::jit_pick_slot`]. Its previous-slot value is what the pick reads
-    /// to decide whether the process is still JIT-useful.
-    #[cfg(feature = "unsafe-jit")]
-    pub jit_native_runs: u32,
-    /// Consecutive JIT-enabled slots that produced zero native runs. When it
-    /// reaches [`JIT_IDLE_SLOTS_TO_DISABLE`] the process flips to
-    /// `jit_active = false`. Reset to 0 by any slot with a native run (or on
-    /// re-arm).
-    #[cfg(feature = "unsafe-jit")]
-    pub jit_idle_slots: u16,
-    /// While `jit_active = false`, the number of slots left before the process
-    /// re-arms (retries `jit_active = true` for one trial slot) so a process
-    /// that later turns compute-heavy recovers the JIT. Counts down once per
-    /// disabled slot; re-arm fires at 0. See [`JIT_REARM_SLOTS`].
-    #[cfg(feature = "unsafe-jit")]
-    pub jit_rearm_countdown: u16,
-    /// Suspended typed fused-recursion state owned by this process across a
-    /// scheduler yield. It contains only raw fixnum payloads and logical code
-    /// identity; the next slot either resumes through the JIT hook or materializes
-    /// ordinary interpreter frames before serving an observability boundary.
-    #[cfg(feature = "unsafe-jit")]
-    pub native_recursion: Option<NativeRecursionContinuation>,
 
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
@@ -18673,9 +18531,6 @@ fn charlist_from_str(s: &str) -> Term {
 }
 
 
-
-
-
 /// `file.erl`: `consult/1` and `consult_stream/1`.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 enum EmbeddedConsultBytes {
@@ -18789,7 +18644,6 @@ fn shape_file_consult_result(read_result: Term, atom_table: &AtomTable) -> Term 
 }
 
 
-
 fn embedded_virtual_file_info(
     info: dreamvm_code_server::EmbeddedFileMetadata,
 ) -> dreamvm_bif_file::VirtualFileInfo {
@@ -18806,9 +18660,6 @@ fn embedded_virtual_file_info(
         mode: info.mode,
     }
 }
-
-
-
 
 
 /// Intercept a `code:Func/Arity` external call and route it into the
@@ -22010,74 +21861,6 @@ pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
     Some(bound.min(X_REG_COUNT))
 }
 
-/// Consecutive JIT-enabled slots with zero native leaf runs before a process
-/// is demoted to the hook-free (`JIT = false`) dispatch monomorphization. Small
-/// so a pure message-passing process settles on `false` and pays no per-call
-/// hook cost, but large enough that a compute process which interleaves its
-/// native work with a stretch of BIF or fun calls is not thrown out of the JIT
-/// for the length of that stretch.
-///
-/// That second requirement is what sets the number, and it is measured rather
-/// than guessed. A slot is a reduction budget, and reductions are charged per
-/// call; a bit-syntax parse loop that walks a binary natively and then folds
-/// over the pieces spends five consecutive slots in the fold, so a threshold of
-/// five or less demotes it once per iteration and it runs the next walk
-/// interpreted. Six is the smallest threshold that keeps it, and every larger
-/// one costs VM boot more without buying the loop anything.
-#[cfg(feature = "unsafe-jit")]
-pub const JIT_IDLE_SLOTS_TO_DISABLE: u16 = 6;
-
-/// While demoted (`JIT = false`), how many slots to wait before re-arming (one
-/// trial slot with the hooks live again) so a process that later turns
-/// compute-heavy recovers the JIT. The re-evaluation is free -- it rides the
-/// per-slot pick, no per-call cost -- so this trades periodic hook re-exposure
-/// for recovery latency.
-///
-/// What a promoted slot costs a JIT-useless process is NOT the per-call hook: a
-/// call site the JIT has already declined is one relaxed load, and the ring and
-/// `gen_server` rows do not move at all across re-arm intervals from 4 to 128.
-/// It is cold admission -- a process still meeting call sites for the first
-/// time pays a compile attempt for each. So this number is set by code-diverse
-/// work, VM boot above all, whose cost falls as the interval grows and flattens
-/// around 128. Raising it further only lengthens recovery for a process that
-/// does demote and then turns compute-heavy.
-///
-/// Moving it with [`JIT_IDLE_SLOTS_TO_DISABLE`] also holds the promoted
-/// fraction, `JIT_IDLE_SLOTS_TO_DISABLE / (JIT_IDLE_SLOTS_TO_DISABLE +
-/// JIT_REARM_SLOTS + 1)`, at the one-slot-in-twenty-three the original net-win
-/// study calibrated.
-#[cfg(feature = "unsafe-jit")]
-pub const JIT_REARM_SLOTS: u16 = 128;
-
-/// The effective demotion threshold (see [`JIT_IDLE_SLOTS_TO_DISABLE`]). Read
-/// once. Env-overridable via `DREAM_JIT_IDLE_SLOTS` for the perf lab, which is
-/// how the pair above was swept without a rebuild per point.
-#[cfg(feature = "unsafe-jit")]
-fn jit_idle_slots_to_disable() -> u16 {
-    use std::sync::OnceLock;
-    static T: OnceLock<u16> = OnceLock::new();
-    *T.get_or_init(|| {
-        std::env::var("DREAM_JIT_IDLE_SLOTS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(JIT_IDLE_SLOTS_TO_DISABLE)
-    })
-}
-
-/// The effective re-arm interval (see [`JIT_REARM_SLOTS`]). Read once.
-/// Env-overridable via `DREAM_JIT_REARM_SLOTS` for the perf lab.
-#[cfg(feature = "unsafe-jit")]
-fn jit_rearm_slots() -> u16 {
-    use std::sync::OnceLock;
-    static T: OnceLock<u16> = OnceLock::new();
-    *T.get_or_init(|| {
-        std::env::var("DREAM_JIT_REARM_SLOTS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(JIT_REARM_SLOTS)
-    })
-}
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Refresh this process's trace fast path after a same-slot PCB update.
@@ -22696,16 +22479,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             save_calls_depth: _save_calls_depth,
             gc_live_hint: _gc_live_hint,
             alloc_words: _alloc_words,
-            #[cfg(feature = "unsafe-jit")]
-                jit_active: _jit_active,
-            #[cfg(feature = "unsafe-jit")]
-                jit_native_runs: _jit_native_runs,
-            #[cfg(feature = "unsafe-jit")]
-                jit_idle_slots: _jit_idle_slots,
-            #[cfg(feature = "unsafe-jit")]
-                jit_rearm_countdown: _jit_rearm_countdown,
-            #[cfg(feature = "unsafe-jit")]
-                native_recursion: _native_recursion,
+
+
             _policy,
         } = self;
         let _ = _policy;
@@ -22730,12 +22505,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if let Some(holder) = _parked_direct_process_bif_trap.as_ref() {
             holder.assert_detached_root_contract();
         }
-        let _: fn(&NativeRecursionContinuation) =
-            NativeRecursionContinuation::assert_detached_root_contract;
-        #[cfg(feature = "unsafe-jit")]
-        if let Some(continuation) = _native_recursion.as_ref() {
-            continuation.assert_detached_root_contract();
-        }
+
         InterpreterRootAuthorities {
             public_call: PublicCallRootAuthority { _private: () },
             native_statepoint: NativeStatepointRootAuthority { _private: () },
@@ -22743,47 +22513,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
-    /// Choose this slot's dispatch monomorphization (`JIT = true`/`false`) from
-    /// the process's recent native-exec density, and reset the per-slot native
-    /// run counter. Called ONCE per slot at [`Dispatcher::run`] entry (the slot
-    /// boundary), so the whole heuristic costs a single branch per slot -- never
-    /// anything per instruction or per call.
-    ///
-    /// The counter it reads (`jit_native_runs`) still holds the PREVIOUS slot's
-    /// tally (it is reset at the end of this method), so the decision is "did the
-    /// slot that just ran actually use the JIT?":
-    /// - `jit_active` and zero native runs -> the slot was a wasted hook-carrying
-    ///   run; after [`JIT_IDLE_SLOTS_TO_DISABLE`] such slots, demote to `false`.
-    /// - `jit_active` and >= 1 native run -> still useful; stay `true`, reset idle.
-    /// - demoted -> count down [`JIT_REARM_SLOTS`], then re-arm one trial slot.
-    ///
-    /// All processes start `jit_active = true` (optimistic); a leaf-heavy compute
-    /// process sets `jit_native_runs` on its first native run and so never demotes.
-    #[cfg(feature = "unsafe-jit")]
-    #[inline]
-    pub fn jit_pick_slot(&mut self) -> bool {
-        if self.jit_active {
-            if self.jit_native_runs == 0 {
-                self.jit_idle_slots = self.jit_idle_slots.saturating_add(1);
-                if self.jit_idle_slots >= jit_idle_slots_to_disable() {
-                    self.jit_active = false;
-                    self.jit_rearm_countdown = jit_rearm_slots();
-                }
-            } else {
-                self.jit_idle_slots = 0;
-            }
-        } else if self.jit_rearm_countdown == 0 {
-            // Re-arm: one trial slot with the hooks live again. `jit_idle_slots`
-            // is reset so the trial gets a fresh `JIT_IDLE_SLOTS_TO_DISABLE`
-            // budget to prove itself before demoting again.
-            self.jit_active = true;
-            self.jit_idle_slots = 0;
-        } else {
-            self.jit_rearm_countdown -= 1;
-        }
-        self.jit_native_runs = 0;
-        self.jit_active
-    }
+
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
@@ -23112,16 +22842,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             save_calls_depth: None,
             gc_live_hint: None,
             alloc_words: 0,
-            #[cfg(feature = "unsafe-jit")]
-            jit_active: true,
-            #[cfg(feature = "unsafe-jit")]
-            jit_native_runs: 0,
-            #[cfg(feature = "unsafe-jit")]
-            jit_idle_slots: 0,
-            #[cfg(feature = "unsafe-jit")]
-            jit_rearm_countdown: 0,
-            #[cfg(feature = "unsafe-jit")]
-            native_recursion: None,
+
+
             _policy: std::marker::PhantomData,
         }
     }
@@ -47229,17 +46951,7 @@ fn selected_application_env_value(
 /// Bumped -- RELEASE-ordered, AFTER the new code is installed -- by the
 /// scheduler-side module registry's composite publication and delete removal.
 ///
-/// The leaf-JIT hook snapshots this epoch and clears its `JitCache` when the
-/// VM's epoch has moved past the snapshot, so a hot leaf never keeps executing
-/// a STALE compiled body across a hot code reload -- OTP guarantees the next call
-/// runs the new code, and the JIT cache is keyed by module NAME (the wrapped
-/// `AtomIndex` `Eq`/`Hash` are generation-insensitive by design), so without this
-/// the stale body would keep running: a silent wrong-answer BEAM-compat forbids.
-///
-/// The Acquire/Release pairing is required: the bump is RELEASE-ordered and
-/// happens AFTER the module_table `Arc` swap, so a reader that observes the new
-/// epoch (Acquire) is guaranteed to also observe the installed new code -- an
-/// early bump could let a reader deopt-to-old.
+/// Readers observe the new epoch with Acquire ordering after publication.
 #[derive(Debug, Default)]
 pub struct CodeLoadEpoch(std::sync::atomic::AtomicU64);
 
@@ -48666,464 +48378,6 @@ impl UndefinedFunctionEntryMode {
     }
 }
 
-// ===========================================================================
-// S7: JIT live-wiring seam -- the `LeafJitHook` inversion-of-control trait.
-//
-// `dreamvm-jit-cranelift` depends on `dreamvm-interp` (it calls `call_function`
-// as its deopt fallback), so the interpreter CANNOT depend on the JIT crate --
-// that is a Cargo dependency cycle. Instead the interpreter defines this trait
-// + a process-wide factory slot; the JIT crate implements the trait; the
-// top-level VM registers the factory at startup. `op_call` consults the
-// per-thread hook before entering a local callee's body: a JIT-compiled leaf is
-// run as a black-box `args -> result` and the interpreter never enters its body.
-// Entirely behind `unsafe-jit` (default OFF) per ADR 0009.
-// ===========================================================================
-
-/// The three outcomes of asking the leaf JIT to run a call. Distinguishing the
-/// two negative cases is required for the admission fast-path: a `NotCompiled`
-/// callee may still become hot and compile (keep asking), but an `InterpreterOnly`
-/// callee never will (recursion / an unsupported or looping op / too small to beat
-/// the call seam), so the interpreter records its call site and STOPS invoking the
-/// hook for it -- otherwise every future call pays the resolve + `Arc`-clone +
-/// dynamic-dispatch prelude only to be told "no" again, which is the measured
-/// net-loss on recursion/loop workloads (a hot recursive fn is `InterpreterOnly`
-/// but was re-asked on every one of its millions of calls).
-#[cfg(feature = "unsafe-jit")]
-pub enum LeafJitOutcome {
-    /// The leaf JIT ran (compiled + executed over `x_regs`, or deopted to a
-    /// faithful interpreter re-run). This `Result` is authoritative: the
-    /// interpreter uses it and skips the callee body. `Err` is the callee raising.
-    Ran(Result<Term, InterpError>),
-    /// Not compiled THIS call -- cold / below the hotness threshold, or a transient
-    /// step-aside (an active breakpoint, an unidentifiable target). Run the body in
-    /// the interpreter and ASK AGAIN next call; the callee may yet compile.
-    NotCompiled,
-    /// This `(module, func, arity)` will NEVER compile. Run the body in the
-    /// interpreter and record the call site so future calls skip the hook entirely.
-    InterpreterOnly,
-    /// The JIT ran a slice of a native loop (S3b self-tail recursion) and spent its
-    /// reduction budget WITHOUT the loop terminating. Loop state is live in the
-    /// process's `x_regs`; the consumed budget was written back to `process.fcalls`.
-    /// The seam must yield the process (leave `ip` on THIS call site) so the next
-    /// slot re-enters the JIT and resumes the loop -- exactly the interpreter's
-    /// reduction-yield (`InterpError::Yielded`), not a result and not a re-run.
-    Yielded,
-    /// The JIT ran a native NON-tail recursion (fib/factorial class) that could
-    /// not complete natively -- the reduction budget (or the native burst) was
-    /// spent, or an instruction hit a specialisation-miss / raise it could not
-    /// serve. Instead of re-running from the outermost args (proven unsound +
-    /// unfair -- see `docs/perf/experiments/jit-recursion-deopt.md`), the native
-    /// stack UNWOUND to the interpreter: each in-flight activation spilled its
-    /// `(resume_ip, live-Y-frame)` into `frames`, INNERMOST FIRST. The call-site
-    /// handler (`op_call` / `op_call_only` / `op_call_ext`) reconstructs the
-    /// interpreter call stack from these frames and resumes execution there. The
-    /// activations' X registers are already live in the process bank (frame-reuse);
-    /// only the Y frames need reconstruction. The handler MUST consume every frame
-    /// -- dropping one loses the computation (X was clobbered by the native run).
-    #[cfg(feature = "unsafe-jit")]
-    Unwound {
-        /// In-flight activations, innermost first. `frames.iter().rev()` walks
-        /// outermost -> innermost, the order the interpreter stack is rebuilt in.
-        frames: Vec<UnwoundFrame>,
-    },
-    /// A typed fused-recursion region spent the scheduler budget at a member-call
-    /// boundary and suspended as raw process-owned state. The call-site handler
-    /// wraps this with the local entry continuation and parks it on the process;
-    /// the next slot asks the hook to resume it, or materializes it into ordinary
-    /// interpreter frames if a visibility boundary needs a BEAM-shaped stack.
-    #[cfg(feature = "unsafe-jit")]
-    NativeRecursionYield {
-        /// Captured raw state from the typed fused-recursion body.
-        state: NativeRecursionYieldState,
-        /// Continuation-site metadata for this SCC, attached ONCE by `try_call`
-        /// on the initial native-recursion entry (moved, not per-yield cloned).
-        /// `None` on a resume-path re-yield: the interpreter already owns the
-        /// metadata on the parked continuation and moves it across the re-park.
-        /// See [`NativeRecursionContinuation::sites`].
-        sites: Option<Arc<[NativeRecursionSite]>>,
-    },
-    /// A process-aware native region exited at an interpreter boundary after
-    /// spilling its live activation frames. Unlike pure-function deopt, the
-    /// interpreter must not re-run the function from its original args: process
-    /// opcodes such as `remove_message` and `send` may already have executed.
-    /// The call-site handler rebuilds the ordinary interpreter frames, then
-    /// returns `step` to the dispatch trampoline or scheduler.
-    #[cfg(feature = "unsafe-jit")]
-    ProcessExit {
-        /// In-flight activations, innermost first, as for recursion unwind.
-        frames: Vec<UnwoundFrame>,
-        /// Scheduler-facing result or error for the instruction boundary that
-        /// stopped the native region.
-        result: Result<DispatchStep, InterpError>,
-    },
-}
-
-/// One in-flight native recursion activation spilled to the interpreter on an
-/// unwind (see [`LeafJitOutcome::Unwound`]). Produced by the `shim_spill_frame`
-/// JIT shim, consumed by the call-site reconstruction. `cfg(unsafe-jit)`-gated
-/// like the outcome it rides in.
-#[cfg(feature = "unsafe-jit")]
-#[derive(Debug)]
-pub struct UnwoundFrame {
-    /// Module-level instruction pointer this activation resumes at. For the
-    /// innermost activation this becomes `process.ip`; for each outer activation
-    /// it is the `return_ip` of the `ReturnFrame` pushed for it. It is the ip of
-    /// the instruction that had NOT observably executed natively (a budget-spent
-    /// self-call re-executes the call; a callee-unwound caller continues at
-    /// `call_ip + 1`; a spec-miss / raise re-executes the faulting op).
-    pub resume_ip: usize,
-    /// This activation's live Y-register frame, in native `y_stack` order
-    /// (`y_frame[len-1]` is `Y(0)`). Appended VERBATIM to the process `y_stack`
-    /// during reconstruction -- both conventions index `Y(i)` from the top, so a
-    /// slice copy is register-correct. Moved out of the native Y-stack (no clone),
-    /// so the terms are owned and rooted in the process heap once reconstructed.
-    pub y_frame: Vec<Term>,
-}
-
-/// Local call shape that entered a native recursion continuation.
-#[derive(Debug, Clone, Copy)]
-pub enum NativeRecursionEntry {
-    /// A non-tail local call whose result returns to `return_ip`.
-    Call {
-        /// Module-level ip after the local call that entered the JIT.
-        return_ip: usize,
-    },
-    /// A local tail call whose result returns through the existing caller frame.
-    TailCall,
-}
-
-/// Metadata for one typed fused-recursion continuation id.
-#[derive(Debug, Clone)]
-pub struct NativeRecursionSite {
-    /// Continuation id stored in the raw continuation stack.
-    pub id: usize,
-    /// Module-level ip where this continuation resumes after its callee returns.
-    pub resume_ip: usize,
-    /// Live Y-frame depth at `resume_ip`.
-    pub y_len: usize,
-}
-
-/// Raw state captured by the JIT at a typed fused-recursion budget boundary.
-#[derive(Debug, Clone)]
-pub struct NativeRecursionYieldState {
-    /// Function atom for the compiled recursion entry.
-    pub function: AtomIndex,
-    /// Arity for the compiled recursion entry.
-    pub arity: u32,
-    /// Fused member label to enter when the continuation resumes.
-    pub target_label: u32,
-    /// Continuation id to push before entering `target_label`.
-    pub pending_cont_id: usize,
-    /// Raw fixnum X0 for the pending callee call.
-    pub current_x0: i64,
-    /// Raw fixnum Y0 payload saved by the pending continuation.
-    pub current_y0: i64,
-    /// Live Y-frame depth of the current pending-call frame.
-    pub current_y_len: usize,
-    /// Module-level ip of the current pending-call instruction.
-    pub current_resume_ip: usize,
-    /// Raw continuation stack words, stored as id/payload pairs.
-    pub cont_stack: Vec<usize>,
-}
-
-/// Process-owned suspended typed fused-recursion state.
-#[derive(Debug)]
-pub struct NativeRecursionContinuation {
-    /// Module whose code the native recursion is executing.
-    pub module: Arc<ActivatedExecutionModule>,
-    /// Local call shape that entered the native recursion.
-    pub entry: NativeRecursionEntry,
-    /// Raw captured state owned by the process until resume or materialization.
-    pub state: NativeRecursionYieldState,
-    /// Metadata for every continuation id the parked `state.cont_stack` (and any
-    /// re-yielded successor) can carry -- the SCC's compiled continuation-site
-    /// table. Owned by the process so `materialize_native_recursion` can rebuild
-    /// interpreter frames WITHOUT consulting this thread's JIT cache (the process
-    /// may have migrated to a scheduler thread that never compiled this SCC).
-    /// Set once at the initial park; MOVED across re-parks so the hot yield/resume
-    /// cycle does no per-yield `Arc` refcount traffic.
-    pub sites: Arc<[NativeRecursionSite]>,
-}
-
-impl NativeRecursionSite {
-    fn assert_detached_root_contract(&self) {
-        let Self {
-            id,
-            resume_ip,
-            y_len,
-        } = self;
-        let _: &usize = id;
-        let _: &usize = resume_ip;
-        let _: &usize = y_len;
-    }
-}
-
-impl NativeRecursionEntry {
-    fn assert_detached_root_contract(&self) {
-        match self {
-            Self::Call { return_ip } => {
-                let _: &usize = return_ip;
-            }
-            Self::TailCall => {}
-        }
-    }
-}
-
-impl NativeRecursionYieldState {
-    fn assert_detached_root_contract(&self) {
-        let Self {
-            function,
-            arity,
-            target_label,
-            pending_cont_id,
-            current_x0,
-            current_y0,
-            current_y_len,
-            current_resume_ip,
-            cont_stack,
-        } = self;
-        let _: &AtomIndex = function;
-        let _: &u32 = arity;
-        let _: &u32 = target_label;
-        let _: &usize = pending_cont_id;
-        let _: &i64 = current_x0;
-        let _: &i64 = current_y0;
-        let _: &usize = current_y_len;
-        let _: &usize = current_resume_ip;
-        let _: &Vec<usize> = cont_stack;
-    }
-}
-
-impl NativeRecursionContinuation {
-    fn assert_detached_root_contract(&self) {
-        let Self {
-            module,
-            entry,
-            state,
-            sites,
-        } = self;
-        let _: &Arc<ActivatedExecutionModule> = module;
-        let _: &NativeRecursionEntry = entry;
-        let _: &NativeRecursionYieldState = state;
-        let _: &Arc<[NativeRecursionSite]> = sites;
-        entry.assert_detached_root_contract();
-        state.assert_detached_root_contract();
-        let _: fn(&NativeRecursionSite) = NativeRecursionSite::assert_detached_root_contract;
-    }
-}
-
-/// How the interpreter entered the JIT for a recursion, so the unwind
-/// reconstruction can rebuild the correct entry frame (see
-/// [`Dispatcher::reconstruct_unwind_and_resume`]).
-#[cfg(feature = "unsafe-jit")]
-enum UnwindEntry {
-    /// A non-tail local `call`: the outermost activation returns to `return_ip`
-    /// (the instruction after the call) in the same module.
-    Call { return_ip: usize },
-    /// A tail call (`call_only`): the outermost activation returns through the
-    /// pre-existing caller frame -- no entry frame is pushed.
-    TailCall,
-    /// A non-tail cross-module `call_ext`: the outermost activation returns to
-    /// `return_ip` in `return_module` (the ORIGINAL module). The caller switches
-    /// `cur_module` to the target before reconstruction so resume ips resolve.
-    CallExt {
-        return_ip: usize,
-        return_module: Arc<ActivatedExecutionModule>,
-    },
-}
-
-/// The interpreter's seam to a leaf-function JIT (S7). See the module-level
-/// comment above for why this is an inversion-of-control trait rather than a
-/// direct call into the JIT crate.
-///
-/// NOT `Send`: the hook is per-scheduler-thread (a thread-local built by the
-/// per-thread factory) and never crosses threads, so a non-`Send` JIT (Cranelift
-/// `JITModule` owns executable memory + raw pointers and is not `Send`) can
-/// implement it.
-#[cfg(feature = "unsafe-jit")]
-pub trait LeafJitHook {
-    /// Run `(module, func/arity)` as a JIT-compiled leaf directly over the
-    /// caller's register file `x_regs` (the args are already at `[0..arity]`).
-    /// Reusing the caller's `x_regs` avoids a per-call frame allocation (the
-    /// live-path cost); it is sound because a BEAM call is caller-saved (the callee
-    /// may clobber all X-registers), and the result lands in `x_regs[0]`.
-    ///
-    /// Passed as the process's live `Vec` so the IMPLEMENTATION grows it to the
-    /// full JIT width (1024 slots) lazily -- ONLY when native code will actually
-    /// run. Growing in the caller's prelude (the old shape) permanently widened
-    /// the bank of EVERY hook-touched process, and under the C4 flip the per-slot
-    /// GC rootset roots the full allocated bank -- a 16-64x wider walk every slot
-    /// for pure message-passing processes that never compile anything (measured
-    /// ~4pp of pingpong CPU inside `run_one`; the residual the const-split could
-    /// not remove). The implementation owns its cache/compiler behind interior
-    /// mutability. See [`LeafJitOutcome`] for the outcome contract.
-    ///
-    /// `fcalls` is the process's live reduction budget: the JIT runs the region on
-    /// it and writes back what remains (a self-tail loop decrements it per iteration
-    /// and returns [`LeafJitOutcome::Yielded`] when it hits zero). A leaf that does
-    /// not loop leaves it unchanged. The caller charges `budget_before - *fcalls`.
-    ///
-    /// `bif_table` is the running process's shared table, not only a borrowed
-    /// dispatch view. It is retained across defensive recursion fallback without
-    /// rebuilding the registry maps.
-    #[allow(clippy::too_many_arguments)]
-    ///
-    /// `owned_module` identifies a live dispatcher call and provides its shared
-    /// activated generation. On deopt, the hook restores the original arguments and
-    /// returns [`LeafJitOutcome::NotCompiled`], so that dispatcher interprets the
-    /// call in the existing process. This preserves process ownership and avoids
-    /// a fresh-process argument copy. `None` is the standalone / bench entry,
-    /// which has no dispatcher to resume and keeps the context-free fallback.
-    ///
-    /// `fast_resume_ctx` is the running process's `ProcessBifCtx`, when the
-    /// caller is a scheduled process (`None` for bench / standalone entries). A
-    /// self-tail region that spends its budget consults it plus the conservative
-    /// scheduler quiet check. That check currently returns false, so execution
-    /// unwinds at the ordinary slot boundary. A `None` context never batches.
-    #[allow(clippy::too_many_arguments)]
-    fn try_call(
-        &self,
-        _module: &ActivatedExecutionModule,
-        func: &AtomIndex,
-        arity: u32,
-        x_regs: &mut Vec<Term>,
-        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
-        fcalls: &mut i32,
-        allow_native_yield: bool,
-        owned_module: Option<&Arc<ActivatedExecutionModule>>,
-        code_load_epoch: &Arc<CodeLoadEpoch>,
-        fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
-    ) -> LeafJitOutcome;
-
-    /// Resume a process-owned typed fused-recursion continuation. The default
-    /// keeps non-Cranelift test hooks object-safe without teaching them this path.
-    ///
-    /// `fast_resume_ctx` is threaded for the #25 native-resume gate exactly as in
-    /// [`Self::try_call`].
-    #[allow(clippy::too_many_arguments)]
-    fn resume_native_recursion(
-        &self,
-        module: &ActivatedExecutionModule,
-        state: &NativeRecursionYieldState,
-        x_regs: &mut Vec<Term>,
-        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
-        fcalls: &mut i32,
-        allow_native_yield: bool,
-        code_load_epoch: &Arc<CodeLoadEpoch>,
-        fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
-    ) -> LeafJitOutcome {
-        let _ = (
-            module,
-            state,
-            x_regs,
-            bif_table,
-            fcalls,
-            allow_native_yield,
-            code_load_epoch,
-            fast_resume_ctx,
-        );
-        LeafJitOutcome::NotCompiled
-    }
-
-    /// Run a process-aware local callee. This is separate from [`Self::try_call`]
-    /// because process opcodes cannot use whole-function deopt after an
-    /// observable mailbox or send effect. The default delegates to the pure
-    /// entry so existing hooks keep their current behaviour.
-    #[allow(clippy::too_many_arguments)]
-    fn try_process_call(
-        &self,
-        module: &ActivatedExecutionModule,
-        func: &AtomIndex,
-        arity: u32,
-        x_regs: &mut Vec<Term>,
-        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
-        proc_ctx: &mut ProcessBifCtx<'_>,
-        fcalls: &mut i32,
-        allow_native_yield: bool,
-        owned_module: Option<&Arc<ActivatedExecutionModule>>,
-    ) -> LeafJitOutcome {
-        self.try_call(
-            module,
-            func,
-            arity,
-            x_regs,
-            bif_table,
-            fcalls,
-            allow_native_yield,
-            owned_module,
-            &proc_ctx.code_load_epoch,
-            Some(proc_ctx),
-        )
-    }
-}
-
-/// Builds this thread's leaf-JIT hook, or reports that the backend is
-/// unavailable on this host.
-///
-/// `None` is a RUNTIME condition, not a bug: Cranelift needs to reserve and
-/// map executable memory, so an address-space rlimit or a hardened mapping
-/// policy can refuse it on a host that is otherwise fine. The VM interprets
-/// instead. Returning `Option` rather than panicking is the resilience rule in
-/// `docs/stewardship/resilience.md` applied to a component the VM is designed
-/// to run without.
-#[cfg(feature = "unsafe-jit")]
-type LeafJitFactory = fn() -> Option<Box<dyn LeafJitHook>>;
-
-#[cfg(feature = "unsafe-jit")]
-static LEAF_JIT_FACTORY: std::sync::OnceLock<LeafJitFactory> = std::sync::OnceLock::new();
-
-/// Register the process-wide factory that builds a per-thread [`LeafJitHook`].
-/// Called once at VM startup by the top-level crate (which depends on both the
-/// interpreter and the JIT). First registration wins; later calls are ignored.
-#[cfg(feature = "unsafe-jit")]
-pub fn register_leaf_jit_factory(factory: LeafJitFactory) {
-    let _ = LEAF_JIT_FACTORY.set(factory);
-}
-
-#[cfg(feature = "unsafe-jit")]
-thread_local! {
-    /// This scheduler thread's JIT hook, lazily built from the registered
-    /// factory on first use. `None` until a factory is registered (the
-    /// thread-local gives per-scheduler-thread cache ownership for free, with no
-    /// change to the reserved scheduler crate).
-    /// Outer `None` means "not built yet"; inner `None` means "the factory was
-    /// asked and the backend is unavailable on this host", which is cached so
-    /// a refusing host is not re-asked on every leaf call.
-    static LEAF_JIT_HOOK: std::cell::RefCell<Option<Option<Box<dyn LeafJitHook>>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Run `f` against this thread's leaf-JIT hook, lazily creating it from the
-/// registered factory. `None` when no factory is registered. Re-entrant under a
-/// shared borrow is safe (deopt falls back to `call_function`, and a leaf has no
-/// nested `op_call`, so it cannot recurse into a `borrow_mut`).
-#[cfg(feature = "unsafe-jit")]
-fn with_leaf_jit_hook<R>(f: impl FnOnce(&dyn LeafJitHook) -> R) -> Option<R> {
-    let factory = *LEAF_JIT_FACTORY.get()?;
-    LEAF_JIT_HOOK.with(|cell| {
-        if cell.borrow().is_none() {
-            let built = factory();
-            if built.is_none() {
-                tracing::warn!("leaf JIT unavailable on this thread; interpreting instead");
-            }
-            *cell.borrow_mut() = Some(built);
-        }
-        let guard = cell.borrow();
-        guard.as_ref().and_then(Option::as_deref).map(f)
-    })
-}
-
-/// Consult the scheduler-only half of the native-resume gate. Returns `true`
-/// only when this worker's run queue is empty and its cross-scheduler inboxes,
-/// host-op routes, halt latch, and observability features are all idle. Returns
-/// `false` until those facts have a safe lease-scoped projection. The former
-/// raw worker probe could alias the Store lease and is intentionally retired;
-/// native code conservatively unwinds at its ordinary scheduler boundary.
-#[cfg(feature = "unsafe-jit")]
-pub fn fast_resume_scheduler_quiet() -> bool {
-    false
-}
-
 /// One scheduler slot's worth of bytecode dispatch over a single process.
 ///
 /// Borrows the running `ProcessImpl`, the current module, the BIF table, and
@@ -49291,14 +48545,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// yet wired into the interpreter (BifTable still routes through the shim),
     /// but the slot-entry drain is already correct for it when it lands.
     ///
-    /// Const-split entry: this picks the slot's dispatch monomorphization
-    /// (`run_slot::<true>` -- hooks live -- or `run_slot::<false>` -- byte-
-    /// identical to the non-`unsafe-jit` hot loop) with ONE branch per slot, from
-    /// the process's recent native-exec density (see `Process::jit_pick_slot`
-    /// and `docs/perf/experiments/jit-net-win.md`). Without `unsafe-jit` there is
-    /// only the hook-free `run_slot::<false>`, so the interpreter build is
-    /// unchanged.
-    ///
     /// # Errors
     ///
     /// [`InterpError`] doubles as this trampoline's control-flow signal
@@ -49322,20 +48568,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///   discipline; see each variant's own doc for the specific
     ///   precondition it guards.
     pub fn run(mut self) -> Result<ProcessWord, InterpError> {
-        #[cfg(feature = "unsafe-jit")]
+
+
         {
-            // The short borrow ends before the selected mutable slot call.
-            let jit = self.process.jit_pick_slot();
-            let result = if jit {
-                self.run_slot::<true>()
-            } else {
-                self.run_slot::<false>()
-            };
-            self.finish_deferred_message_yield(result)
-        }
-        #[cfg(not(feature = "unsafe-jit"))]
-        {
-            let result = self.run_slot::<false>();
+            let result = self.run_slot();
             self.finish_deferred_message_yield(result)
         }
     }
@@ -49357,11 +48593,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// One scheduler slot's dispatch, monomorphized over whether the leaf-JIT
-    /// call hooks are live (`JIT`). See [`Self::run`] for the per-slot pick. With
-    /// `JIT = false` (or without `unsafe-jit`) every `if JIT` hook block folds to
-    /// dead code, so the hot loop is identical to the plain interpreter's.
-    fn run_slot<const JIT: bool>(&mut self) -> Result<ProcessWord, InterpError> {
+    /// Dispatch one scheduler slot through the ordinary interpreter.
+    fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
         #[cfg(feature = "term-heap-kernel-migration")]
         let inline_apply = self.inline_apply_active();
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -49394,22 +48627,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        #[cfg(feature = "unsafe-jit")]
-        if self.process.native_recursion.is_some()
-            && (self.process.exception.is_some() || {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    pending_introspect
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                {
-                    false
-                }
-            })
-            && let Some(cont) = self.process.native_recursion.take()
-        {
-            self.materialize_native_recursion(cont);
-        }
 
         // Serve pending system code checks before running the slot body.
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -49758,13 +48975,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.pending_dynamic_apply_outer.clear();
             self.process.pending_dynamic_apply_replay = false;
         }
-        #[cfg(feature = "unsafe-jit")]
-        if self.process.native_recursion.is_some() {
-            match self.resume_native_recursion::<JIT>()? {
-                Some(DispatchStep::Continue) | None => {}
-                Some(other) => return self.finalize_step(other),
-            }
-        }
+
         // Hold the active module's `Arc` in a loop-local, detached from the
         // `&mut self` borrow that `dispatch_instr` needs. This is the A1
         // optimization: the per-instruction `Arc::clone(&self.cur_module)` was
@@ -49900,7 +49111,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             let module = &module_arc;
-            match self.dispatch_instr::<JIT>(instr, module, &mut ip, &mut fcalls) {
+            match self.dispatch_instr(instr, module, &mut ip, &mut fcalls) {
                 Ok(()) => {
                     // Immediate-yield-on-self-GC: if the instruction just run was
                     // an explicit `erlang:garbage_collect/0` or
@@ -51715,7 +50926,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Behaviour is byte-identical to the pre-split monolith -- the cold arms call
     /// the exact same `op_*` methods, just from a different (non-inlined) home.
-    fn dispatch_instr<const JIT: bool>(
+    fn dispatch_instr(
         &mut self,
         instr: &Instruction,
         module: &ExecutionModuleDispatchBorrow,
@@ -51790,17 +51001,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Instruction::Return => self.with_canonical_dispatch(ip, fcalls, |s| s.op_return()),
 
             Instruction::Call { arity, label } => {
-                self.with_canonical_dispatch(ip, fcalls, |s| s.op_call::<JIT>(arity, label, module))
+                self.with_canonical_dispatch(ip, fcalls, |s| s.op_call(arity, label, module))
             }
 
             Instruction::CallOnly { arity, label } => {
                 self.with_canonical_dispatch(ip, fcalls, |s| {
-                    s.op_call_only::<JIT>(arity, label, module)
+                    s.op_call_only(arity, label, module)
                 })
             }
 
             Instruction::CallExt { arity, dest } => {
-                self.op_call_ext_local::<JIT>(arity, dest, module, ip, fcalls)
+                self.op_call_ext_local(arity, dest, module, ip, fcalls)
             }
 
             // --- guard handlers: branch by updating loop-local `ip` ---
@@ -54336,7 +53547,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Lexical arguments cross the live resident stateless-BIF request and
     /// settlement boundary, including yielding append construction.
     #[inline(always)]
-    fn op_call_ext_local<const JIT: bool>(
+    fn op_call_ext_local(
         &mut self,
         arity: &u32,
         dest: &ExtFunc,
@@ -54344,7 +53555,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
-        self.with_canonical_dispatch(ip, fcalls, |s| s.op_call_ext::<JIT>(arity, dest, module))
+        self.with_canonical_dispatch(ip, fcalls, |s| s.op_call_ext(arity, dest, module))
     }
 
     /// Cold-path instruction dispatch: every opcode the hot dispatcher does not
@@ -54384,19 +53595,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::Return => self.op_return(),
 
-            // Cold path: the hot `dispatch_instr` match already handles these in
-            // practice, so these arms are unreachable at steady state. Use the
-            // hook-free `JIT = false` monomorphization -- not attempting the leaf
-            // JIT here is a negligible missed-opt on an unreachable arm, and it
-            // keeps the non-`unsafe-jit` build to a SINGLE instantiation of each
-            // op (identical codegen to before this split).
-            Instruction::Call { arity, label } => self.op_call::<false>(arity, label, module),
+            Instruction::Call { arity, label } => self.op_call(arity, label, module),
 
             Instruction::CallOnly { arity, label } => {
-                self.op_call_only::<false>(arity, label, module)
+                self.op_call_only(arity, label, module)
             }
 
-            Instruction::CallExt { arity, dest } => self.op_call_ext::<false>(arity, dest, module),
+            Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
 
             Instruction::CallExtOnly { arity, dest } => self.op_call_ext_only(arity, dest, module),
 
@@ -56366,286 +55571,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }))
     }
 
-    /// call {arity, label}
-    /// Opcode helper for [`Instruction::Call`].
-    /// S7: try to satisfy a CROSS-MODULE (`call_ext`) call into `module`'s
-    /// `func`/`arity` via the per-thread leaf JIT. Used at the user-module
-    /// fallback (where the target is confirmed NOT a BIF/intercept). The target
-    /// `func` atom is known directly (from the `ExtFunc`), so no IP lookup is
-    /// needed. Same observability / breakpoint guard + fail-safe as the local
-    /// path: `None` -> the normal cross-module dispatch runs the body.
-    #[cfg(feature = "unsafe-jit")]
-    fn try_jit_ext_leaf(
-        &mut self,
-        module: &Arc<ActivatedExecutionModule>,
-        func: &AtomIndex,
-        arity: u32,
-    ) -> LeafJitOutcome {
-        if !native_jit_observability_admitted(
-            self.process.trace_flags,
-            self.process.save_calls_depth,
-        ) {
-            return LeafJitOutcome::NotCompiled;
-        }
-        // A `call_ext` reaches only EXPORTED functions (a private target raises
-        // `undef`, as on C BEAM). Gate the JIT on the SAME export check the
-        // fallback uses, so the JIT never makes a private function callable.
-        if module
-            .module()
-            .resolve_exported_function(func.atom(), arity)
-            .is_none()
-        {
-            return LeafJitOutcome::NotCompiled;
-        }
-        // Frame-reuse: the JIT runs over the process's own register bank (no
-        // per-call frame alloc). The HOOK grows it to the full JIT width lazily,
-        // only when native code will actually run -- growing here in the prelude
-        // permanently widened every hook-touched process's bank and made the
-        // per-slot GC rootset walk 16-64x wider (see the trait doc).
-        let bif = self
-            .process
-            .bif_table
-            .as_ref()
-            .expect("dispatcher installs the process BIF table before JIT entry");
-        // Disjoint-field borrow: `self.proc_ctx` (the #25 native-resume gate's
-        // ctx facts) is a separate field from `self.process`, so the shared
-        // reborrow coexists with the `&mut self.process.x_regs` below.
-        let fast_resume_ctx = self.proc_ctx.as_deref();
-        let code_load_epoch = Arc::clone(self.process.code_load_epoch());
-        let x_regs = &mut self.process.x_regs;
-        let fcalls = &mut self.process.fcalls;
-        with_leaf_jit_hook(|hook| {
-            hook.try_call(
-                module,
-                func,
-                arity,
-                x_regs,
-                bif,
-                fcalls,
-                false,
-                Some(module),
-                &code_load_epoch,
-                fast_resume_ctx,
-            )
-        })
-        .unwrap_or(LeafJitOutcome::NotCompiled)
-    }
-
-    /// Rebuild the interpreter call stack from a native recursion unwind
-    /// ([`LeafJitOutcome::Unwound`]) and resume execution, either continuing or
-    /// yielding depending on the process's remaining reduction budget.
-    ///
-    /// The reconstruction is the inverse of what the native recursion built: each
-    /// in-flight activation becomes a `ReturnFrame` + an appended Y frame, laid
-    /// down OUTERMOST first so the interpreter's later `Return`s pop them innermost
-    /// first (the natural stack order). See the concrete design in
-    /// `docs/perf/experiments/jit-recursion-deopt.md`.
-    ///
-    /// SOUNDNESS: at any native instruction boundary `(X bank, Y frames)` IS the
-    /// complete interpreter state (no cross-instruction register caching), so the
-    /// resumed interpreter run is behaviourally identical to what it would have
-    /// built had it interpreted the recursion from the start. GC only runs at a
-    /// dispatch boundary, and every spilled Term is rooted in the process
-    /// `y_stack` before this returns, so the GC-survival crux is solved by
-    /// construction. Every frame MUST be consumed: dropping one loses that
-    /// activation's computation (its X registers were clobbered by the native run).
-    #[cfg(feature = "unsafe-jit")]
-    fn reconstruct_unwind_frames(&mut self, frames: Vec<UnwoundFrame>, entry: UnwindEntry) {
-        debug_assert!(
-            !frames.is_empty(),
-            "an unwind always spills at least the innermost activation"
-        );
-        // Entry frame: the call the interpreter was making when it entered the
-        // JIT. `op_call` returns to `ip+1` in the same module; `op_call_ext`
-        // returns to `ip+1` in the ORIGINAL module (recorded here) after the
-        // caller has already switched `cur_module` to the target; a tail call
-        // pushes NO entry frame (its result flows through the pre-existing
-        // caller frame -- true tail semantics).
-        match entry {
-            UnwindEntry::Call { return_ip } => {
-                self.process.call_stack.push(ReturnFrame {
-                    return_ip,
-                    return_module: None,
-                    caller_y_top: self.process.y_top,
-                    caller_stack_words: self.process.stack_words,
-                    return_trace: None,
-                });
-            }
-            UnwindEntry::TailCall => {}
-            UnwindEntry::CallExt {
-                return_ip,
-                return_module,
-            } => {
-                self.process.call_stack.push(ReturnFrame {
-                    return_ip,
-                    return_module: Some(ExecutionModuleOwner::activated(return_module)),
-                    caller_y_top: self.process.y_top,
-                    caller_stack_words: self.process.stack_words,
-                    return_trace: None,
-                });
-            }
-        }
-
-        let n = frames.len();
-        for (i, act) in frames.into_iter().rev().enumerate() {
-            // Append this activation's Y frame verbatim, mirroring
-            // `op_allocate_local`'s growth (resize / overwrite [y_top..new_top]).
-            let len = act.y_frame.len();
-            let base = self.process.y_top;
-            let new_top = base + len;
-            if self.process.y_stack.len() < new_top {
-                self.process.y_stack.resize(new_top, Term::nil());
-            }
-            for (j, t) in act.y_frame.into_iter().enumerate() {
-                self.process.y_stack[base + j] = t;
-            }
-            self.process.y_top = new_top;
-            self.process.grow_stack_words(len.saturating_add(1));
-
-            if i + 1 == n {
-                // Innermost: the currently-executing activation. Resume here.
-                self.process.ip = act.resume_ip;
-            } else {
-                // An outer activation waiting for its callee to return. Push the
-                // frame the callee returns THROUGH: `caller_y_top` is this
-                // activation's watermark (INCLUDING the frame just appended).
-                self.process.call_stack.push(ReturnFrame {
-                    return_ip: act.resume_ip,
-                    return_module: None,
-                    caller_y_top: self.process.y_top,
-                    caller_stack_words: self.process.stack_words,
-                    return_trace: None,
-                });
-            }
-        }
-    }
-
-    /// Surrender the slot at a reduction boundary reached inside JIT'd native
-    /// code, draining the signal queue first.
-    ///
-    /// The interpreter's own reduction boundary (in the dispatch loop) runs
-    /// [`drain_signals`] before it yields, because OTP handles a process's
-    /// incoming signals from the scheduler's reduction accounting
-    /// (`erts_proc_sig_handle_incoming`, called from `erts_schedule` in
-    /// `erl_process.c` and charged against the slot's reductions) and not only
-    /// at `receive`. A self-tail loop compiled by the leaf JIT spends its burst
-    /// in native code and reports [`LeafJitOutcome::Yielded`] (or a
-    /// `NativeRecursionYield`); that is the SAME boundary reached through
-    /// different code, so it owes the same drain. Without it a process whose hot
-    /// loop is compiled is scheduled forever without ever looking at its signal
-    /// queue, which makes `loop() -> loop().` unkillable, loses the
-    /// `{'EXIT', ...}` a linked `trap_exit` parent is owed, and hangs every
-    /// `erlang:garbage_collect(Pid)` aimed at it (its `request_system_task`
-    /// reply is produced by the target's own drain, and `garbage_collect/2`
-    /// waits for it in a `receive` with no `after`).
-    ///
-    /// A lethal pending signal surfaces as the returned error instead of the
-    /// yield, exactly as at the interpreter boundary: the process dies at the
-    /// boundary rather than running another burst.
-    ///
-    /// Callers must have already flushed whatever resume state the yield needs
-    /// (`ip`, `native_recursion`, `dispatch_module`); a drain that kills makes
-    /// that state unreachable, and a drain that does not must leave it intact.
-    #[cfg(feature = "unsafe-jit")]
-    fn yield_at_native_reduction_boundary(&mut self, resume_ip: usize) -> InterpError {
-        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            let caller_erl_pid = self.process.pid.clone();
-            if let Err(error) = drain_signals(ctx, &caller_erl_pid) {
-                return error;
-            }
-        }
-        InterpError::Yielded { resume_ip }
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn reconstruct_unwind_and_resume(
-        &mut self,
-        frames: Vec<UnwoundFrame>,
-        entry: UnwindEntry,
-    ) -> Result<DispatchStep, InterpError> {
-        self.reconstruct_unwind_frames(frames, entry);
-
-        // Budget-driven resume: on a PREEMPTIBLE slot a real reduction-budget
-        // exhaustion yields the process (the scheduler re-dispatches at `ip`); a
-        // mere native-burst exhaustion (real budget remains) continues, and the
-        // resumed `op_call` re-enters the JIT with a fresh burst. A NON-preemptible
-        // slot (`call_function`, HO-BIF nested loop) has no scheduler to resume a
-        // yield, so it always continues and drives the recursion to completion --
-        // exactly as the interpreter's own reduction-yield check is gated on
-        // `self.preemptible` (see the `run` loop).
-        if self.preemptible && self.process.fcalls <= 0 {
-            let resume_ip = self.process.ip;
-            Err(self.yield_at_native_reduction_boundary(resume_ip))
-        } else {
-            Ok(DispatchStep::Continue)
-        }
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn reconstruct_process_jit_exit(
-        &mut self,
-        frames: Vec<UnwoundFrame>,
-        entry: UnwindEntry,
-        result: Result<DispatchStep, InterpError>,
-    ) -> Result<DispatchStep, InterpError> {
-        self.reconstruct_unwind_frames(frames, entry);
-        if matches!(
-            result.as_ref().ok(),
-            Some(DispatchStep::Wait { .. } | DispatchStep::WaitTimeout { .. })
-        ) {
-            self.process.dispatch_module = Some(self.cur_module.owner().shared_execution_handle());
-        }
-        result
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn native_y_frame(y_len: usize, y0: i64) -> Vec<Term> {
-        let mut y_frame = vec![Term::nil(); y_len];
-        if y_len > 0 {
-            y_frame[y_len - 1] = Term::int(y0);
-        }
-        y_frame
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn materialize_native_recursion(&mut self, cont: NativeRecursionContinuation) {
-        drop(
-            self.cur_module
-                .replace(ExecutionModuleOwner::activated(Arc::clone(&cont.module))),
-        );
-        self.process.x_regs[0] = Term::int(cont.state.current_x0);
-
-        let mut frames = Vec::with_capacity(1 + cont.state.cont_stack.len() / 2);
-        frames.push(UnwoundFrame {
-            resume_ip: cont.state.current_resume_ip,
-            y_frame: Self::native_y_frame(cont.state.current_y_len, cont.state.current_y0),
-        });
-
-        let mut chunks = cont.state.cont_stack.chunks_exact(2);
-        debug_assert!(
-            chunks.remainder().is_empty(),
-            "typed continuation stack is id/payload pairs"
-        );
-        for pair in chunks.by_ref().rev() {
-            let id = pair[0];
-            let payload = pair[1] as i64;
-            let site = cont
-                .sites
-                .iter()
-                .find(|site| site.id == id)
-                .expect("native recursion continuation id must have metadata");
-            frames.push(UnwoundFrame {
-                resume_ip: site.resume_ip,
-                y_frame: Self::native_y_frame(site.y_len, payload),
-            });
-        }
-
-        let entry = match cont.entry {
-            NativeRecursionEntry::Call { return_ip } => UnwindEntry::Call { return_ip },
-            NativeRecursionEntry::TailCall => UnwindEntry::TailCall,
-        };
-        self.reconstruct_unwind_frames(frames, entry);
-    }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn has_pending_introspect(&self) -> bool {
@@ -56689,218 +55614,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ctx.resident_ops.has_pending_hard_purge(&self.process.pid)
     }
 
-    #[cfg(feature = "unsafe-jit")]
-    fn finish_native_recursion_entry(
-        &mut self,
-        entry: NativeRecursionEntry,
-        result: Result<Term, InterpError>,
-    ) -> Result<DispatchStep, InterpError> {
-        self.process.x_regs[0] = result?;
-        match entry {
-            NativeRecursionEntry::Call { return_ip } => {
-                self.process.ip = return_ip;
-                Ok(DispatchStep::Continue)
-            }
-            NativeRecursionEntry::TailCall => self.op_return(),
-        }
-    }
 
-    #[cfg(feature = "unsafe-jit")]
-    fn resume_native_recursion<const JIT: bool>(
-        &mut self,
-    ) -> Result<Option<DispatchStep>, InterpError> {
-        let Some(cont) = self.process.native_recursion.take() else {
-            return Ok(None);
-        };
-
-        if !JIT {
-            self.materialize_native_recursion(cont);
-            return Ok(Some(DispatchStep::Continue));
-        }
-
-        // A continuation can park while the world is unobserved and wake after
-        // an authority is enabled. Check again before invoking the hook so no
-        // native-resume counter advances. Materialization reconstructs the
-        // ordinary typed stack at the exact pending call boundary.
-        if !native_jit_observability_admitted(
-            self.process.trace_flags,
-            self.process.save_calls_depth,
-        ) {
-            self.materialize_native_recursion(cont);
-            return Ok(Some(DispatchStep::Continue));
-        }
-
-        drop(
-            self.cur_module
-                .replace(ExecutionModuleOwner::activated(Arc::clone(&cont.module))),
-        );
-        let entry = cont.entry;
-        let module = Arc::clone(&cont.module);
-        let bif = self
-            .process
-            .bif_table
-            .as_ref()
-            .expect("dispatcher installs the process BIF table before JIT resume");
-        // Disjoint-field borrow of the #25 native-resume ctx facts (see
-        // `try_jit_ext_leaf`); coexists with the `&mut self.process` borrows.
-        let fast_resume_ctx = self.proc_ctx.as_deref();
-        let code_load_epoch = Arc::clone(self.process.code_load_epoch());
-        let x_regs = &mut self.process.x_regs;
-        let fcalls = &mut self.process.fcalls;
-        let allow_native_yield = self.preemptible;
-        let outcome = with_leaf_jit_hook(|hook| {
-            hook.resume_native_recursion(
-                &module,
-                &cont.state,
-                x_regs,
-                bif,
-                fcalls,
-                allow_native_yield,
-                &code_load_epoch,
-                fast_resume_ctx,
-            )
-        })
-        .unwrap_or(LeafJitOutcome::NotCompiled);
-
-        if matches!(
-            &outcome,
-            LeafJitOutcome::Ran(_)
-                | LeafJitOutcome::Yielded
-                | LeafJitOutcome::Unwound { .. }
-                | LeafJitOutcome::NativeRecursionYield { .. }
-                | LeafJitOutcome::ProcessExit { .. }
-        ) {
-            self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
-        }
-
-        match outcome {
-            LeafJitOutcome::Ran(result) => {
-                self.finish_native_recursion_entry(entry, result).map(Some)
-            }
-            LeafJitOutcome::Yielded => {
-                let resume_ip = self.process.ip;
-                Err(self.yield_at_native_reduction_boundary(resume_ip))
-            }
-            LeafJitOutcome::Unwound { frames } => self
-                .reconstruct_unwind_and_resume(
-                    frames,
-                    match entry {
-                        NativeRecursionEntry::Call { return_ip } => UnwindEntry::Call { return_ip },
-                        NativeRecursionEntry::TailCall => UnwindEntry::TailCall,
-                    },
-                )
-                .map(Some),
-            LeafJitOutcome::NativeRecursionYield { state, .. } => {
-                let resume_ip = state.current_resume_ip;
-                self.process.ip = resume_ip;
-                // R1b: a resume re-yield carries no `sites` (the outcome's field is
-                // `None`); move the metadata off the continuation we took above.
-                self.process.native_recursion = Some(NativeRecursionContinuation {
-                    module,
-                    entry,
-                    state,
-                    sites: cont.sites,
-                });
-                let active = self.cur_module.owner().shared_execution_handle();
-                self.process.dispatch_module = Some(active);
-                Err(self.yield_at_native_reduction_boundary(resume_ip))
-            }
-            LeafJitOutcome::ProcessExit { frames, result } => self
-                .reconstruct_process_jit_exit(
-                    frames,
-                    match entry {
-                        NativeRecursionEntry::Call { return_ip } => UnwindEntry::Call { return_ip },
-                        NativeRecursionEntry::TailCall => UnwindEntry::TailCall,
-                    },
-                    result,
-                )
-                .map(Some),
-            LeafJitOutcome::InterpreterOnly | LeafJitOutcome::NotCompiled => {
-                self.materialize_native_recursion(cont);
-                Ok(Some(DispatchStep::Continue))
-            }
-        }
-    }
-
-    /// S7: try to satisfy a LOCAL call to `target_ip`/`arity` via the per-thread
-    /// leaf JIT. Returns `Some(result)` only when a hook is registered AND the
-    /// callee compiled as a leaf; otherwise `None` (the interpreter runs it).
-    /// Fail-safe: if the function cannot be identified or the arity disagrees,
-    /// it returns `None`, so a miss is at worst a missed optimisation.
-    #[cfg(feature = "unsafe-jit")]
-    fn try_jit_local_leaf(&mut self, target_ip: usize, arity: u32) -> LeafJitOutcome {
-        // The native body skips interpreter-owned call and line hooks. Consult
-        // the same authority used by external and process-aware entries and by
-        // parked-continuation resume.
-        if !native_jit_observability_admitted(
-            self.process.trace_flags,
-            self.process.save_calls_depth,
-        ) {
-            return LeafJitOutcome::NotCompiled;
-        }
-        let activated_owner = self.cur_module.owner().activated_arc_if_unleased();
-        let module = self.cur_module.owner().activated_module();
-        // Frame-reuse: run the JIT over the process's own register bank (no
-        // per-call frame alloc; the hook grows it lazily iff native code runs).
-        // Clone the direct module Arc so the X bank can be mutably borrowed
-        // without aliasing `self.cur_module`. Resolving the callee through the
-        // clone rather than through `self.cur_module` lets the name stay a
-        // borrow: this runs on every non-skipped local call, and the atom clone
-        // it replaces was a per-call refcount round trip for nothing.
-        let Some(func) = module.module().function_at_ip(target_ip) else {
-            return LeafJitOutcome::NotCompiled;
-        };
-        if func.arity != arity {
-            return LeafJitOutcome::NotCompiled;
-        }
-        let name = module
-            .atom(func.name)
-            .expect("a native function locus was activated with its module");
-        let bif = self
-            .process
-            .bif_table
-            .as_ref()
-            .expect("dispatcher installs the process BIF table before JIT entry");
-        let code_load_epoch = Arc::clone(self.process.code_load_epoch());
-        let x_regs = &mut self.process.x_regs;
-        let fcalls = &mut self.process.fcalls;
-        let allow_native_yield = self.preemptible;
-        if let Some(proc_ctx) = self.proc_ctx.as_deref_mut() {
-            with_leaf_jit_hook(|hook| {
-                hook.try_process_call(
-                    module,
-                    name,
-                    arity,
-                    x_regs,
-                    bif,
-                    proc_ctx,
-                    fcalls,
-                    allow_native_yield,
-                    activated_owner,
-                )
-            })
-            .unwrap_or(LeafJitOutcome::NotCompiled)
-        } else {
-            with_leaf_jit_hook(|hook| {
-                hook.try_call(
-                    module,
-                    name,
-                    arity,
-                    x_regs,
-                    bif,
-                    fcalls,
-                    allow_native_yield,
-                    activated_owner,
-                    &code_load_epoch,
-                    // No ctx installed (non-scheduler path); never batches.
-                    None,
-                )
-            })
-            .unwrap_or(LeafJitOutcome::NotCompiled)
-        }
-    }
-
-    fn op_call<const JIT: bool>(
+    fn op_call(
         &mut self,
         arity: &u32,
         label: &Label,
@@ -56915,112 +55630,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.selected_call_trace_preflight(&callee_module, target_ip, false)?
         };
 
-        // S7: if the local callee is a JIT-compiled leaf, run it as a black-box
-        // `args -> result` and skip the body entirely. A non-tail `call`'s
-        // return point is `ip + 1`, so we write `x_regs[0]` and advance -- no
-        // frame push, no body. Falls through to normal dispatch when there is no
-        // hook registered or the callee is not JIT'd. Leaf = no nested calls, so
-        // there is no return-trace / frame bookkeeping to preserve. The skip-cache
-        // guard makes a hot never-JIT callee (recursion / loops -- the measured
-        // net-loss) pay one set lookup instead of the whole hook prelude per call.
-        //
-        // `JIT` (const): the whole block is dead in the `JIT = false`
-        // monomorphization the scheduler picks for a JIT-useless process, so its
-        // hot loop is byte-identical to the plain interpreter's (no skip lookup,
-        // no hook prelude). A native run bumps the per-slot counter that drives
-        // the next slot's pick -- counted OUTSIDE the match so the outcome arms
-        // (edited elsewhere) stay untouched.
-        #[cfg(feature = "unsafe-jit")]
-        if JIT
-            && self
-                .cur_module
-                .owner()
-                .activated_arc_if_unleased()
-                .is_some()
-            && {
-                #[cfg(feature = "term-heap-kernel-migration")]
-                {
-                    return_trace_mark.is_none()
-                }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    true
-                }
-            }
-            && !self.cur_module.jit_skip_get(target_ip)
-        {
-            let outcome = self.try_jit_local_leaf(target_ip, *arity);
-            if matches!(
-                &outcome,
-                LeafJitOutcome::Ran(_)
-                    | LeafJitOutcome::Yielded
-                    | LeafJitOutcome::Unwound { .. }
-                    | LeafJitOutcome::NativeRecursionYield { .. }
-                    | LeafJitOutcome::ProcessExit { .. }
-            ) {
-                self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
-            }
-            match outcome {
-                LeafJitOutcome::Ran(result) => {
-                    self.process.x_regs[0] = result?;
-                    self.process.ip += 1;
-                    return Ok(DispatchStep::Continue);
-                }
-                LeafJitOutcome::Yielded => {
-                    // S3b: the JIT'd callee is a self-tail loop that spent its
-                    // reduction budget without terminating. Loop state is live in
-                    // x_regs; the consumed budget is already in self.process.fcalls.
-                    // Yield the slot leaving `ip` on THIS call so re-dispatch
-                    // re-enters the JIT and resumes -- the interpreter's own
-                    // reduction-yield. `self.process.ip` is unchanged (this call).
-                    let resume_ip = self.process.ip;
-                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
-                }
-                LeafJitOutcome::Unwound { frames } => {
-                    // A native non-tail recursion unwound. Rebuild the interp
-                    // call stack and resume; the outermost activation returns to
-                    // `ip+1` in this module (non-tail `call` semantics).
-                    return self.reconstruct_unwind_and_resume(
-                        frames,
-                        UnwindEntry::Call {
-                            return_ip: self.process.ip + 1,
-                        },
-                    );
-                }
-                LeafJitOutcome::NativeRecursionYield { state, sites } => {
-                    let return_ip = self.process.ip + 1;
-                    let resume_ip = state.current_resume_ip;
-                    self.process.ip = resume_ip;
-                    self.process.native_recursion = Some(NativeRecursionContinuation {
-                        module: Arc::clone(
-                            self.cur_module
-                                .owner()
-                                .activated_arc_if_unleased()
-                                .expect("local native entry retains an unleased activated owner"),
-                        ),
-                        entry: NativeRecursionEntry::Call { return_ip },
-                        state,
-                        sites: sites.expect(
-                            "initial native-recursion yield carries continuation-site metadata",
-                        ),
-                    });
-                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
-                }
-                LeafJitOutcome::ProcessExit { frames, result } => {
-                    return self.reconstruct_process_jit_exit(
-                        frames,
-                        UnwindEntry::Call {
-                            return_ip: self.process.ip + 1,
-                        },
-                        result,
-                    );
-                }
-                LeafJitOutcome::InterpreterOnly => {
-                    self.cur_module.jit_skip_mark(target_ip);
-                }
-                LeafJitOutcome::NotCompiled => {}
-            }
-        }
 
         // O1: local-call trace + call_count/time/memory. Shared with the
         // tail-call form (`op_call_only`). Returns the `{return_trace}` mark
@@ -57107,7 +55716,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// trace frame (OTP grows the stack with a `return_trace` continuation at
     /// this seam, `erl_trace.c:1062`); `op_return` fires `return_from` and then
     /// re-returns through the real caller, keeping the tail call's semantics.
-    fn op_call_only<const JIT: bool>(
+    fn op_call_only(
         &mut self,
         arity: &u32,
         label: &Label,
@@ -57122,95 +55731,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.selected_call_trace_preflight(&callee_module, target_ip, true)?
         };
 
-        // S7: tail call to a JIT-compiled leaf. A tail call pushes NO frame, so
-        // the leaf's result IS this function's result: run the leaf as
-        // `args -> result`, write `x_regs[0]`, then RETURN through the caller's
-        // frame (exactly what `op_return` does). Fail-safe + breakpoint-gated in
-        // `try_jit_local_leaf`, so a traced leaf falls through to the body below.
-        // Skip-cache guard as in `op_call` (the tail-recursion spine is the same
-        // net-loss shape). `JIT` (const) folds the whole block away for the
-        // hook-free monomorphization; see `op_call`.
-        #[cfg(feature = "unsafe-jit")]
-        if JIT
-            && self
-                .cur_module
-                .owner()
-                .activated_arc_if_unleased()
-                .is_some()
-            && {
-                #[cfg(feature = "term-heap-kernel-migration")]
-                {
-                    mark.is_none()
-                }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    true
-                }
-            }
-            && !self.cur_module.jit_skip_get(target_ip)
-        {
-            let outcome = self.try_jit_local_leaf(target_ip, *arity);
-            if matches!(
-                &outcome,
-                LeafJitOutcome::Ran(_)
-                    | LeafJitOutcome::Yielded
-                    | LeafJitOutcome::Unwound { .. }
-                    | LeafJitOutcome::NativeRecursionYield { .. }
-                    | LeafJitOutcome::ProcessExit { .. }
-            ) {
-                self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
-            }
-            match outcome {
-                LeafJitOutcome::Ran(result) => {
-                    self.process.x_regs[0] = result?;
-                    return self.op_return();
-                }
-                LeafJitOutcome::Yielded => {
-                    // S3b self-tail loop yielded mid-iteration. Leave `ip` on this
-                    // `call_only` (do NOT op_return): re-dispatch re-enters the JIT
-                    // and resumes the loop from the updated x_regs. Mirrors the
-                    // interpreter's reduction-yield. This is the tail-recursion
-                    // spine's normal path once the loop is JIT'd.
-                    let resume_ip = self.process.ip;
-                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
-                }
-                LeafJitOutcome::Unwound { frames } => {
-                    // A native non-tail recursion unwound at a TAIL call: the
-                    // outermost activation returns through the pre-existing
-                    // caller frame (no entry frame pushed).
-                    return self.reconstruct_unwind_and_resume(frames, UnwindEntry::TailCall);
-                }
-                LeafJitOutcome::NativeRecursionYield { state, sites } => {
-                    let resume_ip = state.current_resume_ip;
-                    self.process.ip = resume_ip;
-                    self.process.native_recursion = Some(NativeRecursionContinuation {
-                        module: Arc::clone(
-                            self.cur_module
-                                .owner()
-                                .activated_arc_if_unleased()
-                                .expect("local native entry retains an unleased activated owner"),
-                        ),
-                        entry: NativeRecursionEntry::TailCall,
-                        state,
-                        sites: sites.expect(
-                            "initial native-recursion yield carries continuation-site metadata",
-                        ),
-                    });
-                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
-                }
-                LeafJitOutcome::ProcessExit { frames, result } => {
-                    return self.reconstruct_process_jit_exit(
-                        frames,
-                        UnwindEntry::TailCall,
-                        result,
-                    );
-                }
-                LeafJitOutcome::InterpreterOnly => {
-                    self.cur_module.jit_skip_mark(target_ip);
-                }
-                LeafJitOutcome::NotCompiled => {}
-            }
-        }
 
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mark = self.local_call_trace(target_ip, true);
@@ -71175,7 +69695,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// dispatches to the loaded module, signals an autoload, or raises
     /// `error:undef`.
     /// Opcode helper for [`Instruction::CallExt`].
-    fn op_call_ext<const JIT: bool>(
+    fn op_call_ext(
         &mut self,
         arity: &u32,
         dest: &ExtFunc,
@@ -71242,7 +69762,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
-                self.op_call_ext_user_module_fallback::<JIT>(dest, module)
+                self.op_call_ext_user_module_fallback(dest, module)
             }
         }
     }
@@ -71255,7 +69775,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// target module is loaded; otherwise signals autoload (ctx-present) or
     /// raises `undef` (no-ctx unit / inner-loop path). The typed target
     /// resolution is shared with the tail fallback.
-    fn op_call_ext_user_module_fallback<const JIT: bool>(
+    fn op_call_ext_user_module_fallback(
         &mut self,
         dest: &ExtFunc,
         caller_module: &ExecutionModuleDispatchBorrow,
@@ -71278,126 +69798,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest,
         );
 
-        // S7: cross-module call to a JIT-compiled leaf. We are past the
-        // BIF/intercept exclusion (this is the user-module FallThrough), so the
-        // target is ordinary user code. Borrow the target from the exact typed
-        // resolution above, run the leaf as
-        // `args -> result`, write `x_regs[0]`, and resume at `ip + 1` -- a
-        // non-tail `call_ext` returns to the next instruction, so no frame /
-        // module switch is needed. Fail-safe: `None` (not loaded, not a leaf,
-        // a breakpoint set) falls through to the normal cross-module dispatch.
-        // Per-callsite skip: a `call_ext` site proven `InterpreterOnly` skips the
-        // WHOLE cross-module JIT attempt (current-owner selection + Arc clone +
-        // the hook prelude) on every subsequent call -- the same cheap
-        // `(module_ptr, ip)` skip the local `call` path uses (11912). WITHOUT this
-        // the ext path re-ran the full prelude on EVERY `call_ext` (the arm below
-        // used to `{}` on `InterpreterOnly`, never marking), which is the
-        // message-passing net-loss vs the interpreter: gen_server:call is
-        // `call_ext`-heavy (`gen_server:call` -> `gen:call` -> ...), all
-        // interpreter-only. `self.process.ip` is the `call_ext` callsite (only the
-        // `Ran` arm advances it). See `docs/perf/experiments/jit-net-win.md`.
-        // `JIT` (const): the whole cross-module JIT attempt folds away in the
-        // hook-free monomorphization (gen_server:call is `call_ext`-heavy, so
-        // this is the biggest slice of the message-passing residual). A native
-        // run bumps the per-slot counter, counted OUTSIDE the match so the
-        // outcome arms (edited elsewhere) stay untouched.
-        #[cfg(feature = "unsafe-jit")]
-        let ext_callsite_ip = self.process.ip;
-        #[cfg(feature = "unsafe-jit")]
-        let jit_target = match &target_resolution {
-            DirectMfaTargetResolution::CurrentExport { owner, .. } => {
-                owner.activated_arc_if_unleased().cloned()
-            }
-            DirectMfaTargetResolution::CurrentMissingExport { .. }
-            | DirectMfaTargetResolution::Absent => None,
-        };
-        #[cfg(feature = "unsafe-jit")]
-        if JIT
-            && self
-                .cur_module
-                .owner()
-                .activated_arc_if_unleased()
-                .is_some()
-            && !self.cur_module.jit_skip_get(ext_callsite_ip)
-            && let Some(target_mod) = jit_target
-        {
-            let outcome =
-                self.try_jit_ext_leaf(&target_mod, caller_module.atom(dest.function), dest.arity);
-            if matches!(
-                &outcome,
-                LeafJitOutcome::Ran(_)
-                    | LeafJitOutcome::Yielded
-                    | LeafJitOutcome::Unwound { .. }
-                    | LeafJitOutcome::ProcessExit { .. }
-            ) {
-                self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
-            }
-            match outcome {
-                LeafJitOutcome::Ran(result) => {
-                    self.process.x_regs[0] = result?;
-                    self.process.ip += 1;
-                    return Ok(DispatchStep::Continue);
-                }
-                LeafJitOutcome::Yielded => {
-                    // Cross-module call to a JIT'd self-tail loop that yielded mid-
-                    // iteration: leave `ip` on this `call_ext` so re-dispatch
-                    // re-enters the JIT and resumes (mirror the reduction-yield).
-                    let resume_ip = self.process.ip;
-                    return Err(self.yield_at_native_reduction_boundary(resume_ip));
-                }
-                LeafJitOutcome::Unwound { frames } => {
-                    // A native non-tail cross-module recursion unwound. The
-                    // outermost activation returns to `ip+1` in the ORIGINAL
-                    // module; switch `cur_module` to the target so the resume ips
-                    // (target-module-level) resolve, then reconstruct.
-                    let return_module = Arc::clone(
-                        self.cur_module
-                            .owner()
-                            .activated_arc_if_unleased()
-                            .expect("cross-module native entry has an unleased activated caller"),
-                    );
-                    let return_ip = self.process.ip + 1;
-                    drop(
-                        self.cur_module
-                            .replace(ExecutionModuleOwner::activated(Arc::clone(&target_mod))),
-                    );
-                    return self.reconstruct_unwind_and_resume(
-                        frames,
-                        UnwindEntry::CallExt {
-                            return_ip,
-                            return_module,
-                        },
-                    );
-                }
-                LeafJitOutcome::ProcessExit { frames, result } => {
-                    let return_module = Arc::clone(
-                        self.cur_module
-                            .owner()
-                            .activated_arc_if_unleased()
-                            .expect("cross-module native entry has an unleased activated caller"),
-                    );
-                    let return_ip = self.process.ip + 1;
-                    drop(
-                        self.cur_module
-                            .replace(ExecutionModuleOwner::activated(Arc::clone(&target_mod))),
-                    );
-                    return self.reconstruct_process_jit_exit(
-                        frames,
-                        UnwindEntry::CallExt {
-                            return_ip,
-                            return_module,
-                        },
-                        result,
-                    );
-                }
-                LeafJitOutcome::InterpreterOnly => {
-                    // Never JIT-able here -- stop paying the prelude every call.
-                    self.cur_module.jit_skip_mark(ext_callsite_ip);
-                }
-                LeafJitOutcome::NativeRecursionYield { .. } => {}
-                LeafJitOutcome::NotCompiled => {}
-            }
-        }
 
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Fallback 3: cross-module user-code dispatch through the typed
@@ -80600,100 +79000,6 @@ pub fn call_function_shared(
     call_function_inner::<LatencyPolicy>(module, function, args, bif_table, None, None, None)
 }
 
-/// Run a shared module and retain the VM's shared BIF table for re-entry.
-///
-/// This is used by defensive recursion fallback: both owners come from the
-/// running process, and the temporary interpreter process retains them. Its
-/// dispatcher can therefore reuse the table instead of deep-cloning the
-/// registry maps.
-///
-/// # Errors
-///
-/// Same as [`call_function_shared`]: `FunctionNotFound` when `module` has
-/// no matching `(function, args.len())` entry, `Exception` for an
-/// uncaught exception, or another [`InterpError`] variant for an
-/// interpreter fault.
-#[cfg(feature = "unsafe-jit")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn call_function_shared_with_bif_table(
-    module: Arc<ActivatedExecutionModule>,
-    function: AtomIndex,
-    args: &[Term],
-    bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
-) -> Result<ProcessWord, InterpError> {
-    call_function_inner::<LatencyPolicy>(
-        module,
-        function,
-        args,
-        bif_table.as_ref(),
-        Some(bif_table),
-        None,
-        None,
-    )
-}
-
-/// Run a shared module while retaining an existing VM execution epoch.
-///
-/// Defensive JIT fallback uses this so nested execution stays in the same
-/// invalidation domain as the generated code that requested the fallback.
-///
-/// # Errors
-///
-/// Same as [`call_function_shared`]: `FunctionNotFound` when `module` has
-/// no matching `(function, args.len())` entry, `Exception` for an
-/// uncaught exception, or another [`InterpError`] variant for an
-/// interpreter fault.
-#[cfg(feature = "unsafe-jit")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn call_function_shared_with_epoch(
-    module: Arc<ActivatedExecutionModule>,
-    function: AtomIndex,
-    args: &[Term],
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    code_load_epoch: Arc<CodeLoadEpoch>,
-) -> Result<ProcessWord, InterpError> {
-    call_function_inner::<LatencyPolicy>(
-        module,
-        function,
-        args,
-        bif_table,
-        None,
-        None,
-        Some(code_load_epoch),
-    )
-}
-
-/// Run a shared module while retaining both VM execution owners.
-///
-/// Defensive JIT fallback uses this variant when an epoch-aware fallback creates
-/// a temporary interpreter process. The module, BIF table, and epoch remain in
-/// the same VM ownership domain as the compiled call that requested the fallback.
-///
-/// # Errors
-///
-/// Same as [`call_function_shared`]: `FunctionNotFound` when `module` has
-/// no matching `(function, args.len())` entry, `Exception` for an
-/// uncaught exception, or another [`InterpError`] variant for an
-/// interpreter fault.
-#[cfg(feature = "unsafe-jit")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn call_function_shared_with_epoch_and_bif_table(
-    module: Arc<ActivatedExecutionModule>,
-    function: AtomIndex,
-    args: &[Term],
-    bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
-    code_load_epoch: Arc<CodeLoadEpoch>,
-) -> Result<ProcessWord, InterpError> {
-    call_function_inner::<LatencyPolicy>(
-        module,
-        function,
-        args,
-        bif_table.as_ref(),
-        Some(bif_table),
-        None,
-        Some(code_load_epoch),
-    )
-}
 
 /// Run a function by name and arity with a cross-module resolution table.
 ///
@@ -80792,17 +79098,6 @@ fn call_function_inner<P: SchedulingPolicy>(
     // this entry has no ctx, so set it directly here.
     process.module_table = module_table;
     process.code_load_epoch = code_load_epoch;
-    // Pre-seed `dispatch_module` with the caller's Arc so `Dispatcher::new`
-    // takes the `Some(saved)` path and reuses this Arc (a refcount bump)
-    // instead of deep-cloning the whole module via `Arc::new(module.clone())`.
-    // This mirrors the scheduler's pre-seed in `run_loop` and is what makes a
-    // hot re-entry (`call_function_shared`, the JIT leaf-deopt re-run per
-    // recursion level) cheap. Public entries pass a fresh `Arc::new(clone)`, so
-    // they pay the same single clone they always did -- just moved off the
-    // dispatcher hot path.
-    // The scheduled JIT re-entry also passes the VM's shared BIF owner.
-    // Standalone convenience calls leave it unset, so `Dispatcher::new` keeps
-    // its one-time compatibility fallback for them.
     seed_call_owners(&mut process, &module, shared_bif_table);
 
     // `preemptible = false`: single-call convenience with no scheduler.
@@ -83308,9 +81603,6 @@ mod tests {
     }
 
 
-
-
-
     #[test]
     fn term_to_string_validates_binary_before_allocating_output() {
         assert_eq!(
@@ -84225,7 +82517,6 @@ mod tests {
     }
 
 
-
     // -----------------------------------------------------------------------
     // is_prim_file_descriptor_term -- the predicate gating the file:pread /
     // file:pwrite intercept. Only a `{file_descriptor, prim_file, _}` fd may be
@@ -84236,7 +82527,6 @@ mod tests {
     fn atom_t(s: &str) -> Term {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
     }
-
 
 
     // -----------------------------------------------------------------------
@@ -91090,7 +89380,7 @@ mod tests {
 
         let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
         assert!(matches!(
-            dispatcher.op_call_ext::<false>(&1, &dest, &caller_dispatch),
+            dispatcher.op_call_ext(&1, &dest, &caller_dispatch),
             Ok(DispatchStep::Continue)
         ));
         assert!(core::ptr::eq(
@@ -91378,7 +89668,7 @@ mod tests {
 
         let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
         assert!(matches!(
-            dispatcher.op_call_ext::<true>(&1, &dest, &caller_dispatch),
+            dispatcher.op_call_ext(&1, &dest, &caller_dispatch),
             Ok(DispatchStep::Continue)
         ));
         assert!(core::ptr::eq(
@@ -91434,7 +89724,7 @@ mod tests {
         let error = {
             let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
             dispatcher
-                .op_call_ext::<false>(&1, &dest, &caller_dispatch)
+                .op_call_ext(&1, &dest, &caller_dispatch)
                 .expect_err("a deleted current module must autoload rather than execute old code")
         };
         assert!(matches!(
@@ -91490,7 +89780,7 @@ mod tests {
 
         let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
         assert!(matches!(
-            dispatcher.op_call_ext::<false>(&1, &dest, &caller_dispatch),
+            dispatcher.op_call_ext(&1, &dest, &caller_dispatch),
             Ok(DispatchStep::Continue)
         ));
         assert!(core::ptr::eq(
@@ -91550,7 +89840,7 @@ mod tests {
         let error = {
             let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
             dispatcher
-                .op_call_ext::<false>(&1, &dest, &caller_dispatch)
+                .op_call_ext(&1, &dest, &caller_dispatch)
                 .expect_err("a current module missing the export raises immediately")
         };
         let InterpError::Exception(exception) = error else {
@@ -94583,105 +92873,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // JIT slot-demotion heuristic: the demote / re-arm cycle and its duty cycle
-    // -----------------------------------------------------------------------
-
-    /// A slot that ran native code resets the idle counter, so a steadily
-    /// compiled process never leaves the hook-carrying monomorphization no
-    /// matter how long it runs.
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn jit_pick_slot_keeps_a_process_that_keeps_running_native_code() {
-        let mut process = make_process();
-        let slots = (u32::from(JIT_IDLE_SLOTS_TO_DISABLE) + u32::from(JIT_REARM_SLOTS)) * 4;
-        for slot in 0..slots {
-            process.jit_native_runs = 1;
-            assert!(
-                process.jit_pick_slot(),
-                "a slot with a native run must never demote (slot {slot})"
-            );
-        }
-    }
-
-    /// A process that never runs native code settles into a fixed cycle:
-    /// `JIT_IDLE_SLOTS_TO_DISABLE` promoted slots, then the demoting slot and
-    /// `JIT_REARM_SLOTS` further demoted ones, then one re-armed trial slot
-    /// that starts the cycle again.
-    ///
-    /// The ratio of those two counts is the whole tuning question. It is what
-    /// a permanently JIT-useless process (VM boot, a `gen_server` spine, a
-    /// BIF-bound codec row) pays for hooks that never fire, and it is priced in
-    /// `docs/perf/runs/jit-demotion-recalibration-2026-08-19.md`. Moving one
-    /// constant without the other moves that price, which is why this test
-    /// pins the cycle shape rather than either number alone.
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn jit_pick_slot_settles_into_the_calibrated_demote_rearm_duty_cycle() {
-        let mut process = make_process();
-        // Run out the optimistic first promotion so the count below measures
-        // the steady state rather than the startup transient.
-        let cycle = usize::from(JIT_IDLE_SLOTS_TO_DISABLE) + usize::from(JIT_REARM_SLOTS) + 1;
-        for _ in 0..cycle {
-            process.jit_native_runs = 0;
-            process.jit_pick_slot();
-        }
-
-        let mut promoted = 0usize;
-        for _ in 0..cycle {
-            process.jit_native_runs = 0;
-            if process.jit_pick_slot() {
-                promoted += 1;
-            }
-        }
-        assert_eq!(
-            promoted,
-            usize::from(JIT_IDLE_SLOTS_TO_DISABLE),
-            "exactly the idle budget is spent promoted in each steady cycle"
-        );
-
-        // The calibrated duty: about one slot in twenty-three carries hooks it
-        // never uses. The band is wide enough that a deliberate re-tune of both
-        // constants together passes and a re-tune of one alone does not.
-        let duty = promoted as f64 / cycle as f64;
-        assert!(
-            (0.030..=0.060).contains(&duty),
-            "JIT-useless duty cycle {duty} left the calibrated band; \
-             re-price it across the maintained rows before moving it"
-        );
-    }
-
-    /// A demoted process that becomes compute-heavy again recovers on its trial
-    /// slot: the trial runs promoted, its native run resets the idle counter,
-    /// and the process stays promoted from then on.
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn jit_pick_slot_recovers_on_the_trial_slot_when_native_work_returns() {
-        let mut process = make_process();
-        let mut demoted_slots = 0usize;
-        loop {
-            process.jit_native_runs = 0;
-            if process.jit_pick_slot() {
-                if demoted_slots > 0 {
-                    break;
-                }
-            } else {
-                demoted_slots += 1;
-            }
-            assert!(demoted_slots <= usize::from(JIT_REARM_SLOTS) + 1);
-        }
-        assert_eq!(
-            demoted_slots,
-            usize::from(JIT_REARM_SLOTS) + 1,
-            "the demoting slot plus the re-arm countdown are all run demoted"
-        );
-
-        // The trial slot found native work. From here the process is promoted.
-        for _ in 0..(usize::from(JIT_IDLE_SLOTS_TO_DISABLE) * 4) {
-            process.jit_native_runs = 1;
-            assert!(process.jit_pick_slot());
-        }
-    }
 
     #[test]
     fn dispatcher_new_runs_factorial_20() {
@@ -94758,571 +92949,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn jit_reentry_preserves_the_shared_bif_table_owner() {
-        let shared = Arc::new(BifTable::new());
-        let module = minimal_module(vec![Instruction::Return]);
-        let mut process = make_process();
-
-        seed_call_owners(&mut process, &module, Some(&shared));
-        assert!(Arc::ptr_eq(
-            process
-                .bif_table
-                .as_ref()
-                .expect("JIT re-entry seeds the BIF table owner"),
-            &shared
-        ));
-
-        // Dispatcher construction is the old clone boundary. A pre-seeded JIT
-        // re-entry must retain the same owner rather than replace it with a deep
-        // clone of the table.
-        drop(test_dispatcher(
-            &mut process,
-            &module,
-            shared.as_ref(),
-            None,
-        ));
-        assert!(Arc::ptr_eq(
-            process
-                .bif_table
-                .as_ref()
-                .expect("dispatcher retains the re-entry BIF table owner"),
-            &shared
-        ));
-    }
-
-    // S7 seam: a registered LeafJitHook intercepts a LOCAL call to a leaf and
-    // supplies the result; the interpreter never enters the callee's body.
-    #[cfg(feature = "unsafe-jit")]
-    thread_local! {
-        static S7_NATIVE_ENTRIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-        static S7_NATIVE_RESUMES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    struct InterceptS7LeafMock;
-    #[cfg(feature = "unsafe-jit")]
-    impl LeafJitHook for InterceptS7LeafMock {
-        fn try_call(
-            &self,
-            _module: &ActivatedExecutionModule,
-            func: &AtomIndex,
-            arity: u32,
-            _x_regs: &mut Vec<Term>,
-            _bif_table: &Arc<BifTable>,
-            _fcalls: &mut i32,
-            _allow_native_yield: bool,
-            _owned_module: Option<&Arc<ActivatedExecutionModule>>,
-            _code_load_epoch: &Arc<CodeLoadEpoch>,
-            _fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
-        ) -> LeafJitOutcome {
-            // Intercept only the uniquely-named test leaves; `NotCompiled` for
-            // everything else so the registered factory is harmless to the rest
-            // of the suite (it is process-wide + first-wins) and does not
-            // skip-cache them. `s7_leaf/1` drives the non-tail `op_call` test,
-            // `s7_tail_leaf/0` the tail-call `op_call_only` test -- both expect
-            // the JIT'd sentinel 999.
-            let name = func.atom().as_str();
-            if arity == 0 && name == "authority_native" {
-                S7_NATIVE_ENTRIES.with(|count| count.set(count.get() + 1));
-                LeafJitOutcome::NativeRecursionYield {
-                    state: NativeRecursionYieldState {
-                        function: func.clone(),
-                        arity,
-                        target_label: 4,
-                        pending_cont_id: 0,
-                        current_x0: 17,
-                        current_y0: 4_242,
-                        current_y_len: 1,
-                        current_resume_ip: 8,
-                        cont_stack: Vec::new(),
-                    },
-                    sites: Some(Arc::from([])),
-                }
-            } else if (arity == 1 && name == "s7_leaf")
-                || (arity == 0 && name == "s7_tail_leaf")
-                || (arity == 0 && name == "s7_ext_leaf")
-            {
-                LeafJitOutcome::Ran(Ok(Term::int(999)))
-            } else {
-                LeafJitOutcome::NotCompiled
-            }
-        }
-
-        fn resume_native_recursion(
-            &self,
-            _module: &ActivatedExecutionModule,
-            _state: &NativeRecursionYieldState,
-            _x_regs: &mut Vec<Term>,
-            _bif_table: &Arc<BifTable>,
-            _fcalls: &mut i32,
-            _allow_native_yield: bool,
-            _code_load_epoch: &Arc<CodeLoadEpoch>,
-            _fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
-        ) -> LeafJitOutcome {
-            S7_NATIVE_RESUMES.with(|count| count.set(count.get() + 1));
-            LeafJitOutcome::Ran(Ok(Term::int(-1)))
-        }
-    }
-    #[cfg(feature = "unsafe-jit")]
-    fn s7_mock_factory() -> Option<Box<dyn LeafJitHook>> {
-        Some(Box::new(InterceptS7LeafMock))
-    }
-
-    /// A factory that reports the backend unavailable, the way Cranelift does
-    /// when it cannot map executable memory. Every leaf call must then
-    /// interpret rather than panic.
-    #[cfg(feature = "unsafe-jit")]
-    fn unavailable_jit_factory() -> Option<Box<dyn LeafJitHook>> {
-        None
-    }
-
-    /// A backend that will not initialise must cost throughput, not the node.
-    ///
-    /// Cranelift reserves and maps executable memory when it starts, so an
-    /// address-space rlimit or a hardened mapping policy makes it fail on a
-    /// host that runs the VM perfectly well. The factory used to `expect`, and
-    /// a `ulimit -v` was enough to turn an ordinary run into
-    /// `PANIC ... Cranelift JIT failed to initialise` plus a crashdump. The
-    /// hook lookup must now answer `None` and let the interpreter carry on.
-    ///
-    /// Runs on its own thread because the hook is cached per thread: sharing
-    /// the test runner's thread would let another test's factory answer first.
-    #[test]
-    #[cfg(feature = "unsafe-jit")]
-    fn an_unavailable_leaf_jit_interprets_rather_than_panicking() {
-        register_leaf_jit_factory(unavailable_jit_factory);
-        let observed = std::thread::spawn(|| with_leaf_jit_hook(|_| "hook ran"))
-            .join()
-            .expect("a refusing JIT factory must not panic the thread");
-        assert_eq!(
-            observed, None,
-            "an unavailable backend must report no hook, so callers interpret"
-        );
-
-        // Cached, not re-asked: the second lookup takes the same path.
-        let again = std::thread::spawn(|| {
-            let first = with_leaf_jit_hook(|_| ());
-            let second = with_leaf_jit_hook(|_| ());
-            (first, second)
-        })
-        .join()
-        .expect("repeated lookups must not panic either");
-        assert_eq!(again, (None, None));
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    struct CurrentVmGuard;
-
-    #[cfg(feature = "unsafe-jit")]
-    impl Drop for CurrentVmGuard {
-        fn drop(&mut self) {
-            dreamvm_bif_erlang::vm_registries::clear_current_vm();
-        }
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn install_test_vm() -> (Arc<dreamvm_bif_erlang::VmRegistries>, CurrentVmGuard) {
-        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
-        dreamvm_bif_erlang::vm_registries::set_current_vm(Arc::clone(&vm));
-        (vm, CurrentVmGuard)
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn native_jit_observability_rejects_each_authority_class() {
-        use std::sync::atomic::Ordering;
-
-        let (vm, _guard) = install_test_vm();
-        assert!(native_jit_observability_admitted(0, None));
-
-        assert!(!native_jit_observability_admitted(1, None));
-        assert!(!native_jit_observability_admitted(0, Some(8)));
-
-        for counter in [
-            &vm.sessions_with_call_count,
-            &vm.sessions_with_call_time,
-            &vm.sessions_with_call_memory,
-        ] {
-            counter.store(1, Ordering::Relaxed);
-            assert!(!native_jit_observability_admitted(0, None));
-            counter.store(0, Ordering::Relaxed);
-        }
-
-        let interpreted =
-            erly_symbols::Atom::from_utf8(b"authority_interpreted").expect("test atom");
-        assert!(dreamvm_bif_erlang::breakpoint::set_interpreted(
-            interpreted.clone()
-        ));
-        assert!(!native_jit_observability_admitted(0, None));
-        assert!(dreamvm_bif_erlang::breakpoint::clear_interpreted(
-            &interpreted
-        ));
-
-        let debugger = test_pid();
-        let session = dreamvm_bif_erlang::debugger::register(debugger.clone())
-            .expect("fresh VM accepts debugger");
-        assert!(!native_jit_observability_admitted(0, None));
-        assert!(dreamvm_bif_erlang::debugger::unregister(&debugger, session));
-
-        let line_module = erly_symbols::Atom::from_utf8(b"authority_line").expect("test atom");
-        assert!(dreamvm_bif_erlang::debugger::set_line_breakpoint(
-            line_module.clone(),
-            9
-        ));
-        assert!(!native_jit_observability_admitted(0, None));
-        assert!(dreamvm_bif_erlang::debugger::clear_line_breakpoint(
-            &line_module,
-            9
-        ));
-
-        assert!(native_jit_observability_admitted(0, None));
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn authority_takeover_module() -> Arc<ActivatedExecutionModule> {
-        let mut labels = dreamvm_ir::LabelOffsets::new();
-        for (label, ip) in [(1, 0), (2, 2), (3, 5), (4, 7)] {
-            labels.insert(Label(label), ip);
-        }
-        activated_portable_test_module(
-            [
-                erly_symbols::Atom::from_utf8(b"authority_test").expect("module atom"),
-                erly_symbols::Atom::from_utf8(b"authority_entry").expect("entry atom"),
-                erly_symbols::Atom::from_utf8(b"authority_native").expect("native atom"),
-            ],
-            0,
-            &[(1, 0, Label(2)), (2, 0, Label(4))],
-            |atoms| {
-                vec![
-                    Instruction::Label { n: 1 },
-                    Instruction::FuncInfo {
-                        module: atoms[0],
-                        function: atoms[1],
-                        arity: 0,
-                    },
-                    Instruction::Label { n: 2 },
-                    Instruction::Call {
-                        arity: 0,
-                        label: Label(4),
-                    },
-                    Instruction::Return,
-                    Instruction::Label { n: 3 },
-                    Instruction::FuncInfo {
-                        module: atoms[0],
-                        function: atoms[2],
-                        arity: 0,
-                    },
-                    Instruction::Label { n: 4 },
-                    Instruction::Move {
-                        src: Operand::Register(Register::Y(0)),
-                        dst: Register::X(0),
-                    },
-                    Instruction::Deallocate { n: 1 },
-                    Instruction::Return,
-                ]
-            },
-            labels,
-        )
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn park_authority_native_continuation(
-        process: &mut Process,
-        module: &Arc<ActivatedExecutionModule>,
-        bif_table: &BifTable,
-    ) {
-        register_leaf_jit_factory(s7_mock_factory);
-        S7_NATIVE_ENTRIES.with(|count| count.set(0));
-        S7_NATIVE_RESUMES.with(|count| count.set(0));
-        process.ip = 3;
-
-        let result = test_dispatcher(process, module, bif_table, None).run();
-        assert!(
-            matches!(result, Err(InterpError::Yielded { resume_ip: 8 })),
-            "the native region must park at its typed call boundary: {result:?}"
-        );
-        assert_eq!(S7_NATIVE_ENTRIES.with(std::cell::Cell::get), 1);
-        assert_eq!(S7_NATIVE_RESUMES.with(std::cell::Cell::get), 0);
-        assert_eq!(process.jit_native_runs, 1);
-        assert!(process.native_recursion.is_some());
-        assert!(native_jit_observability_admitted(0, None));
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    fn assert_authority_materializes_without_native_resume(
-        process: &mut Process,
-        module: &Arc<ActivatedExecutionModule>,
-        bif_table: &BifTable,
-    ) {
-        let result = test_dispatcher(process, module, bif_table, None)
-            .run()
-            .expect("typed bytecode must finish the materialized continuation");
-        assert_eq!(result, Term::int(4_242));
-        assert_eq!(S7_NATIVE_ENTRIES.with(std::cell::Cell::get), 1);
-        assert_eq!(S7_NATIVE_RESUMES.with(std::cell::Cell::get), 0);
-        assert_eq!(process.jit_native_runs, 0);
-        assert!(process.native_recursion.is_none());
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn save_calls_takeover_materializes_a_parked_native_continuation() {
-        let (_vm, _guard) = install_test_vm();
-        let module = authority_takeover_module();
-        let bif_table = BifTable::new();
-        let mut process = make_process();
-        park_authority_native_continuation(&mut process, &module, &bif_table);
-
-        process.save_calls_depth = Some(8);
-        assert_authority_materializes_without_native_resume(&mut process, &module, &bif_table);
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn debugger_takeover_materializes_a_parked_native_continuation() {
-        let (_vm, _guard) = install_test_vm();
-        let module = authority_takeover_module();
-        let bif_table = BifTable::new();
-        let mut process = make_process();
-        park_authority_native_continuation(&mut process, &module, &bif_table);
-
-        let debugger =
-            dreamvm_bif_erlang::debugger::register(test_pid()).expect("fresh VM accepts debugger");
-        assert!(debugger > 0);
-        assert_authority_materializes_without_native_resume(&mut process, &module, &bif_table);
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn s7_op_call_routes_a_local_leaf_through_the_jit_hook() {
-        register_leaf_jit_factory(s7_mock_factory);
-
-        // main/0: x0 = 0; call s7_leaf/1 (return to the Return); return x0.
-        // s7_leaf/1's REAL body returns 7 -- so a result of 999 PROVES the hook
-        // intercepted the call and the body never ran.
-        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-        label_offsets.insert(Label(1), 0);
-        label_offsets.insert(Label(2), 2);
-        label_offsets.insert(Label(3), 6);
-        label_offsets.insert(Label(4), 8);
-        let module = activated_portable_test_module(
-            [
-                erly_symbols::Atom::from_utf8(b"test").unwrap(),
-                erly_symbols::Atom::from_utf8(b"s7_main").unwrap(),
-                erly_symbols::Atom::from_utf8(b"s7_leaf").unwrap(),
-            ],
-            0,
-            &[(1, 0, Label(2)), (2, 1, Label(4))],
-            |atoms| {
-                vec![
-                    Instruction::Label { n: 1 },
-                    Instruction::FuncInfo {
-                        module: atoms[0],
-                        function: atoms[1],
-                        arity: 0,
-                    },
-                    Instruction::Label { n: 2 },
-                    Instruction::Move {
-                        src: lit!(Term::int(0)),
-                        dst: Register::X(0),
-                    },
-                    Instruction::Call {
-                        arity: 1,
-                        label: Label(4),
-                    },
-                    Instruction::Return,
-                    Instruction::Label { n: 3 },
-                    Instruction::FuncInfo {
-                        module: atoms[0],
-                        function: atoms[2],
-                        arity: 1,
-                    },
-                    Instruction::Label { n: 4 },
-                    Instruction::Move {
-                        src: lit!(Term::int(7)),
-                        dst: Register::X(0),
-                    },
-                    Instruction::Return,
-                ]
-            },
-            label_offsets,
-        );
-        let bif_table = BifTable::new();
-        let mut process = make_process();
-        process.ip = 3; // main's Move (after L1/FuncInfo/L2)
-        let result = run(&mut process, &module, &bif_table, None)
-            .expect("run must succeed with the hook intercepting s7_leaf/1");
-        assert_eq!(
-            result,
-            Term::int(999),
-            "the JIT hook must intercept s7_leaf/1 (its real body returns 7)"
-        );
-    }
-
-    // S7 tail call (`op_call_only`): a tail call to a JIT'd leaf runs the hook,
-    // writes x_regs[0], and returns through the caller's frame -- so the leaf's
-    // result IS the tail-caller's result. `entry/0` calls `tail_caller/0`
-    // (non-tail), which TAIL-calls `s7_tail_leaf/0`; the body returns 7, the
-    // hook returns 999, so 999 proves the tail-call JIT path fired + returned.
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn s7_op_call_only_routes_a_tail_called_leaf_through_the_jit_hook() {
-        register_leaf_jit_factory(s7_mock_factory);
-        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
-        for (n, off) in [(1, 0), (2, 2), (3, 5), (4, 7), (5, 9), (6, 11)] {
-            label_offsets.insert(Label(n), off);
-        }
-        let module = activated_portable_test_module(
-            [
-                erly_symbols::Atom::from_utf8(b"test").unwrap(),
-                erly_symbols::Atom::from_utf8(b"s7_tail_entry").unwrap(),
-                erly_symbols::Atom::from_utf8(b"s7_tail_caller").unwrap(),
-                erly_symbols::Atom::from_utf8(b"s7_tail_leaf").unwrap(),
-            ],
-            0,
-            &[(1, 0, Label(2)), (2, 0, Label(4)), (3, 0, Label(6))],
-            |atoms| {
-                let fi = |function| Instruction::FuncInfo {
-                    module: atoms[0],
-                    function,
-                    arity: 0,
-                };
-                vec![
-                    Instruction::Label { n: 1 },
-                    fi(atoms[1]),
-                    Instruction::Label { n: 2 },
-                    Instruction::Call {
-                        arity: 0,
-                        label: Label(4),
-                    }, // entry calls caller (non-tail)
-                    Instruction::Return,
-                    Instruction::Label { n: 3 },
-                    fi(atoms[2]),
-                    Instruction::Label { n: 4 },
-                    Instruction::CallOnly {
-                        arity: 0,
-                        label: Label(6),
-                    }, // caller TAIL-calls s7_tail_leaf
-                    Instruction::Label { n: 5 },
-                    fi(atoms[3]),
-                    Instruction::Label { n: 6 },
-                    Instruction::Move {
-                        src: lit!(Term::int(7)),
-                        dst: Register::X(0),
-                    }, // real body returns 7
-                    Instruction::Return,
-                ]
-            },
-            label_offsets,
-        );
-        let bif_table = BifTable::new();
-        let mut process = make_process();
-        process.ip = 3; // entry's Call (after L1/FuncInfo/L2)
-        let result = run(&mut process, &module, &bif_table, None)
-            .expect("run must succeed with the hook intercepting the tail-called s7_tail_leaf/0");
-        assert_eq!(
-            result,
-            Term::int(999),
-            "the tail-call JIT path must intercept s7_tail_leaf/0 and return its result (body returns 7)"
-        );
-    }
-
-    // S7 cross-module call (`op_call_ext`): a `call_ext` into another module's
-    // JIT'd leaf runs the hook (with the TARGET module) and resumes at ip+1.
-    // `caller/0` call_exts `helper:s7_ext_leaf/0`; the body returns 7, the hook
-    // returns 999, so 999 proves the cross-module JIT path fired + resumed.
-    #[cfg(feature = "unsafe-jit")]
-    #[test]
-    fn s7_op_call_ext_routes_a_cross_module_leaf_through_the_jit_hook() {
-        use std::collections::HashMap;
-        register_leaf_jit_factory(s7_mock_factory);
-        let atom_table = Arc::new(make_atom_table());
-        let caller_mod = atom_table.intern("s7_ext_caller_mod").unwrap();
-        let helper_mod = atom_table.intern("s7_ext_helper_mod").unwrap();
-        let caller_fn = atom_table.intern("caller").unwrap();
-        let leaf = atom_table.intern("s7_ext_leaf").unwrap();
-
-        // caller/0: call_ext helper:s7_ext_leaf/0; return the result.
-        let mut caller_offsets = dreamvm_ir::LabelOffsets::new();
-        caller_offsets.insert(Label(1), 0);
-        caller_offsets.insert(Label(2), 2);
-        let caller_module = portable_test_module(
-            [
-                caller_mod.atom().clone(),
-                caller_fn.atom().clone(),
-                helper_mod.atom().clone(),
-                leaf.atom().clone(),
-            ],
-            0,
-            &[(1, 0, Label(2))],
-            |atoms| {
-                vec![
-                    Instruction::Label { n: 1 },
-                    Instruction::FuncInfo {
-                        module: atoms[0],
-                        function: atoms[1],
-                        arity: 0,
-                    },
-                    Instruction::Label { n: 2 },
-                    Instruction::CallExt {
-                        arity: 0,
-                        dest: ExtFunc::new(atoms[2], atoms[3], 0),
-                    },
-                    Instruction::Return,
-                ]
-            },
-            caller_offsets,
-        );
-
-        // helper:s7_ext_leaf/0 -> 7 (the body the hook stands in for).
-        let mut helper_offsets = dreamvm_ir::LabelOffsets::new();
-        helper_offsets.insert(Label(1), 0);
-        helper_offsets.insert(Label(2), 2);
-        let helper_module = portable_test_module(
-            [helper_mod.atom().clone(), leaf.atom().clone()],
-            0,
-            &[(1, 0, Label(2))],
-            |atoms| {
-                vec![
-                    Instruction::Label { n: 1 },
-                    Instruction::FuncInfo {
-                        module: atoms[0],
-                        function: atoms[1],
-                        arity: 0,
-                    },
-                    Instruction::Label { n: 2 },
-                    Instruction::Move {
-                        src: lit!(Term::int(7)),
-                        dst: Register::X(0),
-                    },
-                    Instruction::Return,
-                ]
-            },
-            helper_offsets,
-        );
-        let caller_module = activate_test_module(caller_module, &atom_table);
-        let helper_module = activate_test_module(helper_module, &atom_table);
-
-        let mut table: HashMap<AtomIndex, Arc<ActivatedExecutionModule>> = HashMap::new();
-        table.insert(caller_mod, Arc::clone(&caller_module));
-        table.insert(helper_mod, helper_module);
-        let bif_table = BifTable::new();
-        let result = call_function_with_modules::<LatencyPolicy>(
-            &caller_module,
-            caller_fn,
-            &[],
-            &bif_table,
-            Arc::new(table),
-        )
-        .expect("the cross-module JIT-wired run must succeed");
-        assert_eq!(
-            result,
-            Term::int(999),
-            "the cross-module JIT path must intercept helper:s7_ext_leaf/0 (body returns 7)"
-        );
-    }
 
     // GuardFailedNoBranch: IsEqExact with NO_FAIL and unequal operands.
     // (Already tested above as `is_eq_exact_no_fail_unequal_returns_guard_failed`;
@@ -95632,7 +93258,6 @@ mod tests {
     // -----------------------------------------------------------------------
 
 
-
     // -----------------------------------------------------------------------
     // erlang:error/2 (#66-F): the Args argument replaces the arity of the
     // top stacktrace frame.
@@ -95644,7 +93269,6 @@ mod tests {
     // fvalue: Reason stays the caught value, Args becomes the top frame's
     // arglist. Deeper frames keep their arity.
     // -----------------------------------------------------------------------
-
 
 
     // -----------------------------------------------------------------------
@@ -95659,8 +93283,6 @@ mod tests {
     // References: EEP-54 (OTP 24+); bif.c:1452-1492 (error_3);
     // error.h:126 (EXC_ERROR_3); beam_common.c:1030-1051, 1253, 1285.
     // -----------------------------------------------------------------------
-
-
 
 
     #[test]

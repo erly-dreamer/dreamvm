@@ -65,11 +65,13 @@ pub enum CodeServiceOperationKind {
     WhereIsFile,
     /// The off-thread release-install validation query.
     ReleaseInstallCheck,
+    /// Native diagnostic metadata from the exact VM code owner.
+    NativeInfo,
 }
 
 impl CodeServiceOperationKind {
     /// Number of closed operation classes.
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 25;
 
     /// Every operation class in stable report order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -97,6 +99,7 @@ impl CodeServiceOperationKind {
         Self::Which,
         Self::WhereIsFile,
         Self::ReleaseInstallCheck,
+        Self::NativeInfo,
     ];
 
     /// Stable report name.
@@ -127,6 +130,7 @@ impl CodeServiceOperationKind {
             Self::Which => "which",
             Self::WhereIsFile => "where_is_file",
             Self::ReleaseInstallCheck => "release_install_check",
+            Self::NativeInfo => "native_info",
         }
     }
 
@@ -918,6 +922,8 @@ impl Drop for CodeServiceWorkerGuard {
 impl CodeServiceOperation {
     fn observation_kind(&self) -> CodeServiceOperationKind {
         match self {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::NativeInfo(_) => CodeServiceOperationKind::NativeInfo,
             Self::EnsureLoaded(_) => CodeServiceOperationKind::EnsureLoaded,
             Self::EnsureModulesLoaded(_) => CodeServiceOperationKind::EnsureModulesLoaded,
             Self::LoadFile(_) => CodeServiceOperationKind::LoadFile,
@@ -964,6 +970,8 @@ impl CodeServiceOperation {
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::FinishLoading { handles, .. } => handles.len(),
             Self::FinishAfterOnLoad(_) => 1,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::NativeInfo(_) => 0,
             Self::AllAvailable
             | Self::ModuleStatus(_)
             | Self::ModifiedModules

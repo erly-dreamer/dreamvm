@@ -642,6 +642,19 @@ impl NativeImportState {
             .clone()
     }
 
+    /// Copy this VM's dangling registrations for a diagnostic observation.
+    ///
+    /// # Errors
+    /// Returns an allocation refusal before copying any registration when the
+    /// complete snapshot cannot be admitted.
+    pub fn try_dangling_imports(&self) -> Result<Vec<&'static BeamImportRegistration>, std::collections::TryReserveError> {
+        let dangling = self.dangling.lock().expect("native import state poisoned");
+        let mut snapshot = Vec::new();
+        snapshot.try_reserve_exact(dangling.len())?;
+        snapshot.extend(dangling.iter().copied());
+        Ok(snapshot)
+    }
+
     /// Set this VM's strict reload posture.
     pub fn set_strict_imports(&self, on: bool) {
         self.strict.store(on, Ordering::Relaxed);

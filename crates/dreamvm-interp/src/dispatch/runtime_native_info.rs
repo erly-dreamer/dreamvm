@@ -723,3 +723,111 @@ pub fn resume_selected_native_info_page(
     };
     dreamvm_error::resume::with_reductions(recipe, reductions)
 }
+
+/// Node metadata read by the exact VM code service for one native PID lens.
+///
+/// The strings name registrations owned by that service. This immutable DTO
+/// retains the observation through caller destination allocation retries.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub struct SelectedNativeInfoMetadata {
+    /// Dangling native imports, in registry order.
+    pub dangling_imports: Vec<(&'static str, &'static str, u32)>,
+    /// Observed NIF packages, sorted for deterministic diagnostics.
+    pub nif_interceptions: Vec<&'static str>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedNativeInfoLens {
+    resident: Option<dreamvm_process::NativeResidentSnapshot>,
+    metadata: SelectedNativeInfoMetadata,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn diagnostic_binary<'build>(builder: &mut dreamvm_term::TermBuilder<'build>, text: &str)
+    -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(text.len()).map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+    bytes.extend_from_slice(text.as_bytes());
+    builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedNativeInfoLens {
+    fn write(&self, builder: &mut dreamvm_term::TermBuilder<'_>) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+        let Some(resident) = &self.resident else {
+            let value = builder.atom(Atom::known("undefined"))?;
+            return builder.select_result(value);
+        };
+        let ty = resident.type_name.as_str();
+        let type_value = builder.atom(resident.type_name.clone())?;
+        let home = builder.atom(Atom::known(native_home(ty)))?;
+        let pending = builder.atom(Atom::known(resident.pending))?;
+        let unknown = builder.atom(Atom::known("unknown"))?;
+        let crate_name = match ty {
+            "fiber" => Some("dreamvm-fiber"),
+            "gen_server" | "supervisor" | "async" | "thread" | "net_kernel" | "erpc"
+            | "file_server" | "device_driver" | "io_server" | "code_server" | "global" => Some("dreamvm-host-runtime"),
+            _ => None,
+        };
+        let crate_value = if let Some(name) = crate_name {
+            let name = diagnostic_binary(builder, name)?;
+            let version = diagnostic_binary(builder, env!("CARGO_PKG_VERSION"))?;
+            let mut fields = [(Atom::known("name"), name), (Atom::known("version"), version)];
+            fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            builder.ordered_atom_map(&fields)?
+        } else { unknown };
+        let mut dangling = builder.nil()?;
+        for (module, function, arity) in self.metadata.dangling_imports.iter().rev() {
+            let module = diagnostic_binary(builder, module)?;
+            let function = diagnostic_binary(builder, function)?;
+            let arity = builder.small(i64::from(*arity))?;
+            let mut fields = [(Atom::known("module"), module), (Atom::known("function"), function), (Atom::known("arity"), arity)];
+            fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let entry = builder.ordered_atom_map(&fields)?;
+            dangling = builder.cons(entry, dangling)?;
+        }
+        let mut interceptions = builder.nil()?;
+        for name in self.metadata.nif_interceptions.iter().rev() {
+            let name = diagnostic_binary(builder, name)?;
+            interceptions = builder.cons(name, interceptions)?;
+        }
+        let mut fields = [
+            (Atom::known("type"), type_value), (Atom::known("home"), home),
+            (Atom::known("crate"), crate_value), (Atom::known("rust_memory"), unknown),
+            (Atom::known("pending"), pending), (Atom::known("resources"), unknown),
+            (Atom::known("dangling_imports"), dangling), (Atom::known("nif_interceptions"), interceptions),
+        ];
+        fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let value = builder.ordered_atom_map(&fields)?;
+        builder.select_result(value)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedNativeInfoLensResume { lens: std::sync::Arc<SelectedNativeInfoLens> }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for SelectedNativeInfoLensResume {
+    fn resume(self: Box<Self>, context: &mut dreamvm_error::ResumeContext<'_>) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let lens = self.lens.clone();
+        context.return_term_or_retry(self, |builder, roots| {
+            if !roots.is_empty() { return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm); }
+            lens.write(builder)
+        })
+    }
+}
+
+/// Return one completed native PID observation without rereading its owners.
+///
+/// An absent native snapshot returns `undefined`. Node metadata work is charged
+/// once, before the existing destination retry mechanism starts.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn resume_selected_native_info_lens(
+    resident: Option<dreamvm_process::NativeResidentSnapshot>,
+    metadata: SelectedNativeInfoMetadata,
+) -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
+    let reductions = u32::try_from(metadata.dangling_imports.len()).unwrap_or(u32::MAX)
+        .saturating_add(u32::try_from(metadata.nif_interceptions.len()).unwrap_or(u32::MAX));
+    let lens = std::sync::Arc::new(SelectedNativeInfoLens { resident, metadata });
+    dreamvm_error::resume::with_reductions(Box::new(SelectedNativeInfoLensResume { lens }), reductions)
+}

@@ -993,6 +993,12 @@ fn system_limit_code_service_failure() -> CodeServiceFailure {
 /// code path an in-flight load is resolving against, so they keep their place
 /// in the lane.
 fn is_concurrent_query(operation: &CodeServiceOperation) -> bool {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    if matches!(operation, CodeServiceOperation::NativeInfo(_)) {
+        // An on_load caller may inspect a native PID while the loading lane
+        // waits for that caller. Metadata reads must remain independent.
+        return true;
+    }
     matches!(
         operation,
         CodeServiceOperation::AllAvailable
@@ -1429,6 +1435,7 @@ fn module_status(record: Option<&StatusRecord>, path: &CodePath) -> &'static str
 
 fn prepare_query(
     operation: CodeServiceOperation,
+    #[cfg(feature = "term-heap-kernel-migration")] native_imports: &dreamvm_nif::imports::NativeImportState,
     code_server: &Arc<Mutex<CodeServer>>,
     path: &CodePath,
     #[cfg(feature = "test-observability")] observation: &CodeServiceObservation,
@@ -1436,6 +1443,30 @@ fn prepare_query(
     observation_kind: dreamvm_interp::code_service_observation::CodeServiceOperationKind,
 ) -> Option<PreparedCodeOperation> {
     match operation {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        CodeServiceOperation::NativeInfo(resident) => {
+            let captured = (|| -> Result<_, std::collections::TryReserveError> {
+                let dangling = native_imports.try_dangling_imports()?;
+                let mut imports = Vec::new();
+                imports.try_reserve_exact(dangling.len())?;
+                imports.extend(dangling.into_iter().map(|reg| (reg.module, reg.function, reg.arity)));
+                let guard = code_server_lock!(code_server, observation, observation_kind);
+                let observed = guard.observed_nif_interceptions();
+                let mut names = Vec::new();
+                names.try_reserve_exact(observed.len())?;
+                names.extend(observed.iter().copied());
+                names.sort_unstable();
+                Ok(dreamvm_interp::SelectedNativeInfoMetadata { dangling_imports: imports, nif_interceptions: names })
+            })();
+            let reply = match captured {
+                Ok(metadata) => CodeServiceReply {
+                    completion: TrapCompletion::Resume(dreamvm_interp::resume_selected_native_info_lens(Some(resident), metadata)),
+                    reductions: 0,
+                },
+                Err(_) => code_reply(Err(system_limit_code_service_failure()), 0),
+            };
+            Some(PreparedCodeOperation::Reply(reply))
+        }
         CodeServiceOperation::AllAvailable => {
             let server = code_server_lock!(code_server, observation, observation_kind);
             let mut entries = Vec::new();
@@ -1718,6 +1749,7 @@ fn prepare_query(
 
 fn prepare_operation(
     operation: CodeServiceOperation,
+    #[cfg(feature = "term-heap-kernel-migration")] native_imports: Arc<dreamvm_nif::imports::NativeImportState>,
     code_server: Arc<Mutex<CodeServer>>,
     path: CodePath,
     atom_table: Arc<dreamvm_atom_table::AtomTable>,
@@ -1726,7 +1758,7 @@ fn prepare_operation(
     #[cfg(feature = "test-observability")]
     observation_kind: dreamvm_interp::code_service_observation::CodeServiceOperationKind,
 ) -> Result<PreparedCodeOperation, String> {
-    if matches!(
+    if is_concurrent_query(&operation) || matches!(
         operation,
         CodeServiceOperation::AllAvailable
             | CodeServiceOperation::ModuleStatus(_)
@@ -1745,6 +1777,8 @@ fn prepare_operation(
     ) {
         return prepare_query(
             operation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            &native_imports,
             &code_server,
             &path,
             #[cfg(feature = "test-observability")]
@@ -2798,6 +2832,8 @@ impl Scheduler {
             queue.claim_concurrent_queries(self.id)
         };
         for queued in claimed {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let native_imports = Arc::clone(&self.env.native_imports);
             let code_server = Arc::clone(&self.env.code_server);
             let path = self
                 .env
@@ -2830,6 +2866,8 @@ impl Scheduler {
                     accounting.run_tracked(|| {
                         prepare_query(
                             operation,
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            &native_imports,
                             &code_server,
                             &path,
                             #[cfg(feature = "test-observability")]
@@ -2923,6 +2961,8 @@ impl Scheduler {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let native_imports = Arc::clone(&self.env.native_imports);
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table = Arc::clone(&self.env.bifs.bif_table);
         let tx = self.io.code_operation_tx.clone();
@@ -2951,6 +2991,8 @@ impl Scheduler {
                 accounting.run_tracked(|| {
                     prepare_operation(
                         operation,
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        native_imports,
                         code_server,
                         path,
                         atom_table,

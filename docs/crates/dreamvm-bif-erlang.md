@@ -83,10 +83,12 @@ request: enumeration, PID lens, or a typed immutable resource continuation.
 Malformed, closed, wrong-type, and foreign-VM continuations fail before effect
 publication. Continuations retain scalar snapshot rows and no resident words;
 pages use the caller's prepared result plan and preserve the immutable walk.
-The ordered owner fanout, complete PID lens, canonical service metadata, and
-real-BEAM evidence are still unfinished. This producer/resource precursor is
-not accepted as a complete selected native diagnostic authority; the owning
-reader is retained until the complete producer and consumer replacement.
+Enumeration captures one exact-VM live PID inventory and reads each target at
+ordered owner ingress. PID lenses use the same scalar request and then read
+node metadata through that VM's canonical CodeService. Immutable completed
+observations survive caller destination retries without another owner read.
+Real-BEAM evidence and replaced raw reader deletion are still unfinished;
+this family is not accepted as a complete selected diagnostic authority.
 
 ## Dispatch model
 
