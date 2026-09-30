@@ -2107,8 +2107,20 @@ impl PendingSelectedPortTrace {
     pub(crate) fn role(&self, index: usize) -> Option<&dreamvm_term::OwnedTerm> {
         use dreamvm_process::inbox::{ResidentTracePortParts, ResidentTracePortTarget};
         match (&self.parts, index) {
-            (ResidentTracePortParts::Call { arguments, result, .. }, 0) => arguments.as_ref().or(result.as_ref()),
-            (ResidentTracePortParts::Call { arguments: Some(_), result, .. }, 1) => result.as_ref(),
+            (
+                ResidentTracePortParts::Call {
+                    arguments, result, ..
+                },
+                0,
+            ) => arguments.as_ref().or(result.as_ref()),
+            (
+                ResidentTracePortParts::Call {
+                    arguments: Some(_),
+                    result,
+                    ..
+                },
+                1,
+            ) => result.as_ref(),
             (
                 ResidentTracePortParts::Relationship {
                     target: dreamvm_process::inbox::ResidentRelationshipTraceTarget::Owned(target),
@@ -2118,7 +2130,8 @@ impl PendingSelectedPortTrace {
             ) => Some(target),
             (ResidentTracePortParts::Exit { reason, .. }, 0) => Some(reason),
             (ResidentTracePortParts::Receive { message, .. }, 0) => Some(message),
-            (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
+            (ResidentTracePortParts::ReturnFrom { value, .. }, 0)
+            | (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
             (ResidentTracePortParts::Send { message, .. }, 0) => Some(message),
             (
                 ResidentTracePortParts::Send {
@@ -2323,9 +2336,12 @@ impl PendingSelectedPortTrace {
 
         let mut segments = Vec::new();
         let (tracee, timestamp, arity, operation) = match &self.parts {
-            Parts::Relationship { tracee, timestamp, operation, .. } => {
-                (tracee, *timestamp, 4, operation.atom_name())
-            }
+            Parts::Relationship {
+                tracee,
+                timestamp,
+                operation,
+                ..
+            } => (tracee, *timestamp, 4, operation.atom_name()),
             Parts::Name {
                 tracee,
                 timestamp,
@@ -2347,8 +2363,23 @@ impl PendingSelectedPortTrace {
             Parts::Receive {
                 tracee, timestamp, ..
             } => (tracee, *timestamp, 4, "receive"),
-            Parts::Call { tracee, timestamp, result, .. } =>
-                (tracee, *timestamp, if result.is_some() { 5 } else { 4 }, "call"),
+            Parts::Call {
+                tracee,
+                timestamp,
+                result,
+                ..
+            } => (
+                tracee,
+                *timestamp,
+                if result.is_some() { 5 } else { 4 },
+                "call",
+            ),
+            Parts::ReturnFrom {
+                tracee, timestamp, ..
+            } => (tracee, *timestamp, 5, "return_from"),
+            Parts::ReturnTo {
+                tracee, timestamp, ..
+            } => (tracee, *timestamp, 4, "return_to"),
             Parts::ExceptionFrom {
                 tracee, timestamp, ..
             } => (tracee, *timestamp, 5, "exception_from"),
@@ -2389,7 +2420,13 @@ impl PendingSelectedPortTrace {
             Event::Atom(erly_symbols::Atom::known(operation)),
         )?;
         match &self.parts {
-            Parts::Call { module, function, arity, arguments, .. } => {
+            Parts::Call {
+                module,
+                function,
+                arity,
+                arguments,
+                ..
+            } => {
                 push_port_trace_tuple(&mut segments, 3)?;
                 push_port_trace_scalar(&mut segments, Event::Atom(module.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
@@ -2399,7 +2436,24 @@ impl PendingSelectedPortTrace {
                     push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
                 }
             }
-            Parts::ExceptionFrom { module, function, arity, .. } => {
+            Parts::ReturnFrom {
+                module,
+                function,
+                arity,
+                ..
+            }
+            | Parts::ReturnTo {
+                module,
+                function,
+                arity,
+                ..
+            }
+            | Parts::ExceptionFrom {
+                module,
+                function,
+                arity,
+                ..
+            } => {
                 push_port_trace_tuple(&mut segments, 3)?;
                 push_port_trace_scalar(&mut segments, Event::Atom(module.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
@@ -2423,7 +2477,9 @@ impl PendingSelectedPortTrace {
             Parts::Name { name, .. } => {
                 push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?;
             }
-            Parts::Call { arguments, result, .. } => {
+            Parts::Call {
+                arguments, result, ..
+            } => {
                 if result.is_some() {
                     let (encoded, second) = if arguments.is_some() {
                         (self.second.as_ref(), true)
@@ -2439,6 +2495,10 @@ impl PendingSelectedPortTrace {
             Parts::Receive { .. } => {
                 push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
             }
+            Parts::ReturnFrom { .. } => {
+                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+            }
+            Parts::ReturnTo { .. } => {}
             Parts::ExceptionFrom { class, .. } => {
                 push_port_trace_tuple(&mut segments, 2)?;
                 push_port_trace_scalar(

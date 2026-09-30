@@ -1010,6 +1010,7 @@ pub enum ApplyResultRoute {
     /// tracee. The follow-on payload is detached once into VM-owned
     /// [`dreamvm_term::OffHeapTerm`] values because the enabled applier resolves
     /// on a later slot.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     ModuleTraceEnabled(Box<ModuleTracePayload>),
     /// A transient applier whose outcome is intentionally ignored: the
     /// `erl_tracer` `trace/5` callback returns `ok`, which OTP discards.

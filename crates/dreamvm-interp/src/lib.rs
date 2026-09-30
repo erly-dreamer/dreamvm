@@ -4101,11 +4101,11 @@ pub struct ReturnTraceMark {
     /// an exception unwinding through this frame emits `exception_from`.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub exception: bool,
-    /// Exact selected call-entry snapshot consumed only if unwind crosses this
-    /// frame. The provider generation, tracer, MFA, and timestamp are frozen
-    /// before the callee body starts and are never reconstructed at unwind.
+    /// Per-session call-entry snapshots for normal return and exception unwind.
+    /// Provider generation, destination, MFA and timestamp remain frozen until
+    /// the existing publication continuation consumes each terminal action.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub exception_from: Option<dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark>,
+    routes: Vec<SelectedReturnTraceRoute>,
     /// `true` when a `{return_trace}` / `{exception_trace}` match-spec action
     /// armed this frame: on `Return`, emit `{trace, Pid, return_from, MFA,
     /// RetVal}` for the callee. A mark may exist with `return_from == false`
@@ -4119,6 +4119,17 @@ pub struct ReturnTraceMark {
     /// at the call site only for locally-breakpointed callees, so a return from
     /// an untraced frame never fires `return_to` even while the flag is set.
     pub return_to: bool,
+}
+
+/// One session's immutable call snapshot and terminal actions.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+struct SelectedReturnTraceRoute {
+    session_id: u64,
+    mark: Option<dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark>,
+    exception: bool,
+    return_from: bool,
+    return_to: bool,
 }
 
 /// Lifecycle admitted by the interpreter's complete execution-root visitor.
@@ -5908,6 +5919,7 @@ fn normalize_captured_boot_tail<T>(
 #[cfg(feature = "term-heap-kernel-migration")]
 pub struct ResidentExceptionFromMark {
     frame_index: usize,
+    route_index: usize,
     mark: dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark,
 }
 
@@ -6259,7 +6271,14 @@ struct SelectedCallTracePrimitive {
 /// commits it to the exact tracer producer, so retry cannot let the callee body
 /// overtake the event.
 #[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedCallTracePurpose {
+    Entry,
+    Return { frame_depth: usize, caller: Option<(Atom, Atom, u32)>, return_to_phase: bool },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedCallTraceEvaluationHolder {
+    purpose: SelectedCallTracePurpose,
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     provider_generation: u64,
@@ -37479,6 +37498,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
+            || holder.resume_ip != self.ip
             || holder.pending_emission.is_none()
         {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
@@ -37569,10 +37589,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
-        holder.next_route = holder
-            .next_route
-            .checked_add(1)
-            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        match &mut holder.purpose {
+            SelectedCallTracePurpose::Entry => {
+                holder.next_route = holder
+                    .next_route
+                    .checked_add(1)
+                    .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+            }
+            SelectedCallTracePurpose::Return {
+                return_to_phase, ..
+            } => {
+                if *return_to_phase {
+                    holder.next_route = holder
+                        .next_route
+                        .checked_add(1)
+                        .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+                    *return_to_phase = false;
+                } else {
+                    *return_to_phase = true;
+                }
+            }
+        }
         holder.workspace = None;
         holder.source_cache = Default::default();
         Ok(())
@@ -41839,12 +41876,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let uncaught = matches!(&target, ResidentExceptionUnwindTarget::Uncaught);
         let trace_mark_count = self.call_stack[trace_start..]
             .iter()
-            .filter(|frame| {
-                frame
-                    .return_trace
-                    .as_ref()
-                    .is_some_and(|mark| mark.exception_from.is_some())
-            })
+            .filter_map(|frame| frame.return_trace.as_ref())
+            .flat_map(|mark| mark.routes.iter())
+            .filter(|route| route.exception && route.mark.is_some())
             .count();
         let mut exception_trace_marks = Vec::new();
         exception_trace_marks
@@ -42030,10 +42064,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // reconstructing their generation, route, MFA, or timestamp.
         for frame_index in (trace_start..self.call_stack.len()).rev() {
             let frame = &mut self.call_stack[frame_index];
-            if let Some(mark) = frame.return_trace.as_mut()
-                && let Some(mark) = mark.exception_from.take()
-            {
-                exception_trace_marks.push(ResidentExceptionFromMark { frame_index, mark });
+            if let Some(mark) = frame.return_trace.as_mut() {
+                for (route_index, route) in mark.routes.iter_mut().enumerate().rev() {
+                    if route.exception && let Some(mark) = route.mark.take() {
+                        exception_trace_marks.push(ResidentExceptionFromMark {
+                            frame_index, route_index, mark,
+                        });
+                    }
+                }
             }
         }
         debug_assert_eq!(exception_trace_marks.len(), trace_mark_count);
@@ -42105,7 +42143,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .call_stack
                         .get(pending.frame_index)
                         .and_then(|frame| frame.return_trace.as_ref())
-                        .is_none_or(|mark| mark.exception_from.is_some())
+                        .and_then(|mark| mark.routes.get(pending.route_index))
+                        .is_none_or(|route| !route.exception || route.mark.is_some())
             })
         {
             return Err(ResidentExceptionUnwindFailure::StaleRequest);
@@ -42115,7 +42154,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .return_trace
                 .as_mut()
                 .expect("a validated exception mark retains its exact frame")
-                .exception_from = Some(pending.mark);
+                .routes[pending.route_index]
+                .mark = Some(pending.mark);
         }
         self.pending_resident_exception_unwind
             .take()
@@ -54638,9 +54678,233 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         false
     }
 
+    /// OTP collapses return-to frames only for the same trace session.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_tail_chain_has_return_to(call_stack: &[ReturnFrame], session_id: u64) -> bool {
+        for frame in call_stack.iter().rev() {
+            if frame.return_trace.as_ref().is_some_and(|mark| {
+                mark.routes
+                    .iter()
+                    .any(|route| route.session_id == session_id && route.return_to)
+            }) {
+                return true;
+            }
+            if frame.return_ip != TAIL_TRACE_RETURN_SENTINEL
+                && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
+            {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Retain the frame and sole return value until every session publishes.
+    /// No caller stack, CP, module or X register changes on a pending service.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_return_trace_preflight(&mut self) -> Result<(), InterpError> {
+        let depth = self.process.call_stack.len();
+        if let Some(holder) = self.process.selected_call_trace.as_ref() {
+            if !matches!(holder.purpose, SelectedCallTracePurpose::Return { frame_depth, .. }
+                if frame_depth == depth)
+                || holder.resume_ip != self.process.ip
+            {
+                return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
+            }
+        } else {
+            let Some(mark) = self
+                .process
+                .call_stack
+                .last()
+                .and_then(|frame| frame.return_trace.as_ref())
+            else {
+                return Ok(());
+            };
+            if !mark
+                .routes
+                .iter()
+                .any(|route| route.return_from || route.return_to)
+            {
+                return Ok(());
+            }
+            let frozen = mark
+                .routes
+                .iter()
+                .find_map(|route| route.mark.as_ref())
+                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+            let provider_generation = frozen.provider_generation();
+            if mark
+                .routes
+                .iter()
+                .filter_map(|route| route.mark.as_ref())
+                .any(|route| route.provider_generation() != provider_generation)
+            {
+                return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
+            }
+            let (module, function, arity) = frozen.callee_mfa();
+            let needs_value = mark.routes.iter().any(|route| route.return_from);
+            let current = self.cur_module.owner().dispatch_borrow();
+            let caller = self
+                .process
+                .call_stack
+                .iter()
+                .rev()
+                .find(|frame| {
+                    frame.return_ip != TAIL_TRACE_RETURN_SENTINEL
+                        && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
+                })
+                .and_then(|frame| {
+                    let owner = frame
+                        .return_module
+                        .as_ref()
+                        .map(|owner| owner.dispatch_borrow());
+                    let caller = owner.as_ref().unwrap_or(&current);
+                    caller.function_at_ip(frame.return_ip).map(|function| {
+                        (
+                            caller.atom(caller.name).atom().clone(),
+                            caller.atom(function.name).atom().clone(),
+                            function.arity,
+                        )
+                    })
+                });
+            let generation = self
+                .process
+                .next_selected_call_trace_generation
+                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+            // All admission checks precede the move of the frame's sole marks.
+            let mark = self
+                .process
+                .call_stack
+                .last_mut()
+                .and_then(|frame| frame.return_trace.take())
+                .expect("return admission retains the exact frame marks");
+            self.process.next_selected_call_trace_generation = generation
+                .get()
+                .checked_add(1)
+                .and_then(core::num::NonZeroU64::new);
+            self.process.selected_call_trace = Some(SelectedCallTraceEvaluationHolder {
+                purpose: SelectedCallTracePurpose::Return {
+                    frame_depth: depth,
+                    caller,
+                    return_to_phase: false,
+                },
+                generation,
+                resume_ip: self.process.ip,
+                provider_generation,
+                tracee: self.process.pid.clone(),
+                module,
+                function,
+                arity,
+                routes: Vec::new(),
+                supports_exception_trace: true,
+                tail_call: false,
+                caller_mfa: None,
+                process_dump: Vec::new(),
+                next_route: 0,
+                workspace: None,
+                pending_emission: None,
+                armed_return_trace: Some(mark),
+                arguments_source: needs_value
+                    .then(|| SelectedCallTraceSource::AwaitingDetach(self.process.x_regs[0])),
+                exact_inputs: None,
+                source_cache: Default::default(),
+                expression_result: None,
+                primitive: None,
+            });
+        }
+        loop {
+            let holder = self
+                .process
+                .selected_call_trace
+                .as_mut()
+                .expect("pending return owns its source and exact frame marks");
+            if holder.pending_emission.is_some() {
+                return Err(InterpError::SelectedCallTraceEmissionRequested {
+                    request: SelectedCallTraceEmissionRequest {
+                        generation: holder.generation,
+                        resume_ip: holder.resume_ip,
+                        _thread_bound: core::marker::PhantomData,
+                    },
+                });
+            }
+            if holder
+                .arguments_source
+                .as_ref()
+                .is_some_and(|source| !matches!(source, SelectedCallTraceSource::Ready(_)))
+            {
+                return Err(InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: false,
+                });
+            }
+            let marks = holder
+                .armed_return_trace
+                .as_ref()
+                .expect("pending return owns its frame marks");
+            if holder.next_route == marks.routes.len() {
+                // Dropping the canonical source happens outside any transaction.
+                self.process.selected_call_trace = None;
+                return Ok(());
+            }
+            let vm = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.vm_registries)
+                .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
+            if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
+                != holder.provider_generation
+            {
+                return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
+            }
+            let SelectedCallTracePurpose::Return {
+                caller,
+                return_to_phase,
+                ..
+            } = &mut holder.purpose
+            else {
+                return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
+            };
+            // OTP pushes each session's terminal frames above the prior session.
+            let route = &marks.routes[marks.routes.len() - 1 - holder.next_route];
+            let frozen = route
+                .mark
+                .as_ref()
+                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+            let event = if *return_to_phase {
+                if route.return_to {
+                    caller
+                        .as_ref()
+                        .map(|caller| frozen.return_to_event(holder.tracee.clone(), caller))
+                } else {
+                    None
+                }
+            } else if route.return_from {
+                let Some(SelectedCallTraceSource::Ready(value)) = holder.arguments_source.as_ref()
+                else {
+                    return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
+                };
+                Some(frozen.return_from_event(holder.tracee.clone(), value.clone()))
+            } else {
+                None
+            };
+            if let Some((destination, recipe)) = event {
+                holder.pending_emission = Some(SelectedCallTracePendingEmission {
+                    destination,
+                    recipe,
+                });
+            } else if *return_to_phase {
+                holder.next_route += 1;
+                *return_to_phase = false;
+            } else {
+                *return_to_phase = true;
+            }
+        }
+    }
+
     /// return
     /// Opcode helper for [`Instruction::Return`].
     fn op_return(&mut self) -> Result<DispatchStep, InterpError> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.selected_return_trace_preflight()?;
         match self.process.call_stack.pop() {
             Some(frame) => {
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
@@ -55125,7 +55389,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         tail_call: bool,
     ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
         if let Some(holder) = self.process.selected_call_trace.as_ref() {
-            if holder.resume_ip != self.process.ip
+            if !matches!(holder.purpose, SelectedCallTracePurpose::Entry)
+                || holder.resume_ip != self.process.ip
                 || holder.module != module
                 || holder.function != name
                 || holder.arity != arity
@@ -55173,6 +55438,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             }
+            let mut terminal_routes = Vec::new();
+            terminal_routes
+                .try_reserve_exact(routes.len())
+                .map_err(|_| InterpError::SelectedTraceSemanticService {
+                    resume_ip: self.process.ip,
+                    allocation_retry: true,
+                })?;
             let (caller_mfa, process_dump) = self.capture_selected_call_context(tail_call)?;
             let generation = self
                 .process
@@ -55183,6 +55455,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .checked_add(1)
                 .and_then(core::num::NonZeroU64::new);
             self.process.selected_call_trace = Some(SelectedCallTraceEvaluationHolder {
+                purpose: SelectedCallTracePurpose::Entry,
                 generation,
                 resume_ip: self.process.ip,
                 provider_generation,
@@ -55198,7 +55471,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 next_route: 0,
                 workspace: None,
                 pending_emission: None,
-                armed_return_trace: None,
+                armed_return_trace: Some(Box::new(ReturnTraceMark {
+                    routes: terminal_routes,
+                    return_from: false,
+                    return_to: false,
+                })),
                 arguments_source: requires_arguments
                     .then(|| SelectedCallTraceSource::Building(self.process.nil_word)),
                 exact_inputs: None,
@@ -55354,7 +55631,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .selected_call_trace
                     .take()
                     .expect("a completed selected call preflight retains its holder");
-                return Ok(holder.armed_return_trace);
+                return Ok(holder
+                    .armed_return_trace
+                    .filter(|mark| !mark.routes.is_empty()));
             }
             let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
                 self.process.selected_call_trace = None;
@@ -55371,8 +55650,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             let route = holder.routes[holder.next_route].clone();
-            let (emit, arm_exception_trace) = match route.pattern {
-                dreamvm_trace::registry::SelectedCallTracePattern::Enable => (true, false),
+            let (emit, arm_return_trace, arm_exception_trace) = match route.pattern {
+                dreamvm_trace::registry::SelectedCallTracePattern::Enable => (true, false, false),
                 dreamvm_trace::registry::SelectedCallTracePattern::Program(program) => {
                     if self
                         .process
@@ -55530,17 +55809,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         .selected_call_trace
                                         .as_ref()
                                         .is_none_or(|holder| holder.expression_result.is_none()))
-                                || outcome.return_trace != outcome.exception_trace
                                 || outcome.silent.is_some()
                                 || !outcome.flag_actions.is_empty()
-                                || (outcome.exception_trace && !supports_exception_trace)
+                                || ((outcome.return_trace || outcome.exception_trace)
+                                    && !supports_exception_trace)
                             {
                                 self.process.selected_call_trace = None;
                                 return Err(
                                     SelectedCallTraceEmissionFailure::ProgramGeneration.into()
                                 );
                             }
-                            (outcome.emit, outcome.exception_trace)
+                            (
+                                outcome.emit,
+                                outcome.return_trace || outcome.exception_trace,
+                                outcome.exception_trace,
+                            )
                         }
                         Err(failure) => {
                             self.process.charge_reductions(
@@ -55553,38 +55836,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             };
 
-            if !emit {
-                let holder = self
-                    .process
-                    .selected_call_trace
-                    .as_mut()
-                    .expect("a nonmatching call route retains its holder");
-                holder.next_route += 1;
-                holder.workspace = None;
-                holder.source_cache = Default::default();
-                continue;
-            }
             let timestamp = dreamvm_trace::message::snapshot_timestamp(
                 dreamvm_trace::flags::ts_type(route.flags),
             );
-            if arm_exception_trace
-                && self
-                    .process
-                    .selected_call_trace
-                    .as_ref()
-                    .is_some_and(|holder| holder.armed_return_trace.is_some())
-            {
-                self.process.selected_call_trace = None;
-                return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
-            }
             let holder = self
                 .process
                 .selected_call_trace
                 .as_mut()
-                .expect("an emitting call route retains its holder");
-            if arm_exception_trace {
-                holder.armed_return_trace = Some(Box::new(ReturnTraceMark {
-                    exception_from: Some(
+                .expect("an evaluated call route retains its holder");
+            let return_to = supports_exception_trace
+                && route.local
+                && route.flags & dreamvm_trace::flags::TRACE_RETURN_TO != 0;
+            if arm_return_trace || return_to {
+                let terminal = holder
+                    .armed_return_trace
+                    .as_mut()
+                    .expect("entry admission reserves terminal route storage");
+                debug_assert!(terminal.routes.len() < terminal.routes.capacity());
+                terminal.routes.push(SelectedReturnTraceRoute {
+                    session_id: route.session_id,
+                    mark: Some(
                         dreamvm_bif_erlang::trace::SelectedExceptionFromTraceMark::new(
                             holder.provider_generation,
                             route.destination.clone(),
@@ -55594,9 +55865,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             timestamp,
                         ),
                     ),
-                    return_from: true,
-                    return_to: false,
-                }));
+                    exception: arm_exception_trace,
+                    return_from: arm_return_trace,
+                    return_to,
+                });
+                terminal.return_from |= arm_return_trace;
+                terminal.return_to |= return_to;
+            }
+            if !emit {
+                holder.next_route += 1;
+                holder.workspace = None;
+                holder.source_cache = Default::default();
+                holder.expression_result = None;
+                continue;
             }
             holder.pending_emission = Some(SelectedCallTracePendingEmission {
                 destination: route.destination,
@@ -76719,11 +77000,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // OTP `return_to` collapse across a stacked (cross-module) tail chain:
         // suppress a duplicate `return_to` when the chain already carries one,
         // and push no frame if nothing is left to emit.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if mark.return_to && Self::tail_chain_has_return_to(&self.process.call_stack) {
             mark.return_to = false;
         }
         #[cfg(feature = "term-heap-kernel-migration")]
-        let keeps_exception_from = mark.exception_from.is_some();
+        for route in &mut mark.routes {
+            if route.return_to
+                && Self::selected_tail_chain_has_return_to(
+                    &self.process.call_stack,
+                    route.session_id,
+                )
+            {
+                route.return_to = false;
+            }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let keeps_exception_from = mark
+            .routes
+            .iter()
+            .any(|route| route.exception && route.mark.is_some());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            mark.return_to = mark.routes.iter().any(|route| route.return_to);
+        }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let keeps_exception_from = false;
         if !(mark.return_from || mark.return_to || keeps_exception_from) {

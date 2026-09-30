@@ -1260,6 +1260,12 @@ enum ResidentCallTraceRecipeKind {
         arguments: Option<OwnedTerm>,
         result: Option<OwnedTerm>,
     },
+    Return {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        value: Option<OwnedTerm>,
+    },
     ExceptionFrom {
         module: erly_symbols::Atom,
         function: erly_symbols::Atom,
@@ -1286,6 +1292,12 @@ enum ResidentCallTraceShape {
         arity: u32,
         arguments: bool,
         result: bool,
+    },
+    Return {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        value: bool,
     },
     ExceptionFrom {
         module: erly_symbols::Atom,
@@ -1422,6 +1434,23 @@ pub enum ResidentTracePortParts {
         arity: u32,
         arguments: Option<OwnedTerm>,
         result: Option<OwnedTerm>,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
+    /// `{trace, Tracee, return_from, MFA, Value}`.
+    ReturnFrom {
+        tracee: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        value: OwnedTerm,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
+    /// `{trace, Tracee, return_to, MFA}`.
+    ReturnTo {
+        tracee: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     },
     /// `{trace, Tracee, exception_from, MFA, {Class, Value}}`.
@@ -2338,6 +2367,28 @@ impl ResidentCallTraceRecipe {
                 result,
                 timestamp: self.timestamp,
             },
+            ResidentCallTraceRecipeKind::Return {
+                module,
+                function,
+                arity,
+                value,
+            } => match value {
+                Some(value) => ResidentTracePortParts::ReturnFrom {
+                    tracee: self.tracee,
+                    module,
+                    function,
+                    arity,
+                    value,
+                    timestamp: self.timestamp,
+                },
+                None => ResidentTracePortParts::ReturnTo {
+                    tracee: self.tracee,
+                    module,
+                    function,
+                    arity,
+                    timestamp: self.timestamp,
+                },
+            },
             ResidentCallTraceRecipeKind::ExceptionFrom {
                 module,
                 function,
@@ -2369,6 +2420,49 @@ impl ResidentCallTraceRecipe {
                     timestamp: self.timestamp,
                 }
             }
+        }
+    }
+
+    /// Retain one detached return value for an exact frozen call route.
+    #[doc(hidden)]
+    pub fn return_from(
+        tracee: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        value: OwnedTerm,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee,
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::Return {
+                module,
+                function,
+                arity,
+                value: Some(value),
+            },
+        }
+    }
+
+    /// Freeze the actual caller MFA for one selected return-to event.
+    #[doc(hidden)]
+    pub fn return_to(
+        tracee: dreamvm_term::Pid,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arity: u32,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            tracee,
+            timestamp,
+            kind: ResidentCallTraceRecipeKind::Return {
+                module,
+                function,
+                arity,
+                value: None,
+            },
         }
     }
 
@@ -2474,6 +2568,17 @@ impl ResidentCallTraceRecipe {
                 arguments: arguments.is_some(),
                 result: result.is_some(),
             },
+            ResidentCallTraceRecipeKind::Return {
+                module,
+                function,
+                arity,
+                value,
+            } => ResidentCallTraceShape::Return {
+                module: module.clone(),
+                function: function.clone(),
+                arity: *arity,
+                value: value.is_some(),
+            },
             ResidentCallTraceRecipeKind::ExceptionFrom {
                 module,
                 function,
@@ -2505,8 +2610,11 @@ impl ResidentCallTraceRecipe {
         let plan_tracee = tracee.clone();
         let plan_shape = shape.clone();
         let root_count = match &shape {
-            ResidentCallTraceShape::Call { arguments, result, .. } => usize::from(*arguments) + usize::from(*result),
-            ResidentCallTraceShape::ExceptionFrom { .. }
+            ResidentCallTraceShape::Call {
+                arguments, result, ..
+            } => usize::from(*arguments) + usize::from(*result),
+            ResidentCallTraceShape::Return { value: true, .. }
+            | ResidentCallTraceShape::ExceptionFrom { .. }
             | ResidentCallTraceShape::Relationship { target: None, .. } => 1,
             _ => 0,
         };
@@ -2521,6 +2629,13 @@ impl ResidentCallTraceRecipe {
             let tracee = builder.pid(plan_tracee)?;
             let operation = builder.atom(erly_symbols::Atom::known(match &plan_shape {
                 ResidentCallTraceShape::Call { .. } => "call",
+                ResidentCallTraceShape::Return { value, .. } => {
+                    if *value {
+                        "return_from"
+                    } else {
+                        "return_to"
+                    }
+                }
                 ResidentCallTraceShape::ExceptionFrom { .. } => "exception_from",
                 ResidentCallTraceShape::Name {
                     registered: true, ..
@@ -2534,17 +2649,38 @@ impl ResidentCallTraceRecipe {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let data = match &plan_shape {
-                ResidentCallTraceShape::Call { module, function, arity, arguments, .. } => {
+                ResidentCallTraceShape::Call {
+                    module,
+                    function,
+                    arity,
+                    arguments,
+                    ..
+                } => {
                     let module = builder.atom(module.clone())?;
                     let function = builder.atom(function.clone())?;
                     let arguments = if *arguments {
-                        builder.existing(roots.first().ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?
+                        builder.existing(
+                            roots
+                                .first()
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?
                     } else {
                         builder.unsigned_integer(u64::from(*arity))?
                     };
                     builder.tuple(&[module, function, arguments])?
                 }
-                ResidentCallTraceShape::ExceptionFrom { module, function, arity, .. } => {
+                ResidentCallTraceShape::Return {
+                    module,
+                    function,
+                    arity,
+                    ..
+                }
+                | ResidentCallTraceShape::ExceptionFrom {
+                    module,
+                    function,
+                    arity,
+                    ..
+                } => {
                     let module = builder.atom(module.clone())?;
                     let function = builder.atom(function.clone())?;
                     let arity = builder.unsigned_integer(u64::from(*arity))?;
@@ -2554,7 +2690,9 @@ impl ResidentCallTraceRecipe {
                 ResidentCallTraceShape::Relationship { target, .. } => match target {
                     Some(pid) => builder.pid(pid.clone())?,
                     None => builder.existing(
-                        roots.first().ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        roots
+                            .first()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?,
                 },
             };
@@ -2566,8 +2704,30 @@ impl ResidentCallTraceRecipe {
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 )?;
                 Some(builder.tuple(&[class, value])?)
-            } else if let ResidentCallTraceShape::Call { arguments, result: true, .. } = &plan_shape {
-                Some(builder.existing(roots.get(usize::from(*arguments)).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?)
+            } else if matches!(
+                &plan_shape,
+                ResidentCallTraceShape::Return { value: true, .. }
+            ) {
+                Some(
+                    builder.existing(
+                        roots
+                            .first()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?,
+                )
+            } else if let ResidentCallTraceShape::Call {
+                arguments,
+                result: true,
+                ..
+            } = &plan_shape
+            {
+                Some(
+                    builder.existing(
+                        roots
+                            .get(usize::from(*arguments))
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?,
+                )
             } else {
                 None
             };
@@ -2624,13 +2784,17 @@ impl ResidentCallTraceRecipe {
             return Err(ResidentCallTracePlanPreparationFailure::Retry(self));
         }
         match self.kind {
-            ResidentCallTraceRecipeKind::Call { arguments, result, .. } => {
+            ResidentCallTraceRecipeKind::Call {
+                arguments, result, ..
+            } => {
                 roots.extend(arguments);
                 roots.extend(result);
             }
+            ResidentCallTraceRecipeKind::Return { value, .. } => roots.extend(value),
             ResidentCallTraceRecipeKind::ExceptionFrom { value, .. } => roots.push(value),
             ResidentCallTraceRecipeKind::Relationship {
-                target: ResidentRelationshipTraceTarget::Owned(value), ..
+                target: ResidentRelationshipTraceTarget::Owned(value),
+                ..
             } => roots.push(value),
             _ => {}
         }
@@ -2644,12 +2808,42 @@ impl ResidentCallTraceRecipe {
         shape: ResidentCallTraceShape,
     ) -> Self {
         let kind = match shape {
-            ResidentCallTraceShape::Call { module, function, arity, arguments, result } => {
+            ResidentCallTraceShape::Call {
+                module,
+                function,
+                arity,
+                arguments,
+                result,
+            } => {
                 let mut roots = roots.into_iter();
-                let arguments = arguments.then(|| roots.next().expect("one call argument root is retained"));
-                let result = result.then(|| roots.next().expect("one call result root is retained"));
+                let arguments =
+                    arguments.then(|| roots.next().expect("one call argument root is retained"));
+                let result =
+                    result.then(|| roots.next().expect("one call result root is retained"));
                 debug_assert!(roots.next().is_none());
-                ResidentCallTraceRecipeKind::Call { module, function, arity, arguments, result }
+                ResidentCallTraceRecipeKind::Call {
+                    module,
+                    function,
+                    arity,
+                    arguments,
+                    result,
+                }
+            }
+            ResidentCallTraceShape::Return {
+                module,
+                function,
+                arity,
+                value,
+            } => {
+                let mut roots = roots.into_iter();
+                let value = value.then(|| roots.next().expect("one return value root is retained"));
+                debug_assert!(roots.next().is_none());
+                ResidentCallTraceRecipeKind::Return {
+                    module,
+                    function,
+                    arity,
+                    value,
+                }
             }
             ResidentCallTraceShape::ExceptionFrom {
                 module,

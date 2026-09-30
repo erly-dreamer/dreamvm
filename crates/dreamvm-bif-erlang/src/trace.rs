@@ -1496,6 +1496,63 @@ impl std::fmt::Debug for SelectedExceptionFromTraceMark {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedExceptionFromTraceMark {
+    /// Read the exact provider generation retained by this frame.
+    #[doc(hidden)]
+    pub fn provider_generation(&self) -> u64 {
+        self.expected_generation
+    }
+
+    /// Read the callee identity retained before entry.
+    #[doc(hidden)]
+    pub fn callee_mfa(&self) -> (Atom, Atom, u32) {
+        (self.module.clone(), self.function.clone(), self.arity)
+    }
+
+    /// Prepare a normal return through the same immutable route snapshot.
+    #[doc(hidden)]
+    pub fn return_from_event(
+        &self,
+        tracee: DreamPid,
+        value: dreamvm_term::OwnedTerm,
+    ) -> (
+        SelectedTraceDestination,
+        dreamvm_process::ResidentCallTraceRecipe,
+    ) {
+        (
+            self.destination.clone(),
+            dreamvm_process::ResidentCallTraceRecipe::return_from(
+                tracee,
+                self.module.clone(),
+                self.function.clone(),
+                self.arity,
+                value,
+                self.timestamp,
+            ),
+        )
+    }
+
+    /// Prepare the actual caller identity through this frozen session route.
+    #[doc(hidden)]
+    pub fn return_to_event(
+        &self,
+        tracee: DreamPid,
+        caller: &(Atom, Atom, u32),
+    ) -> (
+        SelectedTraceDestination,
+        dreamvm_process::ResidentCallTraceRecipe,
+    ) {
+        (
+            self.destination.clone(),
+            dreamvm_process::ResidentCallTraceRecipe::return_to(
+                tracee,
+                caller.0.clone(),
+                caller.1.clone(),
+                caller.2,
+                self.timestamp,
+            ),
+        )
+    }
+
     /// Freeze one exact call-route mark before the callee body becomes live.
     #[doc(hidden)]
     pub fn new(

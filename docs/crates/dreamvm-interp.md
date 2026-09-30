@@ -214,9 +214,9 @@ SSL-specific apply-fun continuation.
 Trace-pattern installation reaches the sole `dreamvm-ets` trace compiler
 through this call-scoped service boundary before registry publication. The
 interpreter evaluates admitted function-call source with the same Call target
-used during validation. If an internal inconsistency ever makes recompilation
-fail, evaluation suppresses that trace action instead of turning invalid source
-into an unconditional emission. Send and receive event patterns are emitted
+used during validation. Program-generation inconsistencies fail through the
+typed selected boundary; resource refusal retains the admitted continuation
+for retry. Send and receive event patterns are emitted
 by the BIF trace layer and are outside this call evaluator.
 
 The current selected call-trace source boundary remains incomplete until the
@@ -229,6 +229,17 @@ export catalog before a trace holder can be installed. The preflight snapshots
 the ordered routes and their exact registry generation, downcasts each
 immutable program to the selected ETS implementation, and drives its evaluator
 under the process reduction budget.
+
+Selected BEAM-frame return tracing retains every session's immutable call
+snapshot. Return admission precedes the frame pop, and the same counted trace
+source role detaches X0 once for all return-from destinations. The existing
+publication continuation orders each session's return-from before return-to,
+then permits the caller CP and module to change. Tail return-to collapse tests
+session identity, as OTP's trace frame does. Exception preparation reserves the
+complete mark vector before moving snapshots; abort restores each mark to its
+exact frame and route slot. The existing process and port event recipe is the
+sole return encoder. Native and intercepted completion marks and additional
+body effects remain required before this whole authority can retire.
 
 Pattern source selection uses the existing ETS evaluator for container shape,
 qualified literals, repeated variables and exact map-key lookup. Guard and

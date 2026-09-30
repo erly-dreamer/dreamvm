@@ -8053,8 +8053,7 @@ impl Scheduler {
             crate::io::ApplyResultRoute::Device { .. } => {
                 unreachable!("a completed device terminal does not fail before publication")
             }
-            crate::io::ApplyResultRoute::ModuleTraceEnabled(_)
-            | crate::io::ApplyResultRoute::Discard => {
+            crate::io::ApplyResultRoute::Discard => {
                 // These routes have no additive caller to resume.
             }
             crate::io::ApplyResultRoute::Native { pending } => {
