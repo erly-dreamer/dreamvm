@@ -8352,6 +8352,7 @@ pub fn bif_binary_to_list_3_selected<'call>(
 /// A list whose elements may be bytes (0..=255), binaries, or nested
 /// iolists; the tail may be a binary (the `iodata` extension) or must be Nil
 /// for a strict iolist.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Exception> {
     let mut cells = 0;
     collect_iolist_counted(term, buf, &mut cells)
@@ -8370,6 +8371,7 @@ pub(crate) fn collect_iolist(term: &Term, buf: &mut Vec<u8>) -> Result<(), Excep
 /// deeply nested iolist put its nesting on the scheduler thread's stack, and
 /// overflowing that aborts the OS process rather than raising anything a BEAM
 /// program can catch. OTP imposes no depth limit here, so neither can this.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn collect_iolist_counted(
     term: &Term,
     buf: &mut Vec<u8>,
@@ -9233,6 +9235,7 @@ fn build_native_env_charlist<'build>(
 /// under `badopt` and `*** argument 1: invalid signal name` without it. The two
 /// branches are mutually exclusive, so a missing cause does not merely lose a
 /// line -- it attributes the fault to the wrong argument.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn os_badopt() -> Exception {
     let atom =
         |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));

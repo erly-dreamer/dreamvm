@@ -625,6 +625,17 @@ of a raw resident backend. Storage stays encapsulated by the
 kernel's reservations, visitors, host-drive compositions, and spawn
 transactions.
 
+Selected direct link and unlink calls admit the complete caller terminal,
+process and port trace carriers, relationship seats, and local fallback or
+remote FIFO carriers before publishing the authored event. The private
+terminal installs synchronously before publication; BEAM cannot observe it
+until the transaction returns. No ordinary resource refusal follows that
+event. Local and sibling targets use the same ordered signal consumer.
+Synthetic failed-link exits retain their exact caller relationship provenance
+until that consumer validates the active link. Target inheritance and trace
+receipts prepare before consuming the signal, including fallible copies of
+owned session snapshots. Refusal leaves the signal at the front.
+
 Selected BEAM-backed fiber links, unlinks, monitors, and demonitors use a
 task-private scalar relationship cutoff. The cutoff retains only exact pids,
 references, and an optional unlink correlation ID, so it is explicitly

@@ -256,6 +256,14 @@ its resolver reads those inventories. A linked crate therefore cannot restore
 the old callback ABI by contributing an inventory row. Process MFAs without a
 complete lexical producer and consumer boundary stay absent and fail closed.
 
+Selected `erlang:link/1,2` and `unlink/1` project exact PID identities and
+validate complete option lists lexically. Their purpose effects retain the
+parsed result, including bad-option and badarg outcomes, so the scheduler
+publishes the authored process trace event before exposing either a return or
+an exception. The displaced raw callbacks and their direct tests are deleted.
+Plain relinking removes a previous priority overlay; pending unlinks retain
+an exact acknowledgement identity until the ordered owner fold completes.
+
 Selected `erlang:spawn/3` and `spawn_link/3` use the same child-admission
 transaction with default options and an ordinary link for `spawn_link`.
 The pinned `spawn/1` and `spawn_link/1` bodies lower closures to
@@ -1552,8 +1560,9 @@ receiver fold rechecks its lifetime and priority gate. Alias kills stay in
 that ordered lane so they cannot bypass withdrawal through the direct-kill
 shortcut. Caller self-drain preserves the `exit/2` suicide behavior; missing
 local ports and dead destinations still return `true`. The inverse exit
-callbacks and their consumers remain pending deletion and the scheduler join
-still requires compile and real-BEAM validation before acceptance.
+callbacks, helpers, direct callback tests, and unused inverse interpreter
+forwarding method are deleted. The scheduler join still requires compile and
+real-BEAM validation before acceptance.
 
 The selected `seq_trace/2` and `seq_trace_info/1` providers read and replace the
 current process's canonical token through a purpose-specific owner settlement.

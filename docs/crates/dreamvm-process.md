@@ -614,6 +614,12 @@ allocation-complete `noproc` response. A liveness loss at commit selects the
 already prepared response, so the distribution front can retry on capacity
 without losing or duplicating either relationship half.
 
+Selected local links carry an owned, fallibly copied session inheritance
+snapshot through their ordered signal. It carries canonical session handles,
+scalar changes, and existing tracer associations; it does not own another
+session registry. Failed-link exit recipes carry dedicated provenance and
+become eligible only while the receiver owns that exact active link.
+
 Selected inbound unlink and unlink-ack signals use the same stable resident
 route but need no fallback message. The connection removes its link half and
 emits the correlated wire acknowledgement before the target observes the

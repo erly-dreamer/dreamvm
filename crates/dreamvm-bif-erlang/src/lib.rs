@@ -641,9 +641,6 @@ pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,
     DEMONITOR2_COST,
-    // OTP 29.0 exit_signal/{2,3} cost.
-    EXIT_SIGNAL_COST,
-    EXIT2_COST,
     FUNCTION_EXPORTED_COST,
     // Process ownership costs.
     GROUP_LEADER0_COST,
@@ -675,7 +672,7 @@ pub use process::{
     // a sibling scheduler; the tests drive these primitives across two real tables).
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use process::{ENV_BIF_REGISTRY, PROCESS_BIF_REGISTRY, bif_group_leader_2_inner, do_exit_2};
+pub use process::{ENV_BIF_REGISTRY, PROCESS_BIF_REGISTRY, bif_group_leader_2_inner};
 pub use vm_registries::{
     VmRegistries, clear_current_vm, current_vm, restore_current_vm, set_current_vm,
     snapshot_current_vm,

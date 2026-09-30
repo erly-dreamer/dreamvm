@@ -317,7 +317,6 @@ fn selected_provider_hides_default_resident_runtime_hooks() {
         "fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term)",
         "fn monitor_name(",
         "fn demonitor(",
-        "fn send_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid, reason: Term)",
         "fn arm_timer(",
     ] {
         assert_default_only(legacy_bif_process, declaration);
@@ -326,17 +325,8 @@ fn selected_provider_hides_default_resident_runtime_hooks() {
     assert!(lib.contains("pub mod seq_trace;"));
     assert_default_only(&lib, "pub mod system_profile;");
     for declaration in [
-        "pub fn do_exit_2(",
         "pub fn setup_remote_name_monitor(",
         "pub fn cleanup_mailbox_await(",
-        "macro_rules! submit_legacy_process_bif",
-        "submit_legacy_process_bif!(\"exit\", 2",
-        "submit_legacy_process_bif!(\"exit\", 3",
-        "submit_legacy_process_bif!(\"exit_signal\", 2",
-        "submit_legacy_process_bif!(\"exit_signal\", 3",
-        "submit_legacy_process_bif!(\"alias\", 0",
-        "submit_legacy_process_bif!(\"alias\", 1",
-        "submit_legacy_process_bif!(\"unalias\", 1",
     ] {
         assert_default_only(&process, declaration);
     }

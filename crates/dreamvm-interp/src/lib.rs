@@ -48010,22 +48010,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         )
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn send_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &Pid, reason: Term) {
-        // Native BIF code uses the same queued exit-signal path as
-        // `erlang:exit/2`. Removing the target here would bypass the owning
-        // scheduler's ports, ETS, resource-owner, trace, and native-route
-        // teardown.
-        dreamvm_bif_erlang::process::do_exit_2(
-            &self.pid,
-            target,
-            reason,
-            false,
-            &mut ctx.resident_ops,
-            &mut ctx.signal_wakeups,
-        )
-        .expect("a pid-targeted exit signal is valid");
-    }
+
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn arm_timer(

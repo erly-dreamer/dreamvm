@@ -91,6 +91,12 @@ Three modules, all pure (no per-VM container, no I/O):
     state through a source-free owner. The selected membership map is the only
     selected route source; the old PID-only map serves inverse callbacks.
     Admission reserves all target slots before flag and result publication.
+    Link inheritance snapshots reserve their complete owned vector before
+    cloning existing session handles. Source one-shot flags clear only after
+    the ordered Link carrier publishes under the same registry write guard.
+    Target changes apply in ascending source registration order, preserving
+    OTP's prepended change signals and resulting trace membership order.
+    Target membership and resulting event routes admit before signal removal.
     Call and message routes follow OTP's default-first, newest-custom-first
     session order.
 

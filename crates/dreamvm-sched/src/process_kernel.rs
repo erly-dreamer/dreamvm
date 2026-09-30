@@ -29864,6 +29864,149 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else { RunningSelectedProcessBifSettlement::Continue })
     }
 
+    /// Install the private terminal before publishing OTP's authored event.
+    /// No BEAM continuation can run until this synchronous transaction returns.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_relationship(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        target: Result<DreamPid, dreamvm_bif_traits::ExceptionSpec>,
+        priority: bool,
+        unlink: bool,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::{ResidentStatelessBifFailure as Failure,
+            ResidentStatelessBifInvocation, ResidentStatelessBifStagedTerminal};
+        use dreamvm_process::inbox::ResidentRelationshipTraceOperation as Operation;
+        use PreparedSelectedCallerRelationship as Prepared;
+        let observer = self.process().pid.clone();
+        let event_target = target.as_ref().ok().cloned().unwrap_or_else(|| observer.clone());
+        let vm = self.vm_registries;
+        let mut sessions = vm.map(|vm| vm.trace.write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner));
+        let routes = match sessions.as_ref() {
+            Some(sessions) => sessions.selected_proc_routes(&observer)
+                .map_err(|_| Failure::TerminalInstall)?,
+            None => Vec::new(),
+        };
+        let authored = if target.is_err() && !routes.is_empty() {
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            Some(self.with_running_root_inventory(task, x_extent, y_extent, root_plan,
+                |term_lease, inventory| inventory.detach_direct_process_bif_argument(
+                    heap_scope, term_lease, &call, 0,
+                )).map_err(|_| Failure::RootInventory)??)
+        } else { None };
+        let prepared = self.prepare_running_selected_relationship(target, priority, unlink,
+            sessions.as_deref())?;
+        let trace = prepare_selected_relationship_trace(self.context.state, Some(port_table),
+            &observer, &routes, if unlink { Operation::Unlink } else { Operation::Link },
+            &event_target, authored.as_ref()).map_err(|_| Failure::TerminalInstall)?;
+        let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
+        task.interp.charge_reductions(u32::try_from(trace.work_charged).unwrap_or(u32::MAX));
+        let prepared = match prepared {
+            Prepared::Exception(spec) => {
+                let settlement = self.settle_running_direct_process_bif(task, heap_scope,
+                    process_table, port_table, call,
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::Exception { spec, value: None },
+                        retained_pins: Vec::new(),
+                    }, None)?;
+                if !matches!(settlement, RunningSelectedProcessBifSettlement::Continue) {
+                    return Ok(settlement);
+                }
+                Prepared::Noop
+            }
+            prepared => {
+                let result = erly_symbols::Atom::known("true");
+                task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
+                task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &result)?;
+                prepared
+            }
+        };
+        let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            publish_selected_relationship_trace(&mut self.context, Some(port_table), trace)
+        })).and_then(|publication| publication);
+        if let Err(incident) = publication {
+            retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
+            retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(prepared);
+            })), &mut containment.terminal.holder_drop_panic);
+        } else {
+            let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.commit_running_selected_relationship(prepared, &observer,
+                    sessions.as_deref_mut())
+            })).and_then(|publication| publication);
+            retain_first_panic(publication, &mut containment.terminal.holder_drop_panic);
+        }
+        drop(sessions);
+        retain_first_panic(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop((authored, routes));
+        })), &mut containment.terminal.holder_drop_panic);
+        if containment.terminal.holder_drop_panic.is_some() {
+            Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
+        } else {
+            Ok(RunningSelectedProcessBifSettlement::Continue)
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_running_selected_relationship(
+        &mut self,
+        prepared: PreparedSelectedCallerRelationship,
+        observer: &DreamPid,
+        sessions: Option<&mut dreamvm_trace::registry::SessionMap>,
+    ) -> std::thread::Result<()> {
+        use PreparedSelectedCallerRelationship as Prepared;
+        match prepared {
+            Prepared::Noop => {}
+            Prepared::Exception(_) => unreachable!("relationship errors install before publication"),
+            Prepared::Priority { target, priority } => {
+                self.process_mut().commit_selected_process_link_options(target, priority);
+            }
+            Prepared::Remove { target } => {
+                self.process_mut().take_selected_process_link(&target);
+            }
+            Prepared::Unlink { target, id, delivery, distribution } => {
+                self.process_mut().commit_selected_process_unlink(target.clone(), id);
+                if let Some(delivery) = delivery {
+                    if !dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)? {
+                        self.process_mut().take_selected_process_link(&target);
+                    }
+                }
+                if let Some(distribution) = distribution {
+                    self.context.state.commit_selected_dist_unlink(distribution);
+                }
+            }
+            Prepared::Link { target, priority, route } => {
+                self.process_mut().commit_selected_process_link_options(target, priority);
+                match route {
+                    PreparedSelectedCallerLinkRoute::Remote(admission) => {
+                        self.context.state.commit_selected_dist_link(admission);
+                    }
+                    PreparedSelectedCallerLinkRoute::Immediate(delivery) => {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)?;
+                    }
+                    PreparedSelectedCallerLinkRoute::Local { delivery, fallback, inheritance } => {
+                        if dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)? {
+                            if let Some(inheritance) = inheritance.as_ref() {
+                                let flags = sessions.expect("the source guard retains inherited sessions")
+                                    .commit_selected_link_trace_source(observer, inheritance);
+                                self.process_mut().flags.trace_flags = flags;
+                            }
+                        } else {
+                            dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, fallback)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Admit the complete caller relationship without publishing a signal.
     /// The caller retains any source-session write guard through publication.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -30309,10 +30452,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Operation::SetFlag(..) | Operation::SetLabel { .. } | Operation::SetSerial { .. }
         );
         let mut replacement = if writes_token {
-            let default = self
-                .process_mut()
-                .prepare_selected_seq_trace_default()
-                .map_err(|_| Failure::TerminalInstall)?;
+            let default = match self.process_mut().prepare_selected_seq_trace_default() {
+                Ok(default) => default,
+                Err(()) => {
+                    return self.settle_running_direct_process_bif(
+                        task, heap_scope, process_table, port_table, call,
+                        dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                            terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit, value: None,
+                            }, retained_pins: Vec::new(),
+                        }, None,
+                    );
+                }
+            };
             Some(
                 snapshot
                     .as_ref()
@@ -30969,6 +31121,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::LinkAttempt { target, priority }),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_relationship(task, heap_scope, process_table,
+                    port_table, call, target, priority, false);
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::UnlinkAttempt { target }),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_relationship(task, heap_scope, process_table,
+                    port_table, call, target, false, true);
+            }
+
             (
                 ResidentStatelessBifInvocation::Synchronous {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
@@ -34429,7 +34600,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | dreamvm_process::SelectedProcessBifEffect::SelfGc { .. }
             | dreamvm_process::SelectedProcessBifEffect::ProcessFlag(_)
             | dreamvm_process::SelectedProcessBifEffect::SystemFlag(_)
-            | dreamvm_process::SelectedProcessBifEffect::SeqTrace(_) => {
+            | dreamvm_process::SelectedProcessBifEffect::SeqTrace(_)
+            | dreamvm_process::SelectedProcessBifEffect::LinkAttempt { .. }
+            | dreamvm_process::SelectedProcessBifEffect::UnlinkAttempt { .. } => {
                 // The direct settlement path extracts this rootless effect
                 // before any publication preparation.
                 Err(ResidentStatelessBifFailure::Dispatch)

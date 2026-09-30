@@ -64,6 +64,16 @@ fn selected_flag(name: &str) -> Option<dreamvm_process::SeqTraceFlag> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn selected_projection<T>(
+    result: Result<T, dreamvm_term::RegionSetTermProjectionRejection>,
+) -> Result<T, dreamvm_bif_traits::ExceptionSpec> {
+    result.map_err(|error| match error {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+        _ => dreamvm_bif_traits::ExceptionSpec::RustPanic,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_operation(
     args: dreamvm_bif_traits::BifArgs<'_>,
     write: bool,
@@ -77,8 +87,8 @@ fn selected_operation(
     };
     let name = args
         .with_term_ref(0, |value| value.as_atom())
-        .map_err(|_| ExceptionSpec::RustPanic)?
-        .map_err(|_| ExceptionSpec::RustPanic)?
+        .map_err(|_| ExceptionSpec::RustPanic)?;
+    let name = selected_projection(name)?
         .ok_or(ExceptionSpec::Badarg)?;
     if !write {
         return Ok(Operation::Info(match name.as_str() {
@@ -93,13 +103,11 @@ fn selected_operation(
             "label" => Operation::SetLabel { value_argument: 1 },
             "sequential_trace_token" if value.is_nil() => Operation::Clear,
             "serial" => {
-                if value.tuple_arity().map_err(|_| ExceptionSpec::RustPanic)? != Some(2) {
+                if selected_projection(value.tuple_arity())? != Some(2) {
                     return Err(ExceptionSpec::Badarg);
                 }
                 let read = |index| {
-                    value
-                        .with_tuple_element(index, |child| child.as_small())
-                        .map_err(|_| ExceptionSpec::RustPanic)?
+                    selected_projection(value.with_tuple_element(index, |child| child.as_small()))?
                         .flatten()
                         .filter(|value| (-(1_i64 << 59)..=(1_i64 << 59) - 1).contains(value))
                         .ok_or(ExceptionSpec::Badarg)
@@ -111,9 +119,7 @@ fn selected_operation(
             }
             name => {
                 let flag = selected_flag(name).ok_or(ExceptionSpec::Badarg)?;
-                let atom = value
-                    .as_atom()
-                    .map_err(|_| ExceptionSpec::RustPanic)?
+                let atom = selected_projection(value.as_atom())?
                     .ok_or(ExceptionSpec::Badarg)?;
                 let value = match atom.as_str() {
                     "true" => true,
