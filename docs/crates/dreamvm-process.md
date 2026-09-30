@@ -247,8 +247,11 @@ term or a second lifecycle record.
 The selected `system_flag/2` boundary carries a validated `SelectedSystemFlag`
 request without copying VM state into the process. Boxed CPU topology retains
 only its call argument position until the scheduler detaches it under the
-complete running roots. The existing spawn-default store preallocates its
-replacement snapshot under the writer lock before admitting the prior result.
+complete running roots. The existing spawn-default store prepares its
+replacement snapshot and caller result outside the writer lock. Publication
+rechecks the current generation, retries preparation after an intervening
+writer, and installs only the prepared terminal before replacing defaults.
+Refusal preserves both the snapshot and generation.
 The canonical trace-control word and binding-policy owners serialize prior
 admission with every setter, including match-spec `set_tcw`, without adding
 per-VM duplicate value cells. Sequential-trace reset removes queued live labels

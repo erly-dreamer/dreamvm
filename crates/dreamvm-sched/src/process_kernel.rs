@@ -33104,10 +33104,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 | Flag::BacktraceDepth(_)
                 | Flag::MaxHeapSize { .. }
         ) {
+            drop(_setter);
+            enum DefaultFailure {
+                Badarg,
+                Build(Failure),
+            }
             let flag_for_result = flag.clone();
-            let mut incident = false;
+            let return_call = std::cell::RefCell::new(Some(call));
+            let state = std::cell::RefCell::new((self, task, heap_scope));
             let result = vm.spawn_defaults.commit_system_flag_after(
-                |next| match flag {
+                |next| match flag.clone() {
                     Flag::FullsweepAfter(n) => next.fullsweep_after = n,
                     Flag::MinHeapSize(n) => {
                         next.min_heap_size = dreamvm_gc::next_bin_vheap_size_with_floor(n, 0)
@@ -33130,12 +33136,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     _ => unreachable!("only spawn default flags enter the default transaction"),
                 },
                 |prior| {
+                    if let Flag::MaxHeapSize { size, .. } = &flag_for_result {
+                        if *size != 0 && *size < prior.min_heap_size {
+                            return Err(DefaultFailure::Badarg);
+                        }
+                    }
                     let prior = prior.clone();
+                    let flag_for_result = flag_for_result.clone();
                     let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
                         if !roots.is_empty() {
                             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                         }
-                        let value = match flag_for_result {
+                        let value = match flag_for_result.clone() {
                             Flag::FullsweepAfter(_) => {
                                 builder.unsigned_integer(prior.fullsweep_after as u64)?
                             }
@@ -33182,23 +33194,57 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         };
                         builder.select_result(value)
                     })
-                    .map_err(|_| Failure::TerminalInstall)?;
-                    let built = self.build_running_resident_stateless_term(
-                        task,
-                        heap_scope,
-                        plan,
-                        Vec::new(),
-                    )?;
-                    incident = built.retirement_incident;
-                    task.interp
-                        .finish_direct_process_bif_return_build(call, built.built)
+                    .map_err(|_| DefaultFailure::Build(Failure::TerminalInstall))?;
+                    let mut state = state.borrow_mut();
+                    let (kernel, task, heap_scope) = &mut *state;
+                    let built = kernel
+                        .build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())
+                        .map_err(DefaultFailure::Build)?;
+                    report_running_resident_stateless_build_retirement(
+                        built.retirement_incident,
+                        "system-default-prior-value",
+                    );
+                    Ok(built.built)
+                },
+                |built| {
+                    state
+                        .borrow_mut()
+                        .1
+                        .interp
+                        .finish_direct_process_bif_return_build(
+                            return_call
+                                .borrow_mut()
+                                .take()
+                                .expect("one admitted default return"),
+                            built,
+                        )
+                        .map_err(DefaultFailure::Build)
                 },
             );
-            report_running_resident_stateless_build_retirement(
-                incident,
-                "system-default-prior-value",
-            );
-            result?;
+            let (kernel, task, heap_scope) = state.into_inner();
+            match result {
+                Ok(()) => {}
+                Err(DefaultFailure::Build(failure)) => return Err(failure),
+                Err(DefaultFailure::Badarg) => {
+                    return kernel.settle_running_direct_process_bif(
+                        task,
+                        heap_scope,
+                        process_table,
+                        port_table,
+                        return_call
+                            .into_inner()
+                            .expect("a refused preparation retains its call"),
+                        ResidentStatelessBifInvocation::Synchronous {
+                            terminal: ResidentStatelessBifStagedTerminal::Exception {
+                                spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
+                                value: None,
+                            },
+                            retained_pins: Vec::new(),
+                        },
+                        None,
+                    );
+                }
+            }
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
 
@@ -39901,12 +39947,39 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         &mut self,
         request: &dreamvm_error::YieldingTrace4Request,
     ) -> Result<dreamvm_error::YieldingTrace4Settlement, dreamvm_error::YieldingResumeFailure> {
-        use dreamvm_error::{YieldingBuildTarget, YieldingResumeFailure, YieldingTrace4Settlement};
+        use dreamvm_error::{
+            YieldingBuildTarget, YieldingResumeFailure, YieldingTrace4Purpose,
+            YieldingTrace4Settlement,
+        };
         use dreamvm_trace::registry::{
             SelectedTraceDestination, SelectedTraceeAssociation, SelectedTraceePrepareRejection,
             SelectedTraceePublicationRejection,
         };
 
+        let tracee = match &request.target {
+            dreamvm_error::YieldingTraceTarget::Process(pid) => pid.clone(),
+            dreamvm_error::YieldingTraceTarget::Registered(name) => {
+                let name = self
+                    .resident
+                    .context
+                    .state
+                    .atom_table()
+                    .existing(name.as_str());
+                let resolved = name.as_ref().and_then(|name| {
+                    match self.resident.services().whereis_name(name) {
+                        Some(dreamvm_process::RegName::Pid(pid)) => {
+                            self.resident.services().canonical_local_pid(&pid)
+                        }
+                        Some(dreamvm_process::RegName::Port(_)) | None => None,
+                    }
+                });
+                let Some(pid) = resolved else {
+                    self.install_badarg()?;
+                    return Ok(YieldingTrace4Settlement::Raised);
+                };
+                pid
+            }
+        };
         // Build and admit the scalar terminal before taking either the trace
         // registry or target-process lock. The final publication below only
         // writes a previously built word into an admitted destination.
@@ -39916,16 +39989,51 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .prepare_resident_yielding_build_target(YieldingBuildTarget::Return)?;
         let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());
-            let count = builder.small(1)?;
-            builder.select_result(count)
+            let value = match request.purpose {
+                YieldingTrace4Purpose::Ordinary => builder.small(1)?,
+                YieldingTrace4Purpose::MatchAction { .. } => {
+                    builder.atom(erly_symbols::Atom::known("true"))?
+                }
+            };
+            builder.select_result(value)
         })
         .map_err(|_| YieldingResumeFailure::Build)?;
         let built = self.build_plan(plan, &[])?;
+        // Both boolean alternatives are immediate atoms and carry no movable
+        // result root. Prepare them before the registry lock; selection and
+        // terminal publication below cannot allocate or retire resources.
+        let mut built_false = if matches!(
+            request.purpose,
+            YieldingTrace4Purpose::MatchAction {
+                return_changed: true,
+                ..
+            }
+        ) {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.atom(erly_symbols::Atom::known("false"))?;
+                builder.select_result(value)
+            })
+            .map_err(|_| YieldingResumeFailure::Build)?;
+            Some(self.build_plan(plan, &[])?)
+        } else {
+            None
+        };
         let vm = self
             .resident
             .vm_registries
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
         let mut sessions = vm.trace.write().unwrap();
+        if let YieldingTrace4Purpose::MatchAction {
+            expected_generation,
+            ..
+        } = request.purpose
+            && dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm)
+                != expected_generation
+        {
+            drop(sessions);
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+
         let reservation = match sessions.reserve_selected_tracee(request.session_id, 1) {
             Ok(reservation) => reservation,
             Err(SelectedTraceePublicationRejection::MissingSession) => {
@@ -39939,21 +40047,28 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             }
         };
         let mut session_tracer_pin = None;
-        let proposed = if request.enable {
-            Some(match &request.destination {
+        let proposed = if request.enable
+            || matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. })
+        {
+            match &request.destination {
                 Some(dreamvm_error::YieldingTraceDestination::Process(pid)) => {
-                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(
-                        pid.clone(),
+                    Some(SelectedTraceeAssociation::Direct(
+                        SelectedTraceDestination::Process(pid.clone()),
                     ))
                 }
-                Some(dreamvm_error::YieldingTraceDestination::Port(port)) => {
-                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Port(port.clone()))
-                }
-                Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => {
+                Some(dreamvm_error::YieldingTraceDestination::Port(port)) => Some(
+                    SelectedTraceeAssociation::Direct(SelectedTraceDestination::Port(port.clone())),
+                ),
+                Some(dreamvm_error::YieldingTraceDestination::Module { module, state }) => Some(
                     SelectedTraceeAssociation::Direct(SelectedTraceDestination::Module {
                         module: module.clone(),
                         state: state.clone(),
-                    })
+                    }),
+                ),
+                None if matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. }) => {
+                    // A match action's absent source denotes OTP's nil tracer.
+                    // It clears tracee flags instead of selecting a fallback.
+                    None
                 }
                 None => {
                     let Some(handle) = sessions.selected_session_handle(request.session_id) else {
@@ -39965,43 +40080,60 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     let association =
                         SelectedTraceeAssociation::Session(std::sync::Arc::downgrade(&handle));
                     session_tracer_pin = Some(handle);
-                    association
+                    Some(association)
                 }
-            })
+            }
         } else {
             None
         };
         let port_table = self.port_table;
         let prepared = self.resident.with_resident_ops(self.heap_scope, |ops| {
-            sessions.prepare_selected_tracee_change(
-                request.session_id,
-                &request.target,
-                request.enable,
-                request.flags,
-                proposed.as_ref(),
-                selected_trace4_associations_match,
-                |old, _tracee| match old.destination() {
-                    None => Ok(false),
-                    Some(SelectedTraceDestination::Process(pid)) => Ok(ops.is_alive_observed(&pid)),
-                    Some(SelectedTraceDestination::Port(port)) => {
-                        Ok(port_table.is_port_open(&port).unwrap_or(false))
+            let tracer_enabled = |old: &SelectedTraceeAssociation, _tracee: &DreamPid| match old
+                .destination()
+            {
+                None => Ok(false),
+                Some(SelectedTraceDestination::Process(pid)) => Ok(ops.is_alive_observed(&pid)),
+                Some(SelectedTraceDestination::Port(port)) => {
+                    Ok(port_table.is_port_open(&port).unwrap_or(false))
+                }
+                Some(SelectedTraceDestination::Module { module, state }) => {
+                    if module.as_str() != "erl_tracer" {
+                        return Err(());
                     }
-                    Some(SelectedTraceDestination::Module { module, state }) => {
-                        if module.as_str() != "erl_tracer" {
-                            return Err(());
-                        }
-                        let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
-                        match (pid, port) {
-                            (Some(pid), None) => Ok(ops.is_alive_observed(&pid)),
-                            (None, Some(port)) => {
-                                Ok(port_table.is_port_open(&port).unwrap_or(false))
-                            }
-                            (None, None) => Ok(false),
-                            (Some(_), Some(_)) => Err(()),
-                        }
+                    let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
+                    match (pid, port) {
+                        (Some(pid), None) => Ok(ops.is_alive_observed(&pid)),
+                        (None, Some(port)) => Ok(port_table.is_port_open(&port).unwrap_or(false)),
+                        (None, None) => Ok(false),
+                        (Some(_), Some(_)) => Err(()),
                     }
-                },
-            )
+                }
+            };
+            match request.purpose {
+                YieldingTrace4Purpose::Ordinary => sessions.prepare_selected_tracee_change(
+                    request.session_id,
+                    &tracee,
+                    request.enable,
+                    request.flags,
+                    proposed.as_ref(),
+                    selected_trace4_associations_match,
+                    tracer_enabled,
+                ),
+                YieldingTrace4Purpose::MatchAction {
+                    disable,
+                    return_changed,
+                    ..
+                } => sessions.prepare_selected_tracee_delta(
+                    request.session_id,
+                    &tracee,
+                    disable,
+                    request.flags,
+                    return_changed,
+                    proposed.as_ref(),
+                    selected_trace4_associations_match,
+                    tracer_enabled,
+                ),
+            }
         });
         let prepared = match prepared {
             Ok(prepared) => prepared,
@@ -40026,6 +40158,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 drop(reservation);
                 drop(session_tracer_pin);
                 drop(proposed);
+                if matches!(request.purpose, YieldingTrace4Purpose::MatchAction { .. }) {
+                    self.install_badarg()?;
+                    return Ok(YieldingTrace4Settlement::Raised);
+                }
                 return Err(YieldingResumeFailure::BackendInvariant);
             }
             Err(SelectedTraceePrepareRejection::Probe(())) => {
@@ -40036,12 +40172,26 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 return Err(YieldingResumeFailure::BackendInvariant);
             }
         };
-        let publication_target = request.target.clone();
+        let built = if matches!(
+            request.purpose,
+            YieldingTrace4Purpose::MatchAction {
+                return_changed: true,
+                ..
+            }
+        ) && !prepared.changed
+        {
+            built_false
+                .take()
+                .expect("changed-result admission prepares both boolean terminals")
+        } else {
+            built
+        };
+        let publication_target = tracee.clone();
         let aggregate_flags = prepared.aggregate_process_flags;
         let (resident, task, heap_scope) =
             (&mut self.resident, &mut self.task, &mut self.heap_scope);
         let applied = resident.with_resident_ops(heap_scope, |ops| {
-            ops.with_selected_tracee_aggregate(&request.target, aggregate_flags, || {
+            ops.with_selected_tracee_aggregate(&tracee, aggregate_flags, || {
                 task.interp
                     .resident_yielding_build_result_partition(target)
                     .publish(built);
@@ -40064,7 +40214,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         drop(session_tracer_pin);
         drop(proposed);
         drop(displaced);
-        if request.target == self.task.interp.pid {
+        if tracee == self.task.interp.pid {
             self.task
                 .interp
                 .refresh_selected_current_trace_flags(aggregate_flags);

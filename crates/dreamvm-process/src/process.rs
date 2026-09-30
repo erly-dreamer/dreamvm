@@ -2673,29 +2673,47 @@ impl SpawnDefaultsStore {
         })
     }
 
-    /// Prepare a system-flag default snapshot before admitting its prior result.
+    /// Prepare a default update and prior result outside the writer lock.
     ///
-    /// The writer lock orders this call with every default update. A failed
-    /// result leaves the current snapshot and generation unchanged.
-    pub fn commit_system_flag_after<R, E>(
+    /// Preparation may allocate or reenter this store. An intervening writer
+    /// retries against its current generation. Installation only publishes the
+    /// prepared terminal; refusal leaves the snapshot and generation unchanged.
+    pub fn commit_system_flag_after<C, R, E>(
         &self,
-        update: impl FnOnce(&mut SpawnDefaults),
-        admit_prior: impl FnOnce(&SpawnDefaults) -> Result<R, E>,
+        mut update: impl FnMut(&mut SpawnDefaults),
+        mut prepare: impl FnMut(&SpawnDefaults) -> Result<C, E>,
+        install: impl FnOnce(C) -> Result<R, E>,
     ) -> Result<R, E> {
-        let _writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prior = self.current.load_full();
-        let mut next = prior.as_ref().clone();
-        update(&mut next);
-        let next = Arc::new(next);
-        let result = admit_prior(&prior)?;
-        self.current.store(next);
-        self.generation.fetch_add(1, Ordering::Release);
-        Ok(result)
+        loop {
+            let (prior, generation) = {
+                let _writer = self
+                    .writer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    self.current.load_full(),
+                    self.generation.load(Ordering::Relaxed),
+                )
+            };
+            let mut next = prior.as_ref().clone();
+            update(&mut next);
+            let next = Arc::new(next);
+            let prepared = prepare(&prior)?;
+            let writer = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.generation.load(Ordering::Relaxed) != generation {
+                drop(writer);
+                drop(prepared);
+                continue;
+            }
+            let result = install(prepared)?;
+            self.current.store(next);
+            self.generation.fetch_add(1, Ordering::Release);
+            return Ok(result);
+        }
     }
-
     /// Mutate and publish one coherent snapshot.
     pub fn with_mut<T>(&self, f: impl FnOnce(&mut SpawnDefaults) -> T) -> T {
         let _writer = self
@@ -9326,6 +9344,36 @@ mod migration_tests {
     use dreamvm_term::OwnedTermCohort;
 
     #[test]
+    fn system_flag_default_preparation_reentry_retries_current_snapshot() {
+        let defaults = SpawnDefaultsStore::new();
+        let mut first = true;
+        let prior = defaults
+            .commit_system_flag_after(
+                |next| next.backtrace_depth = 11,
+                |prior| {
+                    if first {
+                        first = false;
+                        defaults.with_mut(|next| next.backtrace_depth = 7);
+                    }
+                    Ok::<_, core::convert::Infallible>(prior.backtrace_depth)
+                },
+                Ok,
+            )
+            .expect("reentrant preparation completes");
+        assert_eq!(prior, 7);
+        assert_eq!(defaults.get().backtrace_depth, 11);
+        let generation = defaults.generation.load(Ordering::Acquire);
+        let refused = defaults.commit_system_flag_after(
+            |next| next.backtrace_depth = 13,
+            |prior| Ok::<_, &str>(prior.backtrace_depth),
+            |_| Err::<(), _>("publication refusal"),
+        );
+        assert_eq!(refused, Err("publication refusal"));
+        assert_eq!(defaults.get().backtrace_depth, 11);
+        assert_eq!(defaults.generation.load(Ordering::Acquire), generation);
+    }
+
+    #[test]
     fn system_flag_default_result_refusal_preserves_snapshot_and_generation() {
         let defaults = SpawnDefaultsStore::new();
         let before = defaults.get();
@@ -9336,6 +9384,7 @@ mod migration_tests {
                 assert_eq!(prior.backtrace_depth, before.backtrace_depth);
                 Err::<(), _>("terminal refusal")
             },
+            Ok,
         );
         assert_eq!(refused, Err("terminal refusal"));
         assert_eq!(defaults.get().backtrace_depth, before.backtrace_depth);
@@ -9344,13 +9393,13 @@ mod migration_tests {
             .commit_system_flag_after(
                 |next| next.backtrace_depth = 11,
                 |prior| Ok::<_, Infallible>(prior.backtrace_depth),
+                Ok,
             )
             .expect("accepted prior value");
         assert_eq!(accepted, before.backtrace_depth);
         assert_eq!(defaults.get().backtrace_depth, 11);
         assert_eq!(defaults.generation.load(Ordering::Acquire), generation + 1);
     }
-
     fn publish_signal_recipe(
         process: &mut Process,
         heap: &mut ProcessHeap,
