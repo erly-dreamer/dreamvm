@@ -228,6 +228,38 @@ pub struct PeerConnection {
     retained_projection: Option<PreparedInboundEvent>,
 }
 
+/// Admission failure for an identity-only group-leader control.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum GroupLeaderControlFailure {
+    /// No frame was enqueued because notification storage was unavailable.
+    NotificationStorage,
+    /// The exact operation remains uninstalled and may retry resource refusal.
+    BeforeEnqueue(DistError),
+    /// The frame was enqueued; transport failure must not replay it.
+    Installed(DistError),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl GroupLeaderControlFailure {
+    /// Whether a resource refusal leaves this valid control retryable.
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::NotificationStorage
+                | Self::BeforeEnqueue(DistError::DynamicNameAdoptionPending)
+                | Self::BeforeEnqueue(DistError::Connection(
+                    erly_erldist_tokio::DistTokioError::WriteBufferFull { .. }
+                ))
+                | Self::BeforeEnqueue(DistError::Tls(
+                    erly_erldist_tls_tokio::TlsDistTokioError::WriteBufferFull { .. }
+                ))
+        )
+    }
+}
+
 /// Failure to commit one selected prepared send to its exact live peer.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -1579,12 +1611,36 @@ impl PeerConnection {
     /// output accounting share the ordinary control-message transaction.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn send_group_leader(&mut self, leader: &DreamPid, target: &DreamPid) -> Result<(), DistError> {
-        self.ensure_routable()?;
-        self.dispatch_control(DistMessage::GroupLeader {
-            from: leader.to_erly(),
-            to: target.to_erly(),
-        })
+    pub fn send_group_leader(
+        &mut self,
+        requester: &DreamPid,
+        leader: &DreamPid,
+        target: &DreamPid,
+    ) -> Result<(), GroupLeaderControlFailure> {
+        self.ensure_routable()
+            .map_err(GroupLeaderControlFailure::BeforeEnqueue)?;
+        self.out_queue
+            .reserve_prepared_frame_notifications(Some(requester))
+            .map_err(|_| GroupLeaderControlFailure::NotificationStorage)?;
+        let pending_before = self.conn.pending_write_bytes();
+        self.conn
+            .enqueue(DistMessage::GroupLeader {
+                from: leader.to_erly(),
+                to: target.to_erly(),
+            })
+            .map_err(GroupLeaderControlFailure::BeforeEnqueue)?;
+        let queued = self
+            .conn
+            .pending_write_bytes()
+            .saturating_sub(pending_before) as u64;
+        self.out_queue
+            .note_group_leader_control_queued(requester, queued);
+        self.conn
+            .try_flush()
+            .map_err(GroupLeaderControlFailure::Installed)?;
+        self.out_queue
+            .reconcile_flushed(self.conn.pending_write_bytes() as u64);
+        Ok(())
     }
 
     /// Publish one already encoded selected `DOP_EXIT2` control operation.

@@ -19,6 +19,14 @@ adds the VM-specific term conversion, process-signal projection, local-node
 identity handling, accounting, and backpressure needed to connect that protocol
 to the rest of the runtime.
 
+Group-leader controls use the same connection encoder and output byte account
+as other distribution messages. Their admission distinguishes an uninstalled
+resource refusal from a transport failure after enqueue. The former retains
+the caller-owned FIFO head; the latter consumes it once. Notification storage
+is reserved before enqueue. Unlike system-originated control traffic, this
+operation carries the issuing process identity and joins the existing
+park/resume list even when the output queue was already busy.
+
 ## Responsibilities
 
 ### Connections and handshakes

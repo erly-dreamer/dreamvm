@@ -638,15 +638,21 @@ pub struct PendingDistGroupLeader {
     pub leader: Pid,
     /// Canonical target identity, the `To` field of `DOP_GROUP_LEADER`.
     pub target: Pid,
+    /// Exact issuing process, retained for output-queue suspension.
+    pub requester: Pid,
+    /// Unique admission completion owned by the current native trap.
+    pub completion: dreamvm_resources::group_leader::GroupLeaderAdmissionAck,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingDistGroupLeader {
     fn assert_gc_field_contract(&self) {
-        let Self { target_node, leader, target } = self;
+        let Self { target_node, leader, target, requester, completion } = self;
         let _: &NodeName = target_node;
         let _: &Pid = leader;
         let _: &Pid = target;
+        let _: &Pid = requester;
+        let _: &dreamvm_resources::group_leader::GroupLeaderAdmissionAck = completion;
     }
 }
 
@@ -8513,10 +8519,11 @@ impl ProcessState {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn prepare_dist_group_leader(
-        &mut self, target_node: NodeName, leader: Pid, target: Pid,
+        &mut self, target_node: NodeName, leader: Pid, target: Pid, requester: Pid,
+        completion: dreamvm_resources::group_leader::GroupLeaderAdmissionAck,
     ) -> Result<PendingDistGroupLeader, ()> {
         self.pending_dist_group_leaders.try_reserve(1).map_err(|_| ())?;
-        Ok(PendingDistGroupLeader { target_node, leader, target })
+        Ok(PendingDistGroupLeader { target_node, leader, target, requester, completion })
     }
 
     /// Publish one admitted identity-only control without allocation.

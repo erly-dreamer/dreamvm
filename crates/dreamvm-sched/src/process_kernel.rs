@@ -2117,6 +2117,10 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum PreparedSelectedProcessBifRelationship {
+    GroupLeader {
+        operation: dreamvm_process::PendingDistGroupLeader,
+        connect: Option<dreamvm_resources::connect_queue::PreparedAutoConnect>,
+    },
     Allocator {
         requests: Vec<(std::sync::mpsc::Sender<SubstrateQuery>, Arc<tokio::sync::Notify>, SubstrateQuery)>,
     },
@@ -33915,18 +33919,53 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } else {
                 None
             };
+            struct Completion;
+            impl dreamvm_error::ResumeRecipe for Completion {
+                fn resume(
+                    self: Box<Self>,
+                    context: &mut dreamvm_error::ResumeContext<'_>,
+                ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure>
+                {
+                    context.return_term_or_retry(self, |builder, roots| {
+                        if !roots.is_empty() {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        }
+                        let result = builder.atom(erly_symbols::Atom::known("true"))?;
+                        builder.select_result(result)
+                    })
+                }
+            }
+            let (ack, wait) = dreamvm_resources::group_leader::GroupLeaderAdmissionAck::channel();
+            let requester = self.process().pid.clone();
             let operation = self
                 .context
                 .state
-                .prepare_dist_group_leader(target_node, leader, target)
+                .prepare_dist_group_leader(target_node, leader, target, requester, ack)
                 .map_err(|_| Failure::TerminalInstall)?;
-            task.interp
-                .finish_direct_process_bif_return_atom(heap_scope, call, &yes)?;
-            if let Some(connect) = connect {
-                connect.commit();
-            }
-            self.context.state.commit_dist_group_leader(operation);
-            return Ok(RunningSelectedProcessBifSettlement::Continue);
+            let containment = self.prepare_running_process_bif_postpublication_containment()?;
+            let recipe = Box::new(Completion);
+            let future: dreamvm_error::TrapFuture = Box::pin(async move {
+                wait.await;
+                dreamvm_error::TrapCompletion::Resume(recipe)
+            });
+            let effect = PreparedSelectedProcessBifEffect {
+                request: None,
+                failure_reply: None,
+                pg_request: None,
+                trace_delivered: None,
+                relationship: Some(PreparedSelectedProcessBifRelationship::GroupLeader {
+                    operation,
+                    connect,
+                }),
+            };
+            return Ok(RunningSelectedProcessBifSettlement::Trap {
+                call,
+                future,
+                publication: Some(PreparedSelectedProcessBifPublication {
+                    effect,
+                    containment,
+                }),
+            });
         }
         if target == self.process().pid {
             task.interp
@@ -38591,6 +38630,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } = effect;
         if let Some(relationship) = relationship {
             match relationship {
+                PreparedSelectedProcessBifRelationship::GroupLeader { operation, connect } => {
+                    if let Some(connect) = connect { connect.commit(); }
+                    self.context.state.commit_dist_group_leader(operation);
+                }
                 PreparedSelectedProcessBifRelationship::Allocator { requests } => {
                     for (sender, notify, request) in requests {
                         sender.send(request).map_err(|_| ())?;

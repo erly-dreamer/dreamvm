@@ -121,6 +121,7 @@ mod error;
 pub mod fault_inject;
 pub mod http_delivery;
 #[doc(hidden)]
+pub mod group_leader;
 pub mod inet_control;
 pub mod io_accounting;
 #[doc(hidden)]

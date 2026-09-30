@@ -669,6 +669,7 @@ impl DistributionRuntime {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 WorkerDistOp::GroupLeaders(batch) => {
                     crate::driver::flush_dist_group_leaders(&mut self.node, batch, scheduler).await;
+                    return drained;
                 }
                 WorkerDistOp::Exits(batch) => {
                     let inbox = scheduler.dist_inbox_sender();
@@ -767,6 +768,7 @@ impl DistributionRuntime {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 WorkerDistOp::GroupLeaders(batch) => {
                     crate::driver::flush_dist_group_leaders(&mut self.node, batch, scheduler).await;
+                    return drained;
                 }
                 WorkerDistOp::Exits(batch) => {
                     let inbox = scheduler.dist_inbox_sender();

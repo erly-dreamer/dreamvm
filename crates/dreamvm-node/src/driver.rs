@@ -2202,10 +2202,18 @@ impl DreamNode {
             flush_pending_off_vm_remote_channel_monitors(self, scheduler).await;
             flush_pending_dist_monitors(self, scheduler).await;
             flush_pending_dist_sends(self, scheduler).await;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if !self.selected_dist_outbound_pending() {
+                let pending = scheduler.dist_outbox().take_group_leaders();
+                flush_dist_group_leaders(self, pending, scheduler).await;
+            }
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if self.selected_dist_send_pending() {
             self.drive_selected_dist_send_once(scheduler);
+        } else if self.selected_dist_group_leader_pending() {
+            drain_beam_connect_requests(self, scheduler).await;
+            self.drive_selected_dist_group_leader_once(scheduler);
         } else if self.selected_dist_spawn_pending() {
             self.drive_selected_dist_spawn_once(scheduler);
         } else if self.selected_dist_spawn_reply_pending() {
@@ -2219,11 +2227,6 @@ impl DreamNode {
         if admit_later_outbound {
             flush_pending_off_vm_remote_channel_demonitors(self, scheduler).await;
             flush_pending_dist_demonitors(self, scheduler).await;
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                let pending = scheduler.dist_outbox().take_group_leaders();
-                flush_dist_group_leaders(self, pending, scheduler).await;
-            }
             flush_pending_dist_exits(self, scheduler).await;
             flush_pending_dist_spawn_requests(self, scheduler).await;
             flush_pending_dist_spawn_req_replies(self, scheduler).await;
@@ -2861,8 +2864,63 @@ impl DreamNode {
     #[must_use]
     pub(crate) fn selected_dist_outbound_pending(&self) -> bool {
         self.selected_dist_send_pending()
+            || self.selected_dist_group_leader_pending()
             || self.selected_dist_spawn_pending()
             || self.selected_dist_spawn_reply_pending()
+    }
+
+    #[must_use]
+    pub(crate) fn selected_dist_group_leader_pending(&self) -> bool {
+        self.selected_dist_group_leader_head.is_some()
+            || self
+                .selected_dist_group_leader_ingress
+                .as_ref()
+                .is_some_and(|pending| !pending.as_slice().is_empty())
+    }
+
+    /// Advance exactly one canonical control while preserving resource refusals.
+    pub(crate) fn drive_selected_dist_group_leader_once(&mut self, scheduler: &mut Scheduler) {
+        if self.selected_dist_group_leader_head.is_none() {
+            self.selected_dist_group_leader_head = self
+                .selected_dist_group_leader_ingress
+                .as_mut()
+                .and_then(Iterator::next);
+        }
+        let Some(head) = self.selected_dist_group_leader_head.take() else {
+            self.selected_dist_group_leader_ingress = None;
+            return;
+        };
+        if head.completion.is_cancelled() {
+            drop(head);
+        } else if !self.is_connected(&head.target_node)
+            && scheduler.connect_state().is_pending(&head.target_node)
+        {
+            self.selected_dist_group_leader_head = Some(head);
+        } else {
+            match self.send_group_leader(&head) {
+                Err(error) if error.is_retryable() => self.selected_dist_group_leader_head = Some(head),
+                result => {
+                    let inbox = scheduler.dist_inbox_sender();
+                    // Publish park/resume notices before waking the native trap.
+                    // An installed failure never replays its control frame.
+                    self.drain_busy_dist_suspends(&inbox);
+                    if let Err(error) = result {
+                        quarantine_uncertain_connection(self, &head.target_node, &inbox);
+                        tracing::debug!(target: "dreamvm_node::group_leader", peer = %head.target_node, ?error, "group control retired after connection failure");
+                    }
+                    self.drain_busy_dist_resumes(&inbox);
+                    head.completion.complete();
+                }
+            }
+        }
+        if self.selected_dist_group_leader_head.is_none()
+            && self
+                .selected_dist_group_leader_ingress
+                .as_ref()
+                .is_some_and(|pending| pending.as_slice().is_empty())
+        {
+            self.selected_dist_group_leader_ingress = None;
+        }
     }
 
     /// Advance one bounded step of the sole selected distribution FIFO head.
@@ -3291,23 +3349,19 @@ fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler
 /// exact automatic-connect admission. This batch survives the bounded worker
 /// channel transfer; transport failure retires the uncertain peer once.
 #[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) async fn flush_dist_group_leaders(
+pub(crate) fn flush_dist_group_leaders(
     node: &mut DreamNode,
     pending: Vec<dreamvm_process::PendingDistGroupLeader>,
-    scheduler: &mut Scheduler,
-) {
-    if pending.is_empty() {
-        return;
+    _scheduler: &mut Scheduler,
+) -> std::future::Ready<()> {
+    if !pending.is_empty() {
+        assert!(
+            !node.selected_dist_outbound_pending(),
+            "a later control batch cannot pass the durable outbound head"
+        );
+        node.selected_dist_group_leader_ingress = Some(pending.into_iter());
     }
-    drain_beam_connect_requests(node, scheduler).await;
-    let inbox = scheduler.dist_inbox_sender();
-    for entry in pending {
-        if let Err(error) = node.send_group_leader(&entry.target_node, &entry.leader, &entry.target)
-        {
-            quarantine_uncertain_connection(node, &entry.target_node, &inbox);
-            tracing::debug!(target: "dreamvm_node::group_leader", peer = %entry.target_node, %error, "group-leader control preparation failed; peer retired");
-        }
-    }
+    std::future::ready(())
 }
 
 /// Drain `pending_dist_exits` and route each via `DreamNode::send_exit2`

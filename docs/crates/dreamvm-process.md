@@ -2119,8 +2119,16 @@ same receipt without a second result owner. Reference detachment uses the
 issuing call's complete root inventory before request publication.
 
 Remote group-leader operations reserve a rootless canonical identity control
-and the calling VM's automatic-connect admission before installing `true`.
+and the calling VM's automatic-connect admission before arming the existing
+native trap. Outbox publication follows exact trap-holder admission. Its unique
+receipt wakes that same caller only after control installation or a settled
+missing peer. The caller's original arguments, module owner, generation, and
+return site remain in the current native holder throughout admission retries.
 The distribution driver claims that same operation from every worker home and
-encodes `DOP_GROUP_LEADER` on the exact peer connection. A nondistributed VM or
-unavailable peer is a successful no-op, matching OTP's remote control contract.
-An external target naming this VM raises `badarg` instead of naming a resident.
+retains one FIFO head on frame-capacity or notification-storage refusal.
+Cancellation before installation retires the head; an installed transport
+failure never replays it. The current distribution byte account parks both a
+watermark-crossing and an already-busy group-control caller, and publishes those
+notices before waking its trap. A nondistributed VM or unavailable peer returns
+`true`, matching OTP's remote control contract. An external target naming this
+VM raises `badarg` instead of naming a resident.

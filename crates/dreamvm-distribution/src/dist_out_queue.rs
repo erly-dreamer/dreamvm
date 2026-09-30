@@ -335,6 +335,24 @@ impl DistOutQueue {
         self.parks.push((from.clone(), dist_port.clone()));
     }
 
+    /// Account one suspending group control, including an already-busy queue.
+    ///
+    /// The current admission reserves the park, monitor, and resume storage
+    /// before this callback-free terminal. OTP's group-leader control uses
+    /// `no_suspend = 0`, so every caller of a busy queue joins its park list.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn note_group_leader_control_queued(&mut self, from: &DreamPid, len: u64) {
+        self.shared.enqueue(len);
+        if !self.shared.is_busy() {
+            return;
+        }
+        let Some(port) = self.dist_port.as_ref() else {
+            return;
+        };
+        self.suspends.push((from.clone(), port.clone()));
+        self.parks.push((from.clone(), port.clone()));
+    }
+
     /// Drain `len` flushed wire bytes under the accumulating producer model (a
     /// [`crate::PeerConnection`] `try_flush` moved `len` bytes onto the socket),
     /// recording a resume when the queue drains below `+zdbbl / 2`.

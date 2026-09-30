@@ -516,6 +516,12 @@ pub struct DreamNode {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) selected_dist_send_ingress:
         Option<std::vec::IntoIter<crate::driver::DetachedOwnedDistSend>>,
+    /// Durable rootless group-control ingress, claimed without reallocating.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) selected_dist_group_leader_ingress: Option<std::vec::IntoIter<dreamvm_process::PendingDistGroupLeader>>,
+    /// The sole uninstalled group-control head across resource refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) selected_dist_group_leader_head: Option<dreamvm_process::PendingDistGroupLeader>,
     /// Sole selected send head, retained across bounded encoder and transport
     /// drive calls. While present, no later distribution operation may pass it.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1113,6 +1119,10 @@ impl DreamNode {
             pool: HashMap::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_dist_send_ingress: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dist_group_leader_ingress: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dist_group_leader_head: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_dist_send_head: None,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -3633,16 +3643,13 @@ impl DreamNode {
     #[doc(hidden)]
     pub(crate) fn send_group_leader(
         &mut self,
-        peer: &NodeName,
-        leader: &DreamPid,
-        target: &DreamPid,
-    ) -> Result<bool, NodeCoordError> {
-        let Some(peer) = self.pool.get_mut(peer) else {
+        operation: &dreamvm_process::PendingDistGroupLeader,
+    ) -> Result<bool, dreamvm_distribution::client::GroupLeaderControlFailure> {
+        let Some(peer) = self.pool.get_mut(&operation.target_node) else {
             return Ok(false);
         };
         peer.conn
-            .send_group_leader(leader, target)
-            .map_err(NodeCoordError::Transport)?;
+            .send_group_leader(&operation.requester, &operation.leader, &operation.target)?;
         Ok(true)
     }
 

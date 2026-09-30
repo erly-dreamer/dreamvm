@@ -24,6 +24,12 @@ The mutation queue is capped at 1024 pending requests per VM. Saturation is
 reported loudly as `system_limit` rather than allowing control traffic to grow
 memory without bound while the runtime owner is delayed.
 
+The group-leader admission receipt is a unique scalar producer/wait pair.
+It carries no process word, heap, or scheduler lease. The current native trap
+owns the wait, and the distribution FIFO owns the producer until frame
+installation or best-effort retirement. Receiver cancellation is visible before
+enqueue, so a retired issuing call cannot publish a new control operation.
+
 ## Cross-scheduler coordination
 
 `cross_sched` owns the runtime-neutral transport and activity primitives shared
