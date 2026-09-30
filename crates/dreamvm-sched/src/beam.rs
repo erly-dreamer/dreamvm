@@ -8342,9 +8342,7 @@ mod tests {
 
         scheduler
             .test_with_resident_mut_preserving_membership(&parked, |process| {
-                process.push_signal(dreamvm_process::Signal::Link {
-                    from: linker.clone(),
-                });
+                process.push_signal(dreamvm_process::Signal::link(linker.clone()));
             })
             .expect("freshly spawned resident");
 
@@ -11127,7 +11125,7 @@ mod tests {
                     .expect("link routed through the target producer")
             })
             .expect("sibling link target");
-        assert!(matches!(signal, Signal::Link { from } if from == linker));
+        assert!(matches!(signal, Signal::Link { from, .. } if from == linker));
         assert!(
             primary.dist_outbox().take_relationship_noprocs().is_empty(),
             "a live sibling target must not produce noproc"

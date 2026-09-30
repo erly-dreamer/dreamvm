@@ -146,9 +146,7 @@ fn flood_link_signals(sched: &mut Scheduler, pid: &DreamPid, count: u32) {
     sched
         .test_with_resident_mut_preserving_membership(pid, |process| {
             for i in 0..count {
-                process.push_signal(Signal::Link {
-                    from: sender_pid(1000 + i),
-                });
+                process.push_signal(Signal::link(sender_pid(1000 + i)));
             }
         })
         .expect("target must be resident");

@@ -4013,13 +4013,13 @@ impl ResidentSignalFoldHolder {
 /// `monitors_out`. Whatever removes the relationship removes its priority mark
 /// in the same step.
 pub struct ProcessRareState {
-    /// Process-local sequential-trace Lamport clock.
+    /// Process-local sequential-trace Lamport counter.
     ///
-    /// Materialized with the first token because tokenless processes never
-    /// consult or advance it.
-    pub(crate) seq_trace_clock: i64,
+    /// The full unsigned counter survives token clearing. Token publication
+    /// projects its signed sixty-bit value, matching OTP's `make_small`.
+    pub(crate) seq_trace_clock: u64,
     /// Serial observed at the most recent token-carrying receive.
-    pub(crate) seq_trace_lastcnt: i64,
+    pub(crate) seq_trace_lastcnt: u64,
     /// Exact VM generation that produced the retained sequential counters.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) seq_trace_counter_generation: Option<crate::seq_trace_generation::SeqTraceGenerationStamp>,
@@ -4372,8 +4372,8 @@ impl ProcessRareState {
             fiber_wake_timer,
         } = self;
 
-        let _: &i64 = seq_trace_clock;
-        let _: &i64 = seq_trace_lastcnt;
+        let _: &u64 = seq_trace_clock;
+        let _: &u64 = seq_trace_lastcnt;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<crate::seq_trace_generation::SeqTraceGenerationStamp> = seq_trace_counter_generation;
         let _: &Option<PendingWorkLimits> = pending_work_limits;
@@ -5134,14 +5134,14 @@ impl CodePin {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PreparedResidentSeqTraceExit {
     token: ResidentSeqTraceToken,
-    clock: i64,
+    clock: u64,
 }
 
 /// One selected send token prepared without advancing process state.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PreparedResidentSeqTraceSend {
     token: ResidentSeqTraceToken,
-    clock: i64,
+    clock: u64,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5831,7 +5831,7 @@ impl Process {
         let (prior_clock, lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
             (rare.seq_trace_clock, rare.seq_trace_lastcnt)
         });
-        let clock = prior_clock.saturating_add(1);
+        let clock = prior_clock.wrapping_add(1);
         let prepared = token.prepared_for_send(sender, clock, lastcnt);
         let output = use_token(Some(&prepared))?;
         self.rare_mut().seq_trace_counter_generation = prepared.fanout_parts().1.generation_stamp();
@@ -5850,7 +5850,7 @@ impl Process {
         let (prior_clock, lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
             (rare.seq_trace_clock, rare.seq_trace_lastcnt)
         });
-        let clock = prior_clock.saturating_add(1);
+        let clock = prior_clock.wrapping_add(1);
         Some(PreparedResidentSeqTraceSend {
             token: token.prepared_for_send(sender, clock, lastcnt),
             clock,
@@ -6588,7 +6588,7 @@ impl Process {
         let (prior_clock, lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
             (rare.seq_trace_clock, rare.seq_trace_lastcnt)
         });
-        let clock = prior_clock.saturating_add(1);
+        let clock = prior_clock.wrapping_add(1);
         Some(PreparedResidentSeqTraceExit {
             token: token.prepared_for_send(self.pid.clone(), clock, lastcnt),
             clock,
@@ -8151,6 +8151,23 @@ impl Process {
         }
     }
 
+    /// Admit only the seats a lexical link can add for its exact peer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_process_link_change(
+        &mut self,
+        target: &Pid,
+        priority: bool,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if !self.selected_process_link_state(target).0 {
+            return self.try_reserve_selected_process_link_options(priority);
+        }
+        if priority && !self.rare_opt().is_some_and(|rare| rare.priority_links.contains(target)) {
+            self.rare_mut().priority_links.try_reserve(1)?;
+        }
+        Ok(())
+    }
+
     /// Remove one selected link half after a dead route or exact unlink.
     ///
     /// This rollback is allocation-free and clears every relationship marker
@@ -8192,7 +8209,9 @@ impl Process {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn commit_selected_process_unlink(&mut self, target: Pid, id: u64) {
-        let displaced = self.rare_mut().links_unlinking.insert(target, id);
+        let rare = self.rare_mut();
+        rare.priority_links.remove(&target);
+        let displaced = rare.links_unlinking.insert(target, id);
         assert!(
             displaced.is_none(),
             "one selected peer cannot carry two concurrent unlink identifiers"
@@ -9615,7 +9634,7 @@ mod migration_tests {
             trace_token: None,
             priority: false,
         });
-        process.push_signal(Signal::Link { from: from.clone() });
+        process.push_signal(Signal::link(from.clone()));
         let ResidentSignalFoldAdmission::Accepted(request) =
             process.admit_next_resident_signal_fold()
         else {
@@ -9632,7 +9651,7 @@ mod migration_tests {
         let counts = process.execution_root_counts();
         assert_eq!(counts.get(ProcessExecutionRootKind::ResidentSignalFold), 0);
         assert_eq!(counts.get(ProcessExecutionRootKind::InboxMessage), 1);
-        assert!(matches!(process.next_signal(), Some(Signal::Link { from: peer }) if peer == from));
+        assert!(matches!(process.next_signal(), Some(Signal::Link { from: peer, .. }) if peer == from));
     }
 
     #[test]
@@ -10311,6 +10330,32 @@ mod migration_tests {
         assert_eq!(process.rare_opt().unwrap().seq_trace_clock, 0);
         assert_eq!(process.rare_opt().unwrap().seq_trace_lastcnt, 0);
         assert!(process.rare_opt().unwrap().seq_trace_counter_generation.is_none());
+    }
+
+    #[test]
+    fn resident_seq_trace_send_projects_signed_sixty_bits_and_retains_full_counter() {
+        let mut fixture = process_admission();
+        let proof = dreamvm_term::execution_word_proof();
+        let process = fixture.0.process_mut();
+        process.flags.seq_trace_token = Some(ResidentSeqTraceToken::fixture(
+            proof.small(17).expect("small label"), 0, 0,
+        ));
+        let mask = (1_u64 << 60) - 1;
+        process.rare_mut().seq_trace_clock = mask;
+        process.rare_mut().seq_trace_lastcnt = mask;
+        let serials = process.with_prepared_resident_seq_trace_for_send(|token| {
+            Ok::<_, ()>(token.expect("the source has one token").serial_pair())
+        }).expect("the prepared source commits");
+        assert_eq!(serials, (-1, 0));
+        assert_eq!(process.rare_opt().unwrap().seq_trace_clock, 1_u64 << 60);
+        let token = ResidentSeqTraceToken::fixture(proof.small(17).unwrap(), 0, -1);
+        assert_eq!(crate::inbox::ResidentSeqTraceMetadata::snapshot(&token).arriving_serial(), mask);
+        process.rare_mut().seq_trace_clock = u64::MAX;
+        process.with_prepared_resident_seq_trace_for_send(|token| {
+            assert_eq!(token.expect("the source token remains active").serial_pair(), (-1, 0));
+            Ok::<_, ()>(())
+        }).expect("the full Uint wraps without saturation");
+        assert_eq!(process.rare_opt().unwrap().seq_trace_clock, 0);
     }
 
     #[test]

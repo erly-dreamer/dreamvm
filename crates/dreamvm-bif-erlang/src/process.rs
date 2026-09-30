@@ -1621,6 +1621,96 @@ fn bif_is_process_alive_selected<'call>(
 // erlang:link/1
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_link_priority(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
+    let mut priority = false;
+    let mut failure = None;
+    let end = args.with_term_ref(1, |options| {
+        options.visit_list(usize::MAX, |item| {
+            let TermRefListItem::Element(option) = item else {
+                failure = Some(ExceptionSpec::BadOption);
+                return false;
+            };
+            match option.as_atom() {
+                Ok(Some(atom)) if atom.as_str() == "priority" => priority = true,
+                Ok(_) => {
+                    failure = Some(ExceptionSpec::BadOption);
+                    return false;
+                }
+                Err(error) => {
+                    failure = Some(crate::arith::selected_projection_exception(error));
+                    return false;
+                }
+            }
+            true
+        })
+    }).map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(failure) = failure { return Err(failure); }
+    if !matches!(end, TermRefListVisit::Proper { .. }) {
+        return Err(ExceptionSpec::BadOption);
+    }
+    Ok(priority)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_relationship<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    options: bool,
+    unlink: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let priority = if options { selected_link_priority(args) } else { Ok(false) };
+    let (target, priority) = match priority {
+        Err(error) => (Err(error), false),
+        Ok(priority) => {
+            let target = args.with_term_ref(0, |value| value.as_pid())
+                .map_err(crate::arith::selected_access_exception)
+                .and_then(|target| target.map_err(crate::arith::selected_projection_exception))
+                .and_then(|target| target.ok_or(ExceptionSpec::Badarg));
+            (target, priority)
+        }
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(error) => return selected_process_observation_install_failure(call, error),
+    };
+    process.select_relationship_attempt(target, priority, unlink)
+        .expect("one relationship call retains one lexical decision");
+    outcome
+}
+
+/// Link to a process with ordered target admission and OTP process tracing.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "link", arity = 1, cost = 2, wants_process = true)]
+fn bif_link_1_selected<'call>(
+    _caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_relationship(call, args, process, false, false)
+}
+
+/// Link with OTP's priority option and exact `badopt` validation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "link", arity = 2, cost = 2, wants_process = true)]
+fn bif_link_2_selected<'call>(
+    _caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_relationship(call, args, process, true, false)
+}
+
+/// Begin an ordered unlink, retaining correlation until its acknowledgement.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "unlink", arity = 1, cost = 2, wants_process = true)]
+fn bif_unlink_1_selected<'call>(
+    _caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_relationship(call, args, process, false, true)
+}
+
 /// `erlang:link/1` -- establish a bidirectional link to `target`.
 ///
 /// Dead target: OTP delivers an immediate `noproc` exit signal to the caller
@@ -2363,6 +2453,128 @@ fn term_to_exit_reason(reason: &Term) -> ExitReason {
     }
 }
 
+// Direct exits deliberately do not advance or propagate the caller's
+// sequential token. OTP send_exit_signal_bif passes NIL into the local signal
+// and erts_dsig_send_exit2 constructs the untraced distribution control.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_exit_signal_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
+    let mut priority = false;
+    let mut failure = None;
+    let end = args.with_term_ref(2, |options| {
+        options.visit_list(|item| match item {
+            TermRefListItem::Element(option) => match option.as_atom() {
+                Ok(Some(atom)) if atom.as_str() == "priority" => {
+                    priority = true;
+                    true
+                }
+                Ok(_) => {
+                    failure = Some(ExceptionSpec::BadOption);
+                    false
+                }
+                Err(error) => {
+                    failure = Some(crate::arith::selected_projection_exception(error));
+                    false
+                }
+            },
+            TermRefListItem::ImproperTail(_) => {
+                failure = Some(ExceptionSpec::BadOption);
+                false
+            }
+        })
+    }).map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    if !matches!(end, TermRefListVisit::Proper { .. }) {
+        return Err(ExceptionSpec::BadOption);
+    }
+    Ok(priority)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_exit_signal<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    exit2: bool,
+    options: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_process::process_bif::SelectedProcessExitTarget as Target;
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    // OTP validates every option before looking at the target identity.
+    let priority = if options {
+        match selected_exit_signal_options(args) {
+            Ok(priority) => priority,
+            Err(failure) => return selected_process_observation_raise(call, failure),
+        }
+    } else {
+        false
+    };
+    let target = args.with_term_ref(0, |value| {
+        match value.class().map_err(crate::arith::selected_projection_exception)? {
+            LexicalTermClass::Pid => value.with_pid(Clone::clone)
+                .map_err(crate::arith::selected_projection_exception)?
+                .map(Target::Pid).ok_or(ExceptionSpec::RustPanic),
+            LexicalTermClass::Reference => value.with_ordinary_ref(Clone::clone)
+                .map_err(crate::arith::selected_projection_exception)?
+                .map(Target::Alias).ok_or(ExceptionSpec::RustPanic),
+            LexicalTermClass::Port => value.as_port()
+                .map_err(crate::arith::selected_projection_exception)?
+                .filter(|port| process.accepts_exit_port(port))
+                .map(Target::Port).ok_or(ExceptionSpec::Badarg),
+            _ => Err(ExceptionSpec::Badarg),
+        }
+    });
+    let target = match target {
+        Ok(Ok(target)) => target,
+        Ok(Err(failure)) => return selected_process_observation_raise(call, failure),
+        Err(failure) => return selected_process_observation_raise(call,
+            crate::arith::selected_access_exception(failure)),
+    };
+    let outcome = match call.return_bool(args, true) {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_process_observation_install_failure(call, failure),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process.select_exit_signal(target, exit2, priority)
+            .expect("one successful direct exit stages one owner effect");
+    }
+    outcome
+}
+
+/// Send a direct exit, retaining OTP's self-suicide behavior.
+/// OTP source: bif.c::send_exit_signal_bif and exit_2.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "exit", arity = 2, cost = 1, wants_process = true)]
+fn bif_exit_2_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_exit_signal(caller, call, args, process, true, false)
+}
+
+/// Send a direct exit with priority options validated before the target.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "exit", arity = 3, cost = 1, wants_process = true)]
+fn bif_exit_3_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_exit_signal(caller, call, args, process, true, true)
+}
+
+/// Send a direct exit without exit/2's self-suicide behavior.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "exit_signal", arity = 2, cost = 1, wants_process = true)]
+fn bif_exit_signal_2_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_exit_signal(caller, call, args, process, false, false)
+}
+
+/// Send a direct exit without self-suicide, with validated priority options.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "exit_signal", arity = 3, cost = 1, wants_process = true)]
+fn bif_exit_signal_3_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_exit_signal(caller, call, args, process, false, true)
+}
+
 // ---------------------------------------------------------------------------
 // erlang:monitor/2
 // ---------------------------------------------------------------------------
@@ -2442,6 +2654,18 @@ fn bif_monitor_2_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_monitor(caller, call, args, process, false)
+}
+
+/// Monitor a process with priority, alias, and unrestricted custom tag options.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "monitor", arity = 3, cost = 3, wants_process = true)]
+fn bif_monitor_3_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_monitor(caller, call, args, process, true)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_monitor<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>, with_options: bool) -> dreamvm_bif_traits::NativeOutcome<'call> {
     if process.current_pid() != Some(caller) {
         return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
     }
@@ -2472,6 +2696,20 @@ fn bif_monitor_2_selected<'call>(
         // OTP bif.c::monitor rejects the remote tuple on an unnamed node.
         return selected_process_observation_raise(call, ExceptionSpec::Badarg);
     }
+    let options = if with_options {
+        match args.with_term_ref(2, |value| selected_spawn_monitor_options(value, 0)) {
+            Ok(Ok(options)) => dreamvm_process::process_bif::SelectedProcessMonitorOptions {
+                priority: options.priority,
+                alias: options.alias,
+                tag_option_index: options.tag_path.map(|path| path.monitor_option_index),
+            },
+            Ok(Err(SelectedSpawnParseFailure::Badarg)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+            Ok(Err(SelectedSpawnParseFailure::SystemLimit)) => return selected_process_observation_raise(call, ExceptionSpec::SystemLimit),
+            _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        }
+    } else {
+        dreamvm_process::process_bif::SelectedProcessMonitorOptions::default()
+    };
     let reference = process.mint_monitor_reference();
     let result = call.return_built(args, &[], {
         let reference = reference.clone();
@@ -2486,7 +2724,7 @@ fn bif_monitor_2_selected<'call>(
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         process
-            .select_monitor(reference, target)
+            .select_monitor(reference, target, options)
             .expect("one selected process BIF installs at most one effect");
     }
     outcome
@@ -2985,6 +3223,7 @@ pub fn cleanup_mailbox_await(
 /// OTP source: `erts/emulator/beam/bif.c` -- `monitor_3` calls `erts_monitor`.
 /// Alias registration: `erl_proc_sig_queue.c` `erts_proc_sig_send_monitor`
 /// with `ERTS_ML_FLG_ALIAS` flag; `erts_monitor_tree_insert`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",

@@ -334,6 +334,9 @@ pub enum Signal {
     Link {
         /// The PID of the process requesting the link.
         from: Pid,
+        /// Session-scoped trace changes applied immediately before this link.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        trace_inheritance: Option<std::sync::Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>>,
     },
 
     /// An unlink request: `from` is requesting the link be removed.
@@ -577,6 +580,26 @@ pub(crate) enum SignalExecutionRootKind {
 }
 
 impl Signal {
+    /// Create a link signal without inherited process tracing.
+    #[must_use]
+    pub fn link(from: Pid) -> Self {
+        Self::Link {
+            from,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_inheritance: None,
+        }
+    }
+
+    /// Retain exact admitted session changes in the ordered link carrier.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn link_with_trace(
+        from: Pid,
+        trace_inheritance: std::sync::Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
+    ) -> Self {
+        Self::Link { from, trace_inheritance: Some(trace_inheritance) }
+    }
     /// Compile-time ownership contract for every signal field retained by an
     /// inbox. Term-bearing arms retain opaque resident roots visited through
     /// the owning inbox.
@@ -628,8 +651,9 @@ impl Signal {
             Self::Demonitor { ref_id } => {
                 let _: &Ref = ref_id;
             }
-            Self::Link { from } => {
+            Self::Link { from, trace_inheritance } => {
                 let _: &Pid = from;
+                let _: &Option<std::sync::Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>> = trace_inheritance;
             }
             Self::Unlink { from, id } | Self::UnlinkAck { from, id } => {
                 let _: &Pid = from;

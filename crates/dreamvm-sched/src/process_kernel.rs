@@ -2081,6 +2081,7 @@ enum PreparedSelectedProcessBifRelationship {
     Monitor {
         reference: DreamRef,
         setup: PreparedSelectedProcessMonitor,
+        options: PreparedSelectedProcessMonitorOptions,
     },
     Demonitor {
         reference: Option<DreamRef>,
@@ -2100,6 +2101,120 @@ enum PreparedSelectedProcessBifRelationship {
         cancel: bool,
         ack: dreamvm_resources::SelectedTimerAccessAck,
     },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum PreparedSelectedRelationshipTraceEvent {
+    Process(dreamvm_process::PreparedResidentSignalDelivery),
+    Port(crate::task::PendingSelectedPortTrace),
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct PreparedSelectedRelationshipTrace {
+    events: Vec<PreparedSelectedRelationshipTraceEvent>,
+    ports: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
+    work_charged: usize,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum PreparedSelectedCallerRelationship {
+    Noop,
+    Priority { target: DreamPid, priority: bool },
+    Exception(dreamvm_bif_traits::ExceptionSpec),
+    Link {
+        target: DreamPid,
+        priority: bool,
+        delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+        distribution: Option<dreamvm_process::PreparedSelectedDistLinkAdmission>,
+        fallback: dreamvm_process::PreparedResidentSignalDelivery,
+        inheritance: Option<Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>>,
+    },
+    Unlink {
+        target: DreamPid,
+        id: u64,
+        delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+        distribution: Option<dreamvm_process::PreparedSelectedDistUnlinkAdmission>,
+    },
+    Remove { target: DreamPid },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn prepare_selected_relationship_trace(
+    state: &mut ProcessState,
+    mut port_table: Option<&mut dreamvm_port::PortTable>,
+    tracee: &DreamPid,
+    routes: &[dreamvm_trace::registry::SelectedProcTraceRoute],
+    operation: dreamvm_process::inbox::ResidentRelationshipTraceOperation,
+    target: &DreamPid,
+    authored: Option<&OwnedTerm>,
+) -> Result<PreparedSelectedRelationshipTrace, ()> {
+    use dreamvm_process::inbox::ResidentRelationshipTraceTarget as Target;
+    use dreamvm_trace::registry::SelectedTraceDestination as Destination;
+    let mut events = Vec::new();
+    let mut payloads = Vec::new();
+    events.try_reserve_exact(routes.len()).map_err(|_| ())?;
+    payloads.try_reserve_exact(routes.len()).map_err(|_| ())?;
+    let mut work_charged = 0usize;
+    for route in routes {
+        let Some(destination) = selected_builtin_tracer_destination(
+            &route.destination, tracee, port_table.as_deref(),
+        )? else { continue };
+        let recipe = dreamvm_process::ResidentCallTraceRecipe::relationship_event(
+            tracee.clone(), operation,
+            authored.map_or_else(|| Target::Pid(target.clone()), |source| Target::Owned(source.clone())),
+            dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(route.flags)),
+        );
+        match destination {
+            Destination::Process(tracer) => {
+                let Some(route) = state.prepare_resident_delivery_route(&tracer)? else { continue };
+                events.push(PreparedSelectedRelationshipTraceEvent::Process(
+                    route.prepare_call_trace(recipe).map_err(|_| ())?,
+                ));
+            }
+            Destination::Port(port) => {
+                let mut event = crate::task::PendingSelectedPortTrace::new(port, recipe.into_selected_port_parts());
+                work_charged = work_charged.saturating_add(event.prepare_relationship_before_publication()?);
+                payloads.push((event.port.clone(), event.ready.take().expect("a prepared relationship owns its complete frame")));
+                events.push(PreparedSelectedRelationshipTraceEvent::Port(event));
+            }
+            Destination::Module { .. } => unreachable!("the built-in tracer resolves its endpoint"),
+        }
+    }
+    let ports = if payloads.is_empty() { None } else {
+        Some(port_table.as_mut().ok_or(())?.prepare_selected_trace_port_batch(payloads).map_err(|_| ())?)
+    };
+    Ok(PreparedSelectedRelationshipTrace { events, ports, work_charged })
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn publish_selected_relationship_trace(
+    owner: &mut impl dreamvm_process::ResidentOwner,
+    mut port_table: Option<&mut dreamvm_port::PortTable>,
+    prepared: PreparedSelectedRelationshipTrace,
+) -> std::thread::Result<()> {
+    let PreparedSelectedRelationshipTrace { events, mut ports, .. } = prepared;
+    for event in events {
+        match event {
+            PreparedSelectedRelationshipTraceEvent::Process(delivery) => {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)?;
+            }
+            PreparedSelectedRelationshipTraceEvent::Port(event) => {
+                let delivered = ports.as_mut().expect("prepared relationship frames retain their port batch")
+                    .commit_next(port_table.as_mut().expect("a prepared port trace retains its exact table"))
+                    .expect("one relationship frame owns one admitted port seat");
+                if delivered { event.finish_after_port_commit()?; }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct PreparedSelectedProcessMonitorOptions {
+    priority: bool,
+    tag: Option<OwnedTerm>,
+    alias_mode: Option<dreamvm_process::AliasMonitorMode>,
+    alias: Option<dreamvm_process::SelectedProcessAliasReservation>,
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -33655,8 +33770,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     relationship: None,
                 })
             }
-            dreamvm_process::SelectedProcessBifEffect::Monitor { reference, target } => {
+            dreamvm_process::SelectedProcessBifEffect::Monitor { reference, target, options } => {
                 let setup = self.prepare_running_selected_process_monitor(&reference, target)?;
+                let self_target = matches!(&setup, PreparedSelectedProcessMonitor::SelfTarget);
+                let tag = if let Some(option_index) = options.tag_option_index.filter(|_| !self_target) {
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                    Some(self.with_running_root_inventory(task, x_extent, y_extent, root_plan,
+                        |term_lease, inventory| inventory.detach_direct_process_bif_monitor_tag(heap_scope, term_lease, call, option_index))
+                        .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::RootInventory)??)
+                } else { None };
+                use dreamvm_process::SelectedLocalSpawnAliasMode as Mode;
+                let alias_mode = match options.alias {
+                    Some(Mode::Demonitor) => Some(dreamvm_process::AliasMonitorMode::Demonitor),
+                    Some(Mode::ReplyDemonitor) => Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor),
+                    _ => None,
+                };
+                self.process_mut().try_reserve_selected_local_spawn_parent(false, false, false,
+                    options.priority && !self_target, tag.is_some(), alias_mode.is_some())
+                    .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?;
+                let alias = if options.alias.is_some() {
+                    Some(dreamvm_process::reserve_selected_process_alias_options(
+                        &self.context.state.alias_registry_handle(), reference.clone(), self.process().pid.clone(),
+                        options.priority, false)
+                        .map_err(|_| dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation)?)
+                } else { None };
+                let options = PreparedSelectedProcessMonitorOptions {
+                    priority: options.priority && !self_target, tag, alias_mode, alias,
+                };
                 Ok(PreparedSelectedProcessBifEffect {
                     request: None,
                     failure_reply: None,
@@ -33665,6 +33806,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     relationship: Some(PreparedSelectedProcessBifRelationship::Monitor {
                         reference,
                         setup,
+                        options,
                     }),
                 })
             }
@@ -34333,7 +34475,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .map_err(|_| ())?;
                     }
                 }
-                PreparedSelectedProcessBifRelationship::Monitor { reference, setup } => {
+                PreparedSelectedProcessBifRelationship::Monitor { reference, setup, options } => {
+                    let PreparedSelectedProcessMonitorOptions { priority, tag, alias_mode, alias } = options;
+                    if let Some(alias) = alias {
+                        assert!(alias.commit(), "a running monitor caller retains its alias seat");
+                    }
+                    if priority || tag.is_some() || alias_mode.is_some() {
+                        let rare = self.process_mut().rare_mut();
+                        if priority { rare.priority_monitors_out.insert(reference.clone()); }
+                        if let Some(tag) = tag { rare.selected_monitor_tags.insert(reference.clone(), tag); }
+                        if let Some(mode) = alias_mode { rare.alias_monitors_out.insert(reference.clone(), mode); }
+                    }
                     self.commit_running_selected_process_monitor(reference, setup)?;
                 }
                 PreparedSelectedProcessBifRelationship::Demonitor {
@@ -55854,6 +56006,8 @@ impl ProcessKernel {
         self.drain_native_process_signals_with_service(
             resident_pid,
             allow_selected_system_task_service,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            None,
         )
     }
 
@@ -55863,7 +56017,9 @@ impl ProcessKernel {
         &mut self,
         resident_pid: &DreamPid,
     ) -> bool {
-        self.drain_native_process_signals_with_service(resident_pid, true)
+        self.drain_native_process_signals_with_service(resident_pid, true,
+            #[cfg(feature = "beam")] None,
+        )
     }
 
     /// Fold native signals while an earlier Service marker retains exclusive
@@ -55873,7 +56029,22 @@ impl ProcessKernel {
         &mut self,
         resident_pid: &DreamPid,
     ) -> bool {
-        self.drain_native_process_signals_with_service(resident_pid, false)
+        self.drain_native_process_signals_with_service(resident_pid, false,
+            #[cfg(feature = "beam")] None,
+        )
+    }
+
+    /// Fold selected signals with the VM's exact configured tracer port table.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn drain_selected_process_signals_with_ports(
+        &mut self,
+        resident_pid: &DreamPid,
+        service: Option<bool>,
+        port_table: &mut dreamvm_port::PortTable,
+    ) -> bool {
+        if self.resident_has_pending_owner_exit(resident_pid) { return false; }
+        let service = service.unwrap_or_else(|| !self.resident_has_pending_service(resident_pid));
+        self.drain_native_process_signals_with_service(resident_pid, service, Some(port_table))
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -57013,6 +57184,8 @@ impl ProcessKernel {
         &mut self,
         resident_pid: &DreamPid,
         allow_selected_system_task_service: bool,
+        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        mut port_table: Option<&mut dreamvm_port::PortTable>,
     ) -> bool {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _ = allow_selected_system_task_service;
@@ -57301,6 +57474,59 @@ impl ProcessKernel {
             } else {
                 None
             };
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            let link_snapshot = self.with_resident(pid, |process| {
+                process.inbox.next_signal_selected_link_source()
+            }).flatten();
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            let unlink_snapshot = self.with_resident(pid, |process| {
+                process.inbox.next_signal_selected_unlink_source()
+            }).flatten();
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            let trace_vm = self.vm_registries.clone();
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            let mut trace_sessions = if link_snapshot.is_some() || unlink_snapshot.is_some() {
+                trace_vm.as_ref().map(|vm| vm.trace.write().unwrap_or_else(std::sync::PoisonError::into_inner))
+            } else { None };
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            let prepared_inheritance = if let Some(inheritance) = link_snapshot.as_ref().and_then(|(_, inheritance)| inheritance.as_ref()) {
+                let Some(sessions) = trace_sessions.as_mut() else { break };
+                match sessions.prepare_selected_link_trace_target(&resident_pid, inheritance) {
+                    Ok(prepared) => Some(prepared),
+                    Err(_) => break,
+                }
+            } else { None };
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            let prepared_target_trace = {
+                use dreamvm_process::inbox::ResidentRelationshipTraceOperation as Operation;
+                let event = if let Some((from, _)) = link_snapshot.as_ref() {
+                    (!self.with_resident(pid, |process| process.selected_process_link_state(from).0).unwrap_or(false))
+                        .then_some((from, Operation::GettingLinked))
+                } else if let Some((from, _)) = unlink_snapshot.as_ref() {
+                    (self.with_resident(pid, |process| process.selected_process_link_state(from)).unwrap_or((false, false)) == (true, false))
+                        .then_some((from, Operation::GettingUnlinked))
+                } else { None };
+                match (event, trace_sessions.as_ref()) {
+                    (Some((from, operation)), Some(sessions)) => {
+                        let routes;
+                        let selected_routes = match prepared_inheritance.as_ref() {
+                            Some(prepared) => prepared.routes(),
+                            None => {
+                                routes = match sessions.selected_proc_routes(&resident_pid) {
+                                    Ok(routes) => routes,
+                                    Err(_) => break,
+                                };
+                                &routes
+                            }
+                        };
+                        match prepare_selected_relationship_trace(self.state_mut(), port_table.as_deref_mut(), &resident_pid, selected_routes, operation, from, None) {
+                            Ok(prepared) => Some(prepared),
+                            Err(()) => break,
+                        }
+                    }
+                    _ => None,
+                }
+            };
             let signal = self
                 .with_resident_mut(pid, dreamvm_process::Process::next_signal)
                 .flatten();
@@ -57509,12 +57735,45 @@ impl ProcessKernel {
                         process.remove_incoming_monitor(&ref_id);
                     });
                 }
-                Signal::Link { from } => {
+                Signal::Link { from, .. } => {
+                    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                    let retired_inheritance = if let Some(prepared) = prepared_inheritance {
+                        let (flags, retired) = trace_sessions.as_mut().expect("inherited trace rows retain their registry guard")
+                            .commit_selected_link_trace_target(resident_pid.clone(), prepared);
+                        self.with_resident_mut(pid, |process| process.flags.trace_flags = flags);
+                        Some(retired)
+                    } else { None };
                     self.with_resident_mut(pid, |process| {
                         process.rare_mut().links.insert(from);
                     });
+                    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                    {
+                        drop(trace_sessions.take());
+                        if let Some(prepared) = prepared_target_trace {
+                            let publication = self.with_resident_owner(|owner| publish_selected_relationship_trace(owner, port_table.as_deref_mut(), prepared));
+                            if let Err(incident) = publication {
+                                self.exit_process_with_contained_incident(&resident_pid, ExitReason::SystemLimit, incident);
+                                break;
+                            }
+                        }
+                        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired_inheritance))) {
+                            self.exit_process_with_contained_incident(&resident_pid, ExitReason::SystemLimit, incident);
+                            break;
+                        }
+                    }
                 }
                 Signal::Unlink { from, id } => {
+                    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                    {
+                        drop(trace_sessions.take());
+                        if let Some(prepared) = prepared_target_trace {
+                            let publication = self.with_resident_owner(|owner| publish_selected_relationship_trace(owner, port_table.as_deref_mut(), prepared));
+                            if let Err(incident) = publication {
+                                self.exit_process_with_contained_incident(&resident_pid, ExitReason::SystemLimit, incident);
+                                break;
+                            }
+                        }
+                    }
                     let unlinking_back = self
                         .with_resident(pid, |process| {
                             process
@@ -72613,14 +72872,12 @@ mod tests {
             .expect("queued link source remains resident");
         kernel
             .with_resident_mut(&target, |target| {
-                target.push_signal(Signal::Link {
-                    // Keep the backlog producer distinct from the monitor
+                target.push_signal(Signal::link(// Keep the backlog producer distinct from the monitor
                     // observer. Exit cleanup resolves this not-yet-established
                     // link with an earlier `noproc` signal to its source; the
                     // observer should receive only the overflow `DOWN` this
                     // test is asserting.
-                    from: queued_link_source_pid,
-                });
+                     queued_link_source_pid));
             })
             .expect("target remains alive");
 
@@ -72830,9 +73087,7 @@ mod tests {
 
         kernel
             .with_resident_mut(&target, |target| {
-                target.push_signal(Signal::Link {
-                    from: remote.clone(),
-                });
+                target.push_signal(Signal::link(remote.clone()));
             })
             .expect("target is alive");
         assert!(kernel.drain_native_process_signals(&target));

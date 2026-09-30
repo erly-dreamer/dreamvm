@@ -3439,12 +3439,30 @@ impl PreparedResidentDeliveryRoute {
         from: Pid,
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
         let batch =
-            match crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::Link {
-                from,
-            }) {
+            match crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::link(from)) {
                 Ok(batch) => batch,
                 Err(_) => return Err(self),
             };
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::Signal(batch),
+        })
+    }
+
+    /// Bind one allocation-complete inbound distribution unlink signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_traced_link(
+        self,
+        from: Pid,
+        inheritance: Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
+        let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::link_with_trace(from, inheritance),
+        ) {
+            Ok(batch) => batch,
+            Err(_) => return Err(self),
+        };
         Ok(PreparedResidentSignalDelivery {
             route: self.0,
             batch: PreparedResidentDeliveryBatch::Signal(batch),
@@ -11810,9 +11828,7 @@ impl ProcessState {
         let wake_home = outbox
             .staged_wake_home(&current_parent)
             .expect("an exact Active ready-link route has a wake home");
-        let signal = crate::inbox::PreparedResidentSignalBatch::try_identity(Signal::Link {
-            from: child.clone(),
-        })
+        let signal = crate::inbox::PreparedResidentSignalBatch::try_identity(Signal::link(child.clone()))
         .ok()?;
         let batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
         let action = crate::PreparedArrivalOwnerAction::new(current_parent.clone());

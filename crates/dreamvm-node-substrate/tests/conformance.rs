@@ -202,7 +202,7 @@ impl DreamConformance {
                         process.record_incoming_monitor(ref_id, by, registered_name);
                     });
             }
-            Signal::Link { from } => {
+            Signal::Link { from, .. } => {
                 self.sched
                     .test_with_resident_mut_preserving_membership(pid, |process| {
                         process.rare_mut().links.insert(from);

@@ -391,9 +391,7 @@ fn a_link_queued_ahead_of_a_fatal_exit_still_reaches_the_linker() {
 
     let exit = fatal_exit(&sched, 903, "die");
     sched.test_with_resident_mut_preserving_membership(&victim, |process| {
-        process.push_signal(Signal::Link {
-            from: linker.clone(),
-        });
+        process.push_signal(Signal::link(linker.clone()));
         process.push_signal(exit);
     });
     sched.wake_for_signal(victim.clone());

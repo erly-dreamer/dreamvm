@@ -39828,6 +39828,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
+    /// Detach only the final monitor tag under the complete running roots.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn detach_direct_process_bif_monitor_tag(
+        &self,
+        call: &ResidentProcessBifCall,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        option_index: usize,
+    ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
+        let mut cursor = self.direct_process_bif_argument_word(call, 2)?;
+        let mut option = scope.nil();
+        for _ in 0..=option_index {
+            if scope
+                .project_list_cell_into(&mut cursor, &mut option)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                != dreamvm_term::RegionSetResidentListCell::Cons
+            {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+        }
+        scope
+            .detach_owned_tuple_element(lease, option, 1)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
     /// Detach one whole argument from the direct call's existing X prefix.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -83760,7 +83786,7 @@ fn drain_signals_inner(
                     .remove_incoming_monitor(caller_erl_pid, &ref_id);
                 DrainOutcome::Discard
             }
-            Signal::Link { from } => {
+            Signal::Link { from, .. } => {
                 ctx.resident_ops.record_link_half(caller_erl_pid, from);
                 DrainOutcome::Discard
             }
@@ -106706,9 +106732,7 @@ mod tests {
                 table
                     .get_mut(caller)
                     .expect("caller process exists")
-                    .push_signal(Signal::Link {
-                        from: sender.clone(),
-                    });
+                    .push_signal(Signal::link(sender.clone()));
                 sender
             });
 
@@ -106760,9 +106784,7 @@ mod tests {
                     .expect("caller process exists")
                     .inbox
                     .producer()
-                    .stage_signal(Signal::Link {
-                        from: sender.clone(),
-                    });
+                    .stage_signal(Signal::link(sender.clone()));
                 sender
             });
 

@@ -196,6 +196,7 @@ enum SelectedDistSendStage {
 /// One durable selected distribution FIFO head.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct SelectedDistSendHead {
+    token_generation: Option<dreamvm_process::SeqTraceGenerationStamp>,
     from: DreamPid,
     target: dreamvm_process::DistSendTarget,
     off_vm_call_ref: Option<DreamRef>,
@@ -363,7 +364,8 @@ impl SelectedDistSendHead {
             off_vm_call_ref,
         } = send;
         let (message, token) = payload.into_owned_parts();
-        let token = token.map(|token| {
+        let token_generation = token.as_ref().and_then(|token| token.event_generation());
+        let token = token.filter(|token| token.is_current()).map(|token| {
             let (label, flags, serial, sender, last_count) = token.into_wire_parts(from.clone());
             SelectedSeqTokenParts {
                 label,
@@ -377,6 +379,7 @@ impl SelectedDistSendHead {
             from,
             target,
             off_vm_call_ref,
+            token_generation,
             stage: Some(SelectedDistSendStage::Initial { message, token }),
         }
     }
@@ -734,7 +737,14 @@ impl SelectedDistSendHead {
                 mut retained,
             } => {
                 let commit = node.commit_selected_dist_send(&peer, frame, &self.from, || {
-                    retained.publish_one_magic_reference()
+                    if self.token_generation.as_ref().is_some_and(|stamp| !stamp.is_current()) {
+                        return Err(SelectedDistPublicationFailure::More);
+                    }
+                    retained.publish_one_magic_reference()?;
+                    if self.token_generation.as_ref().is_some_and(|stamp| !stamp.is_current()) {
+                        return Err(SelectedDistPublicationFailure::More);
+                    }
+                    Ok(())
                 });
                 match commit {
                     Ok(()) => {
@@ -787,10 +797,17 @@ impl SelectedDistSendHead {
                             Failure::Precommit(PreparedFrameCommitFailure::Publication {
                                 error: SelectedDistPublicationFailure::More,
                                 frame,
-                            }) => SelectedDistSendStage::Prepared {
-                                peer,
-                                frame,
-                                retained,
+                            }) => {
+                                if self.token_generation.as_ref().is_some_and(|stamp| !stamp.is_current()) {
+                                    drop(frame);
+                                    self.token_generation = None;
+                                    SelectedDistSendStage::Initial {
+                                        message: retained.into_untraced_message(),
+                                        token: None,
+                                    }
+                                } else {
+                                    SelectedDistSendStage::Prepared { peer, frame, retained }
+                                }
                             },
                             Failure::Precommit(PreparedFrameCommitFailure::Publication {
                                 error: SelectedDistPublicationFailure::Terminal { incident },
@@ -1544,6 +1561,16 @@ enum SelectedDistPublicationFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistRetainedSources {
+    fn into_untraced_message(self) -> OwnedTerm {
+        let Self { message, token_label, message_saves, token_saves, retirement_incident } = self;
+        drop((message_saves, token_saves));
+        let label_incident = token_label.is_some_and(retire_selected_owned);
+        if retirement_incident || label_incident {
+            tracing::error!(target: "dreamvm_distribution::dist_send", "contained stale distribution token retirement incident");
+        }
+        message
+    }
+
     fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
         match publish_one_deferred(
             &mut self.message_saves,

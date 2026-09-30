@@ -2156,6 +2156,44 @@ impl PendingSelectedPortTrace {
     }
 
     /// Advance at most one detached role or one bounded byte-copy window.
+    /// Complete a relationship event before any caller or target mutation.
+    /// Valid authored graphs have no traversal cap. Every capacity refusal
+    /// remains on the unpublished side of the relationship transaction.
+    pub(crate) fn prepare_relationship_before_publication(&mut self) -> Result<usize, ()> {
+        use dreamvm_etf::SelectedOwnedEtfEncodeProgress as Progress;
+        debug_assert!(matches!(self.parts, dreamvm_process::inbox::ResidentTracePortParts::Relationship { .. }));
+        let mut charged = 0usize;
+        if let Some(source) = self.role(0) {
+            let mut session = dreamvm_etf::SelectedOwnedEtfEncodeSession::new(source.clone());
+            loop {
+                match session.resume(4_096) {
+                    Progress::Pending { session: next, work_charged } => {
+                        charged = charged.saturating_add(work_charged);
+                        session = next;
+                    }
+                    Progress::NeedCapacity { session: mut next, work_charged, required } => {
+                        charged = charged.saturating_add(work_charged);
+                        next.reserve_work_capacity(required).map_err(|_| ())?;
+                        session = next;
+                    }
+                    Progress::Ready { encoded, work_charged } => {
+                        charged = charged.saturating_add(work_charged);
+                        self.first = Some(encoded);
+                        break;
+                    }
+                    Progress::Failed { .. } => return Err(()),
+                }
+            }
+        }
+        match self.advance(usize::MAX) {
+            SelectedPortTraceAdvance::Ready { work_charged } => {
+                Ok(charged.saturating_add(work_charged))
+            }
+            SelectedPortTraceAdvance::Pending { .. } | SelectedPortTraceAdvance::Fatal { .. } => Err(()),
+        }
+    }
+
+    /// Advance at most one detached role or one bounded byte-copy window.
     pub(crate) fn advance(&mut self, work_budget: usize) -> SelectedPortTraceAdvance {
         use dreamvm_etf::SelectedOwnedEtfEncodeProgress as Progress;
 

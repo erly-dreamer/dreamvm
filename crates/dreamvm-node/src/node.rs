@@ -3608,10 +3608,12 @@ impl DreamNode {
     ) -> Result<bool, NodeCoordError> {
         if let Some(peer) = self.pool.get_mut(target_node) {
             let reason = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
-            let trace_token = trace_token
+            let generation = trace_token.as_ref().and_then(|token| token.event_generation());
+            let trace_token = trace_token.filter(|token| token.is_current())
                 .map(|token| owned_seq_trace_to_etf(from, token))
                 .transpose()
                 .map_err(NodeCoordError::Transport)?;
+            let trace_token = trace_token.filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
             peer.conn
                 .send_exit2_preencoded(from, to, reason, trace_token)
                 .await
@@ -3696,10 +3698,12 @@ impl DreamNode {
                 return Ok(false);
             }
             let reason = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
-            let trace_token = trace_token
+            let generation = trace_token.as_ref().and_then(|token| token.event_generation());
+            let trace_token = trace_token.filter(|token| token.is_current())
                 .map(|token| owned_seq_trace_to_etf(from, token))
                 .transpose()
                 .map_err(NodeCoordError::Transport)?;
+            let trace_token = trace_token.filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
             peer.conn
                 .send_exit2_alias_preencoded(from, alias, reason, trace_token, priority)
                 .await
@@ -4642,16 +4646,18 @@ impl DreamNode {
         trace_token: Option<OwnedSeqTraceToken>,
     ) -> Result<ReverseExitPeerFailures, NodeCoordError> {
         let reason_etf = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
-        let token_etf = trace_token
+        let generation = trace_token.as_ref().and_then(|token| token.event_generation());
+        let token_etf = trace_token.filter(|token| token.is_current())
             .map(|token| owned_seq_trace_to_etf(pid, token))
             .transpose()
             .map_err(NodeCoordError::Transport)?;
 
         let ReverseExitFanoutAdmission { mut failures } = admission;
         for (peer_name, peer) in &mut self.pool {
+            let live_token = token_etf.as_ref().filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
             if let Err(error) = peer
                 .conn
-                .notify_local_exit(pid, &reason_etf, token_etf.as_ref())
+                .notify_local_exit(pid, &reason_etf, live_token)
                 .await
             {
                 failures.push(ReverseExitPeerFailure {
@@ -6697,7 +6703,7 @@ mod tests {
             let pid = spawn_pid(&mut pt);
             let from = dream_pid("peer@localhost", 1);
 
-            let ok = node.push_signal(&pid, Signal::Link { from }, &mut pt);
+            let ok = node.push_signal(&pid, Signal::link(from), &mut pt);
             assert!(ok, "push_signal must return true for a live pid");
             assert!(!pt.pending_wakeups.is_empty(), "wakeup must be recorded");
             assert_eq!(pt.pending_wakeups[0], pid);
@@ -6711,7 +6717,7 @@ mod tests {
             let dead = dream_pid("nonode@nohost", 42);
             let from = dream_pid("peer@localhost", 1);
 
-            let ok = node.push_signal(&dead, Signal::Link { from }, &mut pt);
+            let ok = node.push_signal(&dead, Signal::link(from), &mut pt);
             assert!(!ok, "push_signal must return false for a dead pid");
         }
 

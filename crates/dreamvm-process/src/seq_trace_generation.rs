@@ -55,7 +55,9 @@ pub struct SeqTraceGenerationStamp {
 }
 
 impl SeqTraceGenerationStamp {
-    pub(crate) fn is_current(&self) -> bool {
+    /// Whether the exact VM still admits this token generation.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
         self.service.0.load(Ordering::Acquire) == self.observed
     }
 

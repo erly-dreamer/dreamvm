@@ -1571,7 +1571,10 @@ the stamp, while foreign ingress receives the destination service's current
 stamp at final inbox publication; the private stamp never changes the OTP wire
 tuple. Inactive labels remain visible to the existing root visitors until their
 carrier is retired. A stale prepared send, exit, or receive cannot overwrite a
-newer valid current token. Owner scrubs remove stale tokens and preserve fresh
+newer valid current token. Retained process counters carry the same provenance
+independently of an active token. They retain OTP's full unsigned counter;
+arriving token serials enter as unsigned sixty-bit values, and outgoing token
+fields use the signed sixty-bit projection. Owner scrubs remove stale tokens and preserve fresh
 postactivation local or foreign tokens. Selected reset fanout and token BIF
 setter/read joins are still required before this service is the active reset
 producer.

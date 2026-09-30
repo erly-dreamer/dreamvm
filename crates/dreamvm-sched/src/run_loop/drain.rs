@@ -2068,7 +2068,7 @@ impl Scheduler {
             // fold and any secondary wake publication under Store authority.
             let _ = self
                 .kernel
-                .drain_native_process_signals_with_service_authority(pid);
+                .drain_selected_process_signals_with_ports(pid, Some(true), &mut self.io.port_table);
             if !self.kernel.resident_is_alive(pid) {
                 return ParkedFoldOutcome::Terminated;
             }
@@ -2497,10 +2497,10 @@ impl Scheduler {
         #[cfg(feature = "term-heap-kernel-migration")]
         if may_service_selected_tasks {
             self.kernel
-                .drain_native_process_signals_with_service_authority(pid);
+                .drain_selected_process_signals_with_ports(pid, Some(true), &mut self.io.port_table);
         } else {
             self.kernel
-                .drain_native_process_signals_without_service(pid);
+                .drain_selected_process_signals_with_ports(pid, Some(false), &mut self.io.port_table);
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if self
@@ -3608,7 +3608,7 @@ impl Scheduler {
                 };
                 if self
                     .kernel
-                    .with_resident_mut(&key, |proc| proc.push_signal(Signal::Link { from }))
+                    .with_resident_mut(&key, |proc| proc.push_signal(Signal::link(from)))
                     .is_some()
                 {
                     self.kernel.queue_wakeup(target);
@@ -4268,7 +4268,10 @@ impl Scheduler {
     /// Fold queued signals into the mailbox of a native process that has no
     /// interpreter loop of its own. Rust hosts and fibers share this path.
     fn drain_native_process_signals(&mut self, pid: &DreamPid) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.kernel.drain_native_process_signals(pid);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.kernel.drain_selected_process_signals_with_ports(pid, None, &mut self.io.port_table);
         #[cfg(feature = "term-heap-kernel-migration")]
         if self
             .kernel
@@ -9935,7 +9938,7 @@ impl Scheduler {
                     }
                     let delivered = self.local_pid_key(&to).and_then(|key| {
                         self.kernel.with_resident_mut(&key, |proc| {
-                            proc.push_signal(Signal::Link { from: from.clone() });
+                            proc.push_signal(Signal::link(from.clone()));
                         })
                     });
                     if delivered.is_some() {

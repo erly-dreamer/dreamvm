@@ -138,7 +138,7 @@ fn link_emits_dop_link_and_receiver_records_link() {
         .next_signal()
         .expect("target must have a queued signal");
     match sig {
-        Signal::Link { from } => assert_eq!(
+        Signal::Link { from, .. } => assert_eq!(
             from.to_erly().id(),
             local.id(),
             "Signal::Link.from = the remote linker"

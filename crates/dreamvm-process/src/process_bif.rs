@@ -355,6 +355,15 @@ pub enum SelectedProcessBifEffect {
     SystemFlag(SelectedSystemFlag),
     /// Publish or deactivate one process alias after its exact return installs.
     Alias(SelectedProcessAliasOperation),
+    /// Observe an authored link before validating or publishing its relationship.
+    LinkAttempt {
+        target: Result<Pid, dreamvm_bif_traits::ExceptionSpec>,
+        priority: bool,
+    },
+    /// Observe an authored unlink before validating or withdrawing its relationship.
+    UnlinkAttempt {
+        target: Result<Pid, dreamvm_bif_traits::ExceptionSpec>,
+    },
     /// Adjudicate a canonical registration before the caller continues.
     NameRegistry(crate::name_registry::SelectedNameRegistryOperation),
     /// Publish one purpose-specific ordered suspension request after terminal validation.
@@ -368,11 +377,22 @@ pub enum SelectedProcessBifEffect {
     /// Start one VM-wide selected call/send trace delivery barrier after the
     /// fresh reference has become visible to the caller.
     TraceDelivered(SelectedTraceDeliveredRequest),
+    /// Publish one direct exit after its exact return and destination admission.
+    /// The reason remains lexical argument one until scheduler detachment.
+    ExitSignal {
+        /// Canonical process, alias, or local port identity.
+        target: SelectedProcessExitTarget,
+        /// Preserve exit/2's self-suicide rule, absent from exit_signal/2.
+        exit2: bool,
+        /// Authored priority option, meaningful for active priority aliases.
+        priority: bool,
+    },
     /// Establish one process monitor after its reference terminal is prepared.
     /// Names retain their original node and resolve once during preparation.
     Monitor {
         reference: dreamvm_term::Ref,
         target: SelectedMonitorTarget,
+        options: SelectedProcessMonitorOptions,
     },
     /// Withdraw one process monitor, with OTP's optional DOWN scrub.
     Demonitor {
@@ -557,6 +577,26 @@ pub struct SelectedLocalSpawnRequest {
     pub scheduler: Option<usize>,
     pub link: Option<SelectedLocalSpawnLink>,
     pub monitor: Option<SelectedLocalSpawnMonitor>,
+}
+
+/// Scalar monitor options; the custom tag stays in the caller's rooted argument.
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct SelectedProcessMonitorOptions {
+    pub priority: bool,
+    pub alias: Option<SelectedLocalSpawnAliasMode>,
+    pub tag_option_index: Option<usize>,
+}
+
+/// Identity-only destination of a direct BEAM exit signal.
+#[doc(hidden)]
+pub enum SelectedProcessExitTarget {
+    /// Process identity, including remote or stale incarnations.
+    Pid(Pid),
+    /// Process alias identity, resolved again at its destination owner.
+    Alias(dreamvm_term::Ref),
+    /// Exact VM-local port identity.
+    Port(dreamvm_term::Port),
 }
 
 /// Canonical identity-only target of a lexical `erlang:monitor/2` call.
@@ -1379,6 +1419,25 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Retain a lexical relationship decision behind its authored trace event.
+    #[doc(hidden)]
+    pub fn select_relationship_attempt(
+        &mut self,
+        target: Result<Pid, dreamvm_bif_traits::ExceptionSpec>,
+        priority: bool,
+        unlink: bool,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(if unlink {
+            SelectedProcessBifEffect::UnlinkAttempt { target }
+        } else {
+            SelectedProcessBifEffect::LinkAttempt { target, priority }
+        });
+        Ok(())
+    }
+
     /// Stage one validated current-process flag transition.
     #[doc(hidden)]
     pub fn select_process_flag(&mut self, flag: SelectedProcessFlag) -> Result<(), ()> {
@@ -1496,17 +1555,40 @@ impl<'resident> ProcessBifContext<'resident> {
         self.residents.mint_ref()
     }
 
+    /// Retain a validated direct exit while its reason stays in the call roots.
+    #[doc(hidden)]
+    pub fn select_exit_signal(
+        &mut self,
+        target: SelectedProcessExitTarget,
+        exit2: bool,
+        priority: bool,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::ExitSignal { target, exit2, priority });
+        Ok(())
+    }
+
+    /// Whether a port is internal to the calling VM's exact identity domain.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn accepts_exit_port(&self, port: &dreamvm_term::Port) -> bool {
+        port.local_parts(self.residents.identity_domain()).is_some()
+    }
+
     /// Stage one identity-only process monitor for post-terminal settlement.
     #[doc(hidden)]
     pub fn select_monitor(
         &mut self,
         reference: dreamvm_term::Ref,
         target: SelectedMonitorTarget,
+        options: SelectedProcessMonitorOptions,
     ) -> Result<(), ()> {
         if self.effect.is_some() || self.residents.current_pid().is_none() {
             return Err(());
         }
-        self.effect = Some(SelectedProcessBifEffect::Monitor { reference, target });
+        self.effect = Some(SelectedProcessBifEffect::Monitor { reference, target, options });
         Ok(())
     }
 
@@ -1792,6 +1874,9 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)
                     | SelectedProcessBifEffect::Alias(_)
+                    | SelectedProcessBifEffect::LinkAttempt { .. }
+                    | SelectedProcessBifEffect::UnlinkAttempt { .. }
+                    | SelectedProcessBifEffect::ExitSignal { .. }
                     | SelectedProcessBifEffect::Monitor { .. }
                     | SelectedProcessBifEffect::Demonitor { .. }
                     | SelectedProcessBifEffect::SystemTask { .. }

@@ -9694,7 +9694,7 @@ mod native_mailbox_tests {
             InboxMessageTokenPurpose::Preserve,
             false,
         );
-        process.push_signal(Signal::Link { from: peer.clone() });
+        process.push_signal(Signal::link(peer.clone()));
 
         let callbacks = super::tests::table_callbacks();
         ResidentOps::with_callbacks(

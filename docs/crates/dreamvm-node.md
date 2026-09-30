@@ -165,6 +165,13 @@ that path; this is an explicit cutover residual, not the selected contract. A
 dial that fails leaves the peer out of the pool and the message is dropped,
 which is BEAM's fire-and-forget behaviour for a send to an unreachable node.
 
+Selected sequential-token sends retain their exact VM reset stamp through
+encoding and backpressure. The final frame commit checks that stamp before
+publication. A stale frame returns to the same FIFO head with its retained
+message owner and rebuilds without the token; its label is retired without
+changing the OTP wire tuple. Selected owned exit publication checks the stamp
+at synchronous connection admission, including each reverse-exit fanout peer.
+
 The primary drive cycle also drains the VM-shared distributed-spawn cleanup
 quarantine. An over-budget peer is removed before more outbound work or inbound
 polling, and its ordinary node-down event retires retained cleanup and resolves

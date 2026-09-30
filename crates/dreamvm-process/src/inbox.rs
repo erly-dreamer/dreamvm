@@ -223,6 +223,19 @@ pub enum InboxMessageTokenPurpose {
     Install(InboxSeqTraceTokenMetadata),
 }
 
+// OTP's unsigned_val strips the four immediate tag bits. The process
+// retains a full Uint counter; only token publication uses make_small's
+// signed sixty-bit projection.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) const fn seq_trace_counter_from_serial(serial: i64) -> u64 {
+    (serial as u64) & ((1_u64 << 60) - 1)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) const fn seq_trace_serial_from_counter(counter: u64) -> i64 {
+    ((counter << 4) as i64) >> 4
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSeqTraceMetadata {
     pub(crate) fn generation_stamp(&self) -> Option<crate::seq_trace_generation::SeqTraceGenerationStamp> {
@@ -294,8 +307,8 @@ impl ResidentSeqTraceMetadata {
     }
 
     /// Serial installed in the receiver's process-local trace counters.
-    pub(crate) const fn arriving_serial(&self) -> i64 {
-        self.serial_curr
+    pub(crate) const fn arriving_serial(&self) -> u64 {
+        seq_trace_counter_from_serial(self.serial_curr)
     }
 
     fn into_wire_parts(self, owner: dreamvm_term::Pid) -> (i64, i64, dreamvm_term::Pid, i64) {
@@ -663,8 +676,8 @@ impl ResidentSeqTraceToken {
     pub(crate) fn prepared_for_send(
         &self,
         sender: dreamvm_term::Pid,
-        clock: i64,
-        lastcnt: i64,
+        clock: u64,
+        lastcnt: u64,
     ) -> Self {
         let mut prepared = Self {
             label: self.label,
@@ -674,9 +687,9 @@ impl ResidentSeqTraceToken {
         prepared
     }
 
-    pub(crate) fn advance_for_send(&mut self, sender: dreamvm_term::Pid, clock: i64, lastcnt: i64) {
-        self.metadata.serial_curr = clock;
-        self.metadata.serial_prev = lastcnt;
+    pub(crate) fn advance_for_send(&mut self, sender: dreamvm_term::Pid, clock: u64, lastcnt: u64) {
+        self.metadata.serial_curr = seq_trace_serial_from_counter(clock);
+        self.metadata.serial_prev = seq_trace_serial_from_counter(lastcnt);
         self.metadata.sender = Some(sender);
     }
 
@@ -6892,7 +6905,7 @@ pub(crate) enum SelectedQueuedExitRelationship {
 impl SelectedQueuedExitRelationship {
     fn from_signal(signal: &Signal) -> Option<Self> {
         match signal {
-            Signal::Link { from } => Some(Self::Link { from: from.clone() }),
+            Signal::Link { from, .. } => Some(Self::Link { from: from.clone() }),
             Signal::Unlink { from, id } => Some(Self::Unlink {
                 from: from.clone(),
                 id: *id,
@@ -7172,6 +7185,7 @@ enum StagedSignalKind {
     },
     Link {
         from: dreamvm_term::Pid,
+        trace_inheritance: Option<Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>>,
     },
     Unlink {
         from: dreamvm_term::Pid,
@@ -7254,8 +7268,9 @@ impl StagedSignalKind {
             Self::Demonitor { ref_id } => {
                 let _: &Ref = ref_id;
             }
-            Self::Link { from } => {
+            Self::Link { from, trace_inheritance } => {
                 let _: &dreamvm_term::Pid = from;
+                let _: &Option<Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>> = trace_inheritance;
             }
             Self::Unlink { from, id } | Self::UnlinkAck { from, id } => {
                 let _: &dreamvm_term::Pid = from;
@@ -7427,8 +7442,8 @@ impl StagedSignal {
             StagedSignalKind::Demonitor { ref_id } => {
                 ResidentStagedSignal::Identity(Signal::Demonitor { ref_id })
             }
-            StagedSignalKind::Link { from } => {
-                ResidentStagedSignal::Identity(Signal::Link { from })
+            StagedSignalKind::Link { from, trace_inheritance } => {
+                ResidentStagedSignal::Identity(Signal::Link { from, trace_inheritance })
             }
             StagedSignalKind::Unlink { from, id } => {
                 ResidentStagedSignal::Identity(Signal::Unlink { from, id })
@@ -7464,7 +7479,7 @@ impl StagedSignal {
                 registered_name,
             },
             Signal::Demonitor { ref_id } => StagedSignalKind::Demonitor { ref_id },
-            Signal::Link { from } => StagedSignalKind::Link { from },
+            Signal::Link { from, trace_inheritance } => StagedSignalKind::Link { from, trace_inheritance },
             Signal::Unlink { from, id } => StagedSignalKind::Unlink { from, id },
             Signal::UnlinkAck { from, id } => StagedSignalKind::UnlinkAck { from, id },
             Signal::SetGroupLeader { new_leader } => {
@@ -13135,18 +13150,23 @@ impl Inbox {
             .flatten()
     }
 
-    /// Snapshot the next link source without consuming its ordered signal.
+    /// Snapshot the next link identity and inherited sessions without consuming it.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[must_use]
     #[doc(hidden)]
-    pub fn next_signal_selected_link_source(&self) -> Option<dreamvm_term::Pid> {
+    pub fn next_signal_selected_link_source(&self) -> Option<(
+        dreamvm_term::Pid,
+        Option<Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>>,
+    )> {
         if !self.high_prio.is_empty() || self.signal_count == 0 {
             return None;
         }
         self.entries.iter().skip(self.signal_floor).find_map(|entry| {
             match entry {
                 InboxEntry::Signal(signal) => Some(match &**signal {
-                    Signal::Link { from } => Some(from.clone()),
+                    Signal::Link { from, trace_inheritance } => {
+                        Some((from.clone(), trace_inheritance.clone()))
+                    }
                     _ => None,
                 }),
                 InboxEntry::Message { .. } => None,
@@ -13651,7 +13671,7 @@ mod migration_tests {
     }
 
     fn link_signal(from: dreamvm_term::Pid) -> Signal {
-        Signal::Link { from }
+        Signal::link(from)
     }
 
     fn arrival_route_fixture() -> (
@@ -13788,7 +13808,7 @@ mod migration_tests {
         let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
         for expected in [first, second] {
             let mut front = drain.claim_front().expect("the next FIFO signal remains");
-            let Signal::Link { from } = front.take_rootless_identity_after_prevalidation() else {
+            let Signal::Link { from, .. } = front.take_rootless_identity_after_prevalidation() else {
                 panic!("the fixture retains one identity link")
             };
             assert_eq!(from, expected);
@@ -13951,7 +13971,7 @@ mod migration_tests {
             }
         }
 
-        let Some(Signal::Link { from }) = inbox.next_signal() else {
+        let Some(Signal::Link { from, .. }) = inbox.next_signal() else {
             panic!("the relationship signal retains the first FIFO position")
         };
         assert_eq!(from, linked);
@@ -14026,7 +14046,7 @@ mod migration_tests {
         let StagedEntry::Signal(signal) = entry else {
             panic!("the fixture stages only identity signals")
         };
-        let ResidentStagedSignal::Identity(Signal::Link { from }) = signal.into_resident_signal()
+        let ResidentStagedSignal::Identity(Signal::Link { from, .. }) = signal.into_resident_signal()
         else {
             panic!("the fixture stages only link signals")
         };
@@ -14233,9 +14253,7 @@ mod migration_tests {
                 mode: crate::GcRequest::Major,
             },
         });
-        inbox.push_signal(Signal::Link {
-            from: linked.clone(),
-        });
+        inbox.push_signal(Signal::link(linked.clone()));
         inbox.push_signal(Signal::SystemTask {
             request_id: crate::signal_queue::ResidentSignalRoot::unpublished(second),
             requester: requester.clone(),
@@ -14261,7 +14279,7 @@ mod migration_tests {
         assert!(prepared.iter().all(|task| task.requester == requester));
         inbox.commit_selected_exit_system_tasks(&prepared);
 
-        let Some(Signal::Link { from }) = inbox.next_signal() else {
+        let Some(Signal::Link { from, .. }) = inbox.next_signal() else {
             panic!("system-task cleanup preserves unrelated signal order")
         };
         assert_eq!(from, linked);
@@ -14343,9 +14361,7 @@ mod migration_tests {
         let domain = dreamvm_term::VmIdentityDomain::new();
         let linked = domain.mint_pid(34, 0).expect("link fixture pid");
         let leader = domain.mint_pid(35, 0).expect("leader fixture pid");
-        inbox.push_signal(Signal::Link {
-            from: linked.clone(),
-        });
+        inbox.push_signal(Signal::link(linked.clone()));
         inbox.push_signal(Signal::SetGroupLeader {
             new_leader: leader.clone(),
         });
@@ -14731,7 +14747,7 @@ mod migration_tests {
         let mut inbox = Inbox::new();
         publish_reserved_message(&mut inbox, 10, false);
         publish_monitor_down(&mut inbox, target.clone(), 20, false, true);
-        inbox.push_signal(Signal::Link { from });
+        inbox.push_signal(Signal::link(from));
         publish_reserved_message(&mut inbox, 30, false);
         inbox.signal_floor = 2;
         inbox.save_ptr = inbox.entries.len();
@@ -15056,9 +15072,7 @@ mod migration_tests {
             .mint_pid(7, 0)
             .expect("fixture pid");
         let entry =
-            StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(Signal::Link {
-                from: from.clone(),
-            })));
+            StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(Signal::link(from.clone()))));
 
         let entry = match entry.retire_selected_process_liveness_request() {
             Ok(_) => panic!("a relationship signal is not a liveness request"),
@@ -15069,7 +15083,7 @@ mod migration_tests {
         };
         assert!(matches!(
             signal.into_resident_signal(),
-            ResidentStagedSignal::Identity(Signal::Link { from: actual }) if actual == from
+            ResidentStagedSignal::Identity(Signal::Link { from: actual, .. }) if actual == from
         ));
     }
 
