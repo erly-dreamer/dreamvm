@@ -43436,7 +43436,7 @@ impl ProcessKernel {
                 ),
             );
         }
-        let admitted = match purpose {
+        let mut admitted = match purpose {
             crate::host_attachment::RustHostEffectPurpose::Live => residents
                 .lease_pid(pid)
                 .expect("an exact RustHost attachment retains its resident")
@@ -43448,7 +43448,8 @@ impl ProcessKernel {
                     .map(RustHostSendLease::Callback)
             }
         };
-        let Some(mut lease) = admitted else {
+        let Some(mut lease) = admitted.take() else {
+            drop(admitted);
             if let Some(request) = installed_detach {
                 let _ = residents.with_resident_mut(pid, |process| {
                     process.cancel_resident_send_source_detach(request)
@@ -43465,6 +43466,7 @@ impl ProcessKernel {
                 incident,
             };
         };
+        drop(admitted);
         let term_lease = state_owner.term_domain_lease();
         let prepared = lease.with_gc_scope(key, |process, mut heap_scope, mut store| {
             let start = match source_state {
