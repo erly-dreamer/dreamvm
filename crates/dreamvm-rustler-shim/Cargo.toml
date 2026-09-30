@@ -23,7 +23,7 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # `init!` registers a module-keyed `ModuleNifInterception` so the wrapper's
 # `load_nif` on-load commits (there is no `.so` basename to key on). A rustler
 # crate depends only on `rustler`, so the type is reached through this shim.
-dreamvm-code-server = { path = "../dreamvm-code-server", features = ["term-heap-kernel-migration"] }
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-process = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
 # A dirty `#[nif]` lowers to a dirty `#[bif]`, whose generated body references
 # `CancelToken` and tokio (the offload trap); the shim re-exports both through
