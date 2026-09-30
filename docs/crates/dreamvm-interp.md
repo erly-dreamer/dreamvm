@@ -636,8 +636,9 @@ fallback. The selected execution-word build has no separate lists or maps
 higher-order BIF tables. It executes loaded OTP module bodies through ordinary
 resident `CallFun`, while selected lexical BIF rows own the resident list and
 map continuations they admit.
-It compiles no inline-import host or interpreter re-entry override; a future
-generated native statepoint must provide that execution boundary.
+It compiles no inline-import host or interpreter re-entry override and has no
+owning-exception containment bridge for that deleted re-entry. A future
+generated native statepoint must provide its own execution boundary.
 
 Each VM owns a `CodeLoadEpoch`. Export-call caches compare the epoch and table
 snapshot before reuse. Writers publish the new table before bumping the epoch;
@@ -1696,3 +1697,9 @@ without synthetic carrier ratios. The existing diagnostic `system_info(info)`
 text reader labels untracked allocator totals and allocated-area fields
 `unavailable`, while retaining observed table counts. It does not substitute
 estimates for the complete Erlang allocator memory query.
+
+The system-information provider keeps pure host and ABI identity preparation
+beside the warmed topology source. The unused generic owning-term dispatcher,
+its default-context renderer, and its renderer-only tests are deleted.
+Selected process observations still require their complete actual-owner joins;
+deleting the unreachable renderer does not supply missing valid query forms.
