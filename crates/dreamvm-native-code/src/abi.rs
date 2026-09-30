@@ -248,46 +248,6 @@ impl fmt::Display for AbiCompatibilityError {
 
 impl std::error::Error for AbiCompatibilityError {}
 
-/// Opaque mutable state for one native invocation.
-#[repr(C)]
-pub struct NativeFrame {
-    _private: [u8; 0],
-}
-
-/// Opaque VM/scheduler-hook services shared by native generation bindings.
-#[repr(C)]
-pub struct RuntimeCtx {
-    _private: [u8; 0],
-}
-
-/// Opaque immutable binding for one exact module generation.
-#[repr(C)]
-pub struct CodeCtx {
-    _private: [u8; 0],
-}
-
-/// Generated native entry point.
-///
-/// # Safety
-///
-/// The frame and code pointers must refer to compatible, live layouts whose
-/// headers satisfy the artifact's requirements. The caller must also uphold
-/// the generated function's process-thread and module-generation invariants.
-pub type NativeEntry = unsafe extern "C" fn(*mut NativeFrame, *const CodeCtx) -> u64;
-
-/// Immutable entry plus the exact generation-specific context it requires.
-///
-/// Runtime publication treats a pointer to this whole descriptor as the
-/// atomic unit. Entry and context must never be updated independently.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct NativeTarget {
-    /// Generated entry point.
-    pub entry: NativeEntry,
-    /// Immutable context for the entry's exact module generation.
-    pub code_ctx: *const CodeCtx,
-}
-
 /// Stable ordinal of one runtime helper operation.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -340,15 +300,6 @@ mod tests {
 
         assert_eq!(core::mem::size_of::<HelperOrdinal>(), 4);
         assert_eq!(core::mem::size_of::<HelperSignatureId>(), 4);
-        assert_eq!(core::mem::offset_of!(NativeTarget, entry), 0);
-        assert_eq!(
-            core::mem::offset_of!(NativeTarget, code_ctx),
-            core::mem::size_of::<NativeEntry>()
-        );
-        assert_eq!(
-            core::mem::size_of::<NativeTarget>(),
-            core::mem::size_of::<usize>() * 2
-        );
     }
 
     #[test]

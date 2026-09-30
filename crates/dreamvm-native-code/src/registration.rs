@@ -9,7 +9,7 @@ use crate::{
     AbiCompatibilityError, AbiHeader, AbiRequirement, AbiVersion, ArtifactAbiRequirements,
     ArtifactDimensionKind, ArtifactDimensions, ArtifactFunctionSymbol, ArtifactKeyDigest,
     ArtifactManifest, ArtifactManifestDecodeLimits, ArtifactManifestError, ArtifactMaterial,
-    Fingerprint, NativeEntry, NativeFunctionIdentity, PersistentArtifactKey,
+    Fingerprint, NativeFunctionIdentity,
 };
 
 /// Immutable runtime inventory axis that made a source-addressed candidate stale.
@@ -396,39 +396,24 @@ fn push_hex_byte(out: &mut String, byte: u8) {
     out.push(char::from(HEX[usize::from(byte & 0x0f)]));
 }
 
-/// One statically linked native entry and its manifest ordinal.
-///
-/// The descriptor carries no `CodeCtx`: runtime binding constructs that
-/// generation-specific context only after the matching BEAM generation has
-/// committed.
+/// One pointer-free manifest definition and its catalog ordinal.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct StaticEntryDescriptor {
-    entry: NativeEntry,
     definition: NativeFunctionIdentity,
     ordinal: ArtifactEntryOrdinal,
 }
 
 impl StaticEntryDescriptor {
-    /// Construct one inert linked-entry descriptor.
-    pub const fn new(
-        entry: NativeEntry,
-        definition: NativeFunctionIdentity,
-        ordinal: ArtifactEntryOrdinal,
-    ) -> Self {
+    /// Describe one manifest definition without an executable address.
+    pub const fn new(definition: NativeFunctionIdentity, ordinal: ArtifactEntryOrdinal) -> Self {
         Self {
-            entry,
             definition,
             ordinal,
         }
     }
 
-    /// Function retained in the executable's text.
-    pub const fn entry(self) -> NativeEntry {
-        self.entry
-    }
-
-    /// Exact manifest definition implemented by the retained function.
+    /// Exact manifest definition described by this entry.
     pub const fn definition(self) -> NativeFunctionIdentity {
         self.definition
     }
@@ -779,17 +764,12 @@ mod tests {
     use crate::{
         AbiKind, AbiLayout, AbiRequirement, ArtifactAbiRequirements, ArtifactCallConvention,
         ArtifactDefinition, ArtifactDefinitionLinkage, ArtifactDimensions, ArtifactMaterialKind,
-        ArtifactObjectIdentity, ArtifactSchemaVersions, CodeCtx, CodegenPolicy, CompilerIdentity,
-        CpuProfile, Fingerprint, HELPER_CATALOG_VERSION, NativeFrame, NativeFunctionIdentity,
+        ArtifactObjectIdentity, ArtifactSchemaVersions, CodegenPolicy, CompilerIdentity,
+        CpuProfile, Fingerprint, HELPER_CATALOG_VERSION, NativeFunctionIdentity,
         NativeFunctionRole, NativeHelper, PersistentArtifactKey, RuntimeIdentity, TargetSpec,
     };
 
-    extern "C" fn inert_entry(_frame: *mut NativeFrame, _code: *const CodeCtx) -> u64 {
-        0
-    }
-
     static ENTRIES: &[StaticEntryDescriptor] = &[StaticEntryDescriptor::new(
-        inert_entry,
         NativeFunctionIdentity::new(3, NativeFunctionRole::Entry),
         ArtifactEntryOrdinal::new(7),
     )];
@@ -810,7 +790,7 @@ mod tests {
         assert_eq!(REGISTRATION.manifest_bytes(), b"not a manifest");
         assert_eq!(core::mem::size_of::<ArtifactEntryOrdinal>(), 4);
         assert_eq!(core::mem::size_of::<ArtifactMaterialOrdinal>(), 4);
-        assert_eq!(core::mem::offset_of!(StaticEntryDescriptor, entry), 0);
+        assert_eq!(core::mem::offset_of!(StaticEntryDescriptor, definition), 0);
     }
 
     fn manifest() -> ArtifactManifest {
@@ -984,13 +964,7 @@ mod tests {
         Box::leak(
             plan.entries()
                 .iter()
-                .map(|entry| {
-                    StaticEntryDescriptor::new(
-                        inert_entry,
-                        entry.symbol().function(),
-                        entry.ordinal(),
-                    )
-                })
+                .map(|entry| StaticEntryDescriptor::new(entry.symbol().function(), entry.ordinal()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         )
@@ -1072,28 +1046,60 @@ mod tests {
         let provider = provider(&manifest);
         let material = StaticArtifactRegistrationPlan::from_manifest(&manifest).materials()[0];
         let valid = registration_with_material(
-            &manifest, material.definition(), material.ordinal(), b"canonical material",
+            &manifest,
+            material.definition(),
+            material.ordinal(),
+            b"canonical material",
         );
-        assert!(valid.validate().is_ok(), "passive inspection remains available");
-        assert!(matches!(valid.classify(&provider), Ok(StaticArtifactCandidate::Fallback {
-            reason: CandidateFallback::LegacyProductUnavailable, ..
-        })));
+        assert!(
+            valid.validate().is_ok(),
+            "passive inspection remains available"
+        );
+        assert!(matches!(
+            valid.classify(&provider),
+            Ok(StaticArtifactCandidate::Fallback {
+                reason: CandidateFallback::LegacyProductUnavailable,
+                ..
+            })
+        ));
         let bytes = valid.manifest_bytes();
         let key_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
         let malformed = StaticArtifactRegistration::new(
-            manifest.artifact(), Box::leak(bytes[..24 + key_len].to_vec().into_boxed_slice()), &[], &[],
+            manifest.artifact(),
+            Box::leak(bytes[..24 + key_len].to_vec().into_boxed_slice()),
+            &[],
+            &[],
         );
-        assert!(matches!(malformed.classify(&provider), Ok(StaticArtifactCandidate::Fallback {
-            reason: CandidateFallback::LegacyProductUnavailable, ..
-        })));
-        assert!(matches!(malformed.validate(), Err(StaticArtifactValidationError::Manifest(ArtifactManifestError::Truncated))));
+        assert!(matches!(
+            malformed.classify(&provider),
+            Ok(StaticArtifactCandidate::Fallback {
+                reason: CandidateFallback::LegacyProductUnavailable,
+                ..
+            })
+        ));
+        assert!(matches!(
+            malformed.validate(),
+            Err(StaticArtifactValidationError::Manifest(
+                ArtifactManifestError::Truncated
+            ))
+        ));
         let digest_invalid = StaticArtifactRegistration::new(
-            ArtifactKeyDigest::new([0xcc; 32]), valid.manifest_bytes(), valid.materials(), valid.entries(),
+            ArtifactKeyDigest::new([0xcc; 32]),
+            valid.manifest_bytes(),
+            valid.materials(),
+            valid.entries(),
         );
-        assert!(matches!(digest_invalid.classify(&provider), Ok(StaticArtifactCandidate::Fallback {
-            reason: CandidateFallback::LegacyProductUnavailable, ..
-        })));
-        assert!(matches!(digest_invalid.validate(), Err(StaticArtifactValidationError::Artifact { .. })));
+        assert!(matches!(
+            digest_invalid.classify(&provider),
+            Ok(StaticArtifactCandidate::Fallback {
+                reason: CandidateFallback::LegacyProductUnavailable,
+                ..
+            })
+        ));
+        assert!(matches!(
+            digest_invalid.validate(),
+            Err(StaticArtifactValidationError::Artifact { .. })
+        ));
     }
 
     #[test]
@@ -1197,16 +1203,8 @@ mod tests {
         let entries = valid.entries();
         let reordered = Box::leak(
             vec![
-                StaticEntryDescriptor::new(
-                    entries[1].entry(),
-                    entries[1].definition(),
-                    entries[1].ordinal(),
-                ),
-                StaticEntryDescriptor::new(
-                    entries[0].entry(),
-                    entries[0].definition(),
-                    entries[0].ordinal(),
-                ),
+                StaticEntryDescriptor::new(entries[1].definition(), entries[1].ordinal()),
+                StaticEntryDescriptor::new(entries[0].definition(), entries[0].ordinal()),
             ]
             .into_boxed_slice(),
         );
@@ -1231,11 +1229,7 @@ mod tests {
 
         let wrong_ordinal = Box::leak(
             vec![
-                StaticEntryDescriptor::new(
-                    entries[0].entry(),
-                    entries[0].definition(),
-                    ArtifactEntryOrdinal::new(99),
-                ),
+                StaticEntryDescriptor::new(entries[0].definition(), ArtifactEntryOrdinal::new(99)),
                 entries[1],
             ]
             .into_boxed_slice(),
