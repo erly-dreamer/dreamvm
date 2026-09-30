@@ -12464,9 +12464,7 @@ mod tests {
 
         let _ = sched.run_one();
 
-        // Resolve through the scheduler's atom table: AtomIndex equality is on
-        // the atom, so packing the canonical atom is sufficient to look it up.
-        let name_idx = dreamvm_term::AtomIndex::pack(name, 0, 0);
+        let name_idx = sched.atom_table().intern(name.as_str());
         let resolved = sched.test_with_resident_ops(|residents| residents.whereis_name(&name_idx));
         assert_eq!(
             resolved,
@@ -12475,7 +12473,7 @@ mod tests {
         );
     }
 
-    /// A `HostOp::TerminateLocal` carrying a `Some({rust_panic, Msg})` reason
+    /// A selected native termination carrying a `{rust_panic, Msg}` reason
     /// exits the host pid abnormally, so a linked trap_exit peer receives
     /// `{'EXIT', HostPid, {rust_panic, Msg}}` and a monitoring peer receives
     /// `{'DOWN', Ref, process, HostPid, {rust_panic, Msg}}`. This is the
@@ -12483,8 +12481,7 @@ mod tests {
     /// both link and monitor peers via `exit_process`.
     #[test]
     fn host_op_terminate_with_reason_propagates_rust_panic_to_peers() {
-        use dreamvm_node_substrate::HostOp;
-        use dreamvm_term::ReprView;
+        use dreamvm_node_substrate::SelectedNativeExitSource;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
 
@@ -12506,98 +12503,42 @@ mod tests {
                 .expect("monitor established on a live host");
         });
 
-        // A structured native panic reason carried by the generic operation.
-        let reason = dreamvm_resources::rust_panic_reason("kaboom");
-
         let tx = sched.host_op_sender();
-        tx.send(HostOp::TerminateLocal {
-            pid: host.clone(),
-            reason: Some(off(reason)),
-        })
-        .expect("scheduler holds the receiver");
+        tx.send_selected_native_exit_source(host.clone(), SelectedNativeExitSource::rust_panic("kaboom"))
+            .unwrap_or_else(|_| panic!("the exact native generation accepts its panic terminal"));
 
         let _ = sched.run_one();
 
-        // `run_one` applies the host operation, wakes the peers, and runs the
-        // first woken process in the same slot. The linked process therefore
-        // materializes its trapped EXIT as a mailbox message; the monitoring
-        // process still has its ordered DOWN signal queued behind it.
-        fn assert_rust_panic_reason(reason: ReprView<'_>, ctx: &str) {
-            match reason {
-                ReprView::Tuple(elems) => {
-                    assert_eq!(elems.len(), 2, "{ctx}: reason is a 2-tuple, got {elems:?}");
-                    assert!(
-                        matches!(elems[0].view(), ReprView::Atom(a)
-                            if a.atom().as_str() == "rust_panic"),
-                        "{ctx}: tag must be rust_panic"
-                    );
-                    assert!(
-                        matches!(elems[1].view(), ReprView::Binary(b) if b == b"kaboom"),
-                        "{ctx}: Msg binary must be the payload"
-                    );
-                }
-                other => panic!("{ctx}: reason must be a tuple, got {other:?}"),
-            }
-        }
-
-        // The linked peer observes the abnormal exit as {'EXIT', Host, Reason}.
-        let messages = sched
-            .test_with_resident(&linked, |process| process.inbox.peek_all())
-            .unwrap();
-        let [message] = messages.as_slice() else {
-            panic!("linked: expected one trapped EXIT message, got {messages:?}");
-        };
-        let ReprView::Tuple(parts) = message.view() else {
-            panic!("linked: expected an EXIT tuple, got {message:?}");
-        };
-        assert_eq!(parts.len(), 3, "linked EXIT tuple arity");
-        assert!(
-            matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"),
-            "linked EXIT tag"
-        );
-        assert!(
-            matches!(parts[1].view(), ReprView::Pid(pid) if pid == &host),
-            "linked EXIT sender"
-        );
-        assert_rust_panic_reason(parts[2].view(), "linked EXIT reason");
-
-        // The monitoring peer observes {'DOWN', Ref, process, Host, Reason}.
-        let messages = sched
-            .test_with_resident(&monitor, |process| process.inbox.peek_all())
-            .unwrap();
-        let [message] = messages.as_slice() else {
-            panic!("monitor: expected one DOWN message, got {messages:?}");
-        };
-        let ReprView::Tuple(parts) = message.view() else {
-            panic!("monitor: expected a DOWN tuple, got {message:?}");
-        };
-        assert_eq!(parts.len(), 5, "monitor DOWN tuple arity");
-        assert!(
-            matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN"),
-            "monitor DOWN tag"
-        );
-        assert!(
-            matches!(parts[1].view(), ReprView::Ref(ref_) if ref_ == &mref),
-            "monitor DOWN reference"
-        );
-        assert!(
-            matches!(parts[2].view(), ReprView::Atom(a) if a.atom().as_str() == "process"),
-            "monitor DOWN type"
-        );
-        assert!(
-            matches!(parts[3].view(), ReprView::Pid(pid) if pid == &host),
-            "monitor DOWN object"
-        );
-        assert_rust_panic_reason(parts[4].view(), "monitor DOWN reason");
+        assert!(!sched.is_alive(&host), "the native panic terminal closes its owner");
+        let reason = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("rust_panic")),
+            erly_etf::Term::Binary(b"kaboom".to_vec()),
+        ]);
+        let exit = sched.test_take_mailbox_message(&linked).unwrap()
+            .expect("the linked peer receives its trapped EXIT");
+        assert_eq!(dreamvm_etf::owned_to_etf(exit).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("EXIT")),
+            erly_etf::Term::Pid(host.to_erly()), reason.clone(),
+        ]));
+        assert!(sched.test_take_mailbox_message(&linked).unwrap().is_none(), "one link emits one EXIT");
+        let down = sched.test_take_mailbox_message(&monitor).unwrap()
+            .expect("the monitoring peer receives its DOWN");
+        assert_eq!(dreamvm_etf::owned_to_etf(down).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("DOWN")),
+            erly_etf::Term::Reference(mref.to_erly()),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("process")),
+            erly_etf::Term::Pid(host.to_erly()), reason,
+        ]));
+        assert!(sched.test_take_mailbox_message(&monitor).unwrap().is_none(), "one monitor emits one DOWN");
     }
 
-    /// A `HostOp::TerminateLocal` with `reason: None` exits the pid normally: a
+    /// A selected normal native termination exits the pid normally: a
     /// non-trapping linked peer is undisturbed (a `normal` link exit is silently
     /// absorbed). This guards the orderly `terminate_local` teardown against an
     /// accidental abnormal-exit regression.
     #[test]
     fn host_op_terminate_without_reason_is_a_normal_exit() {
-        use dreamvm_node_substrate::HostOp;
+        use dreamvm_node_substrate::SelectedNativeExitSource;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
 
@@ -12606,13 +12547,11 @@ mod tests {
         assert!(sched.test_with_resident_ops(|residents| residents.link(&host, &linked)));
 
         let tx = sched.host_op_sender();
-        tx.send(HostOp::TerminateLocal {
-            pid: host.clone(),
-            reason: None,
-        })
-        .expect("scheduler holds the receiver");
+        tx.send_selected_native_exit_source(host.clone(), SelectedNativeExitSource::normal())
+            .unwrap_or_else(|_| panic!("the exact native generation accepts its normal terminal"));
 
         let _ = sched.run_one();
+        assert!(!sched.is_alive(&host), "the normal terminal closes its owner");
 
         // A non-trapping peer consumes a normal linked exit without a message
         // or process death. Assert the public outcome after the scheduler has
@@ -12620,7 +12559,7 @@ mod tests {
         sched
             .test_with_resident(&linked, |process| {
                 assert!(!process.has_pending_signals());
-                assert!(process.inbox.peek_all().is_empty());
+                assert_eq!(process.inbox.message_len(), 0);
             })
             .expect("the peer survives a normal-exit link");
     }
