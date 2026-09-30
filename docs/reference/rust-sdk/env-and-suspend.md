@@ -21,113 +21,51 @@ happens when a wait is cancelled or fails.
 | `ProcessSpec::thread` | Uses blocking APIs | Yes |
 | Off-VM `Node` caller | Uses async or blocking `Node` methods | Yes |
 
-The process-home and off-VM rows do not use `Env` suspension. Async and thread
-processes already run outside the VM scheduler. A fiber talks to the scheduler
-through its own park-and-resume protocol.
+Async and thread processes run outside the VM scheduler. A fiber talks to the
+scheduler through its own park-and-resume protocol.
 
-## `Env` is the synchronous BIF capability
+## Native functions use a scoped call capability
 
-A DREAM component BIF that needs process effects opts into an environment:
+A DREAM-native BIF receives `BifArgs` and `NativeCall`, and returns
+`NativeOutcome`. The argument cohort grants lexical access to this call's
+values; the call capability installs a result or stages an exception in the
+executing process. Declare the BEAM arity explicitly:
 
 ```rust
-#[bif(
-    module = "demo",
-    name = "notify_later",
-    arity = 3,
-    cost = 10,
-    wants_env = true
-)]
-fn notify_later(
-    env: &mut dyn EnvOps,
-    destination: Term,
-    delay_ms: u64,
-    message: Term,
-) -> Result<Term, Exception> {
-    let timer = env.send_after(&destination, delay_ms, message)?;
-    Ok(Term::reference(timer.into()))
+use dreamvm_native::bif::{bif, BifArgs, NativeCall, NativeOutcome};
+
+#[bif(module = "demo", arity = 0)]
+fn always_true<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_bool(args, true)
+        .expect("the result fits in the current process")
 }
 ```
 
-The macro decodes the typed `u64` before entering the body. A negative or
-non-integer BEAM argument raises `badarg`. The two `Term` arguments are
-intentional escape hatches because this BIF forwards arbitrary BEAM values.
-Typed synchronous arguments may also borrow `&str` or `&[u8]`; those views
-cannot escape the call. Return values must be owned and implement `Encode`.
-
-`EnvOps` exposes non-suspending effects such as process identity, sending,
-links and monitors, timers, local registration, process flags, reduction
-charging, and inline `apply`. These operations complete while the calling BEAM
-process owns the scheduler slot. Arming a timer does not suspend the BIF; it
-returns a reference immediately and the timer sends a message later.
-
-`dreamvm-native` reexports `#[bif]`, `EnvOps`, the term and exception types,
-dirty-work cancellation, and NIF interception through its one-dependency
-facade. The
-[`native-sdk` external consumer](../../../tests/external-consumers/native-sdk/src/lib.rs)
-compiles regular, environment-aware, and dirty BIFs through that facade.
-
-The concrete call context and its non-suspending marker are runtime plumbing,
-not part of the SDK. A BIF receives `&mut dyn EnvOps`; it does not construct or
-name the environment itself. The usable suspend-and-resume API is `Fiber`.
+The scoped call capability is the callback environment. Application BIFs do
+not receive a general process table or an ambient term-construction context.
+Use explicit native process, service, or `Node` APIs for messaging, monitors,
+timers, and other process effects.
 
 ## A BIF must give the scheduler back
 
-A normal BIF runs on the calling process's scheduler thread. It must finish
-quickly enough to preserve scheduler responsiveness. It must not perform a
-blocking system call, wait on a condition variable, call `Handle::block_on`, or
-spin until another process replies.
+A normal BIF runs on the calling process's scheduler thread. Keep it bounded;
+do not perform a blocking system call, wait on a condition variable, call
+`Handle::block_on`, or spin until another process replies.
 
-There are two supported shapes for work that cannot finish synchronously.
+The DREAM-native `#[bif]` surface does not support dirty registration. Use
+an async or thread process for work that needs to wait or block. A fiber suits
+a sequence of scheduler-owned operations that should read like synchronous
+Rust. Supported Rustler dirty callbacks use their documented worker protocol;
+see [Using Rustler resources](rustler-resources.md).
 
-### Trap for asynchronous or offloaded work
-
-A trapping BIF returns a future through the runtime's trap machinery. The
-dispatcher stores that future on the calling process, parks the process, and
-puts the future's term or exception into the BIF result when it completes.
-
-For CPU-heavy or blocking native work, prefer the macro's dirty scheduling
-surface:
-
-```rust
-#[bif(
-    module = "demo",
-    name = "compress",
-    arity = 1,
-    cost = 10,
-    schedule = "dirty_cpu"
-)]
-fn compress(data: Bytes, cancel: CancelToken) -> Result<Bytes, Exception> {
-    if cancel.is_cancelled() {
-        return Err(Exception::error(Term::atom(Atom::known("cancelled"))));
-    }
-
-    let compressed = compress_owned(data.as_ref(), &cancel)
-        .map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Bytes::from(compressed))
-}
-```
-
-Dirty BIF arguments must be owned. The macro rejects borrowed parameters such
-as `&[u8]` because the closure may move to the blocking pool. Returns use the
-same owned `Encode` types as synchronous BIFs; DREAM encodes them on the worker
-before handing the detached term back to the scheduler. Cancellation is
-cooperative: long operations should check the supplied `CancelToken` at useful
-boundaries.
-
-An attributed scheduler call always hands the body to another thread and
-returns a cancellable trap. Tokio-backed schedulers use their blocking pool for
-both runtime flavors. A scheduler without a Tokio handle uses a standard worker
-from the VM's bounded fallback pool. Four workers share a queue of 64 jobs;
-saturation or worker-pool startup failure raises `error:system_limit` instead
-of creating another thread. A direct shim call outside a scheduler slot remains
-synchronous because no scheduler can resume a trap.
-
-First-party BIF code can also produce a trap with the lower-level helpers. The
-future must be `Send + 'static`, and polling it must not block. Move blocking
-work to the appropriate pool before returning the future rather than hiding a
-blocking operation inside `Future::poll`. DREAM's blocking file helper follows
-the same scheduler rule across Tokio-backed and no-runtime drives; runtime
-availability is never permission to run attributed blocking work inline.
+Runtime-owned trapping operations retain a future and park the calling
+process. Completion returns through the scheduler's destination transaction.
+Such a future must be `Send + 'static`, and its poll implementation must not
+block. This internal protocol does not make an application BIF's Rust stack
+resumable.
 
 ### `AwaitMailbox` resumes one internal continuation
 
@@ -187,7 +125,8 @@ receive, sleep, self pid, send, call, pid multi-call, pg monitoring, local and
 distributed pid lifecycle effects, node monitoring, and timer effects. It can
 also evaluate a BEAM MFA with `eval` or `eval_terms`, parking the coroutine
 while a crash-isolated runner executes the call. It does not dereference to
-`Env`; scheduler-owned effects stay explicit methods on the fiber handle.
+an ambient callback environment; scheduler-owned effects stay explicit
+methods on the fiber handle.
 
 Fiber methods that need scheduler-owned resident state may park for a scheduler
 slot even when the corresponding BEAM operation is normally immediate. For
@@ -222,7 +161,7 @@ owner when the value must outlive the delivery or move to another task.
 
 ## Keep the scheduler safe
 
-- Keep synchronous BIF work bounded. Use a dirty BIF or another process home
+- Keep synchronous BIF work bounded. Use an async or thread process home
   for blocking and long-running work.
 - Do not block inside a trap future's poll implementation.
 - Do not call blocking OS, filesystem, network, FFI, or sleep APIs from a

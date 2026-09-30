@@ -1,15 +1,14 @@
 # Write Rust functions that BEAM code can call
 
-`#[bif]` and the Rustler shim define typed Rust callback surfaces for BEAM
-code. The selected C1 runtime retains their term and resource codecs, while
-BEAM-started Rust registration and generated native execution await a selected
-resident binding. Use DREAM-native for new DREAM-specific code. Choose
+`#[bif]` and the Rustler shim define Rust callback surfaces for BEAM
+code. The runtime provides scoped value and resource codecs. BEAM-started
+Rust registration and generated native execution are currently unavailable. Use DREAM-native for new DREAM-specific code. Choose
 Rustler compatibility when keeping the source runnable on standard Erlang/OTP
 is a concrete requirement.
 
 | Door | Start here when | Rust dependency |
 | --- | --- | --- |
-| DREAM-native | You control the Rust source and want DREAM's typed codec, resources, call context, and scheduling choices | `dreamvm-native` |
+| DREAM-native | You control the Rust source and want DREAM's scoped call context and explicit process APIs | `dreamvm-native` |
 | Rustler compatibility | A high-level Rustler 0.37.4 crate must keep the same source on standard Erlang/OTP and stays within DREAM's supported shim subset | `rustler`, patched during `dreamvm build` |
 
 The assembly model links native crates into the application executable; DREAM
@@ -47,105 +46,53 @@ shapes, borrowed-value lifetime, atom policy, and dirty-call boundary.
 
 ## Door A: write a DREAM-native function
 
-A native crate depends on the `dreamvm-native` facade. DREAM calls a
-runtime-implemented BEAM call a BIF, or built-in function. Name its BEAM module
-once with `bif_module!`, then mark each callable function with `#[bif]`:
+A native crate depends on `dreamvm-native`. DREAM calls a runtime-implemented
+BEAM function a BIF, or built-in function. A declaration receives a scoped
+argument cohort and result capability:
 
 ```rust
-use dreamvm_native::bif::{bif, bif_module};
+use dreamvm_native::bif::{bif, bif_module, BifArgs, NativeCall, NativeOutcome};
 
 bif_module!("native_math");
 
-#[bif]
-fn scale(values: Vec<i64>, factor: i64) -> Vec<i64> {
-    values
-        .into_iter()
-        .map(|value| value.saturating_mul(factor))
-        .collect()
-}
-
-#[bif(cost = "len(arg1) / 16 + 1")]
-fn checksum(binary: &[u8]) -> u64 {
-    binary.iter().fold(0_u64, |sum, byte| {
-        sum.wrapping_mul(33).wrapping_add(u64::from(*byte))
-    })
+#[bif(arity = 0)]
+fn always_true<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_bool(args, true)
+        .expect("the result fits in the current process")
 }
 ```
 
-These bodies illustrate the typed callback contract. DREAM derives each BEAM
-function name from the Rust identifier and derives its arity from the typed
-parameters. Write `name` or `arity` only when overriding or asserting those
-derived values.
+Declare `arity` explicitly. It describes BEAM arguments, not the Rust callback
+parameters. `name` defaults to the Rust function name, and `cost` defaults to
+one reduction. `bif_module!` supplies the BEAM module name for declarations in
+its Rust module.
 
-BEAM code calls the functions normally:
+`BifArgs` lends the call's values for lexical projection. `NativeCall` stages
+the return value or a typed `ExceptionSpec`, preserving the destination's
+ownership. The argument cohort and result capability cannot be retained as a
+process heap borrow after the callback returns.
 
-```erlang
-[6, 0, -8] = native_math:scale([-3, 0, 4], -2),
-1410 = native_math:checksum(<<0, 1, 2, 255>>).
-```
+Link registrations through the application's native crate manifest. When
+keeping an existing NIF wrapper, declare its exact generated `*_BIF` function
+set with `register_nif_interception!`; the VM validates the module and native
+crate owner. See [Building a mixed
+application](assembly.md#link-native-rust-crates) for crate entries.
 
-Add the native crate to the application's assembly manifest so its
-registrations are linked into the executable. [Building a mixed
-application](assembly.md#link-native-rust-crates) covers path, registry, and
-Git crate entries.
+Application messaging protocols and typed services use `Encode` and `Decode`
+derives. These stage destination-owned encoding recipes and bounded owned
+decoding; they are separate from the lexical BIF signature. See [Terms and the
+codec](terms-and-codec.md).
 
-### Use typed values and resources
+### Keep synchronous work bounded
 
-`#[bif]` decodes arguments and encodes the return value through DREAM's normal
-term codec. Scalars, strings, lists, tuples, maps, binaries, pids, references,
-and derived application types can appear directly in the signature. A decode
-failure raises `badarg` before the body runs. For application `#[bif]`
-functions authored through `dreamvm-native`, the top stack frame names the
-native MFA and its EEP-54 metadata identifies the one-based argument position
-and the declared Rust parameter type, followed by the codec's
-expected/received shape. Derived codecs retain nested field and collection
-paths. This is diagnostic metadata only: the exception reason remains
-`badarg`.
-
-Rustler-authored `#[nif]` functions retain Rustler's stock conversion-error
-semantics instead of receiving this DREAM-native diagnostic. Return
-`Result<T, Exception>` when a DREAM-native body needs to raise a specific BEAM
-exception.
-
-A Rust resource gives BEAM an opaque, reference-counted handle to Rust state.
-This shape illustrates a typed resource callback:
-
-```rust
-use dreamvm_native::resources::{Resource, resource};
-
-#[resource(name = "native_counter")]
-struct Counter {
-    value: u64,
-}
-
-#[bif]
-fn new(initial: u64) -> Resource<Counter> {
-    Resource::new(Counter { value: initial })
-}
-```
-
-The corresponding BEAM term is opaque:
-
-```erlang
-Counter = native_math:new(0).
-```
-
-Pass that term back to another typed BIF to reach the same Rust allocation.
-DREAM resources are local handles; they cannot cross Erlang distribution.
-See [Terms and the codec](terms-and-codec.md) for derived types and wire
-shapes.
-
-### Borrow only for the duration of a normal call
-
-Borrowed `&[u8]` and `&str` arguments can refer directly to the incoming BEAM
-term. Rust's lifetime checker keeps that view inside the call. Use `Bytes`,
-`String`, another owned codec type, or `OwnedTerm` when data must move into a
-dirty worker, trap, or process.
-
-An environment-aware BIF can set `wants_env = true` and take
-`&mut dyn EnvOps` first. That context provides short, non-suspending VM effects.
-It does not make blocking or waiting safe inside a normal BIF. See
-[Environment and suspension](env-and-suspend.md) for the call-context rules.
+The callback runs on a scheduler thread. It must not block or wait for another
+process. DREAM-native dirty BIF registration is unavailable; use an async or
+thread process when work needs blocking or offloaded execution, and a fiber
+for cooperative scheduler operations. See [Environment and
+suspension](env-and-suspend.md) for these boundaries.
 
 ## Door B: keep supported Rustler source
 
