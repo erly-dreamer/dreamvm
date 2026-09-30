@@ -2582,3 +2582,12 @@ The trace control word is owned by the calling VM. Match-spec access and
 same scalar. Result preparation runs outside the word's lock and rechecks
 the observed prior value before callback-free publication and replacement.
 The replaced process-global cell and its setters are deleted.
+
+Scalar system flags retain one revision in the existing VM setter guard.
+Prior values and validation inputs are observed together, while caller heap
+construction and resource retirement run outside the guard. Publication
+rechecks that revision and live sequential-tracer validity before installing
+the terminal and updating the existing scalar owners. Refusal preserves the
+prior state. Both internal wall-time entry points reach this same effect;
+accounting returns `ok`, and the system-flag wrapper returns the previous
+boolean without a separate yielding mutation or thread-local VM fallback.

@@ -2735,7 +2735,10 @@ fn selected_system_flag_plan(
                 "reset" => None,
                 _ => return Err(ExceptionSpec::Badarg),
             }),
-            "scheduler_wall_time" => Flag::SchedulerWallTime(boolean()?),
+            "scheduler_wall_time" => Flag::SchedulerWallTime {
+                enable: boolean()?,
+                answer: dreamvm_process::process_bif::SelectedWallTimeFlagAnswer::PreviousBoolean,
+            },
             "sequential_tracer" => {
                 let pid = selected_system_flag_projection(value.with_pid(Clone::clone))?;
                 match pid {

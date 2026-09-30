@@ -33284,122 +33284,200 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
 
-        enum Prior {
-            Atom(erly_symbols::Atom),
-            Unsigned(u64),
-            Pid(dreamvm_term::Pid),
-        }
-        let boolean = |value| {
-            Prior::Atom(erly_symbols::Atom::known(if value {
-                "true"
-            } else {
-                "false"
-            }))
-        };
-        let prior = match &flag {
-            Flag::FullsweepAfter(_)
-            | Flag::MinHeapSize(_)
-            | Flag::MinBinVheapSize(_)
-            | Flag::BacktraceDepth(_)
-            | Flag::MaxHeapSize { .. } => unreachable!("spawn defaults have already settled"),
-            Flag::MultiScheduling(result) => Prior::Atom(result.clone()),
-            Flag::DirtyCpuSchedulersOnline(_) => {
-                Prior::Unsigned(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed) as u64)
-            }
-            Flag::OutstandingSystemRequestsLimit(_) => {
-                Prior::Unsigned(vm.system_flags.outstanding_system_requests_limit() as u64)
-            }
-            Flag::SchedulersOnline(_) => Prior::Unsigned(online as u64),
-            Flag::SchedulerBindType(_) => {
-                unreachable!("binding policy settles through exact home controls")
-            }
-            Flag::MicrostateAccounting(_) => boolean(vm.msacc_enabled.load(Ordering::Relaxed)),
-            Flag::SchedulerWallTime(_) => boolean(vm.wall_time_enabled.load(Ordering::Relaxed)),
-            Flag::SequentialTracer(_) => match vm
-                .system_seq_tracer
-                .read()
-                .expect("sequential tracer lock poisoned")
-                .clone()
-            {
-                Some(pid) => Prior::Pid(pid),
-                None => boolean(false),
-            },
-            Flag::ResetSeqTrace => boolean(true),
-            Flag::TraceControlWord(_) => unreachable!("trace control word has already settled"),
-            Flag::TimeOffset => Prior::Atom(erly_symbols::Atom::known("volatile")),
-            Flag::CpuTopology { .. } => {
-                unreachable!("topology uses the canonical owned-value transaction")
-            }
-        };
-        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-            if !roots.is_empty() {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            }
-            let value = match prior {
-                Prior::Atom(atom) => builder.atom(atom)?,
-                Prior::Unsigned(n) => builder.unsigned_integer(n)?,
-                Prior::Pid(pid) => builder.pid(pid)?,
+        drop(_setter);
+        loop {
+            let setter = vm.system_flags.lock_selected_setter();
+            let revision = *setter;
+            let next_revision = revision.checked_add(1);
+            let online = vm.online_schedulers.load(Ordering::Relaxed);
+            let invalid = match &flag {
+                Flag::DirtyCpuSchedulersOnline(n) => *n == 0 || *n > dirty_total.min(online),
+                Flag::SchedulersOnline(n) => *n == 0 || *n > total,
+                Flag::SequentialTracer(Some(pid)) => {
+                    !vm.system_flags.accepts_system_logger_pid(pid)
+                        || !self.context.is_alive_observed(pid)
+                }
+                _ => false,
             };
-            builder.select_result(value)
-        })
-        .map_err(|_| Failure::TerminalInstall)?;
-        let built =
-            self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-        let installed = task
-            .interp
-            .finish_direct_process_bif_return_build(call, built.built);
-        report_running_resident_stateless_build_retirement(
-            built.retirement_incident,
-            "system-flag-prior-value",
-        );
-        installed?;
+            if invalid || next_revision.is_none() {
+                drop(setter);
+                return self.settle_running_direct_process_bif(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::Exception {
+                            spec: if invalid {
+                                dreamvm_bif_traits::ExceptionSpec::Badarg
+                            } else {
+                                dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                            },
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    },
+                    None,
+                );
+            }
+            enum Prior {
+                Atom(erly_symbols::Atom),
+                Unsigned(u64),
+                Pid(dreamvm_term::Pid),
+            }
+            let boolean = |value| {
+                Prior::Atom(erly_symbols::Atom::known(if value {
+                    "true"
+                } else {
+                    "false"
+                }))
+            };
+            let prior = match &flag {
+                Flag::FullsweepAfter(_)
+                | Flag::MinHeapSize(_)
+                | Flag::MinBinVheapSize(_)
+                | Flag::BacktraceDepth(_)
+                | Flag::MaxHeapSize { .. } => unreachable!("spawn defaults have already settled"),
+                Flag::MultiScheduling(result) => Prior::Atom(result.clone()),
+                Flag::DirtyCpuSchedulersOnline(_) => {
+                    Prior::Unsigned(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed) as u64)
+                }
+                Flag::OutstandingSystemRequestsLimit(_) => {
+                    Prior::Unsigned(vm.system_flags.outstanding_system_requests_limit() as u64)
+                }
+                Flag::SchedulersOnline(_) => Prior::Unsigned(online as u64),
+                Flag::SchedulerBindType(_) => {
+                    unreachable!("binding policy settles through exact home controls")
+                }
+                Flag::MicrostateAccounting(_) => boolean(vm.msacc_enabled.load(Ordering::Relaxed)),
+                Flag::SchedulerWallTime { answer, .. } => match answer {
+                    dreamvm_process::process_bif::SelectedWallTimeFlagAnswer::Ok => {
+                        Prior::Atom(erly_symbols::Atom::known("ok"))
+                    }
+                    dreamvm_process::process_bif::SelectedWallTimeFlagAnswer::PreviousBoolean => {
+                        boolean(vm.wall_time_enabled.load(Ordering::Relaxed))
+                    }
+                },
+                Flag::SequentialTracer(_) => match vm
+                    .system_seq_tracer
+                    .read()
+                    .expect("sequential tracer lock poisoned")
+                    .clone()
+                {
+                    Some(pid) => Prior::Pid(pid),
+                    None => boolean(false),
+                },
+                Flag::ResetSeqTrace => boolean(true),
+                Flag::TraceControlWord(_) => unreachable!("trace control word has already settled"),
+                Flag::TimeOffset => Prior::Atom(erly_symbols::Atom::known("volatile")),
+                Flag::CpuTopology { .. } => {
+                    unreachable!("topology uses the canonical owned-value transaction")
+                }
+            };
+            drop(setter);
+            let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                if !roots.is_empty() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let value = match prior {
+                    Prior::Atom(atom) => builder.atom(atom)?,
+                    Prior::Unsigned(n) => builder.unsigned_integer(n)?,
+                    Prior::Pid(pid) => builder.pid(pid)?,
+                };
+                builder.select_result(value)
+            })
+            .map_err(|_| Failure::TerminalInstall)?;
+            let built =
+                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            report_running_resident_stateless_build_retirement(
+                built.retirement_incident,
+                "system-flag-prior-value",
+            );
+            let mut setter = vm.system_flags.lock_selected_setter();
+            if *setter != revision {
+                drop(setter);
+                drop(built.built);
+                continue;
+            }
+            if let Flag::SequentialTracer(Some(pid)) = &flag {
+                if !vm.system_flags.accepts_system_logger_pid(pid)
+                    || !self.context.is_alive_observed(pid)
+                {
+                    drop(setter);
+                    drop(built.built);
+                    return self.settle_running_direct_process_bif(
+                        task,
+                        heap_scope,
+                        process_table,
+                        port_table,
+                        call,
+                        ResidentStatelessBifInvocation::Synchronous {
+                            terminal: ResidentStatelessBifStagedTerminal::Exception {
+                                spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
+                                value: None,
+                            },
+                            retained_pins: Vec::new(),
+                        },
+                        None,
+                    );
+                }
+            }
+            task.interp
+                .finish_direct_process_bif_return_build(call, built.built)?;
 
-        // Every fallible validation, allocation, owner import and terminal
-        // admission precedes this publication point.
-        match flag {
-            Flag::FullsweepAfter(_)
-            | Flag::MinHeapSize(_)
-            | Flag::MinBinVheapSize(_)
-            | Flag::BacktraceDepth(_)
-            | Flag::MaxHeapSize { .. } => unreachable!("spawn defaults have already settled"),
-            Flag::DirtyCpuSchedulersOnline(n) => {
-                vm.dirty_cpu_schedulers_online.store(n, Ordering::Relaxed);
+            // Every fallible validation, allocation, owner import and terminal
+            // admission precedes this publication point.
+            match flag {
+                Flag::FullsweepAfter(_)
+                | Flag::MinHeapSize(_)
+                | Flag::MinBinVheapSize(_)
+                | Flag::BacktraceDepth(_)
+                | Flag::MaxHeapSize { .. } => unreachable!("spawn defaults have already settled"),
+                Flag::DirtyCpuSchedulersOnline(n) => {
+                    vm.dirty_cpu_schedulers_online.store(n, Ordering::Relaxed);
+                }
+                Flag::OutstandingSystemRequestsLimit(n) => {
+                    vm.system_flags.swap_outstanding_system_requests_limit(n);
+                }
+                Flag::SchedulersOnline(n) => {
+                    let dirty_online = vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed);
+                    let total_pct = dirty_total * 100 / total;
+                    let online_pct = n * total_pct / online.max(1);
+                    let adjusted = (dirty_online * online_pct / 100)
+                        .max(1)
+                        .min(dirty_total)
+                        .min(n);
+                    vm.online_schedulers.store(n, Ordering::Relaxed);
+                    vm.dirty_cpu_schedulers_online
+                        .store(adjusted, Ordering::Relaxed);
+                }
+                Flag::SchedulerBindType(_) => {
+                    unreachable!("binding policy settles through exact home controls")
+                }
+                Flag::MicrostateAccounting(state) => {
+                    dreamvm_bif_erlang::msacc::set_enabled_on(vm, state);
+                }
+                Flag::SchedulerWallTime { enable, .. } => {
+                    dreamvm_bif_erlang::scheduler_wall_time::set_enabled_on(vm, enable);
+                }
+                Flag::SequentialTracer(pid) => {
+                    *vm.system_seq_tracer
+                        .write()
+                        .expect("sequential tracer lock poisoned") = pid;
+                }
+                Flag::ResetSeqTrace => {
+                    unreachable!("reset settles through its admitted owner fences")
+                }
+                Flag::TraceControlWord(_) => unreachable!("trace control word has already settled"),
+                Flag::MultiScheduling(_) | Flag::TimeOffset => {}
+                Flag::CpuTopology { .. } => unreachable!("topology has already settled"),
             }
-            Flag::OutstandingSystemRequestsLimit(n) => {
-                vm.system_flags.swap_outstanding_system_requests_limit(n);
-            }
-            Flag::SchedulersOnline(n) => {
-                let dirty_online = vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed);
-                let total_pct = dirty_total * 100 / total;
-                let online_pct = n * total_pct / online.max(1);
-                let adjusted = (dirty_online * online_pct / 100)
-                    .max(1)
-                    .min(dirty_total)
-                    .min(n);
-                vm.online_schedulers.store(n, Ordering::Relaxed);
-                vm.dirty_cpu_schedulers_online
-                    .store(adjusted, Ordering::Relaxed);
-            }
-            Flag::SchedulerBindType(_) => {
-                unreachable!("binding policy settles through exact home controls")
-            }
-            Flag::MicrostateAccounting(state) => {
-                dreamvm_bif_erlang::msacc::set_enabled_on(vm, state);
-            }
-            Flag::SchedulerWallTime(state) => {
-                dreamvm_bif_erlang::scheduler_wall_time::set_enabled_on(vm, state);
-            }
-            Flag::SequentialTracer(pid) => {
-                *vm.system_seq_tracer
-                    .write()
-                    .expect("sequential tracer lock poisoned") = pid;
-            }
-            Flag::ResetSeqTrace => unreachable!("reset settles through its admitted owner fences"),
-            Flag::TraceControlWord(_) => unreachable!("trace control word has already settled"),
-            Flag::MultiScheduling(_) | Flag::TimeOffset => {}
-            Flag::CpuTopology { .. } => unreachable!("topology has already settled"),
+            *setter =
+                next_revision.expect("scalar publication revision admitted before preparation");
+            drop(setter);
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
-        Ok(RunningSelectedProcessBifSettlement::Continue)
     }
     /// Prepare the exact alias return before publishing or withdrawing its seat.
     #[cfg(feature = "term-heap-kernel-migration")]

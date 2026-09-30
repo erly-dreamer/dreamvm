@@ -168,7 +168,7 @@ pub enum SystemLoggerDestination {
 pub struct SystemFlagState {
     system_logger: std::sync::Mutex<SystemLoggerDestination>,
     identity_domain: dreamvm_term::VmIdentityDomain,
-    selected_setter: std::sync::Mutex<()>,
+    selected_setter: std::sync::Mutex<u64>,
     trace_control_word: std::sync::Mutex<u32>,
     #[cfg(feature = "term-heap-kernel-migration")]
     cpu_topology: std::sync::Mutex<dreamvm_term::OwnedTerm>,
@@ -195,7 +195,7 @@ impl SystemFlagState {
             // `erts_atomic_init_nob(&system_logger, am_logger)`.
             system_logger: std::sync::Mutex::new(SystemLoggerDestination::Registered),
             identity_domain,
-            selected_setter: std::sync::Mutex::new(()),
+            selected_setter: std::sync::Mutex::new(0),
             trace_control_word: std::sync::Mutex::new(0),
             #[cfg(feature = "term-heap-kernel-migration")]
             cpu_topology: std::sync::Mutex::new(dreamvm_term::OwnedTerm::portable_atom(
@@ -318,8 +318,12 @@ impl SystemFlagState {
         .into_term()
     }
 
-    /// Hold the VM's flag setter order through prior-result admission and publication.
-    pub fn lock_selected_setter(&self) -> std::sync::MutexGuard<'_, ()> {
+    /// Borrow the revision of this VM's scalar flag publication order.
+    ///
+    /// Snapshot under this guard, prepare heap results after releasing it,
+    /// then recheck the revision before terminal installation and mutation.
+    /// Successful scalar writers advance the revision while holding the guard.
+    pub fn lock_selected_setter(&self) -> std::sync::MutexGuard<'_, u64> {
         self.selected_setter
             .lock()
             .expect("system flag setter lock poisoned")

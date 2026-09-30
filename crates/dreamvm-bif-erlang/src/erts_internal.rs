@@ -1798,21 +1798,30 @@ pub fn bif_erts_internal_scheduler_wall_time_selected<'call>(
 ) -> NativeOutcome<'call> {
     let enable = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(atom)) => atom.is_some_and(|atom| atom.as_str() == "true"),
-        Ok(Err(rejection)) => return call
-            .raise(crate::arith::selected_projection_exception(rejection))
-            .expect("wall-time projection retains its exception terminal"),
-        Err(rejection) => return call
-            .raise(crate::arith::selected_access_exception(rejection))
-            .expect("wall-time access retains its exception terminal"),
+        Ok(Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("wall-time projection retains its exception terminal");
+        }
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("wall-time access retains its exception terminal");
+        }
     };
     let outcome = match call.return_atom(args, Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(rejection) => return selected_scalar_install_failure(call, rejection),
     };
     if matches!(&outcome, NativeOutcome::Return(_)) {
-        process.select_system_flag(
-            dreamvm_process::process_bif::SelectedSystemFlag::SchedulerWallTime(enable),
-        ).expect("wall-time call owns one system flag effect");
+        process
+            .select_system_flag(
+                dreamvm_process::process_bif::SelectedSystemFlag::SchedulerWallTime {
+                    enable,
+                    answer: dreamvm_process::process_bif::SelectedWallTimeFlagAnswer::Ok,
+                },
+            )
+            .expect("wall-time call owns one system flag effect");
     }
     outcome
 }
@@ -1823,12 +1832,10 @@ pub fn bif_erts_internal_scheduler_wall_time_selected<'call>(
 /// returns the *previous* enable state.  The underlying NIF
 /// `erts_internal:scheduler_wall_time/1` sets per-scheduler accumulator mode.
 ///
-/// DREAM records per-scheduler wall time in `crate::scheduler_wall_time`, so
-/// this drives the same enable flag as the
-/// direct `erlang:system_flag(scheduler_wall_time, _)` C BIF and returns the
-/// previous boolean. DREAM uses a simple VM-global enable rather than OTP's
-/// per-process refcount (single-tenant: no adversarial second enabler), so the
-/// `kernel_refc` round-trip collapses to "last writer wins."
+/// DREAM uses the current VM's accounting flag and returns its previous
+/// boolean. The scheduler prepares that result before enabling, disabling,
+/// or resetting the accounting epoch. Internal accounting calls use the same
+/// writer and return `ok`.
 ///
 /// `Enable` must be a boolean atom; anything else is `badarg` (matching the C
 /// BIF's argument validation).
@@ -1841,11 +1848,14 @@ pub fn bif_erts_internal_scheduler_wall_time_selected<'call>(
     module = "erts_internal",
     name = "system_flag_scheduler_wall_time",
     arity = 1,
-    cost = 1
+    cost = 1,
+    wants_process = true
 )]
 pub fn bif_erts_internal_system_flag_scheduler_wall_time_selected<'call>(
+    _caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    process: &mut dreamvm_process::process_bif::ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
     let enable = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(Some(atom))) if atom.as_str() == "true" => true,
@@ -1862,75 +1872,22 @@ pub fn bif_erts_internal_system_flag_scheduler_wall_time_selected<'call>(
                 .expect("argument exception terminal");
         }
     };
-    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedWallTimeFlagSeed {
-        vm: crate::vm_registries::current_or_fallback(),
-        enable,
-    }))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct SelectedWallTimeFlagSeed {
-    vm: Arc<crate::VmRegistries>,
-    enable: bool,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl YieldingBifSeed for SelectedWallTimeFlagSeed {
-    fn root_seed_count(&self) -> usize {
-        0
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => return selected_scalar_install_failure(call, rejection),
+    };
+    if matches!(&outcome, NativeOutcome::Return(_)) {
+        process
+            .select_system_flag(
+                dreamvm_process::process_bif::SelectedSystemFlag::SchedulerWallTime {
+                    enable,
+                    answer:
+                        dreamvm_process::process_bif::SelectedWallTimeFlagAnswer::PreviousBoolean,
+                },
+            )
+            .expect("wall-time wrapper owns one system flag effect");
     }
-
-    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
-        None
-    }
-
-    fn bind(
-        self: Box<Self>,
-        roots: &[YieldingRootId],
-        map_snapshots: &[YieldingMapSnapshotId],
-    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
-        if !roots.is_empty() || !map_snapshots.is_empty() {
-            return Err(YieldingResumeFailure::InvalidRoot);
-        }
-        Ok(Box::new(SelectedWallTimeFlag {
-            vm: self.vm,
-            enable: self.enable,
-            previous: None,
-        }))
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct SelectedWallTimeFlag {
-    vm: Arc<crate::VmRegistries>,
-    enable: bool,
-    previous: Option<bool>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl YieldingBifContinuation for SelectedWallTimeFlag {
-    fn resume(
-        &mut self,
-        context: &mut YieldingResumeContext<'_>,
-    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let previous = *self.previous.get_or_insert_with(|| {
-            crate::scheduler_wall_time::set_enabled_on(&self.vm, self.enable)
-        });
-        let result = context.return_term(&[], |builder, roots| {
-            debug_assert!(roots.is_empty());
-            let answer = builder.atom(Atom::known(if previous { "true" } else { "false" }))?;
-            builder.select_result(answer)
-        });
-        match result {
-            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
-            Err(YieldingResumeFailure::Allocation)
-            | Err(YieldingResumeFailure::Build)
-            | Err(YieldingResumeFailure::RootInventory) => {
-                Ok(YieldingBifStep::Yielded { reductions: 0 })
-            }
-            Err(error) => Err(error),
-        }
-    }
+    outcome
 }
 
 // ---------------------------------------------------------------------------
