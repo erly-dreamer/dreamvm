@@ -1318,7 +1318,8 @@ impl SessionMap {
             None if enable => previous_flags | mask,
             None => previous_flags & !mask,
         };
-        let changed = if delta.is_none() {
+        let changed = if !delta.is_some_and(|(_, _, return_changed)| return_changed) {
+            // Single-flag actions always return true and need no comparison.
             false
         } else if effective_session_flags == 0 {
             previous.is_some()

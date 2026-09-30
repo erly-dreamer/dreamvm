@@ -55647,13 +55647,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if routes.is_empty() {
                 return Ok(None);
             }
-            let requires_arguments = routes.iter().any(|route| {
-                route.flags & dreamvm_trace::flags::TRACE_ARITY_ONLY == 0
-                    || matches!(
-                        route.pattern,
-                        dreamvm_trace::registry::SelectedCallTracePattern::Program(_)
-                    )
-            });
+            // Every admission retains original Args once. A body or another
+            // process can clear arity-only before an eventual event emits.
             let provider_generation = routes[0].generation;
             if routes
                 .iter()
@@ -55701,8 +55696,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_from: false,
                     return_to: false,
                 })),
-                arguments_source: requires_arguments
-                    .then(|| SelectedCallTraceSource::Building(self.process.nil_word)),
+                arguments_source: Some(SelectedCallTraceSource::Building(self.process.nil_word)),
                 exact_inputs: None,
                 source_cache: Default::default(),
                 expression_result: None,

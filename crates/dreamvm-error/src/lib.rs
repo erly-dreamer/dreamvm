@@ -2548,6 +2548,8 @@ pub enum YieldingResumeFailure {
     Allocation,
     /// The nonwrapping resident wrapper generation space is exhausted.
     GenerationExhausted,
+    /// A selected trace action's immutable program generation was replaced.
+    TraceProgramGeneration,
     /// The scheduler's complete resident root inventory was rejected.
     RootInventory,
     /// A semantic projection encountered malformed owner storage.

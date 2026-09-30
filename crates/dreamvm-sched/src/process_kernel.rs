@@ -40031,7 +40031,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 != expected_generation
         {
             drop(sessions);
-            return Err(YieldingResumeFailure::BackendInvariant);
+            return Err(YieldingResumeFailure::TraceProgramGeneration);
         }
 
         let reservation = match sessions.reserve_selected_tracee(request.session_id, 1) {
