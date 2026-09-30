@@ -556,9 +556,12 @@ edition-2024 unsafety of concurrent process-environment mutation. Native code
 that calls `std::env` directly therefore does not see later BEAM `os:putenv`
 changes.
 
-`RuntimeMetrics::runtime` currently uses elapsed VM time as a fallback; DREAM
-does not yet have a per-VM CPU-time source. Do not present that approximation as
-host CPU accounting.
+The reductions and wall-clock observations commit their independent baselines
+only after the synchronous destination operation succeeds. A rejected build or
+terminal preserves the baseline. That operation must not reenter the metrics
+owner, yield, or invoke user callbacks. The scheduler delays retirement
+callbacks until after the baseline lock is released. CPU runtime requires its
+own actual accounting source; elapsed time is not a CPU-time substitute.
 
 ## Delivery and routing primitives
 

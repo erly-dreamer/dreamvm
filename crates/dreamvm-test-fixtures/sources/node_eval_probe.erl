@@ -15,6 +15,12 @@ binary_list() ->
     [<<"red">>, <<"dwarf">>].
 
 accounting_statistics() ->
+    {WallBefore, _} = erlang:statistics(wall_clock),
+    {RedsBefore, _} = erlang:statistics(reductions),
+    {WallAfter, WallDelta} = erlang:statistics(wall_clock),
+    {RedsAfter, RedsDelta} = erlang:statistics(reductions),
+    true = WallAfter >= WallBefore andalso WallDelta =:= WallAfter - WallBefore,
+    true = RedsAfter >= RedsBefore andalso RedsDelta =:= RedsAfter - RedsBefore,
     {CollectionsBefore, WordsBefore, 0} = erlang:statistics(garbage_collection),
     true = erts_internal:garbage_collect(major),
     {CollectionsAfter, WordsAfter, 0} = erlang:statistics(garbage_collection),

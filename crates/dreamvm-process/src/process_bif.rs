@@ -588,10 +588,14 @@ pub enum SelectedNativeInfoQuery {
     },
 }
 
-/// Non-destructive VM accounting observations for destination-owned results.
+/// VM accounting observations for destination-owned results.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedStatisticsQuery {
+    /// VM elapsed milliseconds with a commit-after-return baseline.
+    WallClock,
+    /// Completed schedule-out reductions with an independent baseline.
+    Reductions,
     /// Completed collections and reclaimed process-heap words.
     GarbageCollection,
     /// Port-driver and classic socket byte totals.

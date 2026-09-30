@@ -31674,43 +31674,67 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::process_bif::SelectedStatisticsQuery as Query;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
-        // OTP statistics_1 reads these cumulative owners without resetting them.
-        // No TLS fallback or home-local process count contributes to this read.
-        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
-            if !roots.is_empty() {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-            }
-            let result = match query {
-                Query::GarbageCollection => {
-                    let (collections, words) = vm.gc_accounting.totals();
-                    let collections = builder.unsigned_integer(collections)?;
-                    let words = builder.unsigned_integer(words)?;
-                    let zero = builder.small(0)?;
-                    builder.tuple(&[collections, words, zero])?
+        // The fixed scalar result installs synchronously under the metrics
+        // baseline lock. It neither executes BEAM code nor resumes a native
+        // callback. Retirement callbacks run only after that lock is released.
+        // A rejected build or terminal leaves the baseline unchanged.
+        let install = |observation: Option<(u64, u64)>| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+                if !roots.is_empty() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
-                Query::Io => {
-                    // OTP 29 io.c counts driver traffic; prim_tty NIF traffic
-                    // bypasses those counters, as do file and modern socket NIFs.
-                    let (input, output) = vm.io_accounting.totals();
-                    let input = builder.unsigned_integer(input)?;
-                    let output = builder.unsigned_integer(output)?;
-                    let input_key = builder.atom(erly_symbols::Atom::known("input"))?;
-                    let output_key = builder.atom(erly_symbols::Atom::known("output"))?;
-                    let input = builder.tuple(&[input_key, input])?;
-                    let output = builder.tuple(&[output_key, output])?;
-                    builder.tuple(&[input, output])?
+                let result = match query {
+                    Query::WallClock | Query::Reductions => {
+                        let (total, delta) =
+                            observation.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let total = builder.unsigned_integer(total)?;
+                        let delta = builder.unsigned_integer(delta)?;
+                        builder.tuple(&[total, delta])?
+                    }
+                    Query::GarbageCollection => {
+                        let (collections, words) = vm.gc_accounting.totals();
+                        let collections = builder.unsigned_integer(collections)?;
+                        let words = builder.unsigned_integer(words)?;
+                        let zero = builder.small(0)?;
+                        builder.tuple(&[collections, words, zero])?
+                    }
+                    Query::Io => {
+                        // OTP 29 io.c counts driver traffic; prim_tty NIF traffic
+                        // bypasses those counters, as do file and modern socket NIFs.
+                        let (input, output) = vm.io_accounting.totals();
+                        let input = builder.unsigned_integer(input)?;
+                        let output = builder.unsigned_integer(output)?;
+                        let input_key = builder.atom(erly_symbols::Atom::known("input"))?;
+                        let output_key = builder.atom(erly_symbols::Atom::known("output"))?;
+                        let input = builder.tuple(&[input_key, input])?;
+                        let output = builder.tuple(&[output_key, output])?;
+                        builder.tuple(&[input, output])?
+                    }
+                };
+                builder.select_result(result)
+            })
+            .map_err(|error| match error {
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => {
+                    Failure::HolderAllocation
                 }
-            };
-            builder.select_result(result)
-        }).map_err(|error| match error {
-            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => {
-                Failure::HolderAllocation
-            }
-            _ => Failure::TerminalInstall,
-        })?;
-        let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-        report_running_resident_stateless_build_retirement(built.retirement_incident, "statistics");
-        task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+                _ => Failure::TerminalInstall,
+            })?;
+            let built =
+                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            task.interp
+                .finish_direct_process_bif_return_build(call, built.built)?;
+            Ok(built.retirement_incident)
+        };
+        let retirement = match query {
+            Query::WallClock => vm
+                .runtime_metrics
+                .observe_wall_clock(|value| install(Some(value))),
+            Query::Reductions => vm
+                .runtime_metrics
+                .observe_reductions(|value| install(Some(value))),
+            Query::GarbageCollection | Query::Io => install(None),
+        }?;
+        report_running_resident_stateless_build_retirement(retirement, "statistics");
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 

@@ -10,7 +10,6 @@ use std::time::Instant;
 #[derive(Debug, Default)]
 struct LastCalls {
     wall_clock_ms: u64,
-    runtime_ms: u64,
     reductions: u64,
     exact_reductions: u64,
 }
@@ -49,11 +48,23 @@ impl RuntimeMetrics {
 
     /// `{Total, SinceLastCall}` for the schedule-out-based counter.
     pub fn reductions(&self) -> (u64, u64) {
-        let total = self.reductions_total();
+        self.observe_reductions(|value| Ok::<_, std::convert::Infallible>(value))
+            .unwrap_or_else(|never| match never {})
+    }
+
+    /// Install a folded-reduction observation before committing its baseline.
+    ///
+    /// The synchronous destination operation must not reenter these metrics.
+    /// A rejected destination leaves the since-last-call baseline unchanged.
+    pub fn observe_reductions<T, E>(
+        &self,
+        install: impl FnOnce((u64, u64)) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let delta = total.saturating_sub(last.reductions);
+        let total = self.reductions_total();
+        let result = install((total, total.saturating_sub(last.reductions)))?;
         last.reductions = total;
-        (total, delta)
+        Ok(result)
     }
 
     /// `{Total, SinceLastCall}` for the exact counter. `in_flight` is the
@@ -68,23 +79,23 @@ impl RuntimeMetrics {
 
     /// `{Total, SinceLastCall}` milliseconds since this VM was created.
     pub fn wall_clock(&self) -> (u64, u64) {
-        let total = self.started_at.elapsed().as_millis() as u64;
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let delta = total.saturating_sub(last.wall_clock_ms);
-        last.wall_clock_ms = total;
-        (total, delta)
+        self.observe_wall_clock(|value| Ok::<_, std::convert::Infallible>(value))
+            .unwrap_or_else(|never| match never {})
     }
 
-    /// Runtime fallback using the VM monotonic epoch.
+    /// Install an elapsed-time observation before committing its baseline.
     ///
-    /// This preserves DREAM's elapsed-time approximation. It is not CPU time;
-    /// a per-VM CPU accounting source does not exist.
-    pub fn runtime(&self) -> (u64, u64) {
-        let total = self.started_at.elapsed().as_millis() as u64;
+    /// The synchronous destination operation must not reenter these metrics.
+    /// A rejected destination leaves the since-last-call baseline unchanged.
+    pub fn observe_wall_clock<T, E>(
+        &self,
+        install: impl FnOnce((u64, u64)) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let delta = total.saturating_sub(last.runtime_ms);
-        last.runtime_ms = total;
-        (total, delta)
+        let total = self.started_at.elapsed().as_millis() as u64;
+        let result = install((total, total.saturating_sub(last.wall_clock_ms)))?;
+        last.wall_clock_ms = total;
+        Ok(result)
     }
 }
 
@@ -108,6 +119,10 @@ mod tests {
             assert_eq!(a.reductions(), (11, 11));
             assert_eq!(b.reductions(), (3, 3));
             a.add_reductions(7);
+            assert_eq!(
+                a.observe_reductions(|_| Err::<(), _>("destination refusal")),
+                Err("destination refusal")
+            );
             assert_eq!(a.reductions(), (18, 7));
             assert_eq!(b.reductions(), (3, 0));
         }
@@ -127,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn wall_and_runtime_epochs_and_baselines_are_per_vm() {
+    fn wall_epochs_and_baselines_are_per_vm() {
         let older_wall_total = {
             let older = RuntimeMetrics::new();
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -143,16 +158,12 @@ mod tests {
             );
             assert!(older_wall.0 >= newer_wall.0);
 
-            let older_runtime = older.runtime();
-            let newer_runtime = newer.runtime();
             assert_eq!(
-                older_runtime.0, older_runtime.1,
-                "first runtime delta is total"
+                older.observe_wall_clock(|_| Err::<(), _>("refusal")),
+                Err("refusal")
             );
-            assert_eq!(
-                newer_runtime.0, newer_runtime.1,
-                "first runtime delta is total"
-            );
+            let next_wall = older.wall_clock();
+            assert_eq!(next_wall.1, next_wall.0 - older_wall.0);
             older_wall.0
         };
         let recreated = RuntimeMetrics::new();
