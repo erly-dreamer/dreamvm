@@ -34,6 +34,14 @@ main([Dir]) ->
         Handle = prim_file:get_handle(SFd),
         {is_binary(Handle), byte_size(Handle)}
     end)),
+    emit(owner_handle_metadata, call(fun() ->
+        {ok, Info} = prim_file:read_handle_info(SFd, [{time, posix}]),
+        {element(2, Info), is_integer(element(5, Info)),
+         prim_file:read_handle_info(SFd, [time]),
+         prim_file:read_handle_info(SFd, [{time, bogus}]),
+         call(fun() -> prim_file:read_handle_info(bogus, bogus) end),
+         prim_file:read_handle_info(bogus)}
+    end)),
     lists:foreach(fun(_) -> erlang:yield() end, lists:seq(1, 20)),
     emit(owner_pwrite, call(fun() -> prim_file:pwrite(DFd, 0, <<"z">>) end)),
 
@@ -64,7 +72,21 @@ main([Dir]) ->
 
     %% Rejected sibling writes/copy/truncate/close must not have changed the
     %% destination or revoked the owner's handle.
+    emit(unlinked_handle_metadata, call(fun() ->
+        case os:type() of
+            {unix, _} ->
+                ok = file:delete(Src),
+                {ok, Info} = prim_file:read_handle_info(SFd),
+                {element(2, Info) =:= 7, element(9, Info) =:= 0,
+                 prim_file:read_handle_info(SFd, [{time, bogus}])};
+            _ -> {true, true, {error, badarg}}
+        end
+    end)),
     emit(owner_src_close, call(fun() -> prim_file:close(SFd) end)),
+    emit(closed_handle_metadata, call(fun() ->
+        {prim_file:read_handle_info(SFd),
+         prim_file:read_handle_info(SFd, [{time, bogus}])}
+    end)),
     emit(stale_src_close, call(fun() -> prim_file:close(SFd) end)),
     emit(owner_dst_close, call(fun() -> prim_file:close(DFd) end)),
     emit(owner_dst_file, call(fun() -> file:read_file(Dst) end)),
@@ -101,7 +123,7 @@ fn prim_file_controller_matches_otp() {
 
     assert_eq!(
         expected.len(),
-        23,
+        26,
         "OTP controller oracle was incomplete:\n{otp}"
     );
     assert_result_lines_match(&actual, &expected, &dream, "prim_file controller");
