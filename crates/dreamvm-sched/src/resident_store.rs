@@ -4061,7 +4061,33 @@ impl ResidentStore {
             return Ok(None);
         }
         let address = self.deferred_selected_closing_address(pid)?;
-        self.lease(address).map(Some)
+        let prepared = self.arena[address.slot.index()]
+            .body
+            .as_ref()
+            .expect("the deferred address retains its body")
+            .deferred_owner_exit
+            .as_ref()
+            .expect("the deferred address retains its close");
+        self.prevalidate_closing_installed(
+            address,
+            prepared.closing_resident(),
+            prepared.closing_owner_exit(),
+        )?;
+        Ok(Some(self.lease_prevalidated(address)))
+    }
+
+    /// Whether this exact indexed PID still owns a deferred close.
+    ///
+    /// This observation mints no lease or close authority. Admission still
+    /// validates the complete retained claim before withdrawing its body.
+    pub(crate) fn has_deferred_selected_close(&self, pid: &Pid) -> bool {
+        let Some(key) = ResidentKey::from_pid(&self.identity_domain, pid) else {
+            return false;
+        };
+        self.index
+            .get(&key)
+            .and_then(|slot| self.arena[slot.index()].body.as_ref())
+            .is_some_and(|body| body.process.pid == *pid && body.deferred_owner_exit.is_some())
     }
 
     fn deferred_selected_closing_address(

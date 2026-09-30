@@ -50464,8 +50464,11 @@ impl ProcessKernel {
             fibers,
             ..
         } = self;
+        if !residents.has_deferred_selected_close(pid) {
+            return Ok(ResidentTerminalStart::Missing);
+        }
         let retry = residents
-            .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
+            .prepare_pending_deferred_selected_closing(pid, PendingResidentKind::OwnerExit)
             .map_err(ResidentTerminalPrepareError::Resident)?;
         let Some(mut claim) = claim_deferred_selected_owner_exit(residents, pid)? else {
             return Ok(ResidentTerminalStart::Missing);
@@ -50512,23 +50515,41 @@ impl ProcessKernel {
         self.residents
             .claim_current_thread()
             .map_err(ResidentTerminalPrepareError::Resident)?;
-        let Some(lease) = self
-            .residents
-            .lease_pid(pid)
-            .map_err(ResidentTerminalPrepareError::Resident)?
-        else {
-            return Ok(ResidentTerminalStart::Missing);
+        let selected = if self.residents.has_deferred_selected_close(pid) {
+            let Some(mut claim) = claim_deferred_selected_owner_exit(&mut self.residents, pid)?
+            else {
+                return Ok(ResidentTerminalStart::Missing);
+            };
+            let prepared = claim
+                .prepared
+                .as_mut()
+                .expect("the watcher retains the exact close");
+            prepared
+                .prepared
+                .refresh_selected_host_phase(&self.host_attachments)?;
+            prepared
+                .prepared
+                .classify_selected_supervised_host_stop(role, outcome)
+        } else {
+            let Some(lease) = self
+                .residents
+                .lease_pid(pid)
+                .map_err(ResidentTerminalPrepareError::Resident)?
+            else {
+                return Ok(ResidentTerminalStart::Missing);
+            };
+            let prepared =
+                match prepare_resident_terminal(&lease, &self.host_attachments, &self.fibers) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        lease.finish_parked();
+                        return Err(error);
+                    }
+                };
+            let selected = prepared.classify_selected_supervised_host_stop(role, outcome);
+            lease.finish_parked();
+            selected
         };
-        let prepared = match prepare_resident_terminal(&lease, &self.host_attachments, &self.fibers)
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                lease.finish_parked();
-                return Err(error);
-            }
-        };
-        let selected = prepared.classify_selected_supervised_host_stop(role, outcome);
-        lease.finish_parked();
         match selected? {
             SelectedSupervisedHostStop::AuxiliaryDeferred => Ok(ResidentTerminalStart::Deferred),
             SelectedSupervisedHostStop::CompleteRetained => {
@@ -57772,6 +57793,14 @@ impl ProcessKernel {
                 op,
             } => {
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackSendSource { dest, source } => {
+                        self.accept_hosted_callback_send_source(subject, generation, dest, source);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackCancelNativeTimer { ref_ } => {
+                        self.cancel_hosted_callback_timer(subject, generation, ref_);
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source } => {
                         self.accept_selected_rust_host_send_source(
                             subject, generation, dest, source,
