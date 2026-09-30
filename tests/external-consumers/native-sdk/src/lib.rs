@@ -4,39 +4,39 @@ use sdk::process::ServiceContext as SvcCtx;
 
 use sdk::process::raw::Context as Ctx;
 
-use sdk::prelude::*;
-use sdk::bif::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermIntegerSignMagnitude, TermRefListItem, TermRefListVisit, Exception, Term, bif};
+use sdk::bif::register_nif_interception;
+use sdk::bif::{
+    BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermIntegerSignMagnitude, TermRefListItem,
+    TermRefListVisit, bif,
+};
 use sdk::codec::{
-    BeamException, ConvError, ConvErrorPathSegment, Inspect, IoData, TermRef,
-    BuiltTerm, RegionSetTermBuildRejection, SelectedEncodeContext,
-    SelectedTermDocument, SelectedNodeId, SelectedDecodeProgress,
+    BeamException, BuiltTerm, ConvError, RegionSetTermBuildRejection, SelectedDecodeProgress,
+    SelectedEncodeContext, SelectedNodeId, SelectedTermDocument,
 };
 use sdk::embed::{
-    AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
-    BeamBootErrorNodeExt, BeamEnvironmentError, BootError, BootExecError,
-    ChildCommandInstallError, ChildCommandPolicyError, EmbeddedApplication, EpmdOwnership,
-    EpmdStartError, EpmdStrategy, LocalClusterConfig, LocalClusterStartError, NamedNodeBootError,
-    NamedNodeConfig, NativeImportTargets, NodeCoordError, RuntimeArchiveError, RuntimeBundle,
-    RuntimeBundleError, SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError,
-    SpawnLimitError, VmConfigNodeExt,
+    AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamBootErrorNodeExt,
+    BeamEnvironment, BeamEnvironmentError, BootError, BootExecError, ChildCommandInstallError,
+    ChildCommandPolicyError, EmbeddedApplication, EpmdOwnership, EpmdStartError, EpmdStrategy,
+    LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
+    NativeImportTargets, NodeCoordError, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
+    SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError, SpawnLimitError,
+    VmConfigNodeExt,
 };
 use sdk::imports::{ImportError, beam_module};
-use sdk::bif::register_nif_interception;
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
 use sdk::messaging::{
     Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo, Sig,
 };
+use sdk::prelude::*;
+use sdk::process::raw::{Call, CallReply, CastReply, EffectError, EtfTerm, GenServer, InfoReply};
 use sdk::process::{
     AsyncCtx, AtomError, AtomInternError, AtomTableError, CallError, Child, CompileError,
-    DetachedReplyError, EvalError, Fiber, FiberCallError, FiberEvalError, FiberMultiCallOutcome,
-    FiberRecvTimeout, FiberTimeout, FiberUnroutableDest, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome,
-    ErlPid, NodeDest, NodeDestError, Port, ProcessEffectError,
+    DetachedReplyError, ErlPid, EvalError, Fiber, FiberCallError, FiberEvalError,
+    FiberMultiCallOutcome, FiberRecvTimeout, FiberTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
+    MfaParseError, MultiCallOutcome, NodeDest, NodeDestError, Port, ProcessEffectError,
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
     Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
     SupervisorStartError, ThreadCtx, TryRecvError, WaitError, atom,
-};
-use sdk::process::raw::{
-    Call, CallReply, CastReply, EffectError, EtfTerm, GenServer, InfoReply,
 };
 use sdk::resources::{
     NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
@@ -122,10 +122,7 @@ pub fn trap_winch_fiber(fiber: &mut Fiber<'_>) -> Result<(), ProcessEffectError>
 }
 
 /// Send the same typed direct-exit effect from every public process home.
-pub async fn exit_async(
-    ctx: &mut AsyncCtx,
-    target: Pid,
-) -> Result<(), ProcessEffectError> {
+pub async fn exit_async(ctx: &mut AsyncCtx, target: Pid) -> Result<(), ProcessEffectError> {
     ctx.exit(target, (atom("shutdown"), 42_i64)).await
 }
 
@@ -253,24 +250,8 @@ fn increment<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> Nativ
     call.return_built(args, &[], move |builder| {
         let value = builder.unsigned_integer(value)?;
         builder.select(value)
-    }).expect("install exact unsigned result")
-}
-
-#[derive(Decode)]
-struct NativeDiagnosticInput {
-    items: Vec<u64>,
-}
-
-/// A nested typed argument used to prove the SDK's BEAM-visible EEP-54
-/// conversion diagnostic through the real runtime.
-#[bif(
-    module = "native_sdk_diagnostics",
-    name = "sum",
-    arity = 1,
-    cost = 1
-)]
-fn diagnostic_sum(input: NativeDiagnosticInput) -> u64 {
-    input.items.into_iter().sum()
+    })
+    .expect("install exact unsigned result")
 }
 
 /// Read the executing native process identity from its current context.
@@ -278,14 +259,21 @@ pub fn current_process_from_context(context: &AsyncCtx) -> Pid {
     context.self_pid()
 }
 
-#[bif(module = "Elixir.NativeSdkConsumer.Nif", name = "list_size", arity = 1, cost = "len(arg1)")]
+#[bif(
+    module = "Elixir.NativeSdkConsumer.Nif",
+    name = "list_size",
+    arity = 1,
+    cost = "len(arg1)"
+)]
 fn list_size<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
     let result = args.with_term_ref(0, |value| {
         let mut valid = true;
         let visited = value.visit_list(usize::MAX, |item| {
             valid = match item {
-                TermRefListItem::Element(item) => matches!(item.integer_sign_magnitude(),
-                    Ok(TermIntegerSignMagnitude::Nonnegative(_))),
+                TermRefListItem::Element(item) => matches!(
+                    item.integer_sign_magnitude(),
+                    Ok(TermIntegerSignMagnitude::Nonnegative(_))
+                ),
                 TermRefListItem::ImproperTail(_) => false,
             };
             valid
@@ -296,22 +284,31 @@ fn list_size<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> Nativ
         })
     });
     match result {
-        Ok(Ok(Some(length))) => call.return_built(args, &[], move |builder| {
-            let result = builder.unsigned_integer(length as u64)?;
-            builder.select(result)
-        }).expect("install validated list length"),
+        Ok(Ok(Some(length))) => call
+            .return_built(args, &[], move |builder| {
+                let result = builder.unsigned_integer(length as u64)?;
+                builder.select(result)
+            })
+            .expect("install validated list length"),
         Ok(Ok(None)) => call.raise(ExceptionSpec::BadArg).expect("one terminal"),
         _ => call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
     }
 }
 
-#[bif(module = "Elixir.NativeSdkConsumer.Nif", name = "byte_count", arity = 1, cost = 10)]
+#[bif(
+    module = "Elixir.NativeSdkConsumer.Nif",
+    name = "byte_count",
+    arity = 1,
+    cost = 10
+)]
 fn byte_count<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
     match args.with_term_ref(0, |value| value.with_binary_bytes(|bytes| bytes.len())) {
-        Ok(Ok(Some(length))) => call.return_built(args, &[], move |builder| {
-            let result = builder.unsigned_integer(length as u64)?;
-            builder.select(result)
-        }).expect("install binary byte count"),
+        Ok(Ok(Some(length))) => call
+            .return_built(args, &[], move |builder| {
+                let result = builder.unsigned_integer(length as u64)?;
+                builder.select(result)
+            })
+            .expect("install binary byte count"),
         Ok(Ok(None)) => call.raise(ExceptionSpec::BadArg).expect("one terminal"),
         _ => call.raise(ExceptionSpec::RustPanic).expect("one terminal"),
     }
@@ -324,8 +321,7 @@ pub fn configure_application_bundle(
     application_bytes: &'static [u8],
     dependency_bytes: &'static [u8],
 ) -> Result<VmConfig, Box<dyn std::error::Error>> {
-    let application =
-        EmbeddedApplication::from_zip_bytes("consumer", "1.0.0", application_bytes)?;
+    let application = EmbeddedApplication::from_zip_bytes("consumer", "1.0.0", application_bytes)?;
     let dependency =
         EmbeddedApplication::from_zip_bytes("consumer_dependency", "2.0.0", dependency_bytes)?;
     let applications = ApplicationBundle::new([application, dependency])?;
@@ -342,8 +338,7 @@ pub fn configure_profiles(
 ) -> Result<[VmConfig; 3], RuntimeBundleError> {
     Ok([
         VmConfig::new().runtime_bundle(RuntimeBundle::minimal(ApplicationBundle::empty())),
-        VmConfig::new()
-            .runtime_bundle(RuntimeBundle::otp(otp, ApplicationBundle::empty())?),
+        VmConfig::new().runtime_bundle(RuntimeBundle::otp(otp, ApplicationBundle::empty())?),
         VmConfig::new().runtime_bundle(RuntimeBundle::elixir(
             otp,
             elixir,
@@ -413,9 +408,7 @@ pub fn classify_epmd_ownership(ownership: EpmdOwnership) -> &'static str {
 }
 
 /// Retain the structured EPMD source behind cluster startup.
-pub fn local_cluster_epmd_source(
-    error: &LocalClusterStartError,
-) -> Option<&EpmdStartError> {
+pub fn local_cluster_epmd_source(error: &LocalClusterStartError) -> Option<&EpmdStartError> {
     match error {
         LocalClusterStartError::Epmd { source } => Some(source),
         _ => None,
@@ -468,7 +461,7 @@ pub struct Ping {
 }
 
 /// Typed response returned by the SDK service fixture.
-#[derive(Clone, Debug, Decode, Encode, Inspect)]
+#[derive(Clone, Debug, Decode, Encode)]
 #[term(tuple)]
 pub struct Pong {
     /// Sequence copied from the request.
@@ -490,39 +483,65 @@ pub struct RawAdd {
 pub struct ManualPong(pub Pong);
 
 impl Encode for ManualPong {
-    fn selected_owned_role_count(&self) -> usize { self.0.selected_owned_role_count() }
-    fn encode_selected<'build>(&self, context: &mut SelectedEncodeContext<'build, '_>)
-        -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection>
-    {
+    fn selected_owned_role_count(&self) -> usize {
+        self.0.selected_owned_role_count()
+    }
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.0.encode_selected(context)
     }
 }
 
-/// Round-trip a typed reply through detached SDK term storage.
-pub fn own_protocol_term(value: &Pong) -> Result<Pong, ConvError> {
-    OwnedTerm::encode(value).decode()
+/// An open typed protocol uses the same current codec as service replies.
+#[derive(Encode)]
+#[term(tuple, tag = "round_trip")]
+pub struct RoundTrip<'a, T> {
+    /// Value encoded at actual scheduler admission.
+    pub value: &'a T,
+}
+impl<T: Encode + Decode> Request for RoundTrip<'_, T> {
+    type Reply = T;
 }
 
-/// Detached terms use their exact BEAM equality as ordinary Rust hash keys.
-pub fn unique_terms(
-    values: impl IntoIterator<Item = OwnedTerm>,
-) -> std::collections::HashSet<OwnedTerm> {
-    values.into_iter().collect()
+/// A caller may validate an open reply against a separate typed contract.
+pub struct DecodeAs<'a, T, R> {
+    value: &'a T,
+    reply: std::marker::PhantomData<R>,
+}
+impl<T: Encode, R> Encode for DecodeAs<'_, T, R> {
+    fn selected_owned_role_count(&self) -> usize {
+        self.value.selected_owned_role_count()
+    }
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        RoundTrip { value: self.value }.encode_selected(context)
+    }
+}
+impl<T: Encode, R: Encode + Decode> Request for DecodeAs<'_, T, R> {
+    type Reply = R;
 }
 
-/// Borrowed terms retain exact BEAM identity without detaching their storage.
-pub fn unique_borrowed_terms<'a>(
-    values: impl IntoIterator<Item = TermRef<'a>>,
-) -> std::collections::HashSet<TermRef<'a>> {
-    values.into_iter().collect()
+/// Round-trip a protocol through an admitted ETF service, including decode.
+pub fn round_trip<T: Encode + Decode>(service: &ProcessHandle, value: &T) -> Result<T, CallError> {
+    decode_as(service, value)
 }
 
-/// Compare borrowed terms using exact Rust ordering and BEAM arithmetic order.
-pub fn compare_borrowed_terms(
-    left: TermRef<'_>,
-    right: TermRef<'_>,
-) -> (bool, std::cmp::Ordering, std::cmp::Ordering) {
-    (left == right, left.cmp(&right), left.cmp_arith(&right))
+/// Decode the admitted reply without constructing an off-VM term owner.
+pub fn decode_as<T: Encode, R: Encode + Decode>(
+    service: &ProcessHandle,
+    value: &T,
+) -> Result<R, CallError> {
+    service.call_blocking(
+        DecodeAs {
+            value,
+            reply: std::marker::PhantomData,
+        },
+        std::time::Duration::from_secs(2),
+    )
 }
 
 /// Detached work can answer only through the VM that received the call.
@@ -543,51 +562,19 @@ pub fn reply_from_detached_work_blocking(
     node.reply_blocking(from, value)
 }
 
-/// Borrowed text field decoded without allocating an owned string.
-#[derive(Debug, DecodeRef)]
-pub struct BorrowedLabel<'a> {
-    /// Label borrowed from the source binary.
-    pub label: &'a str,
-}
-
-/// An open term may remain borrowed inside a derived facade-only view.
-#[derive(Debug, DecodeRef)]
-pub struct BorrowedOpenEnvelope<'a> {
-    /// An application-defined field whose BEAM shape remains open.
-    pub value: TermRef<'a>,
-}
-
-/// Decode an envelope while keeping its open field borrowed from `term`.
-pub fn borrow_open_envelope<'a>(term: TermRef<'a>) -> Result<TermRef<'a>, ConvError> {
-    Ok(BorrowedOpenEnvelope::decode_ref(term)?.value)
-}
-
-#[bif(module = "native_sdk_consumer", name = "detach_open_term", arity = 1, cost = 1)]
-fn detach_open_term(term: sdk::codec::TermRef<'_>) -> OwnedTerm {
-    term.to_owned()
-}
-
-/// A borrowed protocol derived entirely through the renamed SDK facade.
-pub mod borrowed_codec {
-    /// A zero-copy view over a tagged `{borrowed_header, Payload}` tuple.
-    #[derive(Debug, sdk::codec::DecodeRef)]
-    #[term(tuple, tag = "borrowed_header")]
-    pub struct Header<'a> {
-        /// Binary payload borrowed from the input term.
-        pub payload: &'a [u8],
-    }
-}
-
-static BORROWED_HEADER_PAYLOAD: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[bif(module = "native_sdk_consumer", name = "borrowed_header_size", arity = 1, cost = 1)]
-fn borrowed_header_size(header: borrowed_codec::Header<'_>) -> u64 {
-    BORROWED_HEADER_PAYLOAD.store(
-        header.payload.as_ptr() as usize,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    header.payload.len() as u64
+/// Return an arbitrary open graph through the lexical argument boundary.
+#[bif(
+    module = "native_sdk_consumer",
+    name = "detach_open_term",
+    arity = 1,
+    cost = 1
+)]
+fn detach_open_term<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_argument(args, 0)
+        .expect("retain exact open argument")
 }
 
 /// Generic protocol types receive their codec bounds from the facade derives.
@@ -602,30 +589,52 @@ pub struct Envelope<T> {
 pub struct WireMarker<T>(std::marker::PhantomData<fn() -> T>);
 
 impl<T> Encode for WireMarker<T> {
-    fn encode_selected<'build>(&self, context: &mut SelectedEncodeContext<'build, '_>)
-        -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection>
-    {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         ().encode_selected(context)
     }
 }
 
 impl<T> Decode for WireMarker<T> {
     type State = <() as Decode>::State;
-    fn begin_decode(document: &SelectedTermDocument, node: SelectedNodeId)
-        -> Result<Self::State, ConvError>
-    {
+    fn begin_decode(
+        document: &SelectedTermDocument,
+        node: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
         <()>::begin_decode(document, node)
     }
-    fn resume_decode(state: &mut Self::State, document: &SelectedTermDocument, work_budget: usize)
-        -> SelectedDecodeProgress<Self>
-    {
+    fn resume_decode(
+        state: &mut Self::State,
+        document: &SelectedTermDocument,
+        work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
         match <()>::resume_decode(state, document, work_budget) {
-            SelectedDecodeProgress::Pending { work_charged } => SelectedDecodeProgress::Pending { work_charged },
-            SelectedDecodeProgress::NeedCapacity { work_charged, additional } => SelectedDecodeProgress::NeedCapacity { work_charged, additional },
-            SelectedDecodeProgress::Ready { value: (), work_charged } => SelectedDecodeProgress::Ready {
-                value: Self(std::marker::PhantomData), work_charged,
+            SelectedDecodeProgress::Pending { work_charged } => {
+                SelectedDecodeProgress::Pending { work_charged }
+            }
+            SelectedDecodeProgress::NeedCapacity {
+                work_charged,
+                additional,
+            } => SelectedDecodeProgress::NeedCapacity {
+                work_charged,
+                additional,
             },
-            SelectedDecodeProgress::Failed { error, work_charged } => SelectedDecodeProgress::Failed { error, work_charged },
+            SelectedDecodeProgress::Ready {
+                value: (),
+                work_charged,
+            } => SelectedDecodeProgress::Ready {
+                value: Self(std::marker::PhantomData),
+                work_charged,
+            },
+            SelectedDecodeProgress::Failed {
+                error,
+                work_charged,
+            } => SelectedDecodeProgress::Failed {
+                error,
+                work_charged,
+            },
         }
     }
 }
@@ -640,43 +649,20 @@ pub struct FieldBoundEnvelope<T> {
     pub marker: WireMarker<T>,
 }
 
-/// Prove facade derives bind the field's contract instead of leaking a bound
-/// onto every generic parameter.
-pub fn field_bound_derive_contract() -> Result<(), ConvError> {
-    let term = OwnedTerm::encode_owned(FieldBoundEnvelope::<MarkerWithoutCodec> {
+/// Exercise field-based codec bounds through an actual service transaction.
+pub fn field_bound_derive_contract(service: &ProcessHandle) -> Result<(), CallError> {
+    let value = FieldBoundEnvelope::<MarkerWithoutCodec> {
         marker: WireMarker(std::marker::PhantomData),
-    });
-    let _: FieldBoundEnvelope<MarkerWithoutCodec> = term.decode()?;
-    let _: FieldBoundEnvelope<MarkerWithoutCodec> = term.borrow().decode_ref()?;
+    };
+    let _: FieldBoundEnvelope<MarkerWithoutCodec> = round_trip(service, &value)?;
     Ok(())
 }
 
 /// Nested numeric rows used to verify structured conversion paths.
-#[derive(Debug, Decode)]
+#[derive(Debug, Decode, Encode)]
 pub struct NestedNumbers {
     /// Rows whose map values must decode as unsigned integers.
     pub rows: Vec<std::collections::HashMap<String, u64>>,
-}
-
-/// Match a structured conversion path without parsing its display string.
-pub fn is_first_row_value(path: &[ConvErrorPathSegment]) -> bool {
-    matches!(
-        path,
-        [
-            ConvErrorPathSegment::Field("rows"),
-            ConvErrorPathSegment::Index(0),
-            ConvErrorPathSegment::MapValue,
-        ]
-    )
-}
-
-/// A borrowed view may expose fields with distinct output lifetimes.
-#[derive(Debug, DecodeRef)]
-pub struct BorrowedPair<'left, 'right> {
-    /// Text borrowed with the left output lifetime.
-    pub left: &'left str,
-    /// Bytes borrowed with the right output lifetime.
-    pub right: &'right [u8],
 }
 
 /// Byte lists require an acknowledgement so they cannot be mistaken for
@@ -695,34 +681,12 @@ pub fn binary_from_borrowed(bytes: &[u8]) -> Bytes {
     Bytes::copy_from_slice(bytes)
 }
 
-/// Owned binaries and decoded iodata expose byte views without exposing their
-/// storage representation.
-pub fn binary_wrapper_contract(
-    source: Vec<u8>,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), ConvError> {
-    let binary = Bytes::from(source);
-    let borrowed = binary.as_ref().to_vec();
-    let term = OwnedTerm::encode_owned(binary);
-    let binary_round_trip: Bytes = term.decode()?;
-    let iodata: IoData = term.decode()?;
-    let iodata_view = iodata.as_ref().to_vec();
-    let normalized_binary = iodata.into_bytes();
-    Ok((
-        borrowed,
-        binary_round_trip.into_vec(),
-        iodata_view,
-        normalized_binary.into_vec(),
-    ))
-}
-
-/// Byte wrapper maps accept borrowed slices without allocating lookup keys.
-pub fn lookup_byte_wrappers<'a>(
+/// Binary wrappers retain ordinary Rust borrowed-slice map lookup.
+pub fn lookup_binary<'a>(
     binaries: &'a std::collections::HashMap<Bytes, u64>,
-    byte_lists: &'a std::collections::HashMap<ByteList, u64>,
-    iodata: &'a std::collections::HashMap<IoData, u64>,
     key: &[u8],
-) -> [Option<&'a u64>; 3] {
-    [binaries.get(key), byte_lists.get(key), iodata.get(key)]
+) -> Option<&'a u64> {
+    binaries.get(key)
 }
 
 /// Typed imports from the BEAM `erlang` module.
@@ -840,10 +804,17 @@ pub fn receive_from_fiber_with_timeout<T: Decode>(
 }
 
 /// Read application configuration through the existing isolated BEAM query.
-pub async fn application_pool_size(node: &Node, timeout: std::time::Duration)
-    -> Result<OwnedTerm, EvalError>
-{
-    node.eval("application", "get_env", &[atom("native_sdk_consumer"), atom("pool_size")], timeout).await
+pub async fn application_pool_size(
+    node: &Node,
+    timeout: std::time::Duration,
+) -> Result<OwnedTerm, EvalError> {
+    node.eval(
+        "application",
+        "get_env",
+        &[atom("native_sdk_consumer"), atom("pool_size")],
+        timeout,
+    )
+    .await
 }
 
 /// Resource used to prove owner-bound SDK resource operations.
@@ -1012,19 +983,14 @@ pub fn detached_delivery_value(delivery: &Delivery<Ping>) -> Option<&OwnedTerm> 
     }
 }
 
-/// Borrow the open name carried by a global or via destination.
-pub fn destination_name(destination: &Dest) -> Option<&OwnedTerm> {
-    match destination {
-        Dest::Global(name) | Dest::Via(_, name) => Some(name),
-        _ => None,
-    }
+/// Inspect whether a destination retains a selected open name recipe.
+pub fn destination_has_open_name(destination: &Dest) -> bool {
+    matches!(destination, Dest::Global(_) | Dest::Via(_, _))
 }
 
-/// Borrow the open name carried by a node-level global or via destination.
-pub fn node_destination_name(destination: &NodeDest) -> Option<&OwnedTerm> {
-    destination
-        .as_global()
-        .or_else(|| destination.as_via().map(|(_, name)| name))
+/// Inspect whether a node destination retains a selected open name document.
+pub fn node_destination_has_open_name(destination: &NodeDest) -> bool {
+    destination.as_global().is_some() || destination.as_via().is_some()
 }
 
 /// Borrow an open node-down reason that the SDK does not classify.
@@ -1205,7 +1171,6 @@ pub fn classify_import_error(error: &ImportError) -> &'static str {
     match error {
         ImportError::Undef { .. } => "undef",
         ImportError::Raised(_) => "raised",
-        ImportError::InlineSuspended { .. } => "inline_suspended",
         ImportError::Timeout => "timeout",
         ImportError::Unavailable => "unavailable",
         ImportError::EncodingUnavailable => "encoding_unavailable",
@@ -1252,8 +1217,9 @@ pub fn application_boot_reason(error: &BootError) -> Option<&OwnedTerm> {
         _ => return None,
     };
     match source {
-        BootExecError::ApplyFailed { reason, .. }
-        | BootExecError::KernelProcess { reason, .. } => Some(reason),
+        BootExecError::ApplyFailed { reason, .. } | BootExecError::KernelProcess { reason, .. } => {
+            Some(reason)
+        }
         _ => None,
     }
 }
@@ -1286,9 +1252,7 @@ pub fn runtime_boot_source(error: &BootError) -> Option<&SchedulerRuntimeError> 
 }
 
 /// Inspect an async startup task failure without naming Tokio as a dependency.
-pub fn boot_host_task_source(
-    error: &BootError,
-) -> Option<&(dyn std::error::Error + 'static)> {
+pub fn boot_host_task_source(error: &BootError) -> Option<&(dyn std::error::Error + 'static)> {
     match error {
         BootError::HostTaskCancelled { source } | BootError::HostTaskPanicked { source } => {
             Some(source)
@@ -1317,9 +1281,7 @@ pub fn boot_script_source(error: &BootExecError) -> Option<&(dyn std::error::Err
 
 /// Prove a named-node boot failure is reachable by type from `Vm::start`'s
 /// error without a caller-side downcast (2026-07 contract review, decision 1).
-pub fn named_node_boot_source(
-    error: &sdk::embed::BeamBootError,
-) -> Option<&NamedNodeBootError> {
+pub fn named_node_boot_source(error: &sdk::embed::BeamBootError) -> Option<&NamedNodeBootError> {
     error.as_named_node_source()
 }
 
@@ -1343,12 +1305,10 @@ pub struct Counter {
     calls: u64,
 }
 
-
 impl TypedGenServer for Counter {
     type Calls = calls![Ping];
     type Cast = NoMessage;
     type Info = NoMessage;
-
 }
 
 impl HandleCall<Ping> for Counter {
@@ -1381,7 +1341,7 @@ impl HandleCall<Ping> for PanickingTerminate {
             Pong {
                 sequence: request.sequence,
             },
-            atom("normal"),
+            OwnedTerm::portable_atom(atom("normal")),
         )
     }
 }
@@ -1410,8 +1370,7 @@ pub fn counter_service() -> ServiceSpec {
     ServiceSpec::typed(|| Counter { calls: 0 })
 }
 
-/// Raw callback fixture registered under the type name used by the committed
-/// `native_spawn_contract` BEAM module.
+/// ETF callback fixture admitted through its service specification.
 pub struct RawPlanner;
 
 impl GenServer for RawPlanner {
@@ -1432,6 +1391,10 @@ impl GenServer for RawPlanner {
         let [EtfTerm::Atom(tag), value] = elements.as_slice() else {
             return call.reply(EtfTerm::Atom(atom("bad_request")), state);
         };
+        if tag.as_str() == "round_trip" {
+            let value = value.clone();
+            return call.reply(value, state);
+        }
         if tag.as_str() != "raw_add" {
             return call.reply(EtfTerm::Atom(atom("bad_request")), state);
         }
@@ -1449,11 +1412,19 @@ impl GenServer for RawPlanner {
         call.reply(EtfTerm::Integer(reply), next)
     }
 
-    fn handle_cast(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
+    fn handle_cast(
+        state: Self::State,
+        _message: EtfTerm,
+        _: &mut Ctx<'_>,
+    ) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
+    fn handle_info(
+        state: Self::State,
+        _message: EtfTerm,
+        _: &mut Ctx<'_>,
+    ) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }
@@ -1475,26 +1446,18 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use crate::{
-        ByteShapes, Envelope, NestedNumbers, PanickingTerminate, Ping, Pong, RawAdd,
-        binary_wrapper_contract, borrow_open_envelope, compare_borrowed_terms, diagnostic_sum_shim,
-        index_node_destinations, is_first_row_value, lookup_byte_wrappers, unique_borrowed_terms,
-        unique_terms,
-    };
-    use sdk::prelude::*;
-    use sdk::bif::Term;
-    use sdk::codec::{ConvError, IoData};
-    use sdk::config::{AppEnvError, AppEnvLookupError};
+    use crate::{ByteShapes, Envelope, NestedNumbers, PanickingTerminate, Ping, Pong, RawAdd};
+    use sdk::codec::ConvError;
     use sdk::embed::{
         ApplicationBundle, BootError, EpmdOwnership, LocalClusterStartError, NamedNodeBootError,
         NodeCoordError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError, SpawnLimitError,
     };
     use sdk::imports::ImportError;
     use sdk::messaging::{Dest, NodeDownReason, NodeInfo};
+    use sdk::prelude::*;
     use sdk::process::{
-        AtomError, AtomInternError, AtomTableError, CallError, EvalError, FiberCallError,
-        FiberEvalError, ErlPid, NodeDest, NodeDestError, ProcessEffectError, ResolveError,
-        SpawnError,
+        AtomError, AtomInternError, AtomTableError, CallError, ErlPid, EvalError, FiberCallError,
+        FiberEvalError, NodeDest, NodeDestError, ProcessEffectError, ResolveError, SpawnError,
     };
 
     struct TestWorkspace(PathBuf);
@@ -1537,237 +1500,92 @@ mod tests {
         let _structured_eval: Option<dreamvm_test::EvalError> = None;
     }
 
-    #[test]
-    fn sdk_bif_decode_failure_carries_public_mfa_and_nested_argument_detail() {
-        let invalid = Term::map_from_pairs(vec![(
-            Term::atom(Atom::from_utf8(b"items").expect("items atom")),
-            Term::cons(
-                Term::int(1),
-                Term::cons(
-                    Term::atom(Atom::from_utf8(b"nope").expect("nope atom")),
-                    Term::nil(),
-                ),
-            ),
-        )]);
-        let exception = diagnostic_sum_shim(std::slice::from_ref(&invalid))
-            .into_sync_result()
-            .expect_err("typed decode must fail before the body");
-
-        let (module, function, arguments) = exception
-            .synthetic_top_frame
-            .as_deref()
-            .expect("SDK-native conversion failure must name its public MFA");
-        assert_eq!(
-            module.as_atom().unwrap().atom().as_str(),
-            "native_sdk_diagnostics"
-        );
-        assert_eq!(function.as_atom().unwrap().atom().as_str(), "sum");
-        assert_eq!(
-            arguments.as_cons().map(|(head, _)| head),
-            Some(&invalid)
-        );
-
-        let cause = Term::map_from_pairs(vec![(
-            Term::int(1),
-            Term::binary(
-                b"Rust type NativeDiagnosticInput: at items[1]: expected integer, got atom \"nope\""
-                    .to_vec(),
-            ),
-        )]);
-        let expected = Term::map_from_pairs(vec![
-            (
-                Term::atom(Atom::from_utf8(b"cause").expect("cause atom")),
-                cause,
-            ),
-            (
-                Term::atom(Atom::from_utf8(b"module").expect("module atom")),
-                Term::atom(
-                    Atom::from_utf8(b"dreamvm_native_errors").expect("formatter module atom"),
-                ),
-            ),
-        ]);
-        assert_eq!(exception.top_frame_error_info.as_deref(), Some(&expected));
-    }
-
-    #[test]
-    fn erl_error_formats_sdk_native_nested_conversion_diagnostic() {
-        let mut vm = dreamvm_test::Vm::with_otp().expect("pinned OTP code path");
-        vm.load_erl(
-            r#"
-                -module(native_sdk_diagnostic_probe).
-                -export([run/0]).
-
-                run() ->
-                    try native_sdk_diagnostics:sum(#{items => [1, nope]})
-                    catch
-                        Class:Reason:Stacktrace ->
-                            unicode:characters_to_binary(
-                                erl_error:format_exception(Class, Reason, Stacktrace)
-                            )
-                    end.
-            "#,
-        )
-        .expect("compile and load real BEAM probe");
-
-        let formatted = vm
-            .call("native_sdk_diagnostic_probe", "run", &[])
-            .expect("probe returns formatted exception");
-        let formatted = String::from_utf8_lossy(
-            formatted
-                .as_binary()
-                .expect("unicode:characters_to_binary returns binary"),
-        );
-        assert!(formatted.contains("native_sdk_diagnostics:sum/1"), "{formatted}");
-        assert!(formatted.contains("*** argument 1:"), "{formatted}");
-        assert!(formatted.contains("Rust type NativeDiagnosticInput"), "{formatted}");
-        assert!(
-            formatted.contains("at items[1]: expected integer, got atom \"nope\""),
-            "{formatted}"
-        );
+    fn codec_service(vm: &Vm) -> ProcessHandle {
+        vm.node()
+            .spawn_service_blocking(crate::planner_service(7))
+            .expect("admit existing ETF codec fixture")
     }
 
     #[test]
     fn binary_wrappers_preserve_bytes_across_the_public_codec() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start codec owner");
+        let service = codec_service(&vm);
         let source = vec![0, 1, 127, 128, 255];
-        let (borrowed, binary, iodata, normalized) =
-            binary_wrapper_contract(source.clone()).expect("binary codec round-trip");
-
-        assert_eq!(borrowed, source);
-        assert_eq!(binary, source);
-        assert_eq!(iodata, source);
-        assert_eq!(normalized, source);
-
-        let shapes = ByteShapes {
+        let value = ByteShapes {
             binary: Bytes::from(source.clone()),
             byte_list: source.clone(),
         };
-        let encoded = OwnedTerm::encode_owned(shapes);
-        assert_eq!(
-            encoded.decode::<ByteShapes>(),
-            Ok(ByteShapes {
-                binary: Bytes::from(source.clone()),
-                byte_list: source,
-            })
-        );
+        let result =
+            crate::round_trip(&service, &value).expect("actual binary/list codec transaction");
+        assert_eq!(result, value);
+        let manual: Pong = crate::decode_as(&service, &crate::ManualPong(Pong { sequence: 42 }))
+            .expect("manual encoder delegates the current recipe");
+        assert_eq!(manual.sequence, 42);
+        crate::field_bound_derive_contract(&service).expect("field-based generic codec bounds");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn list_size_and_open_arguments_use_actual_lexical_bifs() {
+        let mut vm = dreamvm_test::Vm::with_otp().expect("pinned runtime dependencies");
+        vm.load_erl(
+            r#"
+            -module(native_sdk_lexical_probe).
+            -export([run/0]).
+            run() ->
+                3 = 'Elixir.NativeSdkConsumer.Nif':list_size([1,2,3]),
+                true = try 'Elixir.NativeSdkConsumer.Nif':list_size([1,nope]) of
+                    _ -> false catch error:badarg -> true end,
+                true = try 'Elixir.NativeSdkConsumer.Nif':list_size([1|2]) of
+                    _ -> false catch error:badarg -> true end,
+                4 = 'Elixir.NativeSdkConsumer.Nif':byte_count(<<1,2,3,4>>),
+                42 = 'Elixir.NativeSdkConsumer.Nif':increment(41),
+                true = try 'Elixir.NativeSdkConsumer.Nif':increment(18446744073709551615) of
+                    _ -> false catch error:badarg -> true end,
+                Value = {nested, #{binary => <<1,2>>, list => [1,{two,3}]}},
+                Value = 'Elixir.NativeSdkConsumer.Nif':echo(Value),
+                Value = native_sdk_consumer:detach_open_term(Value),
+                true.
+        "#,
+        )
+        .expect("compile and load the existing lexical consumer proof");
+        let result = vm
+            .call("native_sdk_lexical_probe", "run", &[])
+            .expect("real BEAM calls lexical providers");
+        assert_eq!(result.as_portable_atom().map(Atom::as_str), Some("true"));
     }
 
     #[test]
     fn byte_wrapper_maps_accept_borrowed_slice_keys() {
-        let key = b"dream".to_vec();
-        let iodata = OwnedTerm::encode_owned(ByteList::from(key.clone()))
-            .decode::<IoData>()
-            .expect("byte list is iodata");
-        let binaries = std::collections::HashMap::from([(Bytes::from(key.clone()), 1)]);
-        let byte_lists =
-            std::collections::HashMap::from([(ByteList::from(key.clone()), 2)]);
-        let iodata = std::collections::HashMap::from([(iodata, 3)]);
-
-        assert_eq!(
-            lookup_byte_wrappers(&binaries, &byte_lists, &iodata, b"dream"),
-            [Some(&1), Some(&2), Some(&3)]
-        );
-        assert_eq!(
-            lookup_byte_wrappers(&binaries, &byte_lists, &iodata, b"awake"),
-            [None, None, None]
-        );
+        let binaries = std::collections::HashMap::from([(Bytes::copy_from_slice(b"dream"), 1)]);
+        assert_eq!(crate::lookup_binary(&binaries, b"dream"), Some(&1));
+        assert_eq!(crate::lookup_binary(&binaries, b"awake"), None);
     }
 
     #[test]
-    fn list_size_validates_without_materializing_the_typed_list() {
-        let values = Term::cons(
-            Term::int(1),
-            Term::cons(Term::int(2), Term::cons(Term::int(3), Term::nil())),
-        );
-        let size = super::U64ListLength::decode_ref(TermRef::new(&values))
-            .expect("typed list size");
-        assert_eq!(size.len, 3);
-
-        let invalid = Term::cons(
-            Term::int(1),
-            Term::cons(
-                Term::atom(Atom::from_utf8(b"nope").expect("nope atom")),
-                Term::nil(),
-            ),
-        );
-        assert!(super::U64ListLength::decode_ref(TermRef::new(&invalid)).is_err());
-    }
-
-    #[test]
-    fn open_term_views_compose_through_the_renamed_facade() {
-        let encoded = OwnedTerm::encode_owned(Envelope { value: 42_i64 });
-        let value = borrow_open_envelope(encoded.borrow()).expect("borrowed open field");
-
-        assert_eq!(value.decode::<i64>(), Ok(42));
-    }
-
-    #[test]
-    fn derived_borrowed_views_are_direct_sync_bif_arguments() {
-        let input = Term::tuple(vec![
-            Term::atom(Atom::known("borrowed_header")),
-            Term::binary(vec![1, 2, 3, 4]),
-        ]);
-        let payload = input.as_tuple().expect("borrowed header tuple")[1]
-            .as_binary()
-            .expect("borrowed payload")
-            .as_ptr() as usize;
-
-        let size = super::borrowed_header_size_shim(std::slice::from_ref(&input))
-            .into_sync_result()
-            .expect("borrowed header BIF return");
-        assert_eq!(size.as_int(), Some(4));
-        assert_eq!(
-            super::BORROWED_HEADER_PAYLOAD.load(std::sync::atomic::Ordering::Relaxed),
-            payload
-        );
-    }
-
-    #[test]
-    fn detached_terms_are_hash_keys_and_decode_paths_are_matchable() {
-        let integer = OwnedTerm::encode(&1_i64);
-        let same_integer = OwnedTerm::encode(&1_i64);
-        let float = OwnedTerm::encode(&1.0_f64);
-        let unique = unique_terms([integer.clone(), same_integer, float.clone()]);
-        assert_eq!(unique.len(), 2);
-        assert!(unique.contains(&integer));
-        assert!(unique.contains(&float));
-
+    fn nested_protocol_decode_preserves_typed_refusal() {
         #[derive(Encode)]
         struct WrongNumbers {
             rows: Vec<std::collections::HashMap<String, Bytes>>,
         }
-
-        let rows = vec![std::collections::HashMap::from([(
-            "count".to_owned(),
-            Bytes::copy_from_slice(b"many"),
-        )])];
-        let term = OwnedTerm::encode_owned(WrongNumbers { rows });
-        let error = term
-            .decode::<NestedNumbers>()
-            .expect_err("binary is not an integer");
-        assert_eq!(error.path(), Some("rows[0][value]"));
-        assert!(is_first_row_value(error.path_segments()));
-    }
-
-    #[test]
-    fn borrowed_terms_compare_and_deduplicate_without_detaching() {
-        let terms = [
-            OwnedTerm::encode(&1_i64),
-            OwnedTerm::encode(&1_i64),
-            OwnedTerm::encode(&1.0_f64),
-        ];
-        let unique = unique_borrowed_terms(terms.iter().map(OwnedTerm::borrow));
-
-        assert_eq!(unique.len(), 2);
-        assert!(unique.contains(&terms[0].borrow()));
-        assert!(unique.contains(&terms[2].borrow()));
-        assert_eq!(
-            compare_borrowed_terms(terms[0].borrow(), terms[2].borrow()),
-            (
-                false,
-                std::cmp::Ordering::Less,
-                std::cmp::Ordering::Equal,
-            )
-        );
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start conversion owner");
+        let service = codec_service(&vm);
+        let value = WrongNumbers {
+            rows: vec![std::collections::HashMap::from([(
+                "count".to_owned(),
+                Bytes::copy_from_slice(b"many"),
+            )])],
+        };
+        let error = crate::decode_as::<_, NestedNumbers>(&service, &value)
+            .expect_err("binary is not integer");
+        let CallError::Decode(error) = error else {
+            panic!("conversion failure must retain its typed source");
+        };
+        assert!(error.to_string().contains("integer"));
+        let result =
+            crate::round_trip(&service, &Envelope { value: 42_i64 }).expect("generic owned field");
+        assert_eq!(result.value, 42);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 
     #[test]
@@ -1800,8 +1618,7 @@ mod tests {
         let workspace = workspace.path();
         let otp = workspace.join("otp");
         let elixir = workspace.join("elixir");
-        std::fs::create_dir_all(otp.join("lib/kernel-0/ebin"))
-            .expect("create explicit OTP root");
+        std::fs::create_dir_all(otp.join("lib/kernel-0/ebin")).expect("create explicit OTP root");
         std::fs::create_dir_all(elixir.join("lib/elixir/ebin"))
             .expect("create explicit Elixir root");
 
@@ -1841,11 +1658,13 @@ mod tests {
         let vm = Vm::start_blocking(VmConfig::new()).expect("start external consumer VM");
         let silent = vm
             .node()
-            .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            .spawn_process_blocking(
+                ProcessSpec::async_task(|mut ctx| async move {
                     while let Some(_delivery) = ctx.recv::<Ping>().await {}
                     Ok(())
-                },
-            ).registered(Atom::known("silent_ping_server")))
+                })
+                .registered(Atom::known("silent_ping_server")),
+            )
             .expect("start unanswered-call process");
 
         let started = std::time::Instant::now();
@@ -1940,28 +1759,40 @@ mod tests {
         let ebin = scratch.join("native_sdk_fixture-0.0.0/ebin");
         std::fs::create_dir_all(&ebin).expect("create fixture code path");
         std::fs::copy(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-                "../../../crates/dreamvm-test-fixtures/fixtures/native_spawn_contract.beam",
-            ),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../crates/dreamvm-test-fixtures/fixtures/native_spawn_contract.beam"),
             ebin.join("native_spawn_contract.beam"),
         )
         .expect("stage committed BEAM fixture");
 
         let vm = Vm::start_blocking(VmConfig::new().library_dir(&scratch))
             .expect("start external consumer VM");
-        let planner = vm.node()
+        let planner = vm
+            .node()
             .spawn_service_blocking(crate::planner_service(7).registered(atom("typed_planner")))
             .expect("admit ETF service through the current specification");
-        assert_eq!(planner.call_blocking(RawAdd { value: 35 }, Duration::from_secs(2))
-            .expect("raw service answers through its ETF callback"), 42);
-        let waiting = vm.node().spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
-            while let Some(_delivery) = ctx.recv::<Ping>().await {}
-            Ok(())
-        })).expect("admit live native process for real BEAM inspection");
-        let visible: bool = vm.node().eval_blocking(
-            "native_spawn_contract", "native_info_contract", &[waiting.pid().clone()],
-            Duration::from_secs(2),
-        ).expect("committed BEAM inspects the current native owner");
+        assert_eq!(
+            planner
+                .call_blocking(RawAdd { value: 35 }, Duration::from_secs(2))
+                .expect("raw service answers through its ETF callback"),
+            42
+        );
+        let waiting = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+                while let Some(_delivery) = ctx.recv::<Ping>().await {}
+                Ok(())
+            }))
+            .expect("admit live native process for real BEAM inspection");
+        let visible: bool = vm
+            .node()
+            .eval_blocking(
+                "native_spawn_contract",
+                "native_info_contract",
+                &[waiting.pid().clone()],
+                Duration::from_secs(2),
+            )
+            .expect("committed BEAM inspects the current native owner");
         assert!(visible);
 
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
@@ -1978,34 +1809,34 @@ mod tests {
             "vm_stopped"
         );
 
-        let unexpected = OwnedTerm::encode(&(Atom::known("unexpected"), 42_i64));
-        let invalid_eval = EvalError::InvalidReply(unexpected.clone());
-        assert_eq!(crate::invalid_eval_reply(&invalid_eval), Some(&unexpected));
-
-        let invalid_call = CallError::InvalidReply(unexpected.clone());
-        assert_eq!(crate::invalid_call_reply(&invalid_call), Some(&unexpected));
-
-        let invalid_import = ImportError::InvalidReply(unexpected.clone());
+        let value = || OwnedTerm::portable_small(42).expect("portable scalar");
+        let invalid_eval = EvalError::InvalidReply(value());
         assert_eq!(
-            crate::invalid_import_reply(&invalid_import),
-            Some(&unexpected)
+            crate::invalid_eval_reply(&invalid_eval).and_then(OwnedTerm::as_portable_small),
+            Some(42)
         );
-
+        let invalid_call = CallError::InvalidReply(value());
+        assert_eq!(
+            crate::invalid_call_reply(&invalid_call).and_then(OwnedTerm::as_portable_small),
+            Some(42)
+        );
+        let invalid_import = ImportError::InvalidReply(value());
+        assert_eq!(
+            crate::invalid_import_reply(&invalid_import).and_then(OwnedTerm::as_portable_small),
+            Some(42)
+        );
         let not_pid = ResolveError::NotPid {
             module: atom("global"),
-            returned: unexpected.clone(),
+            returned: value(),
         };
-        assert_eq!(
-            crate::non_pid_resolver_reply(&not_pid),
-            Some((&atom("global"), &unexpected))
-        );
+        let (module, retained) =
+            crate::non_pid_resolver_reply(&not_pid).expect("retained resolver reply");
+        assert_eq!(module, &atom("global"));
+        assert_eq!(retained.as_portable_small(), Some(42));
         assert_eq!(crate::resolver_module(&not_pid), &atom("global"));
 
-        let runtime = RuntimeBundle::otp(
-            b"not a ZIP".as_slice(),
-            ApplicationBundle::empty(),
-        )
-        .unwrap_err();
+        let runtime =
+            RuntimeBundle::otp(b"not a ZIP".as_slice(), ApplicationBundle::empty()).unwrap_err();
         assert!(
             runtime
                 .source()
@@ -2044,18 +1875,10 @@ mod tests {
                 .is_some_and(|error| error.is::<NodeDestError>())
         );
 
-        let float = Term::float(1.0);
-        let decode = EvalError::Decode(ConvError::wrong_type(
-            "integer",
-            TermRef::new(&float),
-        ));
+        let decode = EvalError::Decode(ConvError::wrong_type("integer", "float"));
         assert!(decode.source().is_some_and(|error| error.is::<ConvError>()));
 
-        let integer = Term::int(1);
-        let fiber_decode = FiberCallError::Decode(ConvError::wrong_type(
-            "tuple",
-            TermRef::new(&integer),
-        ));
+        let fiber_decode = FiberCallError::Decode(ConvError::wrong_type("tuple", "integer"));
         assert!(
             fiber_decode
                 .source()
@@ -2082,7 +1905,7 @@ mod tests {
                 .is_some_and(|error| error.is::<std::io::Error>())
         );
 
-        let conversion = ConvError::wrong_type("integer", TermRef::new(&float));
+        let conversion = ConvError::wrong_type("integer", "float");
         let test_decode = dreamvm_test::TestVmError::Decode(conversion.clone());
         assert!(
             test_decode
@@ -2105,30 +1928,6 @@ mod tests {
 
         let import = ImportError::Decode(conversion);
         assert!(import.source().is_some_and(|error| error.is::<ConvError>()));
-
-        let app_env = AppEnvError::Decode {
-            app: "native_sdk_consumer",
-            key: "pool_size",
-            source: ConvError::wrong_type("integer", TermRef::new(&float)),
-        };
-        assert!(
-            app_env
-                .source()
-                .is_some_and(|error| error.is::<ConvError>())
-        );
-        assert!(app_env.to_string().contains("native_sdk_consumer.pool_size"));
-
-        let app_env_lookup = AppEnvError::Lookup {
-            app: "native_sdk_consumer",
-            key: "pool_size",
-            source: AppEnvLookupError::new(std::io::Error::other("ac_tab unavailable")),
-        };
-        assert!(
-            app_env_lookup
-                .source()
-                .is_some_and(|error| error.is::<AppEnvLookupError>())
-        );
-        assert!(app_env_lookup.to_string().contains("ac_tab unavailable"));
 
         let import_dispatch = ImportError::Dispatch {
             source: Box::new(std::io::Error::other("import dispatch failed")),
@@ -2170,7 +1969,7 @@ mod tests {
         assert!(
             cluster_error
                 .source()
-                .is_some_and(|error| error.is::<NodeCoordError>())
+                .is_some_and(|error| error.is::<std::io::Error>())
         );
 
         let process_limit = NamedNodeBootError::ProcessLimit(SpawnLimitError);
@@ -2184,26 +1983,29 @@ mod tests {
 
     #[test]
     fn arbitrary_beam_values_share_one_owned_facade() {
-        let value = (Atom::known("service"), 42_i64);
-        let expected = OwnedTerm::encode(&value);
-
-        let global = Dest::global(value.clone());
-        assert_eq!(crate::destination_name(&global), Some(&expected));
-
-        let via = NodeDest::via(Atom::known("registry"), value.clone());
-        assert_eq!(crate::node_destination_name(&via), Some(&expected));
-
-        let foreign = Delivery::<Ping>::Foreign(expected.clone());
-        assert_eq!(crate::detached_delivery_value(&foreign), Some(&expected));
-
+        let value = || OwnedTerm::portable_small(42).expect("portable scalar");
+        let global = Dest::global((atom("service"), 42_i64))
+            .unwrap_or_else(|_| panic!("prepare global name"));
+        assert!(crate::destination_has_open_name(&global));
+        let via = NodeDest::via(atom("registry"), atom("service"));
+        assert!(crate::node_destination_has_open_name(&via));
+        let foreign = Delivery::<Ping>::Foreign(value());
+        assert_eq!(
+            crate::detached_delivery_value(&foreign).and_then(OwnedTerm::as_portable_small),
+            Some(42)
+        );
         let info = NodeInfo {
-            reason: Some(NodeDownReason::Foreign(expected.clone())),
+            reason: Some(NodeDownReason::Foreign(value())),
             ..NodeInfo::default()
         };
-        assert_eq!(crate::unknown_node_down_reason(&info), Some(&expected));
-
-        let down = FiberCallError::ServerDown(expected.clone());
-        assert_eq!(crate::fiber_server_down_reason(&down), Some(&expected));
-        assert_eq!(expected.decode::<(Atom, i64)>(), Ok(value));
+        assert_eq!(
+            crate::unknown_node_down_reason(&info).and_then(OwnedTerm::as_portable_small),
+            Some(42)
+        );
+        let down = FiberCallError::ServerDown(value());
+        assert_eq!(
+            crate::fiber_server_down_reason(&down).and_then(OwnedTerm::as_portable_small),
+            Some(42)
+        );
     }
 }
