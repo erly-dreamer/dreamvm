@@ -3994,7 +3994,7 @@ impl Scheduler {
     }
 
     /// Take one immutable mailbox message through its exact resident heap scope.
-    #[cfg(feature = "test-observability")]
+    #[cfg(any(test, feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_take_mailbox_message(
         &mut self,
@@ -9225,21 +9225,64 @@ mod tests {
         reference.clone()
     }
 
-    /// `apply_dist_events` with `DistEvent::Send` to a live pid delivers the
-    /// message to the process mailbox and records a wakeup entry.
+    fn selected_dist_test_message(
+        scheduler: &Scheduler,
+        value: i64,
+    ) -> dreamvm_resources::OwnedMessageEnvelope {
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(value)?;
+            builder.select_result(value)
+        })
+        .expect("the distribution fixture prepares its immediate payload");
+        let (payload, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            scheduler.kernel.state().term_domain_lease(),
+            plan,
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .expect("the distribution fixture builds one immutable payload");
+        assert!(!incident);
+        dreamvm_resources::OwnedMessageEnvelope::new(
+            payload,
+            dreamvm_resources::StagedToken::Reset,
+            false,
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("undefined")),
+        )
+    }
+
+    fn spawn_waiting_dist_beam(scheduler: &mut Scheduler) -> DreamPid {
+        let (module, function) = infinite_loop_module(scheduler.atom_table(), "dist_waiting");
+        let pid = spawn_portable_test_module(
+            scheduler,
+            module,
+            EntryPoint {
+                function,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        scheduler
+            .test_with_resident_mut_rescheduled(&pid, |process| {
+                process.status = dreamvm_process::ProcessStatus::Waiting;
+            })
+            .expect("the exact BEAM destination is resident");
+        pid
+    }
+
+    /// The distribution inbox delivers a live destination's message and
+    /// changes its waiting status to runnable.
     #[test]
     fn apply_send_live_target_delivers_message() {
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        let pid = spawn_waiting_pid(&mut sched);
+        let pid = spawn_waiting_dist_beam(&mut sched);
         let dream_pid = resident_pid(&sched, &pid);
 
-        sched.apply_dist_events(vec![DistEvent::Send {
+        sched.dist_inbox_sender().push(DistEvent::Send {
             to: dream_pid,
-            msg: off(Term::int(42)),
-            trace_token: None,
-        }]);
+            message: selected_dist_test_message(&sched, 42),
+        });
+        assert!(matches!(sched.run_one(), RunResult::Yielded(ref ran) if *ran == pid));
 
         assert_eq!(
             sched
@@ -9248,9 +9291,21 @@ mod tests {
             1,
             "Send must land in mailbox"
         );
-        assert!(
-            !sched.test_pending_wakeup_nominations().is_empty(),
-            "Send to Waiting process must record a wakeup"
+        assert_eq!(
+            sched
+                .test_with_resident(&pid, |process| process.status.clone())
+                .unwrap(),
+            dreamvm_process::ProcessStatus::Runnable,
+            "Send wakes the exact waiting resident",
+        );
+        assert_eq!(
+            sched
+                .kernel
+                .test_take_mailbox_message(&pid)
+                .unwrap()
+                .unwrap()
+                .as_int(),
+            Some(42)
         );
     }
 
@@ -9260,20 +9315,26 @@ mod tests {
     fn apply_send_dead_target_is_noop() {
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
+        sched.claim_test_resident_home();
 
         let dead = make_erl_pid_remote("nonode@nohost");
-        // Drain any init-time wakeups before the test event.
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
+        let queued = sched.kernel.residents.run_queue_observer().len();
+        let resident_count = sched.test_resident_count();
 
-        sched.apply_dist_events(vec![DistEvent::Send {
+        sched.dist_inbox_sender().push(DistEvent::Send {
             to: absent_local_pid(&sched, &dead),
-            msg: off(Term::int(1)),
-            trace_token: None,
-        }]);
+            message: selected_dist_test_message(&sched, 1),
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), queued);
+        assert_eq!(sched.test_resident_count(), resident_count);
         assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "Send to dead pid must not record a wakeup"
+            !sched
+                .kernel
+                .residents
+                .resident_has_pending_action(&absent_local_pid(&sched, &dead))
+                .unwrap()
         );
     }
 
@@ -9285,17 +9346,17 @@ mod tests {
         let name_idx = atom_table.intern("my_service").unwrap();
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
-        let pid = spawn_waiting_pid(&mut sched);
+        let pid = spawn_waiting_dist_beam(&mut sched);
         let registered_pid = resident_pid(&sched, &pid);
         sched
             .test_with_resident_ops(|residents| residents.register_name(name_idx, registered_pid))
             .unwrap();
 
-        sched.apply_dist_events(vec![DistEvent::RegSend {
+        sched.dist_inbox_sender().push(DistEvent::RegSend {
             to_name: "my_service".to_string(),
-            msg: off(Term::int(77)),
-            trace_token: None,
-        }]);
+            message: selected_dist_test_message(&sched, 77),
+        });
+        assert!(matches!(sched.run_one(), RunResult::Yielded(ref ran) if *ran == pid));
 
         assert_eq!(
             sched
@@ -9304,6 +9365,16 @@ mod tests {
             1,
             "RegSend must land in mailbox"
         );
+        assert_eq!(
+            sched
+                .kernel
+                .test_take_mailbox_message(&pid)
+                .unwrap()
+                .unwrap()
+                .as_int(),
+            Some(77)
+        );
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 1);
     }
 
     /// `apply_dist_events` with `DistEvent::RegSend` to an unregistered name
@@ -9312,21 +9383,20 @@ mod tests {
     fn apply_reg_send_unknown_name_is_noop() {
         let atom_table = AtomTable::default();
         let mut sched = make_scheduler_with_atom_table(atom_table);
+        sched.claim_test_resident_home();
 
-        // Drain any init-time wakeups before the test event.
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
+        let queued = sched.kernel.residents.run_queue_observer().len();
+        let resident_count = sched.test_resident_count();
 
-        sched.apply_dist_events(vec![DistEvent::RegSend {
+        sched.dist_inbox_sender().push(DistEvent::RegSend {
             to_name: "nobody_registered_this".to_string(),
-            msg: off(Term::int(0)),
-            trace_token: None,
-        }]);
+            message: selected_dist_test_message(&sched, 0),
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
         // No resident or wake nomination, just a silent drop.
-        assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "RegSend to unknown name must not record a wakeup"
-        );
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), queued);
+        assert_eq!(sched.test_resident_count(), resident_count);
     }
 
     /// `apply_dist_events` with `DistEvent::Exit` (link-propagated) pushes a
@@ -12124,8 +12194,7 @@ mod tests {
         // Push through the same inbox sender used by distribution ingress.
         tx.push(DistEvent::Send {
             to: dream_pid,
-            msg: off(dreamvm_term::Term::int(99)),
-            trace_token: None,
+            message: selected_dist_test_message(&sched, 99),
         });
 
         // One run_one call: drain_dist_inbox fires at slot entry, delivers the
@@ -12143,6 +12212,15 @@ mod tests {
                 .unwrap(),
             1,
             "DistEvent::Send drained at run_one slot entry must land in mailbox"
+        );
+        assert_eq!(
+            sched
+                .kernel
+                .test_take_mailbox_message(&pid)
+                .unwrap()
+                .unwrap()
+                .as_int(),
+            Some(99)
         );
     }
 
@@ -13062,8 +13140,14 @@ mod tests {
             .expect("active scheduler identity domain");
         tx.push(DistEvent::Send {
             to: target,
-            msg: OwnedTerm::portable_small(42).expect("portable wake payload"),
-            trace_token: None,
+            message: dreamvm_resources::OwnedMessageEnvelope::new(
+                OwnedTerm::portable_small(42).expect("portable wake payload"),
+                dreamvm_resources::StagedToken::Reset,
+                false,
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                    "undefined",
+                )),
+            ),
         });
         notify.notify_one();
 

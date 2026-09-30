@@ -42439,7 +42439,7 @@ impl ProcessKernel {
     }
 
     /// Observe one owned mailbox message through the existing resident transaction.
-    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    #[cfg(all(feature = "beam", any(test, feature = "test-observability")))]
     pub(crate) fn test_take_mailbox_message(
         &mut self,
         pid: &DreamPid,
