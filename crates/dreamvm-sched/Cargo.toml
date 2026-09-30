@@ -60,10 +60,6 @@ test-observability = [
     "dreamvm-interp/test-observability",
     "dreamvm-process/test-observability",
 ]
-# Legacy arena selectors still forwarded by unconverted scheduler consumers.
-# The GC arena collector has been retired in favor of the selected ProcessHeap.
-# Select the one process-term authority for both native-only and BEAM process
-# homes. BEAM-only providers are forwarded by `beam` above.
 # Compile the unsafe-JIT interpreter integration. Inline native continuation is
 # conservatively disabled because the former type-erased scheduler probe could
 # alias an armed Store lease. Default off; enabled transitively by the
@@ -193,10 +189,8 @@ harness = false
 # `unsafe_code = "deny"` (the audited-kernel posture, mirroring `dreamvm-gc`).
 # The native process kernel also has one audited `Send` certification for its
 # exclusive ownership graph: process Regions and every raw term move together
-# into the scheduler thread. `unsafe-arena` adds one audited call that homes a
-# completed trap result into the resuming process's region. A build with neither
-# feature keeps unsafe denied in `lib.rs`, with local allowances only at those
-# audited boundaries. Keep this table in sync with `[workspace.lints.rust]` in
+# into the scheduler thread. Ordinary builds keep unsafe denied in `lib.rs`,
+# with a local allowance only for that exclusive ownership certification. Keep this table in sync with `[workspace.lints.rust]` in
 # the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"

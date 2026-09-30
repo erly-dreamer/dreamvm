@@ -187,7 +187,6 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 # and uses jemalloc. The alloc-jemalloc and alloc-mimalloc features are
 # mutually exclusive; omitting both selects the system allocator.
 default = ["embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
-# Forwards to `dreamvm/unsafe-arena`.
 # The selected C1 heap, word, and root authority is the ordinary interpreter
 # composition. Generated native entry remains closed until its later authority
 # cutover.
@@ -249,7 +248,7 @@ oom-hook = []
 # is the OPT-IN alternative for compile-heavy workflows (its -7% on mix-compile
 # is real, at +5-14% RSS); build it with:
 #   cargo build --release -p dreamvm-cli --no-default-features \
-#     --features unsafe-arena,embedded-otp,embedded-elixir,unsafe-jit,alloc-mimalloc
+#     --features embedded-otp,embedded-elixir,embedded-source,alloc-mimalloc
 # Necessary-FFI adjudication ADR 0021; evidence bar ADR 0009; the experiment
 # history is docs/perf/runs/allocator-experiment-2026-07-10.md.
 alloc-mimalloc = ["dep:mimalloc"]

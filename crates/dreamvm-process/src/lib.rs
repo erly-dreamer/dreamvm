@@ -88,9 +88,6 @@
 //!
 //! Feature flags:
 //!
-//! - `unsafe-arena` forwards opt-in arena implementations used by the GC,
-//!   mailbox, and error layers. It is off by default and does not change
-//!   public semantics. Without it, the crate forbids unsafe Rust.
 //! - `fault-inject` enables test hooks for forcing narrow race windows. It is
 //!   not a production behavior switch.
 //! - `test-observability` enables maintainer-only stopped-table message-path and

@@ -13,8 +13,6 @@ fault-inject = ["dreamvm-resources/fault-inject"]
 # Maintainer-only process/message path counters. Runtime owners snapshot the
 # plain per-table counters only after their scheduler drive loops stop.
 test-observability = ["dreamvm-resources/test-observability"]
-# Legacy arena selectors still forwarded by unconverted process consumers.
-# The GC arena collector has been retired in favor of the selected ProcessHeap.
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
@@ -53,11 +51,7 @@ toml = { workspace = true }
 criterion = { workspace = true }
 proptest = { workspace = true }
 trybuild = { workspace = true }
-# Integration tests (tests/) are separate crates and cannot see this crate's
-# normal [dependencies]; the off-heap message-fragment test drives real terms
-# (`dreamvm-term`), the copying-collector rootset (`dreamvm-gc`), and pids
-# (`erly-symbols`). Feature unification carries `--features unsafe-arena`
-# through to these same package instances, so the arena behaviour is consistent.
+# Integration tests exercise canonical term, process heap, and identity owners.
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-gc = { path = "../dreamvm-gc" }
 erly-symbols = { workspace = true }
@@ -70,9 +64,7 @@ harness = false
 name = "live_set_contains"
 harness = false
 
-# `unsafe-arena` has one audited region-copy boundary in `Process` message
-# delivery. The default build re-forbids unsafe code in `lib.rs`; the feature
-# build permits only the locally annotated call to `ProcessHeap::young_arena`.
+# The process layer forbids unsafe code in every composition.
 # Keep these entries in sync with `[workspace.lints.rust]`.
 [lints.rust]
 unsafe_code = "deny"

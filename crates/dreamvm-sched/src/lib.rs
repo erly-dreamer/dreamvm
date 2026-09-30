@@ -105,9 +105,9 @@
 //! the interpreter, loader, code server, ETS, ports, distribution, or BIF
 //! crates. It retains the shared `dreamvm-gc` process-heap sizing dependency
 //! because `ProcessKernel` owns those limits in both build shapes. The
-//! `unsafe-arena` feature selects the arena garbage collector; the `unsafe-jit`
-//! feature installs the native-resume probe used by the JIT. Both are off by
-//! default in this crate and enabled by the top-level facade.
+//! two build shapes use the same process heap. The default-off `unsafe-jit`
+//! feature compiles private native-code inspection support; generated runtime
+//! entry remains unavailable.
 
 #![cfg_attr(not(feature = "unsafe-jit"), deny(unsafe_code))]
 
