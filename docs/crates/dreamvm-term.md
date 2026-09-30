@@ -22,6 +22,10 @@ root admission or candidate allocation. Flat maps reserve their child boxes and
 record bytes in the same unpublished candidate as enclosing tuples and conses;
 no live owner grows before a later fallible map append.
 
+Map selection validates the complete exported result cohort, including resident
+pins. Binary heap import accounting scans only newly imported result roots;
+resident selections retain their existing generation and base accounting.
+
 ## Public surface
 
 - `ExecutionWord`, `RegionSetOwner`, `RegionSetTermRef`, and the typed root and

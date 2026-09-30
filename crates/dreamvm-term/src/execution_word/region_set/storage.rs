@@ -34475,7 +34475,7 @@ impl RegionSetOwner {
         let fragment_direct_end = first_direct;
         let fragment_descriptor_end = first_descriptor;
         let mut imported_snapshot_roots = None;
-        let mut imported_module_literal_roots = None;
+        let mut imported_source_roots = None;
         let additional_starts: &[DirectStartShape] = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => &[],
             MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } => {
@@ -34533,7 +34533,7 @@ impl RegionSetOwner {
                     .checked_add(plan.cold_descriptors)
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 exported_roots.push(exported_root);
-                imported_module_literal_roots = Some(literal_roots);
+                imported_source_roots = Some(literal_roots);
                 &plan.direct_starts
             }
             MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => {
@@ -34707,6 +34707,18 @@ impl RegionSetOwner {
                 }
             }
             MultiFragmentOutputPlan::GetMapElements(plan) => {
+                let imported_count = plan
+                    .roots
+                    .iter()
+                    .filter(|root| matches!(root, GetMapElementsBuildRoot::Imported(_)))
+                    .count();
+                let mut imported_roots = Vec::new();
+                imported_roots
+                    .try_reserve_exact(imported_count)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                if !has_exact_capacity(&imported_roots, imported_count) {
+                    return Err(FragmentHeapCopyRejection::Allocation);
+                }
                 for (ordinal, descriptor_input) in plan.nested_stores.iter_mut().enumerate() {
                     let index = fragment_descriptor_end
                         .checked_add(ordinal)
@@ -34746,8 +34758,14 @@ impl RegionSetOwner {
                             )?
                         }
                     };
+                    if matches!(root, GetMapElementsBuildRoot::Imported(_)) {
+                        imported_roots.push(word);
+                    }
                     exported_roots.push(word);
                 }
+                // Resident selections already belong to the retained base.
+                // Only newly imported roots contribute binary heap charges.
+                imported_source_roots = Some(imported_roots);
                 &[]
             }
         };
@@ -34893,7 +34911,7 @@ impl RegionSetOwner {
                     .map_err(map_fragment_import_scan_rejection)?
                     .binary_vheap
             }
-            None => match imported_module_literal_roots.as_deref() {
+            None => match imported_source_roots.as_deref() {
                 Some(roots) if !roots.is_empty() => {
                     trace_b5_reachability(&candidate_source, roots)
                         .map_err(map_fragment_import_scan_rejection)?
