@@ -133,7 +133,10 @@ fn collect_report() -> Result<Report, String> {
         .map(|entry| LinkedModule {
             module: entry.module,
             native_impl: entry.native_impl,
-            load_callback: entry.load.is_some(),
+            load_callback: dreamvm_code_server::nif_interception::selected_module_load_callback(
+                entry,
+            )
+            .is_some(),
             owner_provenance: entry.verified_against.provenance,
             owner_version_min: entry.verified_against.min,
             owner_version_max: entry.verified_against.max,

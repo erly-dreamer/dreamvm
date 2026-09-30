@@ -2180,7 +2180,24 @@ fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
                     } else if let Ok(integer) = i32::try_from(number) {
                         Term::Integer(integer)
                     } else {
-                        Term::BigInt(number.into())
+                        {
+                            let mut digits = Vec::new();
+                            digits
+                                .try_reserve_exact(8)
+                                .map_err(|_| "argument storage unavailable")?;
+                            digits.extend_from_slice(&number.unsigned_abs().to_le_bytes());
+                            while digits.last() == Some(&0) {
+                                digits.pop();
+                            }
+                            Term::BigInt(erly_etf::BigInt {
+                                sign: if number < 0 {
+                                    erly_etf::Sign::Negative
+                                } else {
+                                    erly_etf::Sign::Positive
+                                },
+                                digits,
+                            })
+                        }
                     }
                 } else if (source.starts_with('[') && source.ends_with(']'))
                     || (source.starts_with('{') && source.ends_with('}'))
@@ -2230,7 +2247,6 @@ fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
         .pop()
         .ok_or_else(|| "CLI argument parser produced no value".to_owned())
 }
-
 /// Split compound elements while preserving commas inside quoted atoms.
 fn split_elements(source: &str) -> Result<Vec<&str>, String> {
     let mut elements = Vec::new();
@@ -2592,7 +2608,9 @@ fn cmd_run(
                     Ok(result) => {
                         let fallback = format!("{}", erly_dialect::Dialect::Erlang.term(&result));
                         if let Some(rendered) = result_format::pretty_format_result(
-                            &mut vm, result, code_sources.bundle.otp_archive(),
+                            &mut vm,
+                            result,
+                            code_sources.bundle.otp_archive(),
                         ) {
                             print!("{rendered}");
                         } else {
