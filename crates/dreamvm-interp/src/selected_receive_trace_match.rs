@@ -1,4 +1,4 @@
-//! Bounded source-free input paths for a parked receive trace program.
+//! Bounded source-free input paths for parked call and receive trace programs.
 //!
 //! OTP passes `[node(From), FromOrUndefined, Msg]` to a receive match spec.
 //! The match workspace names paths into that list, while the receiver owns
@@ -14,8 +14,9 @@ use dreamvm_ets::{
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedReceiveTraceInputRoot {
-    /// A tail of OTP's three-element argument list, including final nil.
+    /// A tail of the observed argument list, including final nil.
     ArgumentList(usize),
+    Argument(usize),
     NodeName,
     FromOrUndefined,
     Message,
@@ -67,6 +68,7 @@ pub(crate) struct SelectedReceiveTraceInputPathClassifier {
     current: SelectedTraceInputPathId,
     steps: VecDeque<SelectedTraceInputPathStep>,
     terminal: bool,
+    call_arity: Option<usize>,
 }
 
 impl SelectedReceiveTraceInputPathClassifier {
@@ -75,6 +77,16 @@ impl SelectedReceiveTraceInputPathClassifier {
             current: path,
             steps: VecDeque::new(),
             terminal: false,
+            call_arity: None,
+        }
+    }
+
+    /// Classify a call argument list while leaving nested argument paths
+    /// available to the exact resident lexical source.
+    pub(crate) fn for_call(path: SelectedTraceInputPathId, arity: usize) -> Self {
+        Self {
+            call_arity: Some(arity),
+            ..Self::new(path)
         }
     }
 
@@ -103,7 +115,7 @@ impl SelectedReceiveTraceInputPathClassifier {
                 .ok_or(SelectedReceiveTraceInputPathRejection::ForeignPath)?;
             let steps = std::mem::take(&mut self.steps);
             self.terminal = true;
-            let path = SelectedReceiveTraceInputPath::classify(role, steps)?;
+            let path = SelectedReceiveTraceInputPath::classify(role, steps, self.call_arity)?;
             return Ok(SelectedReceiveTraceInputPathProgress::Ready {
                 path,
                 work_charged: charged + 1,
@@ -119,13 +131,15 @@ impl SelectedReceiveTraceInputPath {
     fn classify(
         role: SelectedTraceInputRole,
         steps: VecDeque<SelectedTraceInputPathStep>,
+        call_arity: Option<usize>,
     ) -> Result<Self, SelectedReceiveTraceInputPathRejection> {
         let (root, nested_start) = match role {
             SelectedTraceInputRole::MatchedObject => {
+                let arity = call_arity.unwrap_or(3);
                 let mut argument = 0;
                 let mut prefix = 0;
                 while let Some(SelectedTraceInputPathStep::Child(1)) = steps.get(prefix) {
-                    if argument == 3 {
+                    if argument == arity {
                         return Err(SelectedReceiveTraceInputPathRejection::InvalidPath);
                     }
                     argument += 1;
@@ -136,12 +150,16 @@ impl SelectedReceiveTraceInputPath {
                         SelectedReceiveTraceInputRoot::ArgumentList(argument),
                         prefix,
                     ),
-                    Some(SelectedTraceInputPathStep::Child(0)) if argument < 3 => {
-                        let root = match argument {
-                            0 => SelectedReceiveTraceInputRoot::NodeName,
-                            1 => SelectedReceiveTraceInputRoot::FromOrUndefined,
-                            2 => SelectedReceiveTraceInputRoot::Message,
-                            _ => unreachable!("the receive head has exactly three arguments"),
+                    Some(SelectedTraceInputPathStep::Child(0)) if argument < arity => {
+                        let root = if call_arity.is_some() {
+                            SelectedReceiveTraceInputRoot::Argument(argument)
+                        } else {
+                            match argument {
+                                0 => SelectedReceiveTraceInputRoot::NodeName,
+                                1 => SelectedReceiveTraceInputRoot::FromOrUndefined,
+                                2 => SelectedReceiveTraceInputRoot::Message,
+                                _ => unreachable!("the receive head has exactly three arguments"),
+                            }
                         };
                         (root, prefix + 1)
                     }
@@ -157,5 +175,59 @@ impl SelectedReceiveTraceInputPath {
             steps,
             nested_start,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_arguments_preserve_nested_paths() {
+        let steps = VecDeque::from([
+            SelectedTraceInputPathStep::Child(1),
+            SelectedTraceInputPathStep::Child(0),
+            SelectedTraceInputPathStep::Child(2),
+            SelectedTraceInputPathStep::Child(0),
+        ]);
+        let path = SelectedReceiveTraceInputPath::classify(
+            SelectedTraceInputRole::MatchedObject,
+            steps,
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(path.root(), SelectedReceiveTraceInputRoot::Argument(1));
+        assert_eq!(
+            path.nested_steps().collect::<Vec<_>>(),
+            vec![
+                SelectedTraceInputPathStep::Child(2),
+                SelectedTraceInputPathStep::Child(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn call_final_nil_has_no_head_or_tail() {
+        for child in [0, 1] {
+            let steps = VecDeque::from([
+                SelectedTraceInputPathStep::Child(1),
+                SelectedTraceInputPathStep::Child(child),
+            ]);
+            assert!(matches!(
+                SelectedReceiveTraceInputPath::classify(
+                    SelectedTraceInputRole::MatchedObject,
+                    steps,
+                    Some(1),
+                ),
+                Err(SelectedReceiveTraceInputPathRejection::InvalidPath)
+            ));
+        }
+        let path = SelectedReceiveTraceInputPath::classify(
+            SelectedTraceInputRole::MatchedObject,
+            VecDeque::from([SelectedTraceInputPathStep::Child(1)]),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(path.root(), SelectedReceiveTraceInputRoot::ArgumentList(1));
     }
 }

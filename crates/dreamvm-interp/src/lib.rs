@@ -54885,43 +54885,59 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn resolve_selected_call_input(
         workspace: &SelectedTraceMatchEvaluationWorkspace,
-        mut path: SelectedTraceInputPathId,
+        path: SelectedTraceInputPathId,
         arity: usize,
     ) -> Result<(SelectedCallTraceInput, u32), SelectedCallTraceInputFailure> {
-        let mut steps = Vec::new();
-        let mut depth = 0;
-        while let Some((parent, step)) = workspace.input_path_parent_step(path) {
-            steps.try_reserve(1).map_err(|_| SelectedCallTraceInputFailure::Storage)?;
-            steps.push(step);
-            depth += 1;
-            path = parent;
-        }
-        let mut input = match workspace.input_path_root(path).ok_or(SelectedCallTraceInputFailure::Invalid)? {
-            SelectedTraceInputRole::MatchedObject => SelectedCallTraceInput::ArgumentList(0),
-            SelectedTraceInputRole::SelfPid => SelectedCallTraceInput::SelfPid,
-            SelectedTraceInputRole::CallerMfa => SelectedCallTraceInput::CallerMfa,
-            SelectedTraceInputRole::ProcessDump => SelectedCallTraceInput::ProcessDump,
+        use selected_receive_trace_match::{
+            SelectedReceiveTraceInputPathClassifier as Classifier,
+            SelectedReceiveTraceInputPathProgress as Progress,
+            SelectedReceiveTraceInputPathRejection as Rejection,
+            SelectedReceiveTraceInputRoot as Root,
         };
-        for step in steps[..depth].iter().rev() {
+        let mut classifier = Classifier::for_call(path, arity);
+        let mut charged = 0u32;
+        let path = loop {
+            match classifier.resume(workspace, 64) {
+                Ok(Progress::Pending { work_charged }) => {
+                    charged = charged.saturating_add(
+                        u32::try_from(work_charged).unwrap_or(u32::MAX),
+                    );
+                }
+                Ok(Progress::Ready { path, work_charged }) => {
+                    charged = charged.saturating_add(
+                        u32::try_from(work_charged).unwrap_or(u32::MAX),
+                    );
+                    break path;
+                }
+                Err(Rejection::Storage) => return Err(SelectedCallTraceInputFailure::Storage),
+                Err(_) => return Err(SelectedCallTraceInputFailure::Invalid),
+            }
+        };
+        let mut input = match path.root() {
+            Root::ArgumentList(index) => SelectedCallTraceInput::ArgumentList(index),
+            Root::Argument(index) => SelectedCallTraceInput::Argument(index),
+            Root::SelfPid => SelectedCallTraceInput::SelfPid,
+            Root::CallerMfa => SelectedCallTraceInput::CallerMfa,
+            Root::ProcessDump => SelectedCallTraceInput::ProcessDump,
+            Root::NodeName | Root::FromOrUndefined | Root::Message => {
+                return Err(SelectedCallTraceInputFailure::Invalid);
+            }
+        };
+        for step in path.nested_steps() {
             input = match (input, step) {
-                (
-                    SelectedCallTraceInput::ArgumentList(index),
-                    SelectedTraceInputPathStep::Child(0),
-                ) if index < arity => SelectedCallTraceInput::Argument(index),
-                (
-                    SelectedCallTraceInput::ArgumentList(index),
-                    SelectedTraceInputPathStep::Child(1),
-                ) if index < arity => SelectedCallTraceInput::ArgumentList(index + 1),
-                (SelectedCallTraceInput::CallerMfa, SelectedTraceInputPathStep::Child(0)) => SelectedCallTraceInput::CallerModule,
-                (SelectedCallTraceInput::CallerMfa, SelectedTraceInputPathStep::Child(1)) => SelectedCallTraceInput::CallerFunction,
-                (SelectedCallTraceInput::CallerMfa, SelectedTraceInputPathStep::Child(2)) => SelectedCallTraceInput::CallerArity,
+                (SelectedCallTraceInput::CallerMfa, SelectedTraceInputPathStep::Child(0)) => {
+                    SelectedCallTraceInput::CallerModule
+                }
+                (SelectedCallTraceInput::CallerMfa, SelectedTraceInputPathStep::Child(1)) => {
+                    SelectedCallTraceInput::CallerFunction
+                }
+                (SelectedCallTraceInput::CallerMfa, SelectedTraceInputPathStep::Child(2)) => {
+                    SelectedCallTraceInput::CallerArity
+                }
                 _ => return Err(SelectedCallTraceInputFailure::Invalid),
             };
         }
-        Ok((
-            input,
-            u32::try_from(depth.saturating_add(1)).unwrap_or(u32::MAX),
-        ))
+        Ok((input, charged))
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
