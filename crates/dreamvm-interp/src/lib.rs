@@ -228,6 +228,8 @@ fn enter_interpreter_external_callsite(
 }
 
 mod code_service;
+#[doc(hidden)]
+pub use code_service::BootLoadOrigin;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_rustler_call;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -254,6 +256,8 @@ mod selected_call_trace;
 mod selected_ets_delete;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_ets_insert;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_init_loaded;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_config_fd;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -16110,6 +16114,7 @@ enum ResidentCompatibilityBuildAnswer {
     Charlist(String),
     StringList(Arc<[String]>),
     InitGetArguments(Vec<(erly_symbols::Atom, Vec<String>)>),
+    FetchLoaded(Arc<selected_init_loaded::FetchLoaded>),
     Tuple2Atoms(erly_symbols::Atom, erly_symbols::Atom),
     TupleAtomNil(erly_symbols::Atom),
     OkStringList(Arc<[String]>),
@@ -16392,6 +16397,13 @@ fn build_compatibility_charlist<'build>(
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentCompatibilityBuildAnswer {
     fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        if let Self::FetchLoaded(fetch) = self {
+            return fetch.prepare_plan().map_err(|failure| match failure {
+                selected_init_loaded::Failure::Retry => RegionSetTermBuildRejection::Allocation,
+                selected_init_loaded::Failure::SystemLimit => RegionSetTermBuildRejection::Capacity,
+                selected_init_loaded::Failure::Invariant => RegionSetTermBuildRejection::InvalidBuiltTerm,
+            });
+        }
         PreparedTermBuildPlan::build(0, |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -16418,6 +16430,7 @@ impl ResidentCompatibilityBuildAnswer {
                     }
                     list
                 }
+                Self::FetchLoaded(_) => unreachable!("fetch-loaded plan uses its retained claim"),
                 Self::InitGetArguments(entries) => {
                     let mut list = builder.nil()?;
                     for (flag, arguments) in entries.iter().rev() {
@@ -16558,6 +16571,10 @@ impl ResidentCompatibilityBuildAnswer {
     }
 
     fn commit_effect(&mut self) {
+        if let Self::FetchLoaded(fetch) = self {
+            fetch.commit();
+            return;
+        }
         let Self::PrimaryArchive {
             code_path,
             replacement,
@@ -39122,15 +39139,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .prepare_plan()
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
                 ),
-                ResidentBifTarget::CompatibilityBuild => (
-                    Box::new([]),
-                    holder
-                        .compatibility_build
-                        .as_ref()
-                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
-                        .prepare_plan()
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
-                ),
+                ResidentBifTarget::CompatibilityBuild => {
+                    let answer = holder.compatibility_build.as_ref()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    let plan = if let ResidentCompatibilityBuildAnswer::FetchLoaded(fetch) = answer {
+                        match fetch.prepare_plan() {
+                            Ok(plan) => plan,
+                            Err(selected_init_loaded::Failure::Retry) => return Err(ResidentStatelessBifFailure::HolderAllocation),
+                            Err(selected_init_loaded::Failure::SystemLimit) => return Ok(ResidentStatelessBifInvocation::Synchronous {
+                                terminal: ResidentStatelessBifStagedTerminal::Exception {
+                                    spec: ExceptionSpec::SystemLimit, value: None,
+                                }, retained_pins: Vec::new(),
+                            }),
+                            Err(selected_init_loaded::Failure::Invariant) => return Err(ResidentStatelessBifFailure::Dispatch),
+                        }
+                    } else {
+                        answer.prepare_plan().map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    };
+                    (Box::new([]), plan)
+                }
                 ResidentBifTarget::RuntimeDebuggerNotify => {
                     let plan = holder
                         .runtime_debugger_notify
@@ -57474,7 +57501,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     value.as_atom().map_err(|_| ())?.ok_or(())
                 })
                 .ok()?;
-                Some(CodeServiceOperation::EnsureLoaded(module))
+                Some(if self.cur_module.module_name().as_str() == "dreamvm_boot_driver" {
+                    CodeServiceOperation::BootEnsureLoaded {
+                        module,
+                        origin: code_service::BootLoadOrigin::new(self.cur_module.owner().dispatch_borrow()),
+                    }
+                } else { CodeServiceOperation::EnsureLoaded(module) })
             } else {
                 None
             };
@@ -59189,6 +59221,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         {
+            if func_name == "fetch_loaded" && arity == 0 {
+                let site = if is_tail { ResidentStatelessBifSite::CallExtOnly } else { ResidentStatelessBifSite::CallExt };
+                let owner = self.cur_module.owner().dispatch_borrow();
+                if self.process.selected_compatibility_build_replay_ready(site, is_tail, &owner) {
+                    return Some(self.process.replay_selected_compatibility_build(site, is_tail, owner)
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()));
+                }
+                let server = Arc::clone(self.proc_ctx.as_deref()?.code_server.as_ref()?);
+                let answer = ResidentCompatibilityBuildAnswer::FetchLoaded(Arc::new(selected_init_loaded::FetchLoaded::new(server)));
+                return Some(self.process.prepare_selected_compatibility_build(site, is_tail, owner, answer)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()));
+            }
             if matches!((func_name, arity), ("get_configfd", 1) | ("set_configfd", 2)) {
                 let ctx = self.proc_ctx.as_deref()?;
                 let Some(init) = ctx.init_args.as_ref().map(Arc::clone) else {

@@ -924,7 +924,7 @@ impl CodeServiceOperation {
         match self {
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::NativeInfo(_) => CodeServiceOperationKind::NativeInfo,
-            Self::EnsureLoaded(_) => CodeServiceOperationKind::EnsureLoaded,
+            Self::EnsureLoaded(_) | Self::BootEnsureLoaded { .. } => CodeServiceOperationKind::EnsureLoaded,
             Self::EnsureModulesLoaded(_) => CodeServiceOperationKind::EnsureModulesLoaded,
             Self::LoadFile(_) => CodeServiceOperationKind::LoadFile,
             Self::LoadAbs { .. } => CodeServiceOperationKind::LoadAbs,
@@ -959,7 +959,7 @@ impl CodeServiceOperation {
 
     fn observation_requested_modules(&self) -> u64 {
         let count = match self {
-            Self::EnsureLoaded(_)
+            Self::EnsureLoaded(_) | Self::BootEnsureLoaded { .. }
             | Self::LoadFile(_)
             | Self::LoadAbs { .. }
             | Self::LoadBinary { .. } => 1,

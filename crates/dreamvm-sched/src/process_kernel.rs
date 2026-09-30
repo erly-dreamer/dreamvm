@@ -29388,6 +29388,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
 
+        let init_fetch_loaded = match task.interp.resident_init_fetch_loaded(&request) {
+            Ok(value) => value,
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        };
         let process_dictionary = matches!(
             request.target(),
             dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
@@ -30347,6 +30351,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     && matches!(&failure, ResidentStatelessBifFailure::RootInventory))
                     || (!region_published
                         && (matches!(&failure, ResidentStatelessBifFailure::RootInventory)
+                            || init_fetch_loaded
+                                && matches!(&failure, ResidentStatelessBifFailure::HolderAllocation)
                             || process_dictionary
                                 && matches!(
                                 &failure,

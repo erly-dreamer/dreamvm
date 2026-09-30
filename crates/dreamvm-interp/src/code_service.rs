@@ -577,6 +577,22 @@ pub enum ModuleStatusRequest {
     Many(Vec<Atom>),
 }
 
+/// Exact loaded boot-driver authority retained by one bootstrap load request.
+/// The issuer is the current activated generation, not a synthetic PID.
+#[doc(hidden)]
+pub struct BootLoadOrigin(super::ExecutionModuleDispatchBorrow);
+
+impl BootLoadOrigin {
+    pub(super) fn new(owner: super::ExecutionModuleDispatchBorrow) -> Self { Self(owner) }
+    /// Retain the same issuing execution authority for scheduler completion.
+    pub fn retain(&self) -> Self { Self(self.0.shared()) }
+    /// Verify the issuing authority against the VM's current driver generation.
+    pub fn matches(&self, module: &dreamvm_code_server::ActivatedExecutionModule) -> bool {
+        self.0.module().module_name().as_str() == "dreamvm_boot_driver"
+            && core::ptr::eq(self.0.activated_module(), module)
+    }
+}
+
 /// Normalized work accepted by the scheduler-owned code service.
 ///
 /// Each variant is validated code work or an exact VM metadata read:
@@ -589,6 +605,13 @@ pub enum CodeServiceOperation {
     NativeInfo(dreamvm_process::NativeResidentSnapshot),
     /// `code:ensure_loaded/1`.
     EnsureLoaded(Atom),
+    /// Successful `primLoad` work issued by the retained boot-driver generation.
+    BootEnsureLoaded {
+        /// Canonical module requested by the boot script.
+        module: Atom,
+        /// Exact issuing loaded-module authority.
+        origin: BootLoadOrigin,
+    },
     /// `code:ensure_modules_loaded/1`.
     EnsureModulesLoaded(Vec<Atom>),
     /// `code:load_file/1`: resolve the module through the code path.

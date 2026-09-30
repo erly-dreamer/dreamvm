@@ -2739,9 +2739,133 @@ pub struct CodeServer {
     /// interception is announced once and recorded here for introspection via
     /// [`CodeServer::observed_nif_interceptions`].
     observed_nif_interceptions: HashSet<&'static str>,
+    boot_loaded: Vec<Arc<BootLoadedEntry>>,
+    boot_loaded_claim: Option<u64>,
+    next_boot_loaded_claim: Option<u64>,
 }
 
+/// One successful boot load, preserving its published filesystem name.
+#[derive(Clone, Debug)]
+pub struct BootLoadedEntry {
+    /// Canonical module identity.
+    pub module: Atom,
+    /// The exact loader-resolved native filesystem path.
+    pub filename: PathBuf,
+}
+
+/// Why a boot-load notification or fetch could not be prepared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootLoadedRejection {
+    /// Another fetch retains the current cohort until its result publishes.
+    Busy,
+    /// Metadata or notification capacity could not be reserved.
+    Allocation,
+    /// The nonwrapping fetch generation was exhausted.
+    GenerationExhausted,
+    /// The receipt did not belong to this registry or exact current claim.
+    Invariant,
+}
+
+/// Allocation-complete notification retained until its module publishes.
+#[must_use = "a boot-load notice must publish with its module or retire"]
+pub struct BootLoadedNotification {
+    server: u64,
+    generation: NonZeroU64,
+    entry: Arc<BootLoadedEntry>,
+}
+
+/// An exclusive, nondestructive claim of the current boot-loaded prefix.
+#[must_use = "a boot-loaded claim must commit or cancel"]
+pub struct BootLoadedClaim {
+    server: u64,
+    generation: u64,
+    entries: Vec<Arc<BootLoadedEntry>>,
+}
+
+impl BootLoadedClaim {
+    /// Retained entries in OTP's most-recent-notification-first order.
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = &BootLoadedEntry> {
+        self.entries.iter().rev().map(Arc::as_ref)
+    }
+}
+
+
+
 impl CodeServer {
+    /// Prepare a successful boot-origin load notification before publication.
+    /// Only the pending generation's filesystem source can produce a notice.
+    pub fn prepare_boot_loaded_notification(&mut self, token: &StagedModuleToken)
+        -> Result<Option<BootLoadedNotification>, BootLoadedRejection>
+    {
+        if token.code_server_id != self.code_server_id { return Err(BootLoadedRejection::Invariant); }
+        let module = token.module();
+        let pending = self.modules.get(module).and_then(|entry| entry.pending.as_ref())
+            .filter(|pending| pending.generation == token.generation)
+            .ok_or(BootLoadedRejection::Invariant)?;
+        let Some(LoadedFilename::Path(path)) = pending.source_path.as_ref() else { return Ok(None); };
+        let mut filename = std::ffi::OsString::new();
+        filename.try_reserve_exact(path.as_os_str().len()).map_err(|_| BootLoadedRejection::Allocation)?;
+        filename.push(path.as_os_str());
+        let filename = PathBuf::from(filename);
+        self.boot_loaded.try_reserve(1).map_err(|_| BootLoadedRejection::Allocation)?;
+        Ok(Some(BootLoadedNotification {
+            server: self.code_server_id,
+            generation: token.generation,
+            entry: Arc::new(BootLoadedEntry { module: module.clone(), filename }),
+        }))
+    }
+
+    /// Publish one preallocated notice under the same module-publication lock.
+    pub fn commit_boot_loaded_notification(&mut self, notice: BootLoadedNotification)
+        -> Result<(), BootLoadedRejection>
+    {
+        if notice.server != self.code_server_id
+            || !self.modules.get(&notice.entry.module).and_then(|entry| entry.callable.as_ref())
+                .is_some_and(|callable| callable.identity.generation == notice.generation)
+            || self.boot_loaded.len() == self.boot_loaded.capacity() {
+            return Err(BootLoadedRejection::Invariant);
+        }
+        self.boot_loaded.push(notice.entry);
+        Ok(())
+    }
+
+    /// Claim the exact current prefix without removing any notification.
+    /// Concurrent publication can append entries while this claim is retained.
+    pub fn claim_boot_loaded(&mut self) -> Result<BootLoadedClaim, BootLoadedRejection> {
+        if self.boot_loaded_claim.is_some() { return Err(BootLoadedRejection::Busy); }
+        let generation = self.next_boot_loaded_claim.ok_or(BootLoadedRejection::GenerationExhausted)?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(self.boot_loaded.len()).map_err(|_| BootLoadedRejection::Allocation)?;
+        entries.extend(self.boot_loaded.iter().cloned());
+        self.next_boot_loaded_claim = generation.checked_add(1);
+        self.boot_loaded_claim = Some(generation);
+        Ok(BootLoadedClaim { server: self.code_server_id, generation, entries })
+    }
+
+    /// Clear only the claimed prefix after its process result publishes.
+    pub fn commit_boot_loaded_claim(&mut self, claim: BootLoadedClaim)
+        -> Result<(), BootLoadedRejection>
+    {
+        if claim.server != self.code_server_id || self.boot_loaded_claim != Some(claim.generation)
+            || claim.entries.len() > self.boot_loaded.len() {
+            return Err(BootLoadedRejection::Invariant);
+        }
+        self.boot_loaded.drain(..claim.entries.len());
+        self.boot_loaded_claim = None;
+        Ok(())
+    }
+
+    /// Cancel a claim without discarding any successful boot notification.
+    pub fn cancel_boot_loaded_claim(&mut self, claim: BootLoadedClaim)
+        -> Result<(), BootLoadedRejection>
+    {
+        if claim.server != self.code_server_id || self.boot_loaded_claim != Some(claim.generation) {
+            return Err(BootLoadedRejection::Invariant);
+        }
+        self.boot_loaded_claim = None;
+        Ok(())
+    }
+
     /// This code server's identity as it is stamped onto every generation it
     /// publishes.
     ///
@@ -2852,6 +2976,9 @@ impl CodeServer {
             sticky_modules: HashSet::new(),
             preloaded_set: HashSet::new(),
             observed_nif_interceptions: HashSet::new(),
+            boot_loaded: Vec::new(),
+            boot_loaded_claim: None,
+            next_boot_loaded_claim: Some(1),
         }
     }
 

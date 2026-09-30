@@ -134,6 +134,7 @@ pub use registry::{
     ModuleActivationBatchReservationRejection, ModuleActivationFailure, StageModuleInvariantError,
 };
 pub use registry::{
+    BootLoadedClaim, BootLoadedEntry, BootLoadedNotification, BootLoadedRejection,
     CallableGenerationAdmission, CallableGenerationLease, CallableGenerationLifecycle,
     CallableGenerationRetry, CallableGenerationSnapshot, CallablePurgeResolution,
     CallablePurgeToken, CallablePurgeTokenError, CodeServer, CommittedGenerationLifecycle,

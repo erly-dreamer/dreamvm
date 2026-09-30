@@ -584,6 +584,7 @@ struct ActiveOperation {
     reply: Option<tokio::sync::oneshot::Sender<CodeServiceReply>>,
     load_binary_purge: Option<dreamvm_interp::LoadBinaryPurgeService>,
     origin_notify: Arc<tokio::sync::Notify>,
+    boot_origin: Option<dreamvm_interp::BootLoadOrigin>,
     phase: ActivePhase,
     #[cfg(feature = "test-observability")]
     observation: CodeServiceObservationTicket,
@@ -1793,7 +1794,7 @@ fn prepare_operation(
 
     let mut reductions = 0u32;
     match operation {
-        CodeServiceOperation::EnsureLoaded(module) => {
+        CodeServiceOperation::EnsureLoaded(module) | CodeServiceOperation::BootEnsureLoaded { module, .. } => {
             reductions = reductions.saturating_add(1);
             if code_server_lock!(code_server, observation, observation_kind).is_loaded(&module) {
                 return Ok(PreparedCodeOperation::Reply(code_reply(
@@ -2618,6 +2619,16 @@ impl Scheduler {
             self.env.code_service_observation,
             self.active_code_service_observation_kind()
         );
+        let boot_notice = if self.code_operations.active.as_ref().is_some_and(|active| active.boot_origin.is_some()) {
+            if activated.len() != 1 { return Err("boot prim-load published a non-single cohort".into()); }
+            match server.prepare_boot_loaded_notification(&tokens[0]) {
+                Ok(notice) => notice,
+                Err(error) => {
+                    for token in tokens { let _ = server.abort_staged_module(token); }
+                    return Err(format!("boot-loaded notice preparation: {error:?}"));
+                }
+            }
+        } else { None };
         let (_, generation_receipt) = server
             .commit_staged_modules_for_publication(tokens)
             .map_err(|error| error.to_string())?;
@@ -2639,6 +2650,10 @@ impl Scheduler {
             .unwrap_or_else(|error| {
                 panic!("CodeServer activated a foreign dispatch owner: {error}")
             });
+        if let Some(notice) = boot_notice {
+            server.commit_boot_loaded_notification(notice)
+                .expect("reserved boot-loaded notice joins its exact module publication");
+        }
         for (module, missing) in diagnostics {
             self.env
                 .native_imports
@@ -2712,6 +2727,16 @@ impl Scheduler {
                 .complete(self.id, queued.id);
             return;
         }
+        let boot_origin = if let CodeServiceOperation::BootEnsureLoaded { origin, .. } = &queued.operation {
+            let snapshot = self.env.modules.acquire_current_dispatch_snapshot();
+            if !snapshot.dispatch.values().any(|module| origin.matches(module)) {
+                let _ = queued.reply.send(code_reply(Err(code_service_exception("stale boot-load origin")), 0));
+                self.env.code_operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .complete(self.id, queued.id);
+                return;
+            }
+            Some(origin.retain())
+        } else { None };
         let id = queued.id;
         #[cfg(feature = "term-heap-kernel-migration")]
         let phase = if matches!(&queued.operation, CodeServiceOperation::FinishLoading { .. }) {
@@ -2726,6 +2751,7 @@ impl Scheduler {
             reply: Some(queued.reply),
             load_binary_purge: queued.load_binary_purge,
             origin_notify: queued.origin_notify,
+            boot_origin,
             phase,
             #[cfg(feature = "test-observability")]
             observation: queued.observation,
@@ -4942,6 +4968,7 @@ mod tests {
                 reply: Some(queued.reply),
                 load_binary_purge: queued.load_binary_purge,
                 origin_notify: queued.origin_notify,
+                boot_origin: None,
                 phase: ActivePhase::PreparingFinishLoading,
                 #[cfg(feature = "test-observability")]
                 observation: queued.observation,

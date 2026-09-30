@@ -1011,3 +1011,36 @@ async fn resolution_between_classification_and_carriage_wakes_every_mutation_ret
     assert_eq!(nif_retry.wait().await, ModuleActivationResolution::Aborted,);
     drop(nif_claim);
 }
+
+#[test]
+fn boot_loaded_claim_cancels_and_commits_only_its_retained_prefix() {
+    fn publish(harness: &mut ActivationHarness, name: &str) {
+        let (module, info) = portable_module(name, "entry");
+        let mut claim = harness.server.reserve_module_activation(
+            module, info, Some(LoadedFilename::Path(format!("/boot/{name}.beam").into())),
+        ).unwrap();
+        claim.prepare_activation(&harness.lease).unwrap();
+        let token = harness.server.stage_activated(claim.into_prepared().unwrap()).unwrap();
+        let notice = harness.server.prepare_boot_loaded_notification(&token).unwrap().unwrap();
+        harness.server.commit_staged_module(token).unwrap();
+        harness.server.commit_boot_loaded_notification(notice).unwrap();
+    }
+    let mut harness = ActivationHarness::new();
+    publish(&mut harness, "boot_first");
+    publish(&mut harness, "boot_second");
+    let retained = harness.server.claim_boot_loaded().unwrap();
+    assert!(matches!(harness.server.claim_boot_loaded(), Err(BootLoadedRejection::Busy)));
+    assert_eq!(retained.entries().map(|entry| entry.module.as_str()).collect::<Vec<_>>(),
+        ["boot_second", "boot_first"]);
+    harness.server.cancel_boot_loaded_claim(retained).unwrap();
+    let retained = harness.server.claim_boot_loaded().unwrap();
+    publish(&mut harness, "boot_after_claim");
+    harness.server.commit_boot_loaded_claim(retained).unwrap();
+    let suffix = harness.server.claim_boot_loaded().unwrap();
+    assert_eq!(suffix.entries().map(|entry| (entry.module.as_str(), entry.filename.as_path())).collect::<Vec<_>>(),
+        [("boot_after_claim", std::path::Path::new("/boot/boot_after_claim.beam"))]);
+    harness.server.commit_boot_loaded_claim(suffix).unwrap();
+    let empty = harness.server.claim_boot_loaded().unwrap();
+    assert_eq!(empty.entries().count(), 0);
+    harness.server.cancel_boot_loaded_claim(empty).unwrap();
+}
