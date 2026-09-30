@@ -37369,11 +37369,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok((_, work)) => work,
                 Err((failure, work)) => {
                     task.interp.charge_selected_rustler_call_work(work);
-                    return Err(failure);
+                    return if matches!(failure, ResidentStatelessBifFailure::HolderAllocation) {
+                        Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                            resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
+                        })
+                    } else { Err(failure) };
                 }
             };
             task.interp.charge_selected_rustler_call_work(work);
-            return Ok(RunningSelectedProcessBifSettlement::Yield {
+            return Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                 resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
             });
         }
@@ -37440,12 +37444,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 });
             let effects = env.into_effects();
             task.interp.finish_resident_rustler_call_invocation(&call, invocation, outcome, effects)?;
-            return Ok(RunningSelectedProcessBifSettlement::Yield {
+            return Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
                 resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
             });
         }
         if !task.interp.resident_rustler_call_needs_detach(&call)? {
-            task.interp.prepare_resident_rustler_return(&call)?;
+            if let Err(failure) = task.interp.prepare_resident_rustler_return(&call) {
+                return if matches!(failure, ResidentStatelessBifFailure::HolderAllocation) {
+                    Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                        resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
+                    })
+                } else { Err(failure) };
+            }
             let (sources, recipe) = task.interp.take_resident_rustler_return_plan(&call)?;
             let mut owned = Some(sources);
             let mut plan = Some(recipe);
@@ -37455,7 +37465,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task.interp.restore_resident_rustler_return_plan(&call,
                         owned.take().ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
                         plan.take().ok_or(ResidentStatelessBifFailure::TerminalInstall)?)?;
-                    return Err(failure);
+                    return if matches!(failure, ResidentStatelessBifFailure::HolderAllocation) {
+                        Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                            resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
+                        })
+                    } else { Err(failure) };
                 }
             };
             let terminal = task.interp.finish_direct_process_bif_return_build(call, build.built);
@@ -37474,13 +37488,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Ok(Err(Failure::Source { failure, work_charged, retry_safe })) => {
                 task.interp.charge_selected_rustler_call_work(work_charged);
                 drop(failure);
-                return Err(if retry_safe { ResidentStatelessBifFailure::HolderAllocation }
-                    else { ResidentStatelessBifFailure::Dispatch });
+                return if retry_safe {
+                    Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                        resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
+                    })
+                } else { Err(ResidentStatelessBifFailure::Dispatch) };
             }
             Err(_) => return Err(ResidentStatelessBifFailure::RootInventory),
         };
         task.interp.charge_selected_rustler_call_work(work);
-        Ok(RunningSelectedProcessBifSettlement::Yield { resume_ip: task.interp.resident_rustler_call_resume_ip(&call)? })
+        Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield { resume_ip: task.interp.resident_rustler_call_resume_ip(&call)? })
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
