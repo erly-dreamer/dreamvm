@@ -557,10 +557,12 @@ that calls `std::env` directly therefore does not see later BEAM `os:putenv`
 changes.
 
 The reductions and wall-clock observations commit their independent baselines
-only after the synchronous destination operation succeeds. A rejected build or
-terminal preserves the baseline. That operation must not reenter the metrics
-owner, yield, or invoke user callbacks. The scheduler delays retirement
-callbacks until after the baseline lock is released. CPU runtime requires its
+only after the synchronous destination installation succeeds. Preparation runs
+without a metrics lock, so heap replacement can retire resources safely. A
+concurrent baseline change repeats preparation with its current delta. Only
+final publication holds the lock; it must not reenter the owner, yield, or
+invoke callbacks. A rejected build or terminal preserves the baseline.
+CPU runtime requires its
 own actual accounting source; elapsed time is not a CPU-time substitute.
 
 ## Delivery and routing primitives

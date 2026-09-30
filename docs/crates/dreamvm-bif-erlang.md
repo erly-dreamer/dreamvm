@@ -2559,8 +2559,9 @@ The selected `statistics(wall_clock)` and `statistics(reductions)` results
 use the exact VM epoch and completed schedule-out accounting owner. Their
 independent since-last-call baselines commit only after the caller's result
 has been installed. A rejected destination preserves the previous baseline.
-The fixed scalar build is synchronous under the metrics lock, with retirement
-callbacks deferred until that lock is released. No trap or extra schedule-out
+The fixed scalar build runs outside the metrics lock and repeats if another
+observation changes its baseline. Only final word publication and baseline
+commit hold the lock. No trap or extra schedule-out
 is introduced to obtain these observations. Pinned OTP `statistics_1` uses
 elapsed milliseconds and folded reductions for the corresponding queries;
 `exact_reductions` and CPU runtime require their distinct source contracts.

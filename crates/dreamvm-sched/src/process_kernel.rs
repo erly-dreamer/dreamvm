@@ -31674,11 +31674,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         use dreamvm_process::process_bif::SelectedStatisticsQuery as Query;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
-        // The fixed scalar result installs synchronously under the metrics
-        // baseline lock. It neither executes BEAM code nor resumes a native
-        // callback. Retirement callbacks run only after that lock is released.
-        // A rejected build or terminal leaves the baseline unchanged.
-        let install = |observation: Option<(u64, u64)>| {
+        // Heap replacement can retire resources, so prepare outside the
+        // metrics lock. A concurrent baseline change rebuilds this fixed
+        // scalar result, without replaying the native call or its effect.
+        // Only the exact word publication and baseline commit hold the lock.
+        let lane = std::cell::RefCell::new((self, task, heap_scope));
+        let mut prepare = |observation: Option<(u64, u64)>| {
             let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
                 if !roots.is_empty() {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -31719,22 +31720,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 _ => Failure::TerminalInstall,
             })?;
+            let mut lane = lane.borrow_mut();
+            let (scope, task, heap_scope) = &mut *lane;
             let built =
-                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-            task.interp
-                .finish_direct_process_bif_return_build(call, built.built)?;
-            Ok(built.retirement_incident)
+                scope.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            report_running_resident_stateless_build_retirement(
+                built.retirement_incident,
+                "statistics",
+            );
+            Ok::<_, Failure>(built.built)
         };
-        let retirement = match query {
+        let install = |built| {
+            lane.borrow_mut()
+                .1
+                .interp
+                .finish_direct_process_bif_return_build(call, built)
+        };
+        match query {
             Query::WallClock => vm
                 .runtime_metrics
-                .observe_wall_clock(|value| install(Some(value))),
+                .observe_wall_clock(|value| prepare(Some(value)), install),
             Query::Reductions => vm
                 .runtime_metrics
-                .observe_reductions(|value| install(Some(value))),
-            Query::GarbageCollection | Query::Io => install(None),
+                .observe_reductions(|value| prepare(Some(value)), install),
+            Query::GarbageCollection | Query::Io => install(prepare(None)?),
         }?;
-        report_running_resident_stateless_build_retirement(retirement, "statistics");
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 

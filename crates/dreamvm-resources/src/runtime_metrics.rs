@@ -48,23 +48,22 @@ impl RuntimeMetrics {
 
     /// `{Total, SinceLastCall}` for the schedule-out-based counter.
     pub fn reductions(&self) -> (u64, u64) {
-        self.observe_reductions(|value| Ok::<_, std::convert::Infallible>(value))
+        self.observe_reductions(|value| Ok::<_, std::convert::Infallible>(value), Ok)
             .unwrap_or_else(|never| match never {})
     }
 
-    /// Install a folded-reduction observation before committing its baseline.
+    /// Prepare without a metrics lock, then install and commit the baseline.
     ///
-    /// The synchronous destination operation must not reenter these metrics.
-    /// A rejected destination leaves the since-last-call baseline unchanged.
-    pub fn observe_reductions<T, E>(
+    /// Preparation may allocate, retire resources, or reenter these metrics.
+    /// If another observation changes the baseline, preparation repeats with
+    /// the current delta. The final synchronous installation must not reenter
+    /// metrics or invoke callbacks. A rejection preserves the baseline.
+    pub fn observe_reductions<C, T, E>(
         &self,
-        install: impl FnOnce((u64, u64)) -> Result<T, E>,
+        prepare: impl FnMut((u64, u64)) -> Result<C, E>,
+        install: impl FnOnce(C) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let total = self.reductions_total();
-        let result = install((total, total.saturating_sub(last.reductions)))?;
-        last.reductions = total;
-        Ok(result)
+        self.observe(false, prepare, install)
     }
 
     /// `{Total, SinceLastCall}` for the exact counter. `in_flight` is the
@@ -79,23 +78,57 @@ impl RuntimeMetrics {
 
     /// `{Total, SinceLastCall}` milliseconds since this VM was created.
     pub fn wall_clock(&self) -> (u64, u64) {
-        self.observe_wall_clock(|value| Ok::<_, std::convert::Infallible>(value))
+        self.observe_wall_clock(|value| Ok::<_, std::convert::Infallible>(value), Ok)
             .unwrap_or_else(|never| match never {})
     }
 
-    /// Install an elapsed-time observation before committing its baseline.
+    /// Prepare an elapsed-time result, then install and commit its baseline.
     ///
-    /// The synchronous destination operation must not reenter these metrics.
-    /// A rejected destination leaves the since-last-call baseline unchanged.
-    pub fn observe_wall_clock<T, E>(
+    /// Preparation follows the unlocked retry contract of
+    /// [`Self::observe_reductions`]; only final installation holds the lock.
+    pub fn observe_wall_clock<C, T, E>(
         &self,
-        install: impl FnOnce((u64, u64)) -> Result<T, E>,
+        prepare: impl FnMut((u64, u64)) -> Result<C, E>,
+        install: impl FnOnce(C) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let total = self.started_at.elapsed().as_millis() as u64;
-        let result = install((total, total.saturating_sub(last.wall_clock_ms)))?;
-        last.wall_clock_ms = total;
-        Ok(result)
+        self.observe(true, prepare, install)
+    }
+
+    fn observe<C, T, E>(
+        &self,
+        wall_clock: bool,
+        mut prepare: impl FnMut((u64, u64)) -> Result<C, E>,
+        install: impl FnOnce(C) -> Result<T, E>,
+    ) -> Result<T, E> {
+        loop {
+            let (baseline, total) = {
+                let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+                if wall_clock {
+                    (
+                        last.wall_clock_ms,
+                        self.started_at.elapsed().as_millis() as u64,
+                    )
+                } else {
+                    (last.reductions, self.reductions_total())
+                }
+            };
+            let prepared = prepare((total, total.saturating_sub(baseline)))?;
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            let current = if wall_clock {
+                &mut last.wall_clock_ms
+            } else {
+                &mut last.reductions
+            };
+            if *current != baseline {
+                // Destroy the abandoned preparation outside the owner lock.
+                drop(last);
+                drop(prepared);
+                continue;
+            }
+            let result = install(prepared)?;
+            *current = total;
+            return Ok(result);
+        }
     }
 }
 
@@ -120,11 +153,25 @@ mod tests {
             assert_eq!(b.reductions(), (3, 3));
             a.add_reductions(7);
             assert_eq!(
-                a.observe_reductions(|_| Err::<(), _>("destination refusal")),
+                a.observe_reductions(|_| Ok(()), |_| Err::<(), _>("destination refusal")),
                 Err("destination refusal")
             );
             assert_eq!(a.reductions(), (18, 7));
             assert_eq!(b.reductions(), (3, 0));
+            a.add_reductions(2);
+            let mut first = true;
+            let observed = a.observe_reductions(
+                |value| {
+                    if first {
+                        first = false;
+                        assert_eq!(a.reductions(), (20, 2));
+                        a.add_reductions(5);
+                    }
+                    Ok::<_, std::convert::Infallible>(value)
+                },
+                Ok,
+            );
+            assert_eq!(observed.unwrap(), (25, 5));
         }
         let recreated = RuntimeMetrics::new();
         assert_eq!(recreated.reductions(), (0, 0));
@@ -159,7 +206,7 @@ mod tests {
             assert!(older_wall.0 >= newer_wall.0);
 
             assert_eq!(
-                older.observe_wall_clock(|_| Err::<(), _>("refusal")),
+                older.observe_wall_clock(|_| Ok(()), |_| Err::<(), _>("refusal")),
                 Err("refusal")
             );
             let next_wall = older.wall_clock();
