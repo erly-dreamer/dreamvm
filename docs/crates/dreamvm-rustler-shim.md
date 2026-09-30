@@ -83,7 +83,12 @@ and delivery. Tuple helpers and internal hashing use that same document.
 are unavailable and reject without creating a second term owner.
 The callback has no caller identity or timeslice authority.
 Typed resource decoding checks the exact registered lease for both a selected
-magic reference and a selected resource-backed binary.
+magic reference and a selected resource-backed binary. References projected from resident arguments recover their payload through
+only the current call's exact VM identity domain. The recovered payload is
+rooted in the existing call arena before a borrowed decoder lends it. Original
+detached argument owners remain retained through worker execution and result
+installation, including caller cancellation, because the VM recovery directory
+holds weak resource associations.
 
 The selected normal and dirty NIF call arena accepts source-free argument
 documents, roots each Rustler `Term` in one call brand, runs the body once,

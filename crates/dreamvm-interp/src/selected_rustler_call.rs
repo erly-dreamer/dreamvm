@@ -12,6 +12,9 @@ pub(super) struct ResidentRustlerCallHolder {
     owner: ExecutionModuleDispatchBorrow,
     selected: dreamvm_process::process_bif::SelectedRustlerCall,
     capability: dreamvm_resources::LoadedResourceCallCapability,
+    // Original detached roles keep magic-reference payloads alive through
+    // document projection, callback execution, and terminal installation.
+    argument_sources: Vec<OwnedTerm>,
     stage: ResidentRustlerCallStage,
 }
 
@@ -93,6 +96,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             owner: call.owner.shared_dispatch_borrow(),
             selected,
             capability,
+            argument_sources: Vec::new(),
             stage: if call.argument_count == 0 {
                 ResidentRustlerCallStage::CallbackReady { arguments: Vec::new() }
             } else {
@@ -246,7 +250,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 /// Move-only invocation borrowed from one retained Rustler call holder.
-/// It contains immutable argument documents and the exact resource capability,
+/// It contains immutable argument documents, their detached source owners,
+/// and the exact resource capability,
 /// never a resident word or scheduler term lease.
 #[doc(hidden)]
 pub struct ResidentRustlerCallInvocation {
@@ -254,6 +259,7 @@ pub struct ResidentRustlerCallInvocation {
     pub selected: dreamvm_process::process_bif::SelectedRustlerCall,
     pub capability: dreamvm_resources::LoadedResourceCallCapability,
     pub arguments: Vec<std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>>,
+    argument_sources: Vec<OwnedTerm>,
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
@@ -290,6 +296,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self.resident_rustler_call_mut(call).map_err(|failure| (failure, 0))?;
         if let ResidentRustlerCallStage::Detached(cohort) = &holder.stage {
             let count = cohort.len();
+            holder.argument_sources.try_reserve_exact(count)
+                .map_err(|_| (ResidentStatelessBifFailure::HolderAllocation, 0))?;
             let mut sources = std::collections::VecDeque::new();
             let mut arguments = Vec::new();
             sources.try_reserve_exact(count)
@@ -348,7 +356,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 arguments.push(std::sync::Arc::new(dreamvm_bif_traits::NifCallTermDocument::Bounded {
                     document: std::sync::Arc::new(document), node,
                 }));
-                drop(source);
+                holder.argument_sources.push(source);
                 Ok((false, work_charged))
             }
             Progress::Failed { source, rejection, work_charged } => {
@@ -380,6 +388,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(ResidentRustlerCallInvocation {
             generation: holder.generation,
             selected: holder.selected, capability: holder.capability.clone(), arguments,
+            argument_sources: core::mem::take(&mut holder.argument_sources),
         })
     }
 
@@ -396,11 +405,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if !matches!(holder.stage, ResidentRustlerCallStage::CallbackRunning)
             || invocation.generation != holder.generation
             || invocation.arguments.len() != holder.selected.arity as usize
+            || invocation.argument_sources.len() != holder.selected.arity as usize
             || invocation.selected.callback as usize != holder.selected.callback as usize
             || invocation.selected.schedule != holder.selected.schedule
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
+        holder.argument_sources = invocation.argument_sources;
         holder.stage = ResidentRustlerCallStage::CallbackComplete {
             arguments: invocation.arguments, outcome, effects: effects.into(),
         };
@@ -472,10 +483,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let invocation = completion.invocation;
         if invocation.generation != holder.generation
             || invocation.arguments.len() != holder.selected.arity as usize
+            || invocation.argument_sources.len() != holder.selected.arity as usize
             || invocation.selected.callback as usize != holder.selected.callback as usize
             || invocation.selected.schedule != holder.selected.schedule
             || !invocation.capability.identity_domain().same_vm(holder.capability.identity_domain())
         { return Err(ResidentStatelessBifFailure::StaleRequest); }
+        holder.argument_sources = invocation.argument_sources;
         holder.stage = ResidentRustlerCallStage::CallbackComplete {
             arguments: invocation.arguments, outcome: completion.outcome,
             effects: std::collections::VecDeque::new(),

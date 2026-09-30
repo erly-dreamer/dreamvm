@@ -427,15 +427,7 @@ fn expected_resource_lease<T: Resource>() -> Option<dreamvm_resources::NativeRes
 }
 
 fn magic_resource(term: Term<'_>) -> Option<&ErasedNativeResource> {
-    match term.selected() {
-        Some(document) => match document.as_ref() {
-            crate::SelectedCallTerm::MagicReference { payload, .. } => {
-                payload.downcast_ref::<ErasedNativeResource>()
-            }
-            _ => None,
-        },
-        None => unreachable!("lexical Rustler term"),
-    }
+    term.retained_magic_payload()?.downcast_ref::<ErasedNativeResource>()
 }
 
 fn current_capability(operation: &str) -> LoadedResourceCallCapability {

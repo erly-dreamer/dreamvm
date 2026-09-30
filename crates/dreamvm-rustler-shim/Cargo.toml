@@ -52,6 +52,7 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-process = { path = "../dreamvm-process" }
 tokio = { workspace = true }
 erly-symbols = { workspace = true }

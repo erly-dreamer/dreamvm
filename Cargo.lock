@@ -5530,6 +5530,7 @@ dependencies = [
  "dreamvm-code-server",
  "dreamvm-error",
  "dreamvm-etf",
+ "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-nif",

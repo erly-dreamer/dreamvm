@@ -9,7 +9,7 @@
 //! ported-nif differential.
 
 // A Rustler crate binds its BEAM module once at the crate root.
-rustler::init!("Elixir.Shim.Smoke");
+rustler::init!("dreamvm_rustler_timeslice_test", load = runtime_proof::load);
 
 mod query_atoms {
     rustler::atoms! {
@@ -391,12 +391,12 @@ fn scheduler_thread_dirty_child() -> (bool, bool) {
 
 #[test]
 fn init_binds_the_module_at_crate_root() {
-    assert_eq!(__DREAM_RUSTLER_MODULE, "Elixir.Shim.Smoke");
+    assert_eq!(__DREAM_RUSTLER_MODULE, "dreamvm_rustler_timeslice_test");
 }
 
 #[test]
 fn dirty_nif_lowers_with_derived_metadata() {
-    assert_eq!(HEAVY_SUM_MODULE, "Elixir.Shim.Smoke");
+    assert_eq!(HEAVY_SUM_MODULE, "dreamvm_rustler_timeslice_test");
     assert_eq!(HEAVY_SUM_NAME, "heavy_sum");
     // The synthesized token is NOT counted in the BEAM arity.
     assert_eq!(HEAVY_SUM_ARITY, 1);
@@ -404,7 +404,7 @@ fn dirty_nif_lowers_with_derived_metadata() {
 
 #[test]
 fn nif_lowers_to_bif_with_derived_metadata() {
-    assert_eq!(CHECKSUM_MODULE, "Elixir.Shim.Smoke");
+    assert_eq!(CHECKSUM_MODULE, "dreamvm_rustler_timeslice_test");
     assert_eq!(CHECKSUM_NAME, "checksum");
     assert_eq!(CHECKSUM_ARITY, 1);
     assert_eq!(SCALE_NAME, "scale_up");
@@ -416,7 +416,7 @@ fn nif_lowers_to_bif_with_derived_metadata() {
 fn every_rustler_registration_is_explicit_and_body_owned() {
     use dreamvm_bif_traits::{DeclaredBifCostProvenance, NativeAuthoringSurface, ReductionChargeOwner};
     let entries: Vec<_> = inventory::iter::<dreamvm_process::process_bif::SelectedProcessBifRegistration>
-        .into_iter().filter(|entry| entry.module == "Elixir.Shim.Smoke").collect();
+        .into_iter().filter(|entry| entry.module == "dreamvm_rustler_timeslice_test").collect();
     assert!(!entries.is_empty());
     for entry in entries {
         assert_eq!(entry.cost_model.constant(), Some(1));
@@ -432,10 +432,9 @@ mod runtime_proof {
     use super::*;
     use rustler::Encoder;
 
-    rustler::init!("dreamvm_rustler_timeslice_test", load = load);
     rustler::atoms! { kept, raised, new, read, echo, binary, hold }
 
-    fn load(env: rustler::Env<'_>, _info: rustler::Term<'_>) -> bool {
+    pub(super) fn load(env: rustler::Env<'_>, _info: rustler::Term<'_>) -> bool {
         env.register::<DirtyResource>().is_ok()
     }
 
@@ -517,7 +516,12 @@ fn fixture() -> (dreamvm_sched::Scheduler, std::sync::Arc<dreamvm_code_server::A
     let repr = dreamvm_loader::parse_beam(include_bytes!("../../dreamvm-interp/tests/fixtures/dreamvm_rustler_timeslice_test.beam"))
         .expect("parse committed Rustler NIF-stub fixture");
     let module = dreamvm_ir::lower(&repr, &bifs).expect("lower real Rustler NIF-stub fixture");
+    let erlang = dreamvm_loader::parse_beam(include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erlang.beam"))
+        .expect("parse committed OTP erlang dependency");
+    let erlang = dreamvm_ir::lower(&erlang, &bifs).expect("lower committed OTP erlang dependency");
     let mut scheduler = dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs);
+    scheduler.activate_portable_module(std::sync::Arc::new(erlang))
+        .expect("activate committed OTP erlang dependency");
     let owner = scheduler.activate_portable_module(std::sync::Arc::new(module)).expect("activate exact fixture generation");
     (scheduler, owner)
 }
@@ -552,13 +556,52 @@ fn tokens(value: dreamvm_term::OwnedTerm) -> Vec<Token> {
     visitor.0
 }
 
+fn exception_observation(error: dreamvm_interp::InterpError) -> String {
+    let dreamvm_interp::InterpError::OwnedUncaughtException(error) = error else {
+        return format!("{error:?}");
+    };
+    struct Observation(Vec<String>);
+    impl dreamvm_term::OwnedTermVisitor for Observation {
+        type Error = ();
+        fn visit(&mut self, event: dreamvm_term::OwnedTermVisitEvent) -> Result<(), ()> {
+            use dreamvm_term::OwnedTermVisitEvent as Event;
+            self.0.push(match event {
+                Event::Atom(atom) => atom.as_str().to_owned(),
+                Event::Small(value) => value.to_string(),
+                Event::BeginTuple { arity } => format!("tuple({arity})"),
+                Event::BeginCons => "cons".into(),
+                Event::Nil => "nil".into(),
+                Event::End => "end".into(),
+                Event::BeginMap { pair_count } => format!("map({pair_count})"),
+                Event::Binary { bytes, tail_bits } => format!("binary({bytes:?}, {tail_bits})"),
+                Event::Float(value) => format!("float({value})"),
+                Event::BigInt { sign, limbs } => format!("bigint({sign:?}, {limbs:?})"),
+                Event::Reference(value) => format!("ref({value:?})"),
+                Event::Pid(value) => format!("pid({value:?})"),
+                Event::Port(value) => format!("port({value:?})"),
+                Event::BeginFun(header) => format!("fun({}:{}/{})", header.module.as_str(), header.function.as_str(), header.arity),
+                Event::BeginNativeRecord(_) => "record".into(),
+            });
+            Ok(())
+        }
+    }
+    fn observe(value: dreamvm_term::OwnedTerm) -> Vec<String> {
+        let mut visitor = Observation(Vec::new());
+        value.visit_consuming(&mut visitor)
+            .unwrap_or_else(|_| panic!("cannot observe detached exception roles"));
+        visitor.0
+    }
+    let (class, flags, reason, stack) = error.into_parts();
+    format!("class={class:?} flags={flags:?} reason={:?} stack={:?}", observe(reason), observe(stack))
+}
+
 async fn run(scheduler: &mut dreamvm_sched::Scheduler, pid: &dreamvm_term::Pid) -> Vec<Token> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match scheduler.run_one() {
             dreamvm_sched::RunResult::Exited(done, dreamvm_sched::SchedulerExitReason::Normal, value) if done == *pid => return tokens(value),
             dreamvm_sched::RunResult::Exited(done, reason, _) if done == *pid => panic!("native fixture exits abnormally: {reason:?}"),
-            dreamvm_sched::RunResult::Exception(done, reason) if done == *pid => panic!("native fixture exception: {reason:?}"),
+            dreamvm_sched::RunResult::Exception(done, reason) if done == *pid => panic!("native fixture exception: {}", exception_observation(reason)),
             _ => {}
         }
         assert!(std::time::Instant::now() < deadline, "native fixture did not finish");
@@ -628,7 +671,7 @@ async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
                     sibling_received = true;
                     DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
                 }
-                dreamvm_sched::RunResult::Exception(_, error) => panic!("cross-home native fixture raised: {error:?}"),
+                dreamvm_sched::RunResult::Exception(_, error) => panic!("cross-home native fixture raised: {}", exception_observation(error)),
                 _ => {}
             }
         }
@@ -647,7 +690,15 @@ async fn dropped_dirty_resource_completion_does_not_cancel_or_drop_early() {
     let caller = spawn(&mut scheduler, &owner, "runtime_cancel");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while !DIRTY_RESOURCE_BODY_STARTED.load(std::sync::atomic::Ordering::Acquire) {
-        let _ = scheduler.run_one();
+        match scheduler.run_one() {
+            dreamvm_sched::RunResult::Exception(done, error) if done == caller => {
+                panic!("dirty cancellation fixture raised before body start: {}", exception_observation(error));
+            }
+            dreamvm_sched::RunResult::Exited(done, reason, _) if done == caller => {
+                panic!("dirty cancellation fixture exited before body start: {reason:?}");
+            }
+            _ => {}
+        }
         assert!(std::time::Instant::now() < deadline, "dirty body did not start");
         tokio::task::yield_now().await;
     }

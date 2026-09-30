@@ -501,6 +501,24 @@ impl<'call> Term<'call> {
         }
     }
 
+    /// Retain an exact-VM recovered magic payload in this call's existing arena.
+    /// Ordinary, expired, foreign, and unrelated references remain ordinary.
+    fn retained_magic_payload(self) -> Option<&'call dreamvm_term::MagicPayload> {
+        let document = self.selected()?;
+        if let SelectedCallTerm::MagicReference { payload, .. } = document.as_ref() {
+            return Some(payload);
+        }
+        let identity = document.reference()?.clone();
+        let capability = dreamvm_resources::current_loaded_resource_call()?;
+        let payload = capability.identity_domain().recover_magic_reference(&identity)?;
+        let retained = Self::from_selected(self.env, Arc::new(
+            SelectedCallTerm::MagicReference { identity, payload },
+        ));
+        let SelectedCallTerm::MagicReference { payload, .. } = retained.selected()?.as_ref()
+        else { unreachable!("the exact recovered payload was rooted as a magic reference") };
+        Some(payload)
+    }
+
     #[inline]
     fn selected(self) -> Option<&'call Arc<SelectedCallTerm>> {
         match self.root.get() {
