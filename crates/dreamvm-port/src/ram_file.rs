@@ -154,7 +154,6 @@ impl RamReply {
 /// authoritative valid length.
 pub struct RamFilePort {
     /// Shared count for selected immediate driver callbacks on this port.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) profile_active_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Original open command, including any arguments after the driver name.
     pub(crate) name: String,
@@ -174,18 +173,17 @@ pub struct RamFilePort {
     /// Replies queued for delivery to the owner's mailbox, in order.
     pending: Vec<RamReply>,
     /// Selected unit-test fault for one exact transactional preflight seam.
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     fail_next_prepare: Option<RamFilePrepareFault>,
 }
 
 /// Predictable selected RAM-file command storage rejection.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RamFilePrepareError {
     Storage,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum RamFilePrepareFaultKind {
     Pending,
@@ -195,7 +193,7 @@ enum RamFilePrepareFaultKind {
 }
 
 /// One selected test-only allocation seam.
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RamFilePrepareFault {
     Pending,
@@ -204,7 +202,7 @@ pub(crate) enum RamFilePrepareFault {
     Buffer,
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 impl RamFilePrepareFaultKind {
     fn test_fault(self) -> Option<RamFilePrepareFault> {
         Some(match self {
@@ -217,14 +215,13 @@ impl RamFilePrepareFaultKind {
 }
 
 /// Allocation-complete selected RAM-file mutation and reply.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use = "a prepared RAM-file command must commit under its unchanged driver authority"]
 pub(crate) struct PreparedRamFileCommand<'command> {
     mutation: PreparedRamFileMutation<'command>,
     reply: RamReply,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedRamFileMutation<'command> {
     None,
     Open {
@@ -243,7 +240,6 @@ enum PreparedRamFileMutation<'command> {
     Truncate,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedRamFileCommand<'_> {
     /// Commit the already-reserved state change and append its reply.
     pub(crate) fn commit(self, file: &mut RamFilePort) {
@@ -295,7 +291,6 @@ impl RamFilePort {
 
     fn with_name(binary_mode: bool, name: String) -> Self {
         RamFilePort {
-            #[cfg(feature = "term-heap-kernel-migration")]
             profile_active_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             name,
             flags: 0,
@@ -304,13 +299,13 @@ impl RamFilePort {
             cur: 0,
             binary_mode,
             pending: Vec::new(),
-            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+            #[cfg(test)]
             fail_next_prepare: None,
         }
     }
 
     /// Create a selected linked port with its exact OTP-visible open name.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn with_open_name(binary_mode: bool, name: String) -> Self {
         Self::with_name(binary_mode, name)
     }
@@ -351,7 +346,7 @@ impl RamFilePort {
     /// owned or reserved before this returns. Commit therefore changes flags,
     /// buffer bytes, cursor, valid length, and the pending queue without an
     /// allocation point between them.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_command<'command>(
         &mut self,
         cmd: &'command [u8],
@@ -412,7 +407,6 @@ impl RamFilePort {
         Ok(Some(PreparedRamFileCommand { mutation, reply }))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_open<'command>(
         &mut self,
         args: &'command [u8],
@@ -440,7 +434,6 @@ impl RamFilePort {
         ))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_read<'command>(
         &mut self,
         args: &'command [u8],
@@ -466,7 +459,6 @@ impl RamFilePort {
         Ok((PreparedRamFileMutation::Cursor { position }, reply))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_pread<'command>(
         &mut self,
         args: &'command [u8],
@@ -499,7 +491,6 @@ impl RamFilePort {
         Ok((PreparedRamFileMutation::None, self.try_selected_data(data)?))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_write<'command>(
         &mut self,
         data: &'command [u8],
@@ -527,7 +518,6 @@ impl RamFilePort {
         ))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_pwrite<'command>(
         &mut self,
         args: &'command [u8],
@@ -574,7 +564,6 @@ impl RamFilePort {
         ))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_lseek<'command>(
         &mut self,
         args: &'command [u8],
@@ -616,7 +605,6 @@ impl RamFilePort {
         ))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_truncate<'command>(
         &mut self,
     ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
@@ -629,7 +617,6 @@ impl RamFilePort {
         Ok((PreparedRamFileMutation::Truncate, self.try_selected_ok()?))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_get<'command>(
         &mut self,
     ) -> Result<(PreparedRamFileMutation<'command>, RamReply), RamFilePrepareError> {
@@ -637,7 +624,6 @@ impl RamFilePort {
         Ok((PreparedRamFileMutation::None, self.try_selected_data(data)?))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn reserve_selected_pending_reply(&mut self) -> Result<(), RamFilePrepareError> {
         self.maybe_fail_selected_prepare(RamFilePrepareFaultKind::Pending)?;
         self.pending
@@ -645,7 +631,6 @@ impl RamFilePort {
             .map_err(|_| RamFilePrepareError::Storage)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn reserve_selected_buffer(&mut self, needed: usize) -> Result<(), RamFilePrepareError> {
         if needed <= self.buf.len() {
             return Ok(());
@@ -656,7 +641,6 @@ impl RamFilePort {
             .map_err(|_| RamFilePrepareError::Storage)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_selected_read_bytes(
         &mut self,
         at: usize,
@@ -679,19 +663,16 @@ impl RamFilePort {
         Ok(data)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_selected_ok(&mut self) -> Result<RamReply, RamFilePrepareError> {
         self.try_selected_reply(&[RAM_FILE_RESP_OK], None)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_selected_error(&mut self, name: &str) -> Result<RamReply, RamFilePrepareError> {
         let mut bytes = [0_u8; 1];
         bytes[0] = RAM_FILE_RESP_ERROR;
         self.try_selected_reply_parts(&bytes, name.as_bytes(), None)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_selected_number(&mut self, number: i64) -> Result<RamReply, RamFilePrepareError> {
         let value = (number as u32).to_be_bytes();
         self.try_selected_reply(
@@ -700,7 +681,6 @@ impl RamFilePort {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_selected_data(&mut self, data: Vec<u8>) -> Result<RamReply, RamFilePrepareError> {
         let size = (data.len() as u32).to_be_bytes();
         self.try_selected_reply(
@@ -709,7 +689,6 @@ impl RamFilePort {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_selected_reply(
         &mut self,
         head: &[u8],
@@ -718,7 +697,6 @@ impl RamFilePort {
         self.try_selected_reply_parts(head, &[], binary_tail)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_selected_reply_parts(
         &mut self,
         first: &[u8],
@@ -738,7 +716,6 @@ impl RamFilePort {
         Ok(RamReply { head, binary_tail })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn maybe_fail_selected_prepare(
         &mut self,
         point: RamFilePrepareFaultKind,
@@ -752,7 +729,7 @@ impl RamFilePort {
         Ok(())
     }
 
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     pub(crate) fn fail_next_prepare_for_test(&mut self, fault: RamFilePrepareFault) {
         self.fail_next_prepare = Some(fault);
     }
@@ -982,7 +959,6 @@ fn read_i32(buf: &[u8], off: usize) -> i32 {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn assert_selected_state(
         file: &RamFilePort,
         flags: u32,
@@ -997,7 +973,6 @@ mod tests {
         assert!(file.pending.is_empty());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_open_storage_rejection_preserves_the_previous_file() {
         let mut file = RamFilePort::new(true);
@@ -1017,7 +992,6 @@ mod tests {
         assert_selected_state(&file, RAM_FILE_MODE_READ, b"old", 3, 2);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_read_reply_rejection_does_not_advance_the_cursor() {
         let mut file = RamFilePort::new(true);
@@ -1036,7 +1010,6 @@ mod tests {
         assert_selected_state(&file, RAM_FILE_MODE_READ, b"abcdef", 6, 1);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_write_growth_rejection_preserves_bytes_and_cursor() {
         let mut file = RamFilePort::new(true);
@@ -1055,7 +1028,6 @@ mod tests {
         assert_selected_state(&file, RAM_FILE_MODE_WRITE, b"abc", 3, 3);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_get_and_pread_rejection_preserve_the_file() {
         for command in [vec![RAM_FILE_GET], {
@@ -1079,7 +1051,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_pending_and_reply_head_rejection_are_precommit() {
         for fault in [RamFilePrepareFault::Pending, RamFilePrepareFault::ReplyHead] {

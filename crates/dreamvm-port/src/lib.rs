@@ -12,9 +12,8 @@
 //! public API for opening ports is the `erlang:open_port/2` BIF, dispatched by
 //! the interpreter through its scheduler-aware port intercept. `dreamvm-port`
 //! is for runtime integrations that own the scheduler drive loop and the port
-//! table it polls. The default composition also implements OTP's linked-in
-//! `trace_ip_drv`; the selected composition currently rejects that driver as
-//! unsupported before opening a port.
+//! table it polls. OTP's linked-in `trace_ip_drv` is implemented directly in
+//! the ordinary port table.
 //!
 //! # Example
 //!
@@ -42,8 +41,8 @@
 //! DREAM implements the port abstraction in safe Rust on top of Tokio. Child
 //! stdout is read by a background task that frames data (raw, length-prefixed,
 //! or line-buffered) and delivers it through a channel the scheduler drains.
-//! The in-memory `ram_file_drv` linked-in driver is available in both runtime
-//! compositions. The default composition also implements `trace_ip_drv` for
+//! The in-memory `ram_file_drv` linked-in driver is available. DREAM also
+//! implements `trace_ip_drv` for
 //! the `dbg` IP tracer directly in this crate rather than loading it as a
 //! shared library.
 //!
@@ -55,7 +54,7 @@
 //! - [`PortConfig`]: the parsed `open_port/2` option set.
 //! - [`RamFilePort`]: the in-VM `ram_file_drv` driver backing
 //!   `file:open(Bin, [ram, ...])`.
-//! - `IpTracerPort`: the default-composition in-VM `trace_ip_drv` driver backing
+//! - `IpTracerPort`: the in-VM `trace_ip_drv` driver backing
 //!   `dbg:trace_port(ip, ...)`.
 //! - [`ops`]: the BIF body implementations for `open_port/2`,
 //!   `port_command/2`, `port_close/1`, `port_info/1,2`, and the `Port !
@@ -89,31 +88,21 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod dispatch;
-#[cfg(feature = "term-heap-kernel-migration")]
 mod errno;
 pub mod ip_tracer;
 pub mod ops;
 mod port;
 mod port_id;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod profile_activity;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use profile_activity::PortProfileEdge;
 pub mod ram_file;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod selected;
 mod table;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use ip_tracer::{IpTracerPort, OP_BINARY, OP_DROP, frame_binary, frame_drop};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use ops::{
     PreparedOwnedPortExit, PreparedPortLinkExit, SelectedCommittedPortExit,
@@ -123,14 +112,14 @@ pub use ops::{
 pub use port::{
     BusyLimits, Direction, PacketMode, Port, PortConfig, PortMessage, PortWrite, SpawnIo,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use port::{
     PortWriteCompletion, SelectedPortWriteError, SelectedPortWriteOutcome, SelectedPortWriteReturn,
 };
 pub use port_id::PortIdGenerator;
 pub use ram_file::{RamFilePort, RamReply};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use selected::{
     ResidentPortBang, ResidentPortBuildPlan, ResidentPortCall, ResidentPortCallError,
@@ -142,7 +131,7 @@ pub use selected::{
     prepare_selected_busy_dist_port_plan, prepare_selected_busy_port_plan,
     prepare_selected_port_message_plan, prepare_selected_port_monitor_down_plan,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use table::{
     ActiveInetPortActivity, GuardedBusyPortSuspends, GuardedPortDeliveries,
@@ -152,14 +141,14 @@ pub use table::{
     PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
     PreparedPortOpenIdentity, PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink,
     PreparedSelectedIpTrace, PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch,
-    SelectedTracePortCommit,
     SelectedClosedPort, SelectedPortCommandPreparation, SelectedPortDataPreparation,
     SelectedPortDataSet, SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
     SelectedPortOwnerCloseCommit, SelectedPortRemoval, SelectedTracePortBatchError,
+    SelectedTracePortCommit,
 };
 pub use table::{
     PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortSnapshot, PortTable,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use table::{SelectedInetBindReply, selected_inet_bind_reply};

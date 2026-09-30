@@ -80,10 +80,10 @@ use std::sync::Arc;
 pub use dreamvm_atom_table::{AtomLimit, AtomLimitError};
 pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::Class;
-#[cfg(feature = "term-heap-kernel-migration")]
-pub use dreamvm_term::OwnedTerm;
+
 pub use dreamvm_term::AtomIndex;
-#[cfg(feature = "term-heap-kernel-migration")]
+pub use dreamvm_term::OwnedTerm;
+
 pub use erly_etf::Term as EtfTerm;
 
 /// An owned event returned by the VM-local logging observation seam.
@@ -127,10 +127,9 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
     capabilities: &[&str],
     cost_overlay: dreamvm_bif_traits::EmbeddedBifCostOverlay,
 ) -> dreamvm_bif_erlang::BifTable {
-    #[cfg(feature = "term-heap-kernel-migration")]
     let _process_inventory_link_anchor =
         dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let _stateless_inventory_link_anchors = (
         dreamvm_bif_asn1::selected_stateless_bif_link_anchor(),
         dreamvm_bif_crypto::selected_stateless_bif_link_anchor(),
@@ -783,7 +782,7 @@ impl Vm {
     /// Returns [`VmError::UnknownModule`] or [`VmError::UnknownFunction`] for
     /// an absent entry, [`VmError::DirectSpawn`] for invalid or oversized input
     /// and failed admission, or [`VmError::CallError`] for an uncaught exception.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn run_scheduled_etf(
         &self,
         module: &str,
@@ -856,9 +855,7 @@ impl Vm {
                 function: function.to_string(),
                 arity,
             },
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            dreamvm_interp::InterpError::Exception(_) => VmError::CallError(e),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             dreamvm_interp::InterpError::OwnedUncaughtException(_) => VmError::CallError(e),
             other => VmError::SchedulerError(other.to_string()),
         })
@@ -891,74 +888,6 @@ impl Default for Vm {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-fn rustler_module_activation_builder_probe(
-    _args: &[dreamvm_term::Term],
-) -> dreamvm_error::NativeOutcome {
-    dreamvm_error::NativeOutcome::Return(dreamvm_term::Term::atom(
-        erly_symbols::Atom::from_utf8(b"ok").expect("ok is a valid atom"),
-    ))
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-inventory::submit! {
-    dreamvm_error::BifRegistration::manual(
-        "dreamvm_rustler_builder_activation_test",
-        "run",
-        0,
-        1,
-        rustler_module_activation_builder_probe,
-        dreamvm_error::BifCostMetadata::declared(
-            dreamvm_error::DeclaredBifCostProvenance::Default,
-            dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndBody,
-            dreamvm_error::BifSchedule::Normal,
-            dreamvm_error::NativeAuthoringSurface::Rustler,
-            dreamvm_error::DeclaredBifCostKind::Default,
-            None,
-        ),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-inventory::submit! {
-    dreamvm_error::BifDeclaration {
-        module: "dreamvm_rustler_builder_activation_test",
-        function: "run",
-        arity: 0,
-        native_impl: env!("CARGO_PKG_NAME"),
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-inventory::submit! {
-    dreamvm_error::BifRegistration::manual(
-        "dreamvm_rustler_builder_activation_test",
-        "dream_native",
-        0,
-        1,
-        rustler_module_activation_builder_probe,
-        dreamvm_error::BifCostMetadata::legacy(),
-        env!("CARGO_PKG_NAME"),
-        module_path!(),
-    )
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-inventory::submit! {
-    dreamvm_code_server::nif_interception::ModuleNifInterception {
-        module: "dreamvm_rustler_builder_activation_test",
-        native_impl: env!("CARGO_PKG_NAME"),
-        load: None,
-        verified_against: dreamvm_code_server::nif_interception::VerifiedAgainst {
-            provenance: "dreamvm builder activation test",
-            min: "0.0.0",
-            max: "0.0.0",
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -966,34 +895,16 @@ mod tests {
     use super::*;
     use erly_etf::Term as TestEtfTerm;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn run_value_small(value: &VmRunValue) -> Option<i64> {
         value.as_portable_small()
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn run_value_small(value: &VmRunValue) -> Option<i64> {
-        value.as_int()
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn run_value_atom(value: &VmRunValue) -> Option<&str> {
         value.as_portable_atom().map(erly_symbols::Atom::as_str)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn run_value_atom(value: &VmRunValue) -> Option<&str> {
-        value.as_atom().map(|atom| atom.atom().as_str())
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn run_value_etf(value: VmRunValue) -> TestEtfTerm {
         dreamvm_etf::owned_to_etf(value).expect("returned value has a portable ETF projection")
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn run_value_etf(value: VmRunValue) -> TestEtfTerm {
-        dreamvm_etf::dream_to_etf(&value).expect("returned value has a portable ETF projection")
     }
 
     #[derive(Clone)]
@@ -1025,7 +936,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[derive(Clone)]
     struct CloseOrderNativeServiceFactory {
         environment:
@@ -1034,7 +944,6 @@ mod tests {
             std::sync::Arc<std::sync::Mutex<Option<dreamvm_term::TermPublicationPhase>>>,
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     struct CloseOrderNativeService {
         environment:
             std::sync::Arc<std::sync::Mutex<Option<std::sync::Weak<dreamvm_sched::Environment>>>>,
@@ -1042,7 +951,6 @@ mod tests {
             std::sync::Arc<std::sync::Mutex<Option<dreamvm_term::TermPublicationPhase>>>,
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     impl dreamvm_native_code::NativeCodeServiceBackendFactory for CloseOrderNativeServiceFactory {
         fn build(
             &self,
@@ -1056,7 +964,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     impl dreamvm_native_code::NativeCodeServiceLifecycle for CloseOrderNativeService {
         fn begin_close(&self) {
             let environment = self
@@ -1074,7 +981,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[derive(Clone)]
     struct BlockingNativeServiceFactory {
         entered: std::sync::mpsc::SyncSender<()>,
@@ -1083,7 +989,6 @@ mod tests {
         panic_after_release: bool,
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     struct BlockingNativeService {
         entered: std::sync::mpsc::SyncSender<()>,
         release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
@@ -1091,7 +996,6 @@ mod tests {
         panic_after_release: bool,
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     impl dreamvm_native_code::NativeCodeServiceBackendFactory for BlockingNativeServiceFactory {
         fn build(
             &self,
@@ -1107,7 +1011,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     impl dreamvm_native_code::NativeCodeServiceLifecycle for BlockingNativeService {
         fn begin_close(&self) {
             self.closes.fetch_add(1, Ordering::Relaxed);
@@ -1363,7 +1266,6 @@ mod tests {
         scheduler.begin_vm_shutdown();
         assert_eq!(closes.load(Ordering::Relaxed), 1);
         assert!(scheduler.arc_environment().native_text_plan().is_none());
-        #[cfg(feature = "term-heap-kernel-migration")]
         assert_ne!(
             scheduler
                 .arc_environment()
@@ -1376,7 +1278,6 @@ mod tests {
         assert_eq!(closes.load(Ordering::Relaxed), 1);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn native_service_observes_open_term_domain_during_close() {
         let environment = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -1412,7 +1313,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn concurrent_shutdown_waits_for_native_close_before_term_close() {
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
@@ -1480,7 +1380,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn native_close_unwind_releases_shutdown_waiters_before_resuming() {
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
@@ -2413,26 +2312,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn merged_table_requires_exact_module_keyed_activation() {
-        let table = build_bif_table();
-        let bif = table
-            .lookup("dreamvm_rustler_builder_activation_test", "run", 0)
-            .expect("test module-keyed native registration");
-        assert!(
-            table.requires_wrapper(bif),
-            "canonical assembly must gate module-keyed registrations before dispatch"
-        );
-        let dream_native = table
-            .lookup("dreamvm_rustler_builder_activation_test", "dream_native", 0)
-            .expect("same-crate DREAM-native registration");
-        assert!(
-            !table.requires_wrapper(dream_native),
-            "Rustler activation must not gate same-crate DREAM-native BIFs"
-        );
-    }
-
     #[test]
     fn production_bif_cost_overlay_is_explicitly_empty() {
         let table = build_bif_table();
@@ -2589,13 +2468,6 @@ mod tests {
         path
     }
 
-    /// Build a binary Term carrying a filesystem path in the legacy build.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn path_arg(p: &std::path::Path) -> Term {
-        Term::binary(p.as_os_str().as_encoded_bytes().to_vec())
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn run_file_bif(
         vm: &Vm,
         function: &str,
@@ -2608,15 +2480,6 @@ mod tests {
                 path.as_os_str().as_encoded_bytes().to_vec(),
             )],
         )
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn run_file_bif(
-        vm: &Vm,
-        function: &str,
-        path: &std::path::Path,
-    ) -> Result<VmRunValue, VmError> {
-        vm.run_scheduled("file_bif_test", function, &[path_arg(path)])
     }
 
     fn build_file_bif_vm() -> Vm {

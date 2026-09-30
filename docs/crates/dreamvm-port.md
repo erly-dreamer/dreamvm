@@ -20,22 +20,11 @@ The crate covers these public Erlang operations:
 
 Port BIF calls need a mutable VM-owned table and, for I/O, the current Tokio
 runtime. The interpreter therefore routes them through its scheduler-aware port
-intercept. In the default composition, `BIF_REGISTRY` keeps the core MFAs
-visible to the aggregate resolver; its context-free function pointers are
-defensive stubs rather than the live dispatch path. Those registrations carry
-cold `RuntimeIntercept` cost-owner metadata; live port accounting does not read
-the metadata or borrow a charge from the fallback descriptor. The selected
-term-kernel composition uses the lexical BIF inventory and does not expose the
-legacy `BifFn` registry. Its live calls still use the same scheduler-aware
-intercept. The port feature selects every direct dependency whose term or trap
-protocol is feature-split, and the interpreter's selected feature forwards the
-port selection. Cargo therefore cannot compile the default registry or
-two-argument trap adapter against selected error and destination-build traits.
-The selected crate tests exercise the identity and source-owned open, command,
-and exit paths directly. Retired owning-term port BIF and message-shape tests
-remain in the inverse composition; they do not bring `Term` or legacy
-`Exception` providers into the selected test build. Packet framing tests use
-the selected fallible framer in the selected composition.
+intercept. The ordinary term authority uses the lexical BIF inventory and
+purpose-specific resident calls. The retired context-free BifFn registry,
+owning Term adapters and OffHeapTerm delivery carriers are deleted. Port tests
+exercise canonical identity, source-owned open, command, exit and framing
+boundaries directly.
 
 Classic and modern network sockets belong to
 [`dreamvm-bif-inet`](dreamvm-bif-inet.md). This crate only owns the generic port
@@ -204,8 +193,7 @@ The same table also owns:
 - VM-local environment and I/O-accounting handles;
 - the configured `+Q` port limit;
 - output-queue busy state and pending `system_monitor` events; and
-- in-VM RAM-file driver instances, plus IP-tracer instances in the default
-  composition.
+- in-VM RAM-file and IP-tracer driver instances.
 
 `port_command/2` never blocks a scheduler thread on an OS write. It returns a
 trapped future while the calling BEAM process is parked. Output queue
@@ -286,8 +274,7 @@ monitor reason; it rides its own `{Port, {exit_status, N}}` message to the owner
 The selected term-kernel composition retains that reason as one immutable
 `OwnedTerm` and clones its ownership into FIFO monitor envelopes. It neither
 retains the exiting process's word nor converts through the default
-`OffHeapTerm` carrier. The default feature composition keeps the existing
-public `Term` input and `OffHeapTerm` queue ABI.
+`OffHeapTerm` carrier. The retired `Term` input and `OffHeapTerm` queue ABI are absent.
 Selected monitor calls retain an optional registered-name identity alongside
 the resolved port, so by-name origin state and DOWN objects cannot silently
 degrade to the by-handle shape during lexical settlement.
@@ -406,7 +393,7 @@ Two OTP linked-in drivers have native DREAM implementations:
   admission and commit, while one scheduler owner keeps the port table
   exclusive for the complete send terminal. The selected scheduler encodes
   call, send, and exception events through this terminal; exit fanout remains
-  upper integration work. The inverse raw-term trace drain remains inverse-only.
+  upper integration work. The inverse raw-term trace drain is deleted.
 
 The selected generic trace Port batch accepts complete ETF bytes for live local
 OS, RAM, and IP ports. It prepares every packet header, IP frame, dormant OS

@@ -20,7 +20,6 @@ runtime = [
     "dep:dreamvm-test-fixtures",
     "dep:tracing",
     "dep:tracing-subscriber",
-    "dreamvm/term-heap-kernel-migration",
 ]
 unsafe-arena = ["runtime", "dreamvm/unsafe-arena"]
 term-heap-kernel-migration = ["runtime"]

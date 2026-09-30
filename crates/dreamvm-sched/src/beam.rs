@@ -7468,14 +7468,14 @@ mod tests {
         let third = scheduler
             .activate_portable_module(Arc::new(third))
             .expect_err("a third portable owner requires the old generation to be purged");
-        #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+        #[cfg(not(target_pointer_width = "64"))]
         assert!(matches!(
             third,
             PortableModuleBatchActivationError::Staging {
                 source: StageModuleError::NotPurged { .. }
             }
         ));
-        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+        #[cfg(target_pointer_width = "64")]
         assert!(matches!(
             third,
             PortableModuleBatchActivationError::BatchReservation {

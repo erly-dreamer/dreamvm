@@ -194,7 +194,6 @@ unsafe-arena = ["dreamvm/unsafe-arena"]
 # cutover.
 term-heap-kernel-migration = [
     "dep:dreamvm-bif-pg",
-    "dreamvm/term-heap-kernel-migration",
     "dreamvm-jit-cranelift/term-heap-kernel-migration",
     "dreamvm-node/term-heap-kernel-migration",
 ]

@@ -4,14 +4,12 @@
 //! owning [`dreamvm_term::VmIdentityDomain`] turns those numbers into
 //! provenance-bearing port terms; the counter has no node-name authority.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::collections::HashSet;
 use std::sync::Arc;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedLivePorts {
     ids: HashSet<u64>,
     reserved: usize,
@@ -19,7 +17,6 @@ struct SelectedLivePorts {
     close_observer: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Default for SelectedLivePorts {
     fn default() -> Self {
         Self {
@@ -32,12 +29,11 @@ impl Default for SelectedLivePorts {
 }
 
 /// Capacity for one unpublished port. Only its PortTable can publish it.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedPortLiveReservation {
     live: Option<Arc<Mutex<SelectedLivePorts>>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedPortLiveReservation {
     pub(crate) fn commit(mut self, id: u64) {
         let live = self.live.take().expect("port reservation commits once");
@@ -50,7 +46,6 @@ impl SelectedPortLiveReservation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedPortLiveReservation {
     fn drop(&mut self) {
         if let Some(live) = self.live.take() {
@@ -72,7 +67,7 @@ impl Drop for SelectedPortLiveReservation {
 #[derive(Clone)]
 pub struct PortIdGenerator {
     next_id: Arc<AtomicU64>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     live: Arc<Mutex<SelectedLivePorts>>,
 }
 
@@ -81,7 +76,7 @@ impl PortIdGenerator {
     pub fn new() -> Self {
         Self {
             next_id: Arc::new(AtomicU64::new(1)),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             live: Arc::new(Mutex::new(SelectedLivePorts::default())),
         }
     }
@@ -96,7 +91,7 @@ impl PortIdGenerator {
 
     /// Observe the exact committed local port set across sibling tables.
     /// PortTable alone changes this index when a port becomes live or dies.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
     pub fn selected_port_is_live(&self, id: u64) -> bool {
         self.live
@@ -108,7 +103,7 @@ impl PortIdGenerator {
 
     /// Count committed local port identities across all sibling tables.
     /// Unpublished reservations do not contribute.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
     pub fn selected_port_count(&self) -> usize {
         self.live
@@ -118,7 +113,6 @@ impl PortIdGenerator {
             .len()
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn selected_max_ports(&self) -> u32 {
         self.live
             .lock()
@@ -126,7 +120,6 @@ impl PortIdGenerator {
             .max_ports
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn set_selected_max_ports(&self, limit: u32) {
         self.live
             .lock()
@@ -134,7 +127,6 @@ impl PortIdGenerator {
             .max_ports = limit;
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn selected_at_port_limit(&self) -> bool {
         let state = self
             .live
@@ -144,7 +136,7 @@ impl PortIdGenerator {
     }
 
     /// Attach the VM receiver cleanup before any BEAM port can open.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn bind_selected_port_close_observer(&self, observer: Arc<dyn Fn(u64) + Send + Sync>) {
         let mut state = self
             .live
@@ -157,7 +149,6 @@ impl PortIdGenerator {
         state.close_observer = Some(observer);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn reserve_selected_port_live(
         &self,
     ) -> Result<SelectedPortLiveReservation, crate::ResidentPortOpenError> {
@@ -182,7 +173,6 @@ impl PortIdGenerator {
         })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn retire_selected_port(&self, id: u64) {
         let (removed, observer) = {
             let mut state = self

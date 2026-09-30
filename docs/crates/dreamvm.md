@@ -34,8 +34,7 @@ paths.
 - `Vm::run_scheduled` is the explicitly scheduled spelling of the same exact
   activated-owner path. It accepts and returns heap-independent `OwnedTerm`
   values.
-- `Vm::run_scheduled_etf` accepts a portable ETF argument tree in the selected
-  build and returns `OwnedTerm` through the same scheduler path.
+- `Vm::run_scheduled_etf` accepts a portable ETF argument tree and returns `OwnedTerm` through the same scheduler path.
 - `build_bif_table` assembles the BIF resolver used by both execution paths.
 
 The crate re-exports `AtomIndex`, `Class`, `CodePath`, `AtomLimit`, and
@@ -135,9 +134,8 @@ anchors keep each selected BIF family in the executable, while the facade
 adds the process BIF resolver. The facade no longer installs the old
 `[Term]` callback registries or the owning-term fiber bootstrap row.
 
-The facade admits only active lexical inventories. It forwards the build
-selection to every
-direct provider that exposes a selected boundary, including ASN.1, crypto,
+The facade admits only active lexical inventories. Its ordinary dependencies
+select canonical provider boundaries, including ASN.1, crypto,
 file, network, list, map, operating-system monitor, password, SSL, logging,
 persistent-term, ETS, and the scheduler stack. Each provider therefore owns
 the shape of its reachable selected rows; the facade cannot accidentally unify
@@ -221,7 +219,7 @@ differential-test requirements.
 
 ## Native artifact boundary
 
-The facade executes loaded BEAM through the selected scheduler. It installs no
+The facade executes loaded BEAM through the sole canonical scheduler. It installs no
 legacy generated-code factory or native entry. Sole JIT activation tests and
 call-path benchmarks are absent. The existing deep sieve fixture remains an
 ordinary scheduled BEAM regression for bounded host stack use and exact output.

@@ -29,27 +29,19 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_inet::{
     InetDriverBindEffectResult, InetDriverBindError, InetDriverBindRequest, InetDriverGetoptsError,
     InetDriverListenEffectResult, InetDriverListenError, InetDriverListenRequest,
     InetDriverNameError, InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen,
     PreparedInetDriverSetopts,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::NativeOutcome;
+
 use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
 use tokio::sync::Notify;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 use dreamvm_term::{
     AtomIndex, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, VmIdentityDomain,
 };
@@ -57,7 +49,7 @@ use dreamvm_term::{
 use crate::ip_tracer::IpTracerPort;
 use crate::port::{Port, PortConfig, PortDeliverySignals, PortMessage, PortWrite};
 use crate::port_id::PortIdGenerator;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::port_id::SelectedPortLiveReservation;
 use crate::ram_file::RamFilePort;
 
@@ -117,7 +109,7 @@ pub struct PortInfoSnapshot {
 /// The table reserves every pending monitor-DOWN slot before this value is
 /// returned. Its commit path removes the port and appends the exact monitor
 /// cohort without further vector growth.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port close must commit or retire before table mutation"]
 pub struct PreparedPortClose<'table> {
@@ -136,7 +128,7 @@ pub struct PreparedPortClose<'table> {
 /// remove every selected port and publish its DOWN records without a
 /// recoverable collection-capacity failure after the first mutation. Closing
 /// an OS port may still create Tokio task/channel state.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared owner close must commit before process retirement"]
 pub struct PreparedPortOwnerClose<'table> {
@@ -154,14 +146,13 @@ pub struct PreparedPortOwnerClose<'table> {
 /// A retained incident came from descriptor shutdown after its port was
 /// withdrawn; later ports still completed before the incident reached the
 /// scheduler containment boundary.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedPortOwnerCloseCommit {
     closed: Vec<SelectedClosedPort>,
     incident: Option<Box<dyn std::any::Any + Send>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedPortOwnerCloseCommit {
     /// Split the exact displaced owners from the first contained close panic.
     #[doc(hidden)]
@@ -176,7 +167,7 @@ impl SelectedPortOwnerCloseCommit {
 }
 
 /// Allocation-complete authority for one selected port monitor target half.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port monitor must commit before releasing table authority"]
 pub struct PreparedPortMonitor<'table> {
@@ -186,7 +177,7 @@ pub struct PreparedPortMonitor<'table> {
 }
 
 /// Allocation-complete immediate `noproc` DOWN for one absent port monitor.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared immediate port DOWN must commit before releasing table authority"]
 pub struct PreparedPortMonitorNoproc<'table> {
@@ -195,7 +186,7 @@ pub struct PreparedPortMonitorNoproc<'table> {
 }
 
 /// Borrowing selected teardown of one port-monitor target half.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port demonitor must commit before releasing table authority"]
 pub struct PreparedPortDemonitor<'table> {
@@ -212,7 +203,7 @@ pub struct PreparedPortDemonitor<'table> {
 /// guard keeps the exact table borrowed between reservation and host
 /// preparation, so the reserved slot cannot be consumed by an interleaving
 /// open.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port-open identity must prepare or release its table borrow"]
 pub struct PreparedPortOpenIdentity<'table> {
@@ -228,7 +219,7 @@ pub struct PreparedPortOpenIdentity<'table> {
 /// Construction may spawn a child or bind a listener, but this carrier is
 /// created only after the upper frame has prepared the exact destination and
 /// lexical continuation. Commit only inserts into a pre-reserved table slot.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a host-complete port open must commit or retire unpublished"]
 pub struct PreparedPortOpenCommit<'table> {
@@ -240,7 +231,7 @@ pub struct PreparedPortOpenCommit<'table> {
 }
 
 /// One selected encoded trace reserved against a live IP tracer.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared IP trace must commit or retire"]
 pub struct PreparedSelectedIpTrace<'table> {
@@ -249,7 +240,6 @@ pub struct PreparedSelectedIpTrace<'table> {
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedIpTrace<'_> {
     /// Publish the complete ETF frame or OTP drop notice without allocation.
     pub fn commit(self) -> bool {
@@ -261,7 +251,7 @@ impl PreparedSelectedIpTrace<'_> {
 /// One fully admitted ordered IP trace fanout. It retains no port-table borrow,
 /// so the caller can prepare a send payload before committing the frozen trace
 /// batch under that same scheduler owner. No queue changes until commit.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared IP trace batch must commit or retire"]
 pub struct PreparedSelectedIpTraceBatch {
@@ -272,7 +262,7 @@ pub struct PreparedSelectedIpTraceBatch {
 /// The only port-table capability lent while a prepared command is pending.
 /// It publishes admitted trace batches without exposing driver replacement,
 /// file mutation, or new command preparation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct SelectedTracePortCommit<'table> {
     table: &'table mut PortTable,
@@ -280,7 +270,7 @@ pub struct SelectedTracePortCommit<'table> {
 
 /// One completely admitted ordered trace fanout to local OS, RAM, and IP ports.
 /// It owns each ETF source until commit and holds no port-table borrow.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared trace port batch must commit or retire"]
 pub struct PreparedSelectedTracePortBatch {
@@ -288,7 +278,6 @@ pub struct PreparedSelectedTracePortBatch {
     entries: Vec<PreparedSelectedTracePortBatchEntry>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedSelectedTracePortBatchEntry {
     Skipped(DreamPort, Vec<u8>),
     InetUnconnected(DreamPort, u64, Vec<u8>),
@@ -307,7 +296,6 @@ enum PreparedSelectedTracePortBatchEntry {
     Os(DreamPort, u64, crate::port::PreparedSelectedTraceOsWrite),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedTracePortBatchEntry {
     fn into_source(self) -> (DreamPort, Vec<u8>) {
         match self {
@@ -322,7 +310,7 @@ impl PreparedSelectedTracePortBatchEntry {
 }
 
 /// Refusal before any destination has seen a selected trace Port event.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedTracePortBatchError {
@@ -331,7 +319,6 @@ pub enum SelectedTracePortBatchError {
     Storage,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedTracePortBatch {
     /// Commit one route in the frozen session order. `false` means its local
     /// Port closed, belongs to another VM, or the IP driver dropped the frame.
@@ -396,7 +383,6 @@ impl PreparedSelectedTracePortBatch {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedSelectedIpTraceBatchEntry {
     Skipped(DreamPort, Vec<u8>),
     Ready(
@@ -407,7 +393,6 @@ enum PreparedSelectedIpTraceBatchEntry {
     ),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedIpTraceBatch {
     /// Commit the next port route in the frozen fanout order.
     pub fn commit_next(&mut self, table: &mut PortTable) -> Option<bool> {
@@ -433,7 +418,6 @@ impl PreparedSelectedIpTraceBatch {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedPortOpenSlot {
     Os(Port),
     Ram(RamFilePort),
@@ -442,7 +426,7 @@ enum PreparedPortOpenSlot {
 }
 
 /// Allocation-complete selected owner-link removal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port unlink must commit or release its table borrow"]
 pub struct PreparedPortUnlink<'table> {
@@ -453,7 +437,7 @@ pub struct PreparedPortUnlink<'table> {
 }
 
 /// Allocation-complete selected port-owner replacement.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port connect must commit or release its reservation"]
 pub struct PreparedPortConnect {
@@ -466,14 +450,13 @@ pub struct PreparedPortConnect {
 }
 
 /// One live port-info driver callback retained until its result installs.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port-info callback must commit or release its reservation"]
 pub struct PreparedPortInfoActivity {
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortInfoActivity {
     /// Record the immediate callback after the destination installs.
     pub fn commit(self) -> bool {
@@ -481,7 +464,6 @@ impl PreparedPortInfoActivity {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortConnect {
     /// Replace the exact validated owner after the caller's terminal installs.
     /// Returns whether this callback captured a runnable-port profile edge.
@@ -525,7 +507,7 @@ impl PreparedPortConnect {
 }
 
 /// Borrowing selected OS-port command with a dormant host worker.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port command must install its trap or retire"]
 pub struct PreparedPortCommand<'table> {
@@ -537,7 +519,7 @@ pub struct PreparedPortCommand<'table> {
 }
 
 /// Borrowing selected RAM-file command with every reply allocation complete.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared RAM-file port command must commit or release its table borrow"]
 pub struct PreparedPortRamCommand<'table, 'command> {
@@ -551,7 +533,7 @@ pub struct PreparedPortRamCommand<'table, 'command> {
 }
 
 /// Allocation-complete immediate IP tracer output callback.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "install the command return before committing the IP callback"]
 pub struct PreparedPortIpTracerCommand {
@@ -561,7 +543,6 @@ pub struct PreparedPortIpTracerCommand {
     payload_len: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortIpTracerCommand {
     /// Run the callback after the caller's `true` terminal installs.
     /// Returns whether its activity captured a runnable-port edge.
@@ -586,7 +567,7 @@ impl PreparedPortIpTracerCommand {
 ///
 /// The driver borrow keeps the exact live Port in place until the caller
 /// installs the binary reply and commits the immediate callback.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "install the reply before committing its driver callback"]
 pub struct PreparedIpTracerPortControl<'table> {
@@ -595,7 +576,6 @@ pub struct PreparedIpTracerPortControl<'table> {
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedIpTracerPortControl<'_> {
     /// OTP's `<<0, ListenPort:16>>` reply for `$p`.
     #[must_use]
@@ -614,7 +594,7 @@ impl PreparedIpTracerPortControl<'_> {
 /// The scheduler must build and arm the reply before calling `commit`. A
 /// dropped transaction closes any candidate socket and leaves the linked
 /// driver unopened, so a refused destination build can retry this call.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "install the reply before committing its driver effect"]
 pub struct PreparedInetPortControl<'table> {
@@ -623,14 +603,12 @@ pub struct PreparedInetPortControl<'table> {
     profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedInetPortControlEffect<'table> {
     None,
     Open(PreparedInetDriverOpen<'table>),
     Setopts(PreparedInetDriverSetopts<'table>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedInetPortControl<'_> {
     /// Exact `port_control/3` reply bytes, including the OTP status byte.
     #[must_use]
@@ -659,14 +637,13 @@ impl PreparedInetPortControl<'_> {
 /// BIND and LISTEN retain their reply separately because a host syscall runs
 /// only after the scheduler installs a saved-result trap. Dropping this guard
 /// before that admission records no event.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "commit the admitted inet callback or release its reservation"]
 pub struct PreparedInetPortActivity {
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedInetPortActivity {
     /// Start the admitted callback after its reply terminal is installed.
     pub fn start(self) -> ActiveInetPortActivity {
@@ -679,7 +656,7 @@ impl PreparedInetPortActivity {
 }
 
 /// An inet callback whose active edge has been published.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "finish the callback after its host effect or private reply"]
 pub struct ActiveInetPortActivity {
@@ -687,7 +664,6 @@ pub struct ActiveInetPortActivity {
     captured: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ActiveInetPortActivity {
     /// Publish the matching inactive edge and report whether activity was
     /// captured for scheduler backpressure.
@@ -698,7 +674,6 @@ impl ActiveInetPortActivity {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_inet_control_reply(
     error: Option<InetDriverOpenError>,
 ) -> Result<Vec<u8>, crate::ResidentPortControlError> {
@@ -767,7 +742,7 @@ fn selected_inet_control_reply(
 }
 
 /// Private bind reply retained without allocation after a one-shot host bind.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectedInetBindReply {
@@ -775,7 +750,6 @@ pub struct SelectedInetBindReply {
     len: u8,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedInetBindReply {
     /// Encode the exact OTP private reply without allocating after `bind(2)`.
     #[must_use]
@@ -850,7 +824,7 @@ impl SelectedInetBindReply {
 ///
 /// This only encodes a typed result. It never calls `bind(2)` and must not
 /// cause the scheduler to repeat that effect after a destination refusal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub fn selected_inet_bind_reply(
     result: Result<u16, InetDriverBindError>,
@@ -864,7 +838,6 @@ pub fn selected_inet_bind_reply(
     Ok(reply)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortRamCommand<'_, '_> {
     /// Lend only trace publication while preserving the prepared file state.
     pub fn trace_commit_authority(&mut self) -> SelectedTracePortCommit<'_> {
@@ -886,7 +859,9 @@ impl PreparedPortRamCommand<'_, '_> {
         let captured = profile_activity.activate();
         io_accounting.record_output(payload_len);
         if let Some(command) = command {
-            let (file, _, _) = table.ram_files.get_mut(&port_id)
+            let (file, _, _) = table
+                .ram_files
+                .get_mut(&port_id)
                 .expect("the command guard retains its exact RAM driver");
             command.commit(file);
             pending_messages.fetch_add(1, Ordering::Relaxed);
@@ -895,7 +870,6 @@ impl PreparedPortRamCommand<'_, '_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortCommand<'_> {
     /// Lend only trace publication before releasing the dormant worker.
     pub fn trace_commit_authority(&mut self) -> SelectedTracePortCommit<'_> {
@@ -941,7 +915,7 @@ impl PreparedPortCommand<'_> {
 }
 
 /// Selected command preparation while the exact table remains borrowed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected port command preparation owns its decoded bytes"]
 pub enum SelectedPortCommandPreparation<'table> {
@@ -953,7 +927,6 @@ pub enum SelectedPortCommandPreparation<'table> {
     IpTracer(PreparedPortIpTracerCommand),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortUnlink<'_> {
     /// Remove the exact owner link without allocation or failure.
     /// Returns whether the committed callback captured a profile edge.
@@ -979,7 +952,7 @@ impl PreparedPortUnlink<'_> {
 }
 
 /// Allocation-complete selected opaque-data replacement.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared port-data write must commit or return its exact source"]
 pub struct PreparedPortDataSet<'table> {
@@ -988,7 +961,6 @@ pub struct PreparedPortDataSet<'table> {
     source: OwnedTerm,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortDataSet<'_> {
     /// Recover the exact unpublished source and release table authority.
     pub fn into_source(self) -> OwnedTerm {
@@ -1009,7 +981,7 @@ impl PreparedPortDataSet<'_> {
 }
 
 /// Selected preparation of one opaque-data replacement.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a selected port-data preparation retains its exact source"]
 pub enum SelectedPortDataPreparation<'table> {
@@ -1019,7 +991,6 @@ pub enum SelectedPortDataPreparation<'table> {
     Prepared(PreparedPortDataSet<'table>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortMonitor<'_> {
     /// Commit one already-validated monitor without allocation.
     #[doc(hidden)]
@@ -1045,7 +1016,6 @@ impl PreparedPortMonitor<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortMonitorNoproc<'_> {
     /// Queue the exact immediate DOWN without allocation.
     pub fn commit(self) {
@@ -1056,7 +1026,6 @@ impl PreparedPortMonitorNoproc<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortDemonitor<'_> {
     /// Whether this terminal removes a monitor which is still active at its
     /// target port.
@@ -1087,7 +1056,6 @@ impl PreparedPortDemonitor<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'table> PreparedPortOpenIdentity<'table> {
     /// Borrow the fresh VM identity before any host or table-visible effect.
     pub fn port(&self) -> &DreamPort {
@@ -1198,7 +1166,6 @@ impl<'table> PreparedPortOpenIdentity<'table> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortOpenCommit<'_> {
     /// Publish the pre-reserved table slot without allocation.
     pub fn commit(self) -> DreamPort {
@@ -1240,7 +1207,7 @@ impl PreparedPortOpenCommit<'_> {
 }
 
 /// Committed selected close whose displaced opaque data remains owned.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "the displaced port-data source must retire under containment"]
 pub struct SelectedClosedPort {
@@ -1249,7 +1216,6 @@ pub struct SelectedClosedPort {
     port_data: Option<OwnedTerm>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedClosedPort {
     /// Split the committed identities from the source awaiting retirement.
     pub fn into_parts(self) -> (DreamPort, DreamPid, Option<OwnedTerm>) {
@@ -1263,7 +1229,7 @@ impl SelectedClosedPort {
 }
 
 /// Selected natural-removal result with exact displaced opaque data.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "the displaced port-data source must retire under containment"]
 pub struct SelectedPortRemoval {
@@ -1271,7 +1237,6 @@ pub struct SelectedPortRemoval {
     port_data: Option<OwnedTerm>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedPortRemoval {
     /// Split the removal verdict from the source awaiting retirement.
     pub fn into_parts(self) -> (bool, Option<OwnedTerm>) {
@@ -1284,7 +1249,6 @@ impl SelectedPortRemoval {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortClose<'_> {
     /// Borrow the retained table for non-lifecycle trace publication before
     /// this exact close commits. The caller must leave this port live.
@@ -1343,7 +1307,6 @@ impl PreparedPortClose<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortOwnerClose<'_> {
     /// Whether this owner-close transaction contains no live ports.
     #[must_use]
@@ -1459,29 +1422,12 @@ impl PreparedPortOwnerClose<'_> {
 // PortTable
 // ---------------------------------------------------------------------------
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-enum PortWriteData<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedPortSlotKind {
     Os,
     Ram,
     Inet,
     Tracer,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl PortWriteData<'_> {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(data) => data,
-            Self::Owned(data) => data,
-        }
-    }
 }
 
 /// Per-scheduler registry of all open ports.
@@ -1539,10 +1485,8 @@ pub struct PortTable {
     /// `PortIdGenerator` so the ID spaces do not collide.
     ram_files: HashMap<u64, (RamFilePort, DreamPort, DreamPid)>,
     /// Selected linked TCP and UDP driver descriptors keyed by BEAM Port ID.
-    #[cfg(feature = "term-heap-kernel-migration")]
     inet_drivers: HashMap<u64, (InetDriverPort, DreamPort, DreamPid)>,
     /// Retained selected port-worker edges, shared with admitted OS workers.
-    #[cfg(feature = "term-heap-kernel-migration")]
     profile_activity: Arc<crate::profile_activity::PortProfileJournal>,
     /// Per-port opaque data slot (`erlang:port_set_data/2` /
     /// `erlang:port_get_data/1`).
@@ -1587,40 +1531,7 @@ pub struct PortTable {
     /// Exposed via [`Self::data_notify`] so the scheduler can await it when
     /// parked with no runnable processes but open ports exist.
     data_notify: Arc<Notify>,
-    /// Maximum number of simultaneously open ports (`+Q`).
-    ///
-    /// OTP mirrors `sys_max_files()` (the process's `RLIMIT_NOFILE`, i.e.
-    /// `ulimit -n`) when that exceeds `ERTS_DEFAULT_MAX_PORTS (1<<16 =
-    /// 65536)`: `erts_init_io` starts at `ERTS_DEFAULT_MAX_PORTS` and raises to
-    /// `sys_max_files()` when `port_tab_size_ignore_files` is false (the no-`+Q`
-    /// default). On Linux with `ulimit -n = 524288`, OTP probes at 524288, so
-    /// `DEFAULT_MAX_PORTS` mirrors that value.
-    ///
-    /// `system_info(port_limit)` reads the same configured authority, and the BEAM-facing
-    /// open path consults [`Self::at_port_limit`] before opening, so `+Q`
-    /// wiring, reporting, and the `system_limit` cap share a single source of
-    /// truth.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    max_ports: u32,
-    /// Busy-port suspend events pending delivery to `system_monitor`.
-    ///
-    /// Each source is `(SusPid, Port)`: a process that called `port_command/2`
-    /// on an already-busy port and therefore suspended. The scheduler drains
-    /// this via [`Self::take_busy_suspends`] once per slot and, when
-    /// `system_monitor` has the `busy_port` flag set, delivers
-    /// `{monitor, SusPid, busy_port, Port}` to the monitor process.
-    ///
-    /// Recorded at the `port_command` chokepoint rather than inside the write
-    /// future so the suspending pid is the running process
-    /// (`async_bif::current_pid()` is valid on the scheduler thread, not on the
-    /// tokio reactor thread the future runs on).
-    ///
-    /// OTP: `erts_suspend` fires `monitor_busy_port(c_p, prt->common.id)` at the
-    /// suspend point; DREAM records the event here and emits the monitor
-    /// message from the scheduler where the monitoring resident lives.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    busy_suspends: Vec<(DreamPid, DreamPort)>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     busy_suspends: VecDeque<SelectedBusyPortSuspend>,
     /// Processes monitoring each port (`erlang:monitor(port, PortOrName)`),
     /// keyed by the port's numeric id. The target half of a port monitor; the
@@ -1656,41 +1567,33 @@ pub struct PortTable {
     /// would let a spurious DOWN land afterwards.
     pending_monitor_downs: VecDeque<PortMonitorDown>,
     /// Selected host-owned deliveries staged before destination construction.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pending_port_deliveries: VecDeque<SelectedPortDelivery>,
     /// Selected unit-test fault at the exact reserve-before-close boundary.
-    #[cfg(all(
-        feature = "term-heap-kernel-migration",
-        any(test, feature = "fault-inject")
-    ))]
+    #[cfg(any(test, feature = "fault-inject"))]
     fail_next_monitor_down_reservation: bool,
     /// Selected fault after one withdrawn OS port arms descriptor closure.
-    #[cfg(all(
-        feature = "term-heap-kernel-migration",
-        any(test, feature = "fault-inject")
-    ))]
+    #[cfg(any(test, feature = "fault-inject"))]
     fail_next_owner_port_close: bool,
     /// Selected unit-test fault at the exact reserve-before-delivery boundary.
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     fail_next_port_delivery_reservation: bool,
     /// Selected unit-test fault at the exact reserve-before-data boundary.
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     fail_next_port_data_reservation: bool,
     /// Selected unit-test fault at the exact reserve-before-monitor boundary.
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     fail_next_port_monitor_reservation: bool,
     /// Selected unit-test fault at the exact reserve-before-open boundary.
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     fail_next_port_slot_reservation: bool,
     /// Selected unit-test fault before a busy-suspend event can become due.
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     fail_next_busy_suspend_reservation: bool,
     /// Selected unit-test fault before a live owner link can be removed.
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     fail_next_owner_unlink_reservation: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for PortTable {
     fn drop(&mut self) {
         self.profile_activity.close_and_cancel();
@@ -1725,7 +1628,7 @@ pub enum PortDownObject {
 /// drained by the scheduler and delivered to `observer` as
 /// `{'DOWN', mref, port, object, reason}`.
 #[derive(Debug, Clone)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(PartialEq, Eq))]
+
 pub struct PortMonitorDown {
     /// The monitoring process to notify.
     pub observer: DreamPid,
@@ -1733,16 +1636,11 @@ pub struct PortMonitorDown {
     pub mref: DreamRef,
     /// The DOWN object (port handle, or `{Name, Node}` for a by-name monitor).
     pub object: PortDownObject,
-    /// The DOWN reason: `normal` for `port_close/1` and natural child EOF, and
-    /// the owner's own exit reason when the port dies with its owner.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub reason: OffHeapTerm,
+
     /// Immutable reason retained independently of the exiting owner's heap.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub reason: OwnedTerm,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PortMonitorDown {
     /// Retire one committed DOWN source after its destination publication.
     pub fn retire(self) -> std::thread::Result<()> {
@@ -1750,25 +1648,18 @@ impl PortMonitorDown {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type RetainedPortMonitorReason = OffHeapTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
 type RetainedPortMonitorReason = OwnedTerm;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type RetainedPortData = OffHeapTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
 type RetainedPortData = OwnedTerm;
 
 /// Selected result of replacing one live port's opaque data owner.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "the displaced selected port-data owner must retire under containment"]
 pub struct SelectedPortDataUpdate {
     previous: Option<OwnedTerm>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedPortDataUpdate {
     /// Retire the displaced immutable owner outside port-table authority.
     pub fn retire(self) -> std::thread::Result<()> {
@@ -1777,7 +1668,7 @@ impl SelectedPortDataUpdate {
 }
 
 /// Selected outcome of one opaque port-data write attempt.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "the exact selected port-data source must remain owned"]
 pub enum SelectedPortDataSet {
@@ -1788,7 +1679,7 @@ pub enum SelectedPortDataSet {
 }
 
 /// Selected snapshot of one live port's opaque data slot.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub enum SelectedPortDataSnapshot {
     /// No value was installed, so the caller builds scalar `undefined`.
@@ -1802,14 +1693,14 @@ pub enum SelectedPortDataSnapshot {
 /// Reading the front does not withdraw it. The scheduler first reserves the
 /// observer route and destination recipe, then commits exactly that front.
 /// Dropping the guard before commit leaves the full queue untouched.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct GuardedPortMonitorDowns<'table> {
     pending: &'table mut VecDeque<PortMonitorDown>,
 }
 
 /// One selected host-owned port delivery awaiting destination publication.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a committed port-delivery source must retire under containment"]
 pub struct SelectedPortDelivery {
@@ -1820,7 +1711,6 @@ pub struct SelectedPortDelivery {
     message: PortMessage,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedPortDelivery {
     /// Borrow the exact destination and host payload before commit.
     #[must_use]
@@ -1857,7 +1747,7 @@ impl SelectedPortDelivery {
 /// after reserving their exact capacity. Dropping the guard leaves every
 /// uncommitted source in this same queue and order for the next scheduler
 /// attempt; it does not try to push host messages back through their receiver.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct GuardedPortDeliveries<'table> {
     table: &'table mut PortTable,
@@ -1868,7 +1758,7 @@ pub struct GuardedPortDeliveries<'table> {
 /// The scheduler freezes OTP-ordered recipients at the first attempt and
 /// advances the front's cursor only after each recipient publication. Dropping
 /// the guard leaves both source and progress installed for retry.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 struct SelectedBusyPortSuspend {
     source: (DreamPid, DreamPort),
     recipients: Option<Vec<DreamPid>>,
@@ -1876,13 +1766,12 @@ struct SelectedBusyPortSuspend {
 }
 
 /// Borrowing selected view of rootless busy-port suspend events.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub struct GuardedBusyPortSuspends<'table> {
     pending: &'table mut VecDeque<SelectedBusyPortSuspend>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl GuardedBusyPortSuspends<'_> {
     /// Inspect the exact FIFO front without withdrawing either identity.
     #[must_use]
@@ -1957,7 +1846,6 @@ impl GuardedBusyPortSuspends<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl GuardedPortDeliveries<'_> {
     /// Inspect the exact FIFO front without withdrawing its bytes or identity.
     #[must_use]
@@ -2008,7 +1896,6 @@ impl GuardedPortDeliveries<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl GuardedPortMonitorDowns<'_> {
     /// Inspect the exact FIFO front without withdrawing its owned reason.
     #[must_use]
@@ -2125,9 +2012,9 @@ impl PortTable {
             ports: HashMap::new(),
             ip_tracers: HashMap::new(),
             ram_files: HashMap::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             inet_drivers: HashMap::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             profile_activity: crate::profile_activity::PortProfileJournal::new(Arc::clone(
                 &data_notify,
             )),
@@ -2136,37 +2023,27 @@ impl PortTable {
             id_gen,
             pending_messages: Arc::new(AtomicUsize::new(0)),
             data_notify,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            max_ports: Self::DEFAULT_MAX_PORTS,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            busy_suspends: Vec::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             busy_suspends: VecDeque::new(),
             monitored_by: HashMap::new(),
             pending_monitor_downs: VecDeque::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_port_deliveries: VecDeque::new(),
-            #[cfg(all(
-                feature = "term-heap-kernel-migration",
-                any(test, feature = "fault-inject")
-            ))]
+            #[cfg(any(test, feature = "fault-inject"))]
             fail_next_monitor_down_reservation: false,
-            #[cfg(all(
-                feature = "term-heap-kernel-migration",
-                any(test, feature = "fault-inject")
-            ))]
+            #[cfg(any(test, feature = "fault-inject"))]
             fail_next_owner_port_close: false,
-            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+            #[cfg(test)]
             fail_next_port_delivery_reservation: false,
-            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+            #[cfg(test)]
             fail_next_port_data_reservation: false,
-            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+            #[cfg(test)]
             fail_next_port_monitor_reservation: false,
-            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+            #[cfg(test)]
             fail_next_port_slot_reservation: false,
-            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+            #[cfg(test)]
             fail_next_busy_suspend_reservation: false,
-            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+            #[cfg(test)]
             fail_next_owner_unlink_reservation: false,
         }
     }
@@ -2179,20 +2056,14 @@ impl PortTable {
     }
 
     /// Reject the next selected monitor-DOWN reserve before close mutation.
-    #[cfg(all(
-        feature = "term-heap-kernel-migration",
-        any(test, feature = "fault-inject")
-    ))]
+    #[cfg(any(test, feature = "fault-inject"))]
     #[doc(hidden)]
     pub fn fail_next_monitor_down_reservation_for_test(&mut self) {
         self.fail_next_monitor_down_reservation = true;
     }
 
     /// Panic after the next prepared OS port arms descriptor closure.
-    #[cfg(all(
-        feature = "term-heap-kernel-migration",
-        any(test, feature = "fault-inject")
-    ))]
+    #[cfg(any(test, feature = "fault-inject"))]
     #[doc(hidden)]
     pub fn fail_next_owner_port_close_for_test(&mut self) {
         self.fail_next_owner_port_close = true;
@@ -2225,22 +2096,8 @@ impl PortTable {
         self.id_gen.clone()
     }
 
-    /// Drain the pending busy-port suspend events.
-    ///
-    /// Returns `(SusPid, Port)` pairs, one per `port_command/2` sender that
-    /// suspended on a busy port since the last drain, and clears the queue.
-    /// The scheduler calls this once per slot and, when `system_monitor` has the
-    /// `busy_port` flag, delivers `{monitor, SusPid, busy_port, Port}` to the
-    /// monitor process.
-    ///
-    /// OTP: `monitor_busy_port`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn take_busy_suspends(&mut self) -> Vec<(DreamPid, DreamPort)> {
-        std::mem::take(&mut self.busy_suspends)
-    }
-
     /// Borrow the selected busy-port event FIFO for prepared publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn guard_busy_suspends(&mut self) -> GuardedBusyPortSuspends<'_> {
         GuardedBusyPortSuspends {
@@ -2250,10 +2107,7 @@ impl PortTable {
 
     /// The configured port limit (reported by `system_info(port_limit)`).
     pub fn max_ports(&self) -> u32 {
-        #[cfg(feature = "term-heap-kernel-migration")]
         { self.id_gen.selected_max_ports() }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        { self.max_ports }
     }
 
     /// Snapshot every occupied port slot for the crash dump (`=port:<Id>`).
@@ -2307,7 +2161,6 @@ impl PortTable {
             });
         }
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         for (slot, (driver, id, owner)) in &self.inet_drivers {
             out.push(PortSnapshot {
                 id: id.to_string(),
@@ -2342,10 +2195,7 @@ impl PortTable {
     /// Existing ports and admitted reservations survive a lower limit.
     /// The next admission observes the new ceiling across all scheduler homes.
     pub fn set_max_ports(&mut self, limit: u32) {
-        #[cfg(feature = "term-heap-kernel-migration")]
         self.id_gen.set_selected_max_ports(limit);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        { self.max_ports = limit; }
     }
 
     /// Total number of ports occupying a slot in the table: OS spawn ports plus
@@ -2354,7 +2204,7 @@ impl PortTable {
     /// drivers and the IP tracer alike.
     fn occupied_slots(&self) -> usize {
         let occupied = self.ports.len() + self.ram_files.len() + self.ip_tracers.len();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let occupied = occupied + self.inet_drivers.len();
         occupied
     }
@@ -2368,13 +2218,9 @@ impl PortTable {
     /// OTP: a full port table makes `create_port` return NULL, and
     /// `erts_open_driver` returns `SYSTEM_LIMIT`.
     pub fn at_port_limit(&self) -> bool {
-        #[cfg(feature = "term-heap-kernel-migration")]
         { self.id_gen.selected_at_port_limit() }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        { self.occupied_slots() >= self.max_ports as usize }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn reserve_selected_port_slot(
         &mut self,
         kind: SelectedPortSlotKind,
@@ -2399,7 +2245,7 @@ impl PortTable {
     /// be installed into a private process destination before
     /// [`PreparedPortOpenIdentity::prepare_host`] starts a child, wraps a
     /// descriptor, binds a listener, or constructs an in-VM driver.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_port_open(
         &mut self,
@@ -2449,7 +2295,7 @@ impl PortTable {
 
     /// Bind the selected source clock before any port worker is admitted.
     /// The callback returns `None` when runnable-port profiling is disabled.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn bind_selected_port_profile_timestamp(
         &self,
@@ -2463,14 +2309,14 @@ impl PortTable {
     }
 
     /// Borrow the oldest selected OS-port activity edge without withdrawing it.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_port_profile_front(&self) -> Option<crate::PortProfileEdge> {
         self.profile_activity.front()
     }
 
     /// Commit delivery of the current selected OS-port activity edge.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_port_profile_pop(&self) {
         self.profile_activity.pop();
@@ -2515,7 +2361,7 @@ impl PortTable {
     ) -> Result<DreamPort, std::io::Error> {
         self.require_local_pid(&owner_pid)
             .map_err(Self::invalid_owner)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.reserve_selected_port_slot(SelectedPortSlotKind::Os)
             .map_err(|_| {
                 std::io::Error::new(
@@ -2523,9 +2369,12 @@ impl PortTable {
                     "port table storage exhausted",
                 )
             })?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let live_reservation = self.id_gen.reserve_selected_port_live().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "port admission capacity exhausted")
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "port admission capacity exhausted",
+            )
         })?;
         let dream_id = self
             .identity_domain
@@ -2534,7 +2383,7 @@ impl PortTable {
         let notify = Arc::clone(&self.data_notify);
         let pending = Arc::clone(&self.pending_messages);
         let signals = PortDeliverySignals::shared(notify, pending, Arc::clone(&self.io_accounting));
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let signals = signals.with_profile_activity(Arc::clone(&self.profile_activity));
         let port = Port::spawn_with_pending_counter(
             config,
@@ -2544,15 +2393,15 @@ impl PortTable {
             signals,
             &self.environment,
         )?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let mut port = port;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         port.bind_profile_activity(Arc::clone(&self.profile_activity));
         let key = dream_id
             .local_parts(&self.identity_domain)
             .expect("newly minted port belongs to this table");
         self.ports.insert(key, port);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         live_reservation.commit(key);
         Ok(dream_id)
     }
@@ -2593,7 +2442,7 @@ impl PortTable {
     ) -> Result<DreamPort, std::io::Error> {
         self.require_local_pid(&owner_pid)
             .map_err(Self::invalid_owner)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.reserve_selected_port_slot(SelectedPortSlotKind::Os)
             .map_err(|_| {
                 std::io::Error::new(
@@ -2601,9 +2450,12 @@ impl PortTable {
                     "port table storage exhausted",
                 )
             })?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let live_reservation = self.id_gen.reserve_selected_port_live().map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::OutOfMemory, "port admission capacity exhausted")
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                "port admission capacity exhausted",
+            )
         })?;
         let dream_id = self
             .identity_domain
@@ -2612,7 +2464,7 @@ impl PortTable {
         let notify = Arc::clone(&self.data_notify);
         let pending = Arc::clone(&self.pending_messages);
         let signals = PortDeliverySignals::shared(notify, pending, Arc::clone(&self.io_accounting));
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let signals = signals.with_profile_activity(Arc::clone(&self.profile_activity));
         let port = Port::open_fd_with_pending_counter(
             in_fd,
@@ -2623,97 +2475,17 @@ impl PortTable {
             handle,
             signals,
         )?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let mut port = port;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         port.bind_profile_activity(Arc::clone(&self.profile_activity));
         let key = dream_id
             .local_parts(&self.identity_domain)
             .expect("newly minted port belongs to this table");
         self.ports.insert(key, port);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         live_reservation.commit(key);
         Ok(dream_id)
-    }
-
-    /// Register an IP-tracer port and return its fresh VM-owned identifier.
-    ///
-    /// `tracer` is a connected [`IpTracerPort`] (the framing engine + socket to
-    /// the remote `dbg:trace_client`). The returned port ID is the term a
-    /// caller installs as a process's tracer via
-    /// `erlang:trace(Pid, true, [{tracer, Port}])`.
-    ///
-    /// OTP: `dbg:trace_port(ip, {PortNo, QueueSize})` opens the IP tracer port
-    /// (`lib/runtime_tools/src/dbg.erl` `trace_port_ip` -> `open_port`); the
-    /// resulting port is used as the `{tracer, Port}` term.
-    ///
-    /// # Errors
-    ///
-    /// Returns `PortIdentityError::NonLocalPid` if `owner` is not local to
-    /// this table's identity domain (an `External` pid, or a pid minted by a
-    /// different `VmIdentityDomain`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `self.id_gen.next()` has produced `2^60` or more port
-    /// numbers (`mint_port` returns `PortNumberOutOfRange`, not reachable in
-    /// practice), or if this table's identity domain terminalizes between
-    /// the `mint_port` call and the immediately following `local_parts`
-    /// lookup two lines later -- an internal VM-shutdown race on the
-    /// domain's lifecycle, not something triggered by this function's own
-    /// arguments.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn register_ip_tracer(
-        &mut self,
-        tracer: IpTracerPort,
-        owner: DreamPid,
-        name: String,
-    ) -> Result<DreamPort, PortIdentityError> {
-        self.require_local_pid(&owner)?;
-        #[cfg(all(test, feature = "term-heap-kernel-migration"))]
-        self.ip_tracers
-            .try_reserve(1)
-            .map_err(|_| PortIdentityError::Storage)?;
-        let dream_id = self
-            .identity_domain
-            .mint_port(self.id_gen.next())
-            .expect("port generator stays within OTP's numeric bound");
-        self.ip_tracers.insert(
-            dream_id
-                .local_parts(&self.identity_domain)
-                .expect("newly minted port belongs to this table"),
-            (tracer, dream_id.clone(), owner, name),
-        );
-        Ok(dream_id)
-    }
-
-    /// Route a built trace term to the IP-tracer port with the given numeric
-    /// ID, framing and queueing it for the remote `dbg:trace_client`.
-    ///
-    /// Returns `true` if the term was enqueued, `false` if it was dropped
-    /// (queue full: a drop frame is coalesced) or the ID is not a registered
-    /// IP tracer. The bytes are written on the next [`Self::flush_ip_tracers`].
-    ///
-    /// This is the port-tracer analogue of `ProcessTable::deliver_external`:
-    /// the trace-emit path sends a trace term to its tracer; for a process
-    /// tracer that is a mailbox enqueue, for a port tracer it is this framed
-    /// socket queue.
-    ///
-    /// # Errors
-    ///
-    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
-    /// this table's identity domain.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_trace_to_ip_tracer(
-        &mut self,
-        port: &DreamPort,
-        term: &Term,
-    ) -> Result<bool, PortIdentityError> {
-        let port_id = self.require_local_port(port)?;
-        Ok(match self.ip_tracers.get_mut(&port_id) {
-            Some((tracer, _, _, _)) => tracer.feed(term),
-            None => false,
-        })
     }
 
     /// Reserve one source-free encoded event for a selected IP tracer.
@@ -2722,7 +2494,7 @@ impl PortTable {
     /// The frame and possible drop notice are allocated before any queue
     /// mutation. A missing local tracer consumes the event without delivery;
     /// storage refusal returns the exact original bytes for retry.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_encoded_ip_trace(
         &mut self,
@@ -2756,7 +2528,7 @@ impl PortTable {
     /// Admit a complete ordered selected IP trace fanout before any queue
     /// mutation. A refusal returns every exact versioned payload in source
     /// order, including frames already prepared during this attempt.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_encoded_ip_trace_batch(
         &mut self,
@@ -2842,7 +2614,7 @@ impl PortTable {
     /// any OS descriptor, RAM driver, or IP queue observes an event. Every
     /// refusal restores the exact input bytes and source order. A local Port
     /// that has already closed is an ordinary skipped route.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_selected_trace_port_batch(
         &mut self,
@@ -3006,7 +2778,7 @@ impl PortTable {
     ///
     /// `Ok(None)` means this live local Port belongs to a different driver.
     /// An IP tracer rejects every other operation with `badarg`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_ip_tracer_control(
         &mut self,
@@ -3055,7 +2827,6 @@ impl PortTable {
         }
         for id in failed {
             if self.ip_tracers.remove(&id).is_some() {
-                #[cfg(feature = "term-heap-kernel-migration")]
                 self.id_gen.retire_selected_port(id);
             }
         }
@@ -3092,9 +2863,9 @@ impl PortTable {
         owner_pid: DreamPid,
     ) -> Result<DreamPort, PortIdentityError> {
         self.require_local_pid(&owner_pid)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.reserve_selected_port_slot(SelectedPortSlotKind::Ram)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let live_reservation = self
             .id_gen
             .reserve_selected_port_live()
@@ -3109,7 +2880,7 @@ impl PortTable {
                 .expect("newly minted port belongs to this table"),
             (RamFilePort::new(binary_mode), dream_id.clone(), owner_pid),
         );
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         live_reservation.commit(
             dream_id
                 .local_parts(&self.identity_domain)
@@ -3191,7 +2962,7 @@ impl PortTable {
                 os_pid: None,
             }));
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Some((driver, port, owner)) = self.inet_drivers.get(&id) {
             return Ok(Some(PortInfoSnapshot {
                 id: port.clone(),
@@ -3204,32 +2975,14 @@ impl PortTable {
                 os_pid: None,
             }));
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            Ok(self
-                .ip_tracers
-                .get(&id)
-                .map(|(tracer, port, owner, name)| PortInfoSnapshot {
-                    id: port.clone(),
-                    owner: owner.clone(),
-                    owner_linked: !self.owner_unlinked.contains(&id),
-                    name: name.clone(),
-                    input_bytes: 0,
-                    output_bytes: 0,
-                    queue_bytes: tracer.queued_bytes() as u64,
-                    os_pid: None,
-                }))
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            Ok(None)
-        }
+
+        { Ok(None) }
     }
 
     /// Prepare the unordered selected `ports/0` destination build input.
     ///
     /// Capacity is reserved before any identity is cloned into the result.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_ports_plan(&self) -> Result<crate::ResidentPortBuildPlan, PortIdentityError> {
         let mut ports = Vec::new();
@@ -3241,7 +2994,7 @@ impl PortTable {
     }
 
     /// Prepare one selected `port_info/1,2` destination build input.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_port_info_plan(
         &self,
@@ -3272,7 +3025,7 @@ impl PortTable {
 
     /// Reserve both profile edges for one live `port_info/1,2` callback.
     /// A closed local port has no driver callback and returns `None`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_info_activity(
         &self,
@@ -3289,7 +3042,6 @@ impl PortTable {
         Ok(Some(PreparedPortInfoActivity { profile_activity }))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_info_snapshot(
         &self,
         id: u64,
@@ -3363,7 +3115,7 @@ impl PortTable {
     }
 
     /// Prepare one selected `port_get_data/1` destination build input.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_port_data_plan(
         &self,
@@ -3388,7 +3140,7 @@ impl PortTable {
         if let Some((_ram, _port, owner)) = self.ram_files.get(&id) {
             return Ok(Some(owner.clone()));
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Some((_driver, _port, owner)) = self.inet_drivers.get(&id) {
             return Ok(Some(owner.clone()));
         }
@@ -3403,7 +3155,7 @@ impl PortTable {
     ///
     /// A dead local port returns `Ok(None)`. Reservation failure leaves the
     /// live port, owner link, monitor set, and pending-DOWN queue unchanged.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_close(
         &mut self,
@@ -3439,7 +3191,7 @@ impl PortTable {
     }
 
     /// Prepare a bang-op close and its owner acknowledgement before removal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_bang_close(
         &mut self,
@@ -3485,28 +3237,8 @@ impl PortTable {
         Ok(self.ports.get_mut(&id))
     }
 
-    /// Write data to a port's stdin.
-    ///
-    /// Returns `Ok(NativeOutcome::Trap(future))` in a scheduler slot (parks the
-    /// caller until the write completes) or `Ok(NativeOutcome::Return(true_atom))`
-    /// off-slot (synchronous `block_on`). Returns `Err(badarg)` if the port is
-    /// not open or if the write fails (pipe broken / stdin closed).
-    ///
-    /// Delegates to [`Port::write`] which uses `trap_io`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Exception::badarg` if `port` is foreign to this table's
-    /// identity domain, names no open port, or is a ram-file/spawn port whose
-    /// underlying write rejects the payload (e.g. the child's stdin pipe is
-    /// closed).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn write(&mut self, port: &DreamPort, data: &[u8]) -> Result<PortWrite, Exception> {
-        self.write_data(port, PortWriteData::Borrowed(data))
-    }
-
     /// Write selected bytes through the decoded default command policy.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn write(
         &mut self,
@@ -3537,23 +3269,8 @@ impl PortTable {
         }
     }
 
-    /// Write an owned payload without copying its flattened byte buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Exception::badarg` when the port is foreign, missing, closed,
-    /// or rejects the payload or write.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn write_owned(
-        &mut self,
-        port: &DreamPort,
-        data: Vec<u8>,
-    ) -> Result<PortWrite, Exception> {
-        self.write_data(port, PortWriteData::Owned(data))
-    }
-
     /// Write owned bytes and retain one selected send return through a park.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn write_owned_return(
         &mut self,
@@ -3646,7 +3363,7 @@ impl PortTable {
     /// snapshot is set. An ordinary busy command reserves its system-monitor
     /// event before the driver accepts the payload, then passes that same
     /// snapshot into the asynchronous write.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn write_owned_command_policy(
         &mut self,
@@ -3721,7 +3438,7 @@ impl PortTable {
     /// OS workers wait on a private start latch until the lexical trap and
     /// continuation are installed. RAM-file bytes return to the upper frame so
     /// it can enter the driver's borrowing transaction in that same frame.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_command_owned(
         &mut self,
@@ -3801,7 +3518,7 @@ impl PortTable {
     }
 
     /// Lend the existing table's closed trace-publication capability.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn trace_commit_authority(&mut self) -> SelectedTracePortCommit<'_> {
         SelectedTracePortCommit { table: self }
@@ -3813,7 +3530,7 @@ impl PortTable {
     /// returned guard borrows the table until its allocation-free commit, so
     /// the driver and prepared file state remain unchanged. Its restricted
     /// trace capability can publish preceding events without mutating the file.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_ram_file_command<'table, 'command>(
         &'table mut self,
@@ -3860,7 +3577,7 @@ impl PortTable {
     /// integration dependency for the full `prim_inet` protocol. The initial
     /// cut covers `INET_REQ_OPEN` and descriptor-local fixed-width SETOPTS
     /// and GETOPTS records.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_inet_driver_control(
         &mut self,
@@ -4009,7 +3726,7 @@ impl PortTable {
     /// `None` means a live non-inet port. The inner error is an OTP private
     /// control reply, not a process exception; callers may encode it through
     /// [`selected_inet_bind_reply`] without admitting a host effect.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_inet_bind_request(
         &self,
@@ -4036,7 +3753,7 @@ impl PortTable {
     /// The scheduler calls this only after the private request parser finds a
     /// live inet driver. The token has no table borrow, so the admitted host
     /// effect can borrow the same slot before the token commits and drops.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_inet_driver_callback_activity(
         &self,
@@ -4064,7 +3781,7 @@ impl PortTable {
     /// `None` is a live non-inet port. A stale socket generation never runs
     /// the host syscall and is reported separately from OTP's private bind
     /// errors. This method must not be called again for a `Finished` result.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn bind_inet_driver_after_admission(
         &mut self,
@@ -4087,7 +3804,7 @@ impl PortTable {
     ///
     /// `None` is a live non-inet port. The inner error is an OTP private
     /// control reply, including `exbadport` for a UDP linked driver.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_inet_listen_request(
         &self,
@@ -4113,7 +3830,7 @@ impl PortTable {
     ///
     /// `None` is a live non-inet port. The caller must save the exact
     /// `Finished` result for destination retries, never invoking this twice.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn listen_inet_driver_after_admission(
         &mut self,
@@ -4132,78 +3849,8 @@ impl PortTable {
             .map(|(driver, _, _)| driver.listen_after_admission(request)))
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn write_data(
-        &mut self,
-        port: &DreamPort,
-        data: PortWriteData<'_>,
-    ) -> Result<PortWrite, Exception> {
-        let port_id = self
-            .require_local_port(port)
-            .map_err(|_| Exception::badarg_no_interner())?;
-        // ram_file_drv: run the binary command synchronously against the
-        // in-memory buffer and queue its reply. `port_command/2` returns the
-        // `true` atom; the reply is delivered to the owner's mailbox on the
-        // next drain as `{Port, {data, Reply}}`.
-        if let Some((ram, _, _)) = self.ram_files.get_mut(&port_id) {
-            let replied = ram.command(data.as_slice());
-            self.io_accounting.record_output(data.as_slice().len());
-            if replied {
-                self.pending_messages.fetch_add(1, Ordering::Relaxed);
-            }
-            // A ram_file command runs synchronously against the in-memory
-            // buffer: there is no output queue and so never a busy port.
-            let outcome = NativeOutcome::Return(Term::atom(
-                erly_symbols::Atom::from_utf8(b"true").expect("static atom"),
-            ));
-            return Ok(PortWrite {
-                outcome,
-                suspended: false,
-            });
-        }
-        if !self.ports.contains_key(&port_id) {
-            return Err(Exception::badarg_no_interner());
-        }
-        let port = self
-            .ports
-            .get_mut(&port_id)
-            .expect("the write validated the exact live port");
-        // Node-wide `statistics(io)` output accounting: bytes leaving the VM
-        // toward an external program. Counted at the chokepoint regardless of
-        // the sync/trap path `Port::write` takes, before the (possibly broken)
-        // pipe write resolves -- OTP counts the command bytes when accepted by
-        // the port command queue, not on the OS write completion.
-        // Chunk 3 -- record a busy-port suspend event. A sender that finds the
-        // port already busy suspends on it (chunk 2); capture the running pid
-        // here (valid on the scheduler thread) so the scheduler can emit
-        // `{monitor, SusPid, busy_port, Port}` to `system_monitor`.
-        //
-        // The suspend answer comes from the write itself
-        // ([`PortWrite::suspended`]) rather than from a second `port.is_busy()`
-        // read taken here. OTP reads the port's scheduler flags exactly once per
-        // command (`io.c:1753`); DREAM used to read the flag here AND again
-        // inside `Port::write_framed`, with packet framing between the two, and
-        // the flag is cleared from the write futures on the Tokio reactor, so
-        // the monitor event and the actual park could disagree.
-        //
-        // OTP: `erts_suspend` -> `monitor_busy_port(c_p, prt->common.id)`
-        // (`erl_process.c:9396`).
-        let port_ident = port.id.clone();
-        let write = match data {
-            PortWriteData::Borrowed(data) => port.write(data),
-            PortWriteData::Owned(data) => port.write_owned(data),
-        }?;
-        let current_pid = dreamvm_resources::async_bif::current_pid();
-        if write.suspended
-            && let Some(pid) = current_pid
-        {
-            self.record_busy_suspend(pid, port_ident);
-        }
-        Ok(write)
-    }
-
     /// Reserve the one possible selected busy-suspend record before writing.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn reserve_selected_busy_suspend(
         &mut self,
         attributed: bool,
@@ -4221,9 +3868,7 @@ impl PortTable {
     }
 
     fn record_busy_suspend(&mut self, pid: DreamPid, port: DreamPort) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.busy_suspends.push((pid, port));
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.busy_suspends.push_back(SelectedBusyPortSuspend {
             source: (pid, port),
             recipients: None,
@@ -4265,7 +3910,6 @@ impl PortTable {
         // A port this table never held, or has already dropped, would leave a
         // mark behind that no removal path can reach.
         if self.contains_key(id) && !self.owner_unlinked.contains(&id) {
-            #[cfg(feature = "term-heap-kernel-migration")]
             {
                 #[cfg(test)]
                 if std::mem::take(&mut self.fail_next_owner_unlink_reservation) {
@@ -4285,7 +3929,7 @@ impl PortTable {
     ///
     /// A dead port or a port not owned by `caller` prepares an allocation-free
     /// no-op, matching OTP's idempotent `unlink(Port)` result.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_unlink(
         &mut self,
@@ -4334,31 +3978,9 @@ impl PortTable {
         let present = self.ports.contains_key(&id)
             || self.ram_files.contains_key(&id)
             || self.ip_tracers.contains_key(&id);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let present = present || self.inet_drivers.contains_key(&id);
         present
-    }
-
-    /// Close a specific port by ID.
-    ///
-    /// Returns the closed port and owner wrappers so the caller can
-    /// deliver `{Port, closed}` to the owner mailbox.
-    ///
-    /// Returns `None` if the port was not found (already closed or unknown ID).
-    ///
-    /// # Errors
-    ///
-    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
-    /// this table's identity domain.
-    ///
-    /// OTP: `port_close/1` and `close_port`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn close_port(
-        &mut self,
-        port: &DreamPort,
-        handle: &tokio::runtime::Handle,
-    ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
-        self.close_port_with_reason(port, handle, &normal_down_reason())
     }
 
     /// Close one selected port while preserving its displaced data source.
@@ -4366,7 +3988,7 @@ impl PortTable {
     /// The caller retires `SelectedClosedPort::into_parts().2` only after the
     /// port-table borrow and every destination publication authority have been
     /// restored.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn close_port(
         &mut self,
@@ -4374,34 +3996,6 @@ impl PortTable {
         handle: &tokio::runtime::Handle,
     ) -> Result<Option<SelectedClosedPort>, PortIdentityError> {
         self.close_port_with_owned_reason(port, handle, &normal_owned_down_reason())
-    }
-
-    /// Close a port and give its monitors the reason it actually died of.
-    ///
-    /// [`Self::close_port`] is this with `normal`, which is what
-    /// `erlang:port_close/1` sends (`erl_bif_port.c::erts_internal_port_close_1`
-    /// calls `erts_port_exit(BIF_P, 0, prt, prt->common.id, am_normal, NULL)`).
-    /// `erlang:exit(Port, Reason)` carries an arbitrary reason instead, and OTP
-    /// hands the same `modified_reason` to the port's monitors that it hands to
-    /// its links -- `pectxt.reason = modified_reason` before both
-    /// `link_port_exit` and `monitor_port_exit` in
-    /// `erts/emulator/beam/io.c::erts_deliver_port_exit` -- so
-    /// `exit(Port, die)` answers a port monitor `{'DOWN', Ref, port, Port, die}`,
-    /// not `normal`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
-    /// this table's identity domain.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn close_port_with_reason(
-        &mut self,
-        port: &DreamPort,
-        handle: &tokio::runtime::Handle,
-        reason: &Term,
-    ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
-        let reason = OffHeapTerm::detach(reason);
-        self.close_port_with_retained_reason(port, handle, &reason)
     }
 
     /// Close a selected port while retaining one immutable monitor reason.
@@ -4413,7 +4007,7 @@ impl PortTable {
     ///
     /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
     /// this table's identity domain.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn close_port_with_owned_reason(
         &mut self,
         port: &DreamPort,
@@ -4426,44 +4020,13 @@ impl PortTable {
         Ok(Some(prepared.commit(handle, reason).0))
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn close_port_with_retained_reason(
-        &mut self,
-        port: &DreamPort,
-        handle: &tokio::runtime::Handle,
-        reason: &RetainedPortMonitorReason,
-    ) -> Result<Option<(DreamPort, DreamPid)>, PortIdentityError> {
-        let port_id = self.require_local_port(port)?;
-        // ram_file ports have no child to reap: just drop the entry. OTP's
-        // `ll_close` calls `port_close/1` then expects the owner to receive
-        // `{Port, closed}` (caller-delivered, as for spawn ports).
-        self.port_data.remove(&port_id);
-        self.owner_unlinked.remove(&port_id);
-        if let Some((_tracer, id, owner, _name)) = self.ip_tracers.remove(&port_id) {
-            self.drain_monitors_to_downs(port_id, &id, reason);
-            return Ok(Some((id, owner)));
-        }
-        if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
-            subtract_pending_messages(&self.pending_messages, ram.pending_len());
-            self.drain_monitors_to_downs(port_id, &id, reason);
-            return Ok(Some((id, owner)));
-        }
-        let Some(mut port) = self.ports.remove(&port_id) else {
-            return Ok(None);
-        };
-        subtract_pending_messages(&self.pending_messages, port.pending_message_count());
-        port.close(handle);
-        self.drain_monitors_to_downs(port_id, &port.id, reason);
-        Ok(Some((port.id, port.owner_pid)))
-    }
-
     /// Consume one selected allocation-complete close authority.
     ///
     /// The selected preparation and commit run synchronously under the sole
     /// mutable port table. The live entry therefore cannot change between
     /// them, and every monitor-DOWN append fits the capacity reserved by the
     /// preparation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     fn commit_prepared_port_close(
         &mut self,
@@ -4520,40 +4083,6 @@ impl PortTable {
         }
     }
 
-    /// Close all ports owned by the given process (called on owner exit).
-    ///
-    /// Returns one VM-owned port and owner pair per closed port. The caller
-    /// should deliver
-    /// `{Port, closed}` to the owner's mailbox for each entry.
-    ///
-    /// This is the owner-EOL integration point. The scheduler (or
-    /// `ProcessTable::exit_process`) calls this method when a process exits.
-    /// No modification to `dreamvm-process` is required: the hook is entirely
-    /// within `dreamvm-port`.
-    ///
-    /// `reason` is the exiting owner's own exit reason. It becomes the
-    /// `{'DOWN', Ref, port, Object, Reason}` reason for every process monitoring
-    /// one of these ports, matching OTP: a port dies with its owner, so its
-    /// monitors observe the owner's reason (`boom` for `exit(boom)`, `killed`
-    /// for `exit(Pid, kill)`, `normal` for a clean return).
-    ///
-    /// OTP: port cleanup in `erts_exit_process`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `PortIdentityError::NonLocalPid` if `owner` is not local to
-    /// this table's identity domain.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn close_ports_for_owner(
-        &mut self,
-        owner: &DreamPid,
-        handle: &tokio::runtime::Handle,
-        reason: &Term,
-    ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
-        let reason = OffHeapTerm::detach(reason);
-        self.close_ports_for_owner_retained_reason(owner, handle, &reason)
-    }
-
     /// Reserve a complete selected owner-close transaction.
     ///
     /// The returned guard retains the sole mutable port-table authority. Its
@@ -4566,7 +4095,7 @@ impl PortTable {
     /// Returns [`PortIdentityError::NonLocalPid`] when `owner` is outside this
     /// table's VM identity domain, or [`PortIdentityError::Storage`] when any
     /// required cohort cannot be reserved.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_close_ports_for_owner(
         &mut self,
@@ -4678,7 +4207,7 @@ impl PortTable {
     ///
     /// Returns [`PortIdentityError::NonLocalPid`] when `owner` is outside this
     /// table's VM identity domain.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn shutdown_close_ports_for_owner(
         &mut self,
@@ -4784,86 +4313,6 @@ impl PortTable {
         Ok(incident)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn close_ports_for_owner_retained_reason(
-        &mut self,
-        owner: &DreamPid,
-        handle: &tokio::runtime::Handle,
-        reason: &RetainedPortMonitorReason,
-    ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
-        self.require_local_pid(owner)?;
-        let owned: Vec<u64> = self
-            .ports
-            .iter()
-            .filter(|(_, p)| &p.owner_pid == owner)
-            .map(|(k, _)| *k)
-            .collect();
-        let ram_owned: Vec<u64> = self
-            .ram_files
-            .iter()
-            .filter(|(_, (_, _, o))| o == owner)
-            .map(|(k, _)| *k)
-            .collect();
-        let tracer_owned: Vec<u64> = self
-            .ip_tracers
-            .iter()
-            .filter(|(_, (_, _, tracer_owner, _))| tracer_owner == owner)
-            .map(|(key, _)| *key)
-            .collect();
-        let close_count = owned
-            .len()
-            .checked_add(ram_owned.len())
-            .and_then(|count| count.checked_add(tracer_owned.len()))
-            .ok_or(PortIdentityError::Storage)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let down_count = owned
-                .iter()
-                .chain(&ram_owned)
-                .chain(&tracer_owned)
-                .try_fold(0_usize, |count, key| {
-                    count.checked_add(self.monitored_by.get(key).map_or(0, Vec::len))
-                })
-                .ok_or(PortIdentityError::Storage)?;
-            self.reserve_selected_monitor_downs(down_count)?;
-        }
-        let mut closed = Vec::new();
-        closed
-            .try_reserve_exact(close_count)
-            .map_err(|_| PortIdentityError::Storage)?;
-        for key in owned {
-            self.port_data.remove(&key);
-            self.owner_unlinked.remove(&key);
-            if let Some(mut port) = self.ports.remove(&key) {
-                subtract_pending_messages(&self.pending_messages, port.pending_message_count());
-                port.close(handle);
-                self.drain_monitors_to_downs(key, &port.id, reason);
-                closed.push((port.id, port.owner_pid));
-            }
-        }
-        // ram_file ports owned by the exiting process: drop them too (no child
-        // to reap). The owner is gone, so the `{Port, closed}` delivery is a
-        // best-effort no-op, matching the spawn-port path above.
-        for key in ram_owned {
-            self.port_data.remove(&key);
-            self.owner_unlinked.remove(&key);
-            if let Some((ram, id, o)) = self.ram_files.remove(&key) {
-                subtract_pending_messages(&self.pending_messages, ram.pending_len());
-                self.drain_monitors_to_downs(key, &id, reason);
-                closed.push((id, o));
-            }
-        }
-        for key in tracer_owned {
-            self.port_data.remove(&key);
-            self.owner_unlinked.remove(&key);
-            if let Some((_tracer, id, tracer_owner, _name)) = self.ip_tracers.remove(&key) {
-                self.drain_monitors_to_downs(key, &id, reason);
-                closed.push((id, tracer_owner));
-            }
-        }
-        Ok(closed)
-    }
-
     /// Transfer port ownership to a new process (`port_connect/2`).
     ///
     /// Returns `true` if the port was found; `false` if not found.
@@ -4890,7 +4339,7 @@ impl PortTable {
             *owner = new_owner;
             return Ok(true);
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Some((_, _, owner)) = self.inet_drivers.get_mut(&port_id) {
             *owner = new_owner;
             return Ok(true);
@@ -4902,7 +4351,6 @@ impl PortTable {
         Ok(false)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_profile_workers_for_port(&self, port_id: u64) -> Arc<AtomicUsize> {
         if let Some(port) = self.ports.get(&port_id) {
             return port.profile_active_workers();
@@ -4920,7 +4368,7 @@ impl PortTable {
     }
 
     /// Validate and retain one selected ownership transfer through commit.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_connect(
         &mut self,
@@ -4953,7 +4401,7 @@ impl PortTable {
     }
 
     /// Prepare a bang-op ownership transfer and its old-owner acknowledgement.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_bang_connect(
         &mut self,
@@ -4990,46 +4438,6 @@ impl PortTable {
         }))
     }
 
-    /// Drain pending messages from all open ports.
-    ///
-    /// Returns VM-owned port and pid wrappers with each message.
-    /// the port identifier, the owner process's Pid, and the message.
-    ///
-    /// The caller (scheduler) converts each `PortMessage` to a mailbox `Term`
-    /// and delivers it to the owner process.
-    ///
-    /// Called once per scheduler loop tick to flush buffered stdout data.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn drain_port_messages(&mut self) -> Vec<(DreamPort, DreamPid, PortMessage)> {
-        if self.pending_messages.load(Ordering::Relaxed) == 0 {
-            return Vec::new();
-        }
-
-        let mut out = Vec::new();
-        for port in self.ports.values_mut() {
-            let msgs = port.drain_messages();
-            let msg_count = msgs.len();
-            for msg in msgs {
-                out.push((port.id.clone(), port.owner_pid.clone(), msg));
-            }
-            subtract_pending_messages(&self.pending_messages, msg_count);
-        }
-        // ram_file_drv replies: each queued reply is delivered to the owner as
-        // `{Port, {data, Reply}}`. The reply payload byte count is the input
-        // accounting (data entering the VM from the in-memory "device").
-        for (ram, id, owner) in self.ram_files.values_mut() {
-            let replies = ram.take_pending();
-            let reply_count = replies.len();
-            for reply in replies {
-                let n = reply.head.len() + reply.binary_tail.as_ref().map_or(0, |t| t.len());
-                self.io_accounting.record_input(n);
-                out.push((id.clone(), owner.clone(), PortMessage::RamReply(reply)));
-            }
-            subtract_pending_messages(&self.pending_messages, reply_count);
-        }
-        out
-    }
-
     /// Stage a bounded selected host-delivery cohort and borrow its FIFO.
     ///
     /// Exact destination-queue capacity is reserved while every source still
@@ -5044,7 +4452,7 @@ impl PortTable {
     ///
     /// Returns [`PortIdentityError::Storage`] before withdrawing any new
     /// source when exact stable-FIFO capacity cannot be reserved.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn guard_port_deliveries(
         &mut self,
@@ -5108,54 +4516,13 @@ impl PortTable {
         Ok(GuardedPortDeliveries { table: self })
     }
 
-    /// Remove a terminated port's entry without running explicit child cleanup.
-    ///
-    /// Used by the scheduler when a port reports natural child EOF
-    /// (`PortMessage::Exit`): the child was already reaped by the reader task,
-    /// so the port entry is simply dropped. Unlike [`Self::close_port`], this
-    /// does not call [`Port::close`] (no explicit cleanup, no `{Port, closed}`
-    /// follow-up): the port is already dead.
-    ///
-    /// Returns `true` if a port was removed, `false` if the id was unknown
-    /// (already removed, e.g. a concurrent `port_close/1`).
-    ///
-    /// OTP: the terminated port is removed from the port table in
-    /// `erts_deliver_port_exit` to `terminate_port`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
-    /// this table's identity domain.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn remove_port(&mut self, port: &DreamPort) -> Result<bool, PortIdentityError> {
-        let port_id = self.require_local_port(port)?;
-        self.port_data.remove(&port_id);
-        self.owner_unlinked.remove(&port_id);
-        let reason = OffHeapTerm::detach(&normal_down_reason());
-        if let Some(port) = self.ports.remove(&port_id) {
-            subtract_pending_messages(&self.pending_messages, port.pending_message_count());
-            self.drain_monitors_to_downs(port_id, &port.id, &reason);
-            return Ok(true);
-        }
-        if let Some((ram, id, _)) = self.ram_files.remove(&port_id) {
-            subtract_pending_messages(&self.pending_messages, ram.pending_len());
-            self.drain_monitors_to_downs(port_id, &id, &reason);
-            return Ok(true);
-        }
-        if let Some((_tracer, id, _owner, _name)) = self.ip_tracers.remove(&port_id) {
-            self.drain_monitors_to_downs(port_id, &id, &reason);
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     /// Remove one naturally terminated selected port without dropping its
     /// opaque data source under table authority.
     ///
     /// Monitor-DOWN capacity is reserved before any mutation. The caller must
     /// retire the returned data owner under containment after restoring every
     /// scheduler publication authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn remove_port(
         &mut self,
@@ -5196,7 +4563,7 @@ impl PortTable {
         let present = self.ports.contains_key(&port_id)
             || self.ram_files.contains_key(&port_id)
             || self.ip_tracers.contains_key(&port_id);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let present = present || self.inet_drivers.contains_key(&port_id);
         present
     }
@@ -5219,7 +4586,7 @@ impl PortTable {
     /// process-side origin preparation and commits the target half without
     /// allocation. A missing local port returns `Ok(None)` for the immediate
     /// `noproc` path.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_monitor(
         &mut self,
@@ -5264,7 +4631,7 @@ impl PortTable {
     /// The exact table borrow prevents another notification from consuming
     /// the reserved deque capacity before the caller publishes its reference
     /// terminal. Commit then queues `noproc` without allocation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_monitor_noproc(
         &mut self,
@@ -5295,7 +4662,7 @@ impl PortTable {
     /// half is gone. `flush` additionally retains the exact queued DOWN
     /// position. The guard keeps table authority until commit, so neither
     /// position can become stale and commit performs no allocation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_demonitor(
         &mut self,
@@ -5332,7 +4699,7 @@ impl PortTable {
     ///
     /// The query validates only scalar identity and leaves the source in its
     /// guarded FIFO for a later prepared demonitor or ordinary publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn has_pending_monitor_down(&self, mref: &DreamRef) -> Result<bool, PortIdentityError> {
         self.require_local_ref(mref)?;
@@ -5360,7 +4727,6 @@ impl PortTable {
         port: &DreamPort,
         monitor: PortMonitor,
     ) -> Result<bool, PortIdentityError> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let Some(prepared) =
                 self.prepare_port_monitor(port, &monitor.observer, &monitor.mref)?
@@ -5369,17 +4735,6 @@ impl PortTable {
             };
             prepared.commit(monitor);
             return Ok(true);
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let port_id = self.require_local_port(port)?;
-            self.require_local_pid(&monitor.observer)?;
-            self.require_local_ref(&monitor.mref)?;
-            if !self.port_exists(port_id) {
-                return Ok(false);
-            }
-            self.monitored_by.entry(port_id).or_default().push(monitor);
-            Ok(true)
         }
     }
 
@@ -5449,7 +4804,6 @@ impl PortTable {
         port: &DreamPort,
         reason: &RetainedPortMonitorReason,
     ) {
-        #[cfg(feature = "term-heap-kernel-migration")]
         self.id_gen.retire_selected_port(port_id);
         let Some(monitors) = self.monitored_by.remove(&port_id) else {
             return;
@@ -5469,7 +4823,7 @@ impl PortTable {
     }
 
     /// Reserve exact selected pending-DOWN storage before port mutation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn reserve_selected_monitor_downs(
         &mut self,
         additional: usize,
@@ -5483,22 +4837,12 @@ impl PortTable {
             .map_err(|_| PortIdentityError::Storage)
     }
 
-    /// Drain the `port` monitor DOWNs queued by ports that have terminated.
-    ///
-    /// The scheduler calls this and delivers
-    /// `{'DOWN', Ref, port, Object, Reason}` to each observer: the single
-    /// delivery site for every port-death mode (close, child EOF, owner exit).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn take_monitor_downs(&mut self) -> Vec<PortMonitorDown> {
-        self.pending_monitor_downs.drain(..).collect()
-    }
-
     /// Borrow the selected pending-DOWN FIFO without withdrawing a source.
     ///
     /// The consumer may inspect and prepare the front, then commit that exact
     /// source allocation-free. Dropping this guard leaves every uncommitted
     /// source in original order.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn guard_monitor_downs(&mut self) -> GuardedPortMonitorDowns<'_> {
         GuardedPortMonitorDowns {
@@ -5511,7 +4855,7 @@ impl PortTable {
     /// Global halt suppresses process notification, but the immutable reason
     /// owners already queued by earlier port deaths must still be destroyed
     /// under containment before the port table itself is released.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn shutdown_retire_monitor_downs(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
         let mut incident = None;
@@ -5538,7 +4882,6 @@ impl PortTable {
         &mut self,
         mref: &DreamRef,
     ) -> Result<bool, PortIdentityError> {
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let Some(down) = self.take_pending_monitor_down(mref)? else {
                 return Ok(false);
@@ -5547,13 +4890,6 @@ impl PortTable {
                 .retire()
                 .map(|()| true)
                 .map_err(|_| PortIdentityError::Storage);
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            self.require_local_ref(mref)?;
-            let before = self.pending_monitor_downs.len();
-            self.pending_monitor_downs.retain(|down| &down.mref != mref);
-            Ok(self.pending_monitor_downs.len() != before)
         }
     }
 
@@ -5564,7 +4900,7 @@ impl PortTable {
     /// port-table authority and under the caller's containment discipline.
     /// Removal is allocation-free and preserves the order of every other
     /// pending notification.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn take_pending_monitor_down(
         &mut self,
@@ -5581,69 +4917,6 @@ impl PortTable {
         Ok(self.pending_monitor_downs.remove(position))
     }
 
-    /// `erlang:port_set_data(Port, Data)`: store `data` in the port's opaque
-    /// data slot.
-    ///
-    /// Returns `true` if the port exists (data stored), `false` if the ID names
-    /// no live port (the caller raises `badarg`, matching OTP's
-    /// `data_lookup_port` failure). The term is detached off-heap so it
-    /// survives the setting process's heap and GC.
-    ///
-    /// OTP source: `port_set_data_2`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
-    /// this table's identity domain.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn set_port_data(
-        &mut self,
-        port: &DreamPort,
-        data: &Term,
-    ) -> Result<bool, PortIdentityError> {
-        let port_id = self.require_local_port(port)?;
-        if !self.port_exists(port_id) {
-            return Ok(false);
-        }
-        self.port_data.insert(port_id, OffHeapTerm::detach(data));
-        Ok(true)
-    }
-
-    /// `erlang:port_get_data(Port)`: read the port's opaque data slot.
-    ///
-    /// Returns `Some(term)` for a live port: the stored term copied into the
-    /// caller's arena, or `undefined` if nothing was ever set (OTP initialises
-    /// every port's slot to `am_undefined`). Returns `None` if the ID names no
-    /// live port (the caller raises `badarg`).
-    ///
-    /// OTP source: `port_get_data_1`; `erts_init_port_data` (default
-    /// `am_undefined`).
-    ///
-    /// # Errors
-    ///
-    /// Returns `PortIdentityError::NonLocalPort` if `port` is not local to
-    /// this table's identity domain.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: the `expect("undefined is a valid atom")` on
-    /// `Atom::from_utf8(b"undefined")` only fires if that literal is not
-    /// valid UTF-8, which it always is.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn get_port_data(&self, port: &DreamPort) -> Result<Option<Term>, PortIdentityError> {
-        let port_id = self.require_local_port(port)?;
-        if !self.port_exists(port_id) {
-            return Ok(None);
-        }
-        let term = match self.port_data.get(&port_id) {
-            Some(off) => off.as_term().copy_into(&mut dreamvm_term::Arena::current()),
-            None => Term::atom(
-                erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is a valid atom"),
-            ),
-        };
-        Ok(Some(term))
-    }
-
     /// Install one selected immutable opaque data owner on a live port.
     ///
     /// The source is conserved on a missing port. A successful replacement
@@ -5654,7 +4927,7 @@ impl PortTable {
     ///
     /// Returns the foreign identity rejection together with the exact input
     /// owner, without mutating this table.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn set_port_data_owned(
         &mut self,
@@ -5688,7 +4961,7 @@ impl PortTable {
     ///
     /// Every map growth point completes before the caller publishes its BEAM
     /// terminal. The returned guard then commits without allocation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn prepare_port_data_owned(
         &mut self,
@@ -5728,7 +5001,7 @@ impl PortTable {
     ///
     /// Returns [`PortIdentityError::NonLocalPort`] for an identity outside
     /// this table's VM domain.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn get_port_data_owned(
         &self,
@@ -5761,20 +5034,16 @@ impl PortTable {
             .chain(self.ip_tracers.values().map(|(_, id, _, _)| id.clone()))
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn inet_port_ids(&self) -> impl Iterator<Item = DreamPort> + '_ {
         self.inet_drivers.values().map(|(_, id, _)| id.clone())
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn inet_port_ids(&self) -> impl Iterator<Item = DreamPort> + '_ {
-        std::iter::empty()
-    }
-
     /// Number of committed ports across the VM's sibling tables.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
-    pub fn vm_port_count(&self) -> usize { self.id_gen.selected_port_count() }
+    pub fn vm_port_count(&self) -> usize {
+        self.id_gen.selected_port_count()
+    }
 
     /// Number of currently open ports of every supported kind.
     pub fn len(&self) -> usize {
@@ -5790,32 +5059,11 @@ impl PortTable {
     #[inline]
     pub fn has_pending_messages(&self) -> bool {
         self.pending_messages.load(Ordering::Relaxed) != 0 || {
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                !self.pending_port_deliveries.is_empty()
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                false
-            }
+            { !self.pending_port_deliveries.is_empty() }
         }
     }
 }
 
-/// The `normal` DOWN reason carried by the two port deaths that are clean by
-/// construction: an explicit `port_close/1` and a natural child EOF.
-///
-/// OTP terminates both through `erts_deliver_port_exit(..., am_normal, ...)`,
-/// so every monitor fires `{'DOWN', Ref, port, Object, normal}`. A child's
-/// nonzero exit status does NOT become the monitor reason: it rides a separate
-/// `{Port, {exit_status, N}}` message to the owner. The owner-exit path is the
-/// one that carries a real reason, and it supplies its own.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn normal_down_reason() -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(b"normal").expect("normal is a valid atom"))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn normal_owned_down_reason() -> OwnedTerm {
     OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"))
 }
@@ -5837,7 +5085,6 @@ fn subtract_pending_messages(pending_messages: &AtomicUsize, count: usize) {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_trace_batch_rejects_another_vm_command_authority() {
         let mut first = PortTable::new(VmIdentityDomain::new());
@@ -5848,13 +5095,24 @@ mod tests {
         let second_owner = make_pid(&second, 1);
         let first_port = first.register_ram_file(true, first_owner).unwrap();
         let second_port = second.register_ram_file(true, second_owner).unwrap();
-        assert_eq!(first.require_local_port(&first_port).unwrap(), second.require_local_port(&second_port).unwrap());
-        let mut batch = first.prepare_selected_trace_port_batch(vec![(first_port, vec![131, 97, 1])]).unwrap();
+        assert_eq!(
+            first.require_local_port(&first_port).unwrap(),
+            second.require_local_port(&second_port).unwrap()
+        );
+        let mut batch = first
+            .prepare_selected_trace_port_batch(vec![(first_port, vec![131, 97, 1])])
+            .unwrap();
         let first_io = Arc::clone(&first.io_accounting);
         let second_io = Arc::clone(&second.io_accounting);
         let command = [1, 0, 0, 0, 3];
-        let mut prepared = second.prepare_ram_file_command(&second_port, &command).unwrap().unwrap();
-        assert_eq!(batch.commit_next_in(&mut prepared.trace_commit_authority()), Some(false));
+        let mut prepared = second
+            .prepare_ram_file_command(&second_port, &command)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            batch.commit_next_in(&mut prepared.trace_commit_authority()),
+            Some(false)
+        );
         assert_eq!(first_io.totals(), (0, 0));
         assert_eq!(second_io.totals(), (0, 0));
         prepared.commit();
@@ -5863,7 +5121,6 @@ mod tests {
         assert_eq!(second.pending_messages.load(Ordering::Relaxed), 1);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_ram_trace_precedes_prepared_command_without_publishing_it() {
         for commit_command in [false, true] {
@@ -5905,7 +5162,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_ram_command_profiles_only_committed_callback() {
         use std::sync::atomic::AtomicU64;
@@ -5991,11 +5247,6 @@ mod tests {
     }
 
     fn take_test_monitor_downs(table: &mut PortTable) -> Vec<PortMonitorDown> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            table.take_monitor_downs()
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let mut guard = table.guard_monitor_downs();
             let mut downs = Vec::new();
@@ -6007,11 +5258,6 @@ mod tests {
     }
 
     fn take_test_port_messages(table: &mut PortTable) -> Vec<(DreamPort, DreamPid, PortMessage)> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            table.drain_port_messages()
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let mut guard = table
                 .guard_port_deliveries()
@@ -6026,11 +5272,6 @@ mod tests {
     }
 
     fn take_test_busy_suspends(table: &mut PortTable) -> Vec<(DreamPid, DreamPort)> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            table.take_busy_suspends()
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let mut guard = table.guard_busy_suspends();
             let mut events = Vec::new();
@@ -6050,21 +5291,11 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn make_atom(name: &str) -> AtomIndex {
-        dreamvm_term::atom_registry::intern(name)
-    }
-
     fn close_for_owner_normal(
         table: &mut PortTable,
         owner: &DreamPid,
         handle: &tokio::runtime::Handle,
     ) -> Result<Vec<(DreamPort, DreamPid)>, PortIdentityError> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            table.close_ports_for_owner(owner, handle, &normal_down_reason())
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let committed = table
                 .prepare_close_ports_for_owner(owner)?
@@ -6160,99 +5391,6 @@ mod tests {
         let _ = table.close_port(&port_id, &handle);
     }
 
-    /// Each port-death path drains the port's monitors into the pending-DOWN
-    /// queue: explicit `close_port`, child-EOF `remove_port`, and owner-exit
-    /// `close_ports_for_owner`. A by-handle monitor's object is the port; a
-    /// by-name monitor carries its name for the `{Name, node()}` object.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn port_death_paths_drain_monitors_to_downs() {
-        let handle = local_handle();
-
-        // close_port -- by-handle object.
-        let mut table = PortTable::new(VmIdentityDomain::new());
-        let observer = make_pid(&table, 2);
-        let p = table
-            .open_port(&cat_config(), make_pid(&table, 1), &handle)
-            .expect("open");
-        table
-            .add_port_monitor(
-                &p,
-                PortMonitor {
-                    mref: make_ref(&table, 1),
-                    observer: observer.clone(),
-                    name: None,
-                },
-            )
-            .expect("local identities");
-        let _ = table.close_port(&p, &handle);
-        let downs = take_test_monitor_downs(&mut table);
-        assert_eq!(downs.len(), 1);
-        assert_eq!(downs[0].observer, observer);
-        assert_eq!(downs[0].object, PortDownObject::Handle(p));
-        assert_eq!(
-            downs[0].reason.as_term(),
-            &normal_down_reason(),
-            "an explicit close is a clean port death"
-        );
-        assert!(
-            take_test_monitor_downs(&mut table).is_empty(),
-            "queue must clear"
-        );
-
-        // remove_port (child EOF) -- by-name object.
-        let p = table
-            .open_port(&cat_config(), make_pid(&table, 1), &handle)
-            .expect("open");
-        let name = make_atom("myport");
-        table
-            .add_port_monitor(
-                &p,
-                PortMonitor {
-                    mref: make_ref(&table, 1),
-                    observer: observer.clone(),
-                    name: Some(name.clone()),
-                },
-            )
-            .expect("local identities");
-        assert!(table.remove_port(&p).expect("local port"));
-        let downs = take_test_monitor_downs(&mut table);
-        assert_eq!(downs.len(), 1);
-        assert_eq!(downs[0].object, PortDownObject::Name(name));
-        assert_eq!(
-            downs[0].reason.as_term(),
-            &normal_down_reason(),
-            "a natural child EOF is a clean port death"
-        );
-
-        // close_ports_for_owner (owner exit).
-        let owner = make_pid(&table, 1);
-        let p = table
-            .open_port(&cat_config(), owner.clone(), &handle)
-            .expect("open");
-        table
-            .add_port_monitor(
-                &p,
-                PortMonitor {
-                    mref: make_ref(&table, 1),
-                    observer: observer.clone(),
-                    name: None,
-                },
-            )
-            .expect("local identities");
-        let boom = Term::atom(make_atom("boom").atom().clone());
-        let _ = table.close_ports_for_owner(&owner, &handle, &boom);
-        let downs = take_test_monitor_downs(&mut table);
-        assert_eq!(downs.len(), 1);
-        assert_eq!(downs[0].observer, observer);
-        assert_eq!(
-            downs[0].reason.as_term(),
-            &boom,
-            "a port dying with its owner reports the owner's exit reason"
-        );
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_owner_close_retains_one_reason_for_fifo_monitor_downs() {
         let handle = local_handle();
@@ -6298,7 +5436,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_monitor_down_guard_restores_uncommitted_front() {
         let handle = local_handle();
@@ -6331,7 +5468,6 @@ mod tests {
         assert!(guard.is_empty());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_delivery_guard_reserves_before_withdrawal_and_keeps_fifo() {
         let handle = local_handle();
@@ -6378,7 +5514,6 @@ mod tests {
         drop(closed);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_close_reservation_failure_preserves_each_live_source() {
         enum CloseKind {
@@ -6433,7 +5568,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_owner_close_retry_commits_every_index_without_growth() {
         let handle = local_handle();
@@ -6529,7 +5663,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_halt_retires_preexisting_and_new_owner_close_downs() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -6574,7 +5707,6 @@ mod tests {
         assert!(table.guard_monitor_downs().is_empty());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_shutdown_owner_close_bypasses_refusal_and_retires_indexes() {
         let handle = local_handle();
@@ -6677,7 +5809,6 @@ mod tests {
         let _ = std::fs::remove_file(marker);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_owner_close_finishes_later_ports_after_close_panic() {
         let handle = local_handle();
@@ -6737,7 +5868,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_bang_close_preserves_then_retires_exact_terminal_sources() {
         let handle = local_handle();
@@ -6844,7 +5974,6 @@ mod tests {
         assert!(downs.is_empty());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_nonbusy_send_returns_its_source_without_waiting_for_host_io() {
         let handle = local_handle();
@@ -6890,7 +6019,6 @@ mod tests {
             .expect("selected port data retires contained");
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_busy_suspend_reservation_failure_preserves_the_return_source() {
         use std::sync::atomic::Ordering;
@@ -6944,7 +6072,6 @@ mod tests {
             .expect("selected port data retires contained");
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_command_policy_samples_busy_once_and_preserves_nosuspend() {
         use std::sync::atomic::Ordering;
@@ -7021,7 +6148,6 @@ mod tests {
             .expect("selected port data retires contained");
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_command_force_distinguishes_live_driver_from_dead_port() {
         let handle = local_handle();
@@ -7051,7 +6177,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_ram_command_rejection_returns_source_before_pending_accounting() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -7104,7 +6229,6 @@ mod tests {
             .expect("selected RAM-file data retires contained");
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_busy_suspend_guard_restores_the_uncommitted_front() {
         use std::sync::atomic::Ordering;
@@ -7159,7 +6283,6 @@ mod tests {
             .expect("selected port data retires contained");
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_unlink_reservation_failure_preserves_the_owner_link() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -7187,7 +6310,6 @@ mod tests {
             .expect("selected port data retires contained");
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_owner_unlink_profiles_only_first_committed_removal() {
         use std::sync::atomic::AtomicU64;
@@ -7246,7 +6368,6 @@ mod tests {
         assert!(table.selected_port_profile_front().is_none());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_monitor_reserves_before_target_half_commit() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -7282,7 +6403,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_port_slot_reservation_precedes_registration() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -7299,7 +6419,6 @@ mod tests {
         assert_eq!(table.is_port_open(&port), Ok(true));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_open_identity_and_host_remain_private_until_commit() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -7324,8 +6443,10 @@ mod tests {
         assert_eq!(identity.table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
-        assert!(matches!(live_on_sibling.reserve_selected_port_live(),
-            Err(crate::ResidentPortOpenError::SystemLimit)));
+        assert!(matches!(
+            live_on_sibling.reserve_selected_port_live(),
+            Err(crate::ResidentPortOpenError::SystemLimit)
+        ));
         drop(identity);
         assert_eq!(table.is_port_open(&unpublished), Ok(false));
         assert!(!live_on_sibling.selected_port_is_live(unpublished_key));
@@ -7355,8 +6476,10 @@ mod tests {
         assert!(live_on_sibling.selected_port_is_live(key));
         assert_eq!(live_on_sibling.selected_port_count(), 1);
         assert_eq!(table.vm_port_count(), 1);
-        assert!(matches!(live_on_sibling.reserve_selected_port_live(),
-            Err(crate::ResidentPortOpenError::SystemLimit)));
+        assert!(matches!(
+            live_on_sibling.reserve_selected_port_live(),
+            Err(crate::ResidentPortOpenError::SystemLimit)
+        ));
         table.set_max_ports(0);
         assert_eq!(table.is_port_open(&port), Ok(true));
         let info = table
@@ -7373,12 +6496,12 @@ mod tests {
         assert!(!live_on_sibling.selected_port_is_live(key));
         assert_eq!(live_on_sibling.selected_port_count(), 0);
         table.set_max_ports(1);
-        let reservation = live_on_sibling.reserve_selected_port_live()
+        let reservation = live_on_sibling
+            .reserve_selected_port_live()
             .expect("close releases the shared admission seat");
         drop(reservation);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_inet_driver_slot_is_private_until_commit_and_closes_with_owner() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -7435,7 +6558,6 @@ mod tests {
         assert!(!table.is_port_open(&port).expect("local port"));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_inet_open_control_commits_only_after_reply_installation() {
         use std::sync::atomic::AtomicU64;
@@ -7733,7 +6855,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_inet_admitted_callback_retains_activity_across_effect() {
         use std::sync::atomic::AtomicU64;
@@ -7793,7 +6914,6 @@ mod tests {
         assert!(table.selected_port_profile_front().is_none());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_port_connect_profiles_only_committed_owner_changes() {
         use std::sync::atomic::AtomicU64;
@@ -7855,7 +6975,6 @@ mod tests {
         assert_eq!(table.pending_port_deliveries.len(), 1);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_port_info_activity_requires_live_port_and_terminal_commit() {
         use std::sync::atomic::AtomicU64;
@@ -7912,7 +7031,6 @@ mod tests {
         assert!(table.selected_port_profile_front().is_none());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_port_close_profiles_only_committed_driver_exit() {
         use std::sync::atomic::AtomicU64;
@@ -7978,7 +7096,6 @@ mod tests {
         assert_eq!(table.pending_port_deliveries.len(), 1);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_ip_tracer_open_delivery_and_close_share_one_port_identity() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -8057,7 +7174,6 @@ mod tests {
         assert!(table.is_empty());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_ip_tracer_control_profiles_only_installed_reply() {
         use std::sync::atomic::AtomicU64;
@@ -8171,7 +7287,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_mixed_trace_port_batch_restores_sources_and_orders_os_output() {
         use std::sync::atomic::AtomicU64;
@@ -8328,7 +7443,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_port_data_conserves_immutable_sources() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -8417,7 +7531,6 @@ mod tests {
         drop(port_data);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_info_plan_owns_the_exact_monitored_by_cohort() {
         let handle = local_handle();
@@ -8480,7 +7593,6 @@ mod tests {
         drop(table.close_port(&port, &handle));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_monitor_reason_path_has_no_legacy_detach_bridge() {
         let source = include_str!("table.rs");
@@ -8556,7 +7668,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_flush_returns_the_exact_queued_down_source() {
         let handle = local_handle();
@@ -8611,7 +7722,6 @@ mod tests {
         assert!(table.guard_monitor_downs().is_empty());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_demonitor_guard_distinguishes_active_and_pending_down() {
         let mut table = PortTable::new(VmIdentityDomain::new());
@@ -8722,9 +7832,7 @@ mod tests {
         let result = table.close_port(&port_id, &handle);
         let result = result.expect("local port");
         assert!(result.is_some(), "close_port must return Some");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let (returned_id, returned_owner) = result.unwrap();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let (returned_id, returned_owner) = {
             let (port, owner, port_data) = result.unwrap().into_parts();
             drop(port_data);

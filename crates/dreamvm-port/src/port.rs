@@ -42,22 +42,18 @@
 
 use std::process::Stdio;
 use std::sync::Arc;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 use command_fds::{CommandFdExt, FdMapping};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::NativeOutcome;
+
 use dreamvm_resources::env_store::EnvStore;
 use dreamvm_resources::io_accounting::IoAccounting;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 #[cfg(unix)]
 use std::os::fd::AsFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -197,13 +193,7 @@ impl Default for BusyLimits {
 /// `Port ! {Owner, {command, Data}}` discard the trap for an accepted command
 /// and park the sender on a busy one.
 pub struct PortWrite {
-    /// The write outcome. `NativeOutcome::Trap` on a scheduler slot (the write
-    /// runs on its own spawned task, so dropping the trap does not cancel it),
-    /// `NativeOutcome::Return` off-slot.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub outcome: NativeOutcome,
     /// Host-valued immediate completion or destination-scoped trap.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub outcome: SelectedPortWriteOutcome,
     /// OTP's `ERTS_PORT_OP_BUSY`: the port was already busy at the single
     /// busy-flag read that governs this command, so its sender must suspend on
@@ -220,7 +210,7 @@ pub struct PortWrite {
 /// untouched. After the scheduler installs the exact pending trap and commits
 /// its continuation, [`Self::commit`] publishes the queue edge and releases
 /// the worker without another allocation point.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[must_use = "a prepared selected port write must install or retire its trap"]
 pub(crate) struct PreparedSelectedPortWrite {
@@ -238,7 +228,6 @@ pub(crate) struct PreparedSelectedPortWrite {
     profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedPortWrite {
     /// Withdraw the destination-scoped trap before the write can start.
     pub(crate) fn take_trap(&mut self) -> dreamvm_error::TrapFuture {
@@ -291,7 +280,7 @@ impl PreparedSelectedPortWrite {
 /// One dormant NIF trace command to a generic OS port. The exact ETF source
 /// remains here until the complete trace fanout admits; dropping this value
 /// leaves the child descriptor and queue counters untouched.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[must_use = "a prepared trace write must commit or return its source"]
 pub(crate) struct PreparedSelectedTraceOsWrite {
     start: oneshot::Sender<(SelectedPortWriteTurn, Vec<u8>)>,
@@ -307,7 +296,6 @@ pub(crate) struct PreparedSelectedTraceOsWrite {
     profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedTraceOsWrite {
     pub(crate) fn into_payload(mut self) -> Vec<u8> {
         if self.packet_header_len != 0 {
@@ -358,19 +346,17 @@ impl PreparedSelectedTraceOsWrite {
 /// A source-free ordering link shared by ordinary commands and NIF trace
 /// commands to the same OS port. Only the short tail swap takes the mutex;
 /// descriptor I/O happens after the predecessor has completed.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Default)]
 struct SelectedPortWriteOrder {
     tail: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PreparedSelectedPortWriteTurn {
     completed: oneshot::Sender<()>,
     successor: oneshot::Receiver<()>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedPortWriteTurn {
     fn new() -> Self {
         let (completed, successor) = oneshot::channel();
@@ -393,20 +379,17 @@ impl PreparedSelectedPortWriteTurn {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedPortWriteTurn {
     predecessor: Option<oneshot::Receiver<()>>,
     // Dropping this sender releases the next write even on close or failure.
     _completed: oneshot::Sender<()>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedPortWriteStart {
     Admitted(SelectedPortWriteTurn),
     Deferred(PreparedSelectedPortWriteTurn, Arc<SelectedPortWriteOrder>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedPortWriteStart {
     fn after_busy(self) -> SelectedPortWriteTurn {
         match self {
@@ -416,7 +399,6 @@ impl SelectedPortWriteStart {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedPortWriteTurn {
     async fn wait(&mut self) {
         if let Some(predecessor) = self.predecessor.take() {
@@ -430,7 +412,7 @@ impl SelectedPortWriteTurn {
 /// Direct `port_command` calls observe the host completion. A port-targeted
 /// send instead returns its lexical message or fixed atom even when a busy
 /// write parks, so that exact return source moves into the trap recipe.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub enum SelectedPortWriteOutcome {
     /// `port_command` observes the child-input completion.
@@ -440,7 +422,7 @@ pub enum SelectedPortWriteOutcome {
 }
 
 /// Exact selected return source retained across a busy port write.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Clone)]
 pub enum SelectedPortWriteReturn {
@@ -450,7 +432,6 @@ pub enum SelectedPortWriteReturn {
     Owned(OwnedTerm),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedPortWriteError {
@@ -460,7 +441,6 @@ pub enum SelectedPortWriteError {
     SystemLimit,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl From<dreamvm_resources::native_trap::SelectedTrapAdmissionError> for SelectedPortWriteError {
     fn from(error: dreamvm_resources::native_trap::SelectedTrapAdmissionError) -> Self {
         match error {
@@ -472,12 +452,8 @@ impl From<dreamvm_resources::native_trap::SelectedTrapAdmissionError> for Select
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 type PortWriteFailure = SelectedPortWriteError;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type PortWriteFailure = Exception;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedPortWriteReturn {
     fn into_resume_recipe(self) -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
         match self {
@@ -490,19 +466,8 @@ impl SelectedPortWriteReturn {
     }
 }
 
-/// Process-independent result of one child-input write.
-///
-/// The selected trap producer may cross a scheduler boundary, so it carries
-/// this host value instead of constructing a process-local [`Term`].
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PortWriteCompletion {
-    Success,
-    Error,
-}
-
 /// Process-independent result of one selected child-input write.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum PortWriteCompletion {
@@ -512,16 +477,7 @@ pub enum PortWriteCompletion {
     Error,
 }
 
-impl PortWriteCompletion {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn into_term(self) -> Term {
-        let name = match self {
-            Self::Success => "true",
-            Self::Error => "error",
-        };
-        Term::atom(erly_symbols::Atom::known(name))
-    }
-}
+impl PortWriteCompletion {}
 
 /// Descriptors used to communicate with a spawned port program.
 ///
@@ -769,9 +725,9 @@ pub(crate) struct PortDeliverySignals {
     data_notify: Arc<Notify>,
     pending_messages: Arc<AtomicUsize>,
     io_accounting: Arc<IoAccounting>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     profile_activity: Option<Arc<crate::profile_activity::PortProfileJournal>>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     profile_active_workers: Arc<AtomicUsize>,
 }
 
@@ -785,9 +741,9 @@ impl PortDeliverySignals {
             data_notify,
             pending_messages,
             io_accounting,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             profile_activity: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             profile_active_workers: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -797,14 +753,13 @@ impl PortDeliverySignals {
             data_notify,
             pending_messages: Arc::new(AtomicUsize::new(0)),
             io_accounting: Arc::new(IoAccounting::new()),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             profile_activity: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             profile_active_workers: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn with_profile_activity(
         mut self,
         journal: Arc<crate::profile_activity::PortProfileJournal>,
@@ -814,7 +769,6 @@ impl PortDeliverySignals {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 struct PortReaderProfile {
     journal: Arc<crate::profile_activity::PortProfileJournal>,
@@ -822,7 +776,6 @@ struct PortReaderProfile {
     active_workers: Arc<AtomicUsize>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PortReaderProfile {
     async fn start(&self) -> Option<Arc<crate::profile_activity::PortActivityToken>> {
         let token = self
@@ -915,7 +868,6 @@ pub struct Port {
     /// Retaining the admitting handle lets that terminal still order reader
     /// shutdown before command-descriptor closure instead of relying on table
     /// entry drop.
-    #[cfg(feature = "term-heap-kernel-migration")]
     close_handle: tokio::runtime::Handle,
 
     /// Whether the port has been marked as closed (eof or explicit close).
@@ -987,19 +939,16 @@ pub struct Port {
     command_closed: Arc<AtomicBool>,
 
     /// Admission order for selected OS commands and trace Port events.
-    #[cfg(feature = "term-heap-kernel-migration")]
     selected_write_order: Arc<SelectedPortWriteOrder>,
     /// Shared source queue for selected OS worker runnable transitions.
-    #[cfg(feature = "term-heap-kernel-migration")]
     profile_activity: Option<Arc<crate::profile_activity::PortProfileJournal>>,
     /// Count of admitted OS write workers on this exact port.
-    #[cfg(feature = "term-heap-kernel-migration")]
     profile_active_workers: Arc<AtomicUsize>,
 }
 
 impl Port {
     /// Bind this selected OS port to its table's retained activity source.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn bind_profile_activity(
         &mut self,
         journal: Arc<crate::profile_activity::PortProfileJournal>,
@@ -1013,7 +962,7 @@ impl Port {
 
     /// Shared runnable-port count for command, reader, and immediate driver
     /// callbacks on this exact OS port.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn profile_active_workers(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.profile_active_workers)
     }
@@ -1022,7 +971,7 @@ impl Port {
     /// No process attribution or lexical trap is needed for this NIF command.
     /// The host worker stays behind a private start latch until the complete
     /// mixed Process/Port trace cohort has admitted.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_selected_trace_write(
         &self,
         mut payload: Vec<u8>,
@@ -1403,7 +1352,7 @@ impl Port {
             let bytes_in_for_task = Arc::clone(&bytes_in);
             let pending_for_task = Arc::clone(&signals.pending_messages);
             let io_accounting_for_task = Arc::clone(&signals.io_accounting);
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             let reader_profile =
                 signals
                     .profile_activity
@@ -1422,7 +1371,6 @@ impl Port {
                     &bytes_in_for_task,
                     &pending_for_task,
                     &io_accounting_for_task,
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     reader_profile.as_ref(),
                 ));
                 let deferred = tokio::select! {
@@ -1517,7 +1465,7 @@ impl Port {
                 messages: rx,
                 child: None, // child moved into reader task
                 close_tx: Some(close_tx),
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 close_handle: handle.clone(),
                 closed: false,
                 bytes_in,
@@ -1527,11 +1475,11 @@ impl Port {
                 busy,
                 busy_notify,
                 command_closed,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 profile_activity: None,
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 profile_active_workers: Arc::clone(&signals.profile_active_workers),
             });
         }
@@ -1548,7 +1496,7 @@ impl Port {
             messages: rx,
             child: Some(child),
             close_tx: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             close_handle: handle.clone(),
             closed: false,
             bytes_in,
@@ -1558,11 +1506,11 @@ impl Port {
             busy,
             busy_notify,
             command_closed,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             profile_activity: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             profile_active_workers: Arc::clone(&signals.profile_active_workers),
         })
     }
@@ -1668,7 +1616,7 @@ impl Port {
         let bytes_in_for_task = Arc::clone(&bytes_in);
         let pending_for_task = Arc::clone(&signals.pending_messages);
         let io_accounting_for_task = Arc::clone(&signals.io_accounting);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let reader_profile = signals
             .profile_activity
             .as_ref()
@@ -1686,7 +1634,6 @@ impl Port {
                 &bytes_in_for_task,
                 &pending_for_task,
                 &io_accounting_for_task,
-                #[cfg(feature = "term-heap-kernel-migration")]
                 reader_profile.as_ref(),
             ));
             let deferred = tokio::select! {
@@ -1737,7 +1684,7 @@ impl Port {
             messages: rx,
             child: None,
             close_tx: Some(close_tx),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             close_handle: handle.clone(),
             closed: false,
             bytes_in,
@@ -1747,11 +1694,11 @@ impl Port {
             busy: Arc::new(AtomicBool::new(false)),
             busy_notify: Arc::new(Notify::new()),
             command_closed: Arc::new(AtomicBool::new(false)),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             profile_activity: None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             profile_active_workers: Arc::clone(&signals.profile_active_workers),
         }
     }
@@ -1836,53 +1783,8 @@ impl Port {
         ))
     }
 
-    /// Write bytes to the child's stdin.
-    ///
-    /// Returns `Ok(NativeOutcome::Return(true_atom))` on success (sync path) or
-    /// `Ok(NativeOutcome::Trap(future))` (scheduler slot path, parks the caller
-    /// until the write completes). Returns `Err(badarg)` if the port stdin is
-    /// closed or if the write fails (child exited / pipe broken).
-    ///
-    /// The write is driven via `trap_io`: when called during a scheduler slot
-    /// (`owning_pid_attribution()` is `Some`), `trap_io` spawns a tokio task
-    /// for the write and returns `NativeOutcome::Trap(future)`. When called
-    /// off-slot (unit tests), `trap_io` falls back to synchronous `block_on`
-    /// and returns `NativeOutcome::Return(result)`.
-    ///
-    /// The stdin handle is shared via `Arc<AsyncMutex<_>>` so it can be moved
-    /// into the async future without exclusive ownership of `Port`.
-    ///
-    /// ## Packet framing on output
-    ///
-    /// In `{packet, 1 | 2 | 4}` mode the driver prepends a big-endian length
-    /// header of that many bytes ahead of each command's payload, matching
-    /// OTP's `outputv`. `Raw` and `Line` modes write the payload unframed.
-    ///
-    /// A payload too large for the header width (`> 0xff` for packet-1,
-    /// `> 0xffff` for packet-2) raises `badarg`. OTP instead lets
-    /// `port_command` return and asynchronously fails the port with `EINVAL`;
-    /// DREAM surfaces the same invalid command loudly as a synchronous
-    /// `badarg` rather than a silent port death.
-    ///
-    /// OTP: `port_command(Port, Data)` and the `erts_port_command` write path.
-    /// The BEAM process is suspended until the port accepts the command; the
-    /// write is genuinely async (the pipe buffer may be full).
-    ///
-    /// # Errors
-    ///
-    /// Returns `Exception::badarg` if the payload is too large for the packet
-    /// header width.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn write(&mut self, data: &[u8]) -> Result<PortWrite, Exception> {
-        let already_busy = self.read_busy_flag();
-        self.io_accounting.record_output(data.len());
-        let payload_len = data.len();
-        let framed = frame_packet_output(self.packet, data)?;
-        self.write_framed(framed, payload_len, already_busy)
-    }
-
     /// Copy and write a borrowed selected payload without a legacy exception.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn write(&mut self, data: &[u8]) -> Result<PortWrite, SelectedPortWriteError> {
         let mut owned = Vec::new();
@@ -1893,15 +1795,8 @@ impl Port {
         self.write_owned(owned)
     }
 
-    /// Write an owned default payload without copying it on the hot path.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn write_owned(&mut self, data: Vec<u8>) -> Result<PortWrite, Exception> {
-        let already_busy = self.read_busy_flag();
-        self.write_owned_with_busy_snapshot(data, already_busy)
-    }
-
     /// Write an owned selected payload without a process-local error value.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn write_owned(
         &mut self,
         data: Vec<u8>,
@@ -1911,28 +1806,13 @@ impl Port {
     }
 
     /// Snapshot the selected busy edge before applying `nosuspend`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn selected_busy_snapshot(&self) -> bool {
         self.read_busy_flag()
     }
 
-    /// Write owned bytes using one already-observed busy state.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn write_owned_with_busy_snapshot(
-        &mut self,
-        data: Vec<u8>,
-        already_busy: bool,
-    ) -> Result<PortWrite, Exception> {
-        // OTP attributes the command payload when it enters the port command
-        // path, before the possibly-off-thread OS write completes.
-        self.io_accounting.record_output(data.len());
-        let payload_len = data.len();
-        let framed = frame_packet_output_owned(self.packet, data)?;
-        self.write_framed(framed, payload_len, already_busy)
-    }
-
     /// Write selected bytes using one already-observed busy state.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn write_owned_with_busy_snapshot(
         &mut self,
         data: Vec<u8>,
@@ -1945,7 +1825,7 @@ impl Port {
     }
 
     /// Prepare an OS-port write whose worker remains dormant until commit.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn prepare_owned_with_busy_snapshot(
         &self,
         data: Vec<u8>,
@@ -2077,7 +1957,7 @@ impl Port {
     }
 
     /// Write owned bytes while retaining an exact selected send return.
-    #[cfg(all(feature = "term-heap-kernel-migration", test))]
+    #[cfg(test)]
     pub(crate) fn write_owned_return(
         &mut self,
         data: Vec<u8>,
@@ -2088,7 +1968,7 @@ impl Port {
     }
 
     /// Write owned bytes while retaining a selected return under one busy read.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn write_owned_return_with_busy_snapshot(
         &mut self,
         data: Vec<u8>,
@@ -2153,12 +2033,11 @@ impl Port {
     ) -> Result<PortWrite, PortWriteFailure> {
         let queued_len = framed.len() as u64;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let order = Arc::clone(&self.selected_write_order);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let mut admitted_turn =
             (!already_busy).then(|| PreparedSelectedPortWriteTurn::new().commit(&order));
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let deferred_turn = already_busy.then(PreparedSelectedPortWriteTurn::new);
 
         let limits = self.busy_limits;
@@ -2227,13 +2106,12 @@ impl Port {
                 }
             }
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             let mut turn = admitted_turn.take().unwrap_or_else(|| {
                 deferred_turn
                     .expect("a busy selected command retains its turn")
                     .commit(&order)
             });
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             turn.wait().await;
             let mut guard = stdin_arc.lock().await;
             let result = match guard.as_mut() {
@@ -2291,15 +2169,11 @@ impl Port {
             {
                 busy_notify.notify_waiters();
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             drop(turn);
             result
         };
 
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let outcome = dreamvm_bif_inet::trap_io_build(fut, PortWriteCompletion::into_term)?;
-
-        #[cfg(feature = "term-heap-kernel-migration")]
         let outcome = SelectedPortWriteOutcome::Command(
             dreamvm_resources::native_trap::trap_future_resume_host(
                 fut,
@@ -2395,7 +2269,7 @@ impl Port {
     /// The final scheduler owner may be dropped without a currently entered
     /// runtime. The admitting handle remains the exact executor for the
     /// reader and writer tasks that own this port's descriptors.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn close_on_admitting_runtime(&mut self) {
         let handle = self.close_handle.clone();
         self.close(&handle);
@@ -2434,7 +2308,6 @@ impl Port {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_port_command_badarg_recipe() -> Box<dyn dreamvm_error::ResumeRecipe + Send> {
     dreamvm_error::resume::raise_build(dreamvm_error::Class::Error, |builder| {
         let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;
@@ -2446,49 +2319,8 @@ fn selected_port_command_badarg_recipe() -> Box<dyn dreamvm_error::ResumeRecipe 
 // Packet-mode stdin framing
 // ---------------------------------------------------------------------------
 
-/// Prepend the big-endian packet length header to an outgoing command payload.
-///
-/// In `{packet, 1 | 2 | 4}` mode OTP's `outputv` prepends a `pb`-byte big-endian
-/// length header. `Raw` and `Line` modes write the payload unframed. A payload
-/// whose length does not fit the header width returns `badarg` (OTP fails the
-/// port with `EINVAL`; see [`Port::write`] for the deviation note).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn frame_packet_output(mode: PacketMode, payload: &[u8]) -> Result<Vec<u8>, Exception> {
-    frame_packet_output_owned(mode, payload.to_vec())
-}
-
-/// Frame an owned payload in place, retaining its allocation when capacity
-/// permits and always retaining it for raw and line modes.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn frame_packet_output_owned(mode: PacketMode, mut payload: Vec<u8>) -> Result<Vec<u8>, Exception> {
-    let pb = match mode {
-        PacketMode::Raw | PacketMode::Line(_) => return Ok(payload),
-        PacketMode::N1 => 1usize,
-        PacketMode::N2 => 2,
-        PacketMode::N4 => 4,
-    };
-    let len = payload.len();
-    // OTP: `(pb == 2 && len > 0xffff) || (pb == 1 && len > 0xff)` -> EINVAL.
-    // packet-4 covers the full 32-bit range, so only 1/2 can overflow here.
-    let max = match pb {
-        1 => 0xff,
-        2 => 0xffff,
-        _ => u32::MAX as usize,
-    };
-    if len > max {
-        return Err(Exception::badarg_no_interner());
-    }
-    // Big-endian header: the low `pb` bytes of the 32-bit length.
-    let be = (len as u32).to_be_bytes();
-    payload.reserve(pb);
-    payload.resize(len + pb, 0);
-    payload.copy_within(..len, pb);
-    payload[..pb].copy_from_slice(&be[4 - pb..]);
-    Ok(payload)
-}
-
 /// Prepare selected packet framing before output accounting changes.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn frame_packet_output_owned_selected(
     mode: PacketMode,
     mut payload: Vec<u8>,
@@ -2498,7 +2330,7 @@ fn frame_packet_output_owned_selected(
 }
 
 /// Fallible in-place framing retains the exact unframed source on refusal.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn frame_packet_output_in_place_selected(
     mode: PacketMode,
     payload: &mut Vec<u8>,
@@ -2555,7 +2387,7 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
-    #[cfg(feature = "term-heap-kernel-migration")] profile: Option<&PortReaderProfile>,
+    profile: Option<&PortReaderProfile>,
 ) -> Option<Vec<PortMessage>> {
     match mode {
         PacketMode::Raw => read_raw(
@@ -2565,7 +2397,6 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
             bytes_in,
             pending_messages,
             io_accounting,
-            #[cfg(feature = "term-heap-kernel-migration")]
             profile,
         )
         .await
@@ -2577,7 +2408,6 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
             bytes_in,
             pending_messages,
             io_accounting,
-            #[cfg(feature = "term-heap-kernel-migration")]
             profile,
             1,
         )
@@ -2590,7 +2420,6 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
             bytes_in,
             pending_messages,
             io_accounting,
-            #[cfg(feature = "term-heap-kernel-migration")]
             profile,
             2,
         )
@@ -2603,7 +2432,6 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
             bytes_in,
             pending_messages,
             io_accounting,
-            #[cfg(feature = "term-heap-kernel-migration")]
             profile,
             4,
         )
@@ -2617,7 +2445,6 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
                 bytes_in,
                 pending_messages,
                 io_accounting,
-                #[cfg(feature = "term-heap-kernel-migration")]
                 profile,
                 max,
             )
@@ -2640,12 +2467,12 @@ async fn read_raw<R: AsyncRead + Unpin>(
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
-    #[cfg(feature = "term-heap-kernel-migration")] profile: Option<&PortReaderProfile>,
+    profile: Option<&PortReaderProfile>,
 ) -> bool {
     let mut buf = vec![0u8; 4096];
     loop {
         let read = stdout.read(&mut buf).await;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _activity = if let Some(profile) = profile {
             let Some(activity) = profile.start().await else {
                 return false;
@@ -2669,7 +2496,7 @@ async fn read_raw<R: AsyncRead + Unpin>(
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_profile_reader_tests {
     use super::*;
     use dreamvm_term::VmIdentityDomain;
@@ -2742,14 +2569,14 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
-    #[cfg(feature = "term-heap-kernel-migration")] profile: Option<&PortReaderProfile>,
+    profile: Option<&PortReaderProfile>,
     prefix_bytes: usize,
 ) -> bool {
     let mut hdr = vec![0u8; prefix_bytes];
     loop {
         // Read the length header.
         let header = stdout.read_exact(&mut hdr).await;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _header_activity = if let Some(profile) = profile {
             let Some(activity) = profile.start().await else {
                 return false;
@@ -2763,7 +2590,7 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return true,
             Err(_) => return true,
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         drop(_header_activity);
         // Decode big-endian length.
         let len = match prefix_bytes {
@@ -2775,7 +2602,7 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
         // Read exactly `len` data bytes.
         let mut data = vec![0u8; len];
         let payload = stdout.read_exact(&mut data).await;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _payload_activity = if let Some(profile) = profile {
             let Some(activity) = profile.start().await else {
                 return false;
@@ -2827,7 +2654,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
-    #[cfg(feature = "term-heap-kernel-migration")] profile: Option<&PortReaderProfile>,
+    profile: Option<&PortReaderProfile>,
     max: usize,
 ) -> Option<Vec<PortMessage>> {
     // `pending` accumulates bytes of the current (not-yet-terminated) line.
@@ -2857,7 +2684,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
 
     loop {
         let read = stdout.read(&mut buf).await;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let _activity = if let Some(profile) = profile {
             Some(profile.start().await?)
         } else {
@@ -2989,10 +2816,8 @@ fn port_exit_status(status: std::process::ExitStatus) -> i32 {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     use super::frame_packet_output_owned_selected as frame_packet_output_owned;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn frame_packet_output(
         mode: PacketMode,
         payload: &[u8],
@@ -4157,15 +3982,6 @@ mod tests {
         };
         dreamvm_resources::async_bif::clear_current_pid();
 
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let trapped_without_suspend = matches!(
-            out,
-            Ok(PortWrite {
-                outcome: NativeOutcome::Trap(_),
-                suspended: false
-            })
-        );
-        #[cfg(feature = "term-heap-kernel-migration")]
         let trapped_without_suspend = matches!(
             out,
             Ok(PortWrite {
@@ -4191,7 +4007,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_send_write_returns_exact_source_off_slot() {
         let handle = local_handle();
@@ -4230,7 +4045,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_send_write_rejection_returns_exact_source() {
         let handle = local_handle();
@@ -4263,7 +4077,6 @@ mod tests {
         assert_eq!(port.bytes_out.load(Ordering::Relaxed), 0);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_busy_send_write_installs_owned_return_trap() {
         let (handle, mut port) = busy_sink_port(39);
@@ -4387,11 +4200,7 @@ mod tests {
             write.suspended,
             "a write that finds the port busy must report OTP's ERTS_PORT_OP_BUSY"
         );
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let NativeOutcome::Trap(fut) = write.outcome else {
-            panic!("expected a Trap future for the suspended sender");
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let SelectedPortWriteOutcome::Command(
             dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(fut),
         ) = write.outcome
@@ -4425,11 +4234,7 @@ mod tests {
             port.write(b"hi")
         };
         dreamvm_resources::async_bif::clear_current_pid();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let NativeOutcome::Trap(fut) = trap.expect("on-slot write must trap").outcome else {
-            panic!("expected a Trap future for the suspended sender");
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let SelectedPortWriteOutcome::Command(
             dreamvm_resources::native_trap::SelectedTrapAdmission::Trap(fut),
         ) = trap.expect("on-slot write must trap").outcome
@@ -4445,19 +4250,7 @@ mod tests {
 
         // The suspended sender wakes, enqueues its retried command, and writes
         // to the sink.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let term = handle
-            .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(2), fut).await })
-            .expect("resumed sender must resolve, not time out")
-            .expect("resumed write must not raise");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_eq!(
-            term,
-            Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom")),
-            "a resumed port_command must resolve to true"
-        );
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         assert!(matches!(
             handle
                 .block_on(async {
@@ -4468,20 +4261,6 @@ mod tests {
         ));
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn port_write_completion_preserves_return_atoms() {
-        assert_eq!(
-            PortWriteCompletion::Success.into_term(),
-            Term::atom(erly_symbols::Atom::known("true"))
-        );
-        assert_eq!(
-            PortWriteCompletion::Error.into_term(),
-            Term::atom(erly_symbols::Atom::known("error"))
-        );
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_busy_close_wakes_without_enqueuing_the_suspended_command() {
         let (handle, mut port) = busy_sink_port(45);

@@ -75,7 +75,7 @@ dreamvm-ir = { path = "../dreamvm-ir" }
 # `erlang:open_port/2`, `port_command/2`, `port_close/1`, `port_connect/2`,
 # and `port_info/1,2` intercepts can reach the authoritative port state.
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
-dreamvm-port = { path = "../dreamvm-port", features = ["term-heap-kernel-migration"] }
+dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 # error_logger:get_format_depth/0 + limit_term/1 live-depth refresh: the logging
 # backend holds the `error_logger_format_depth` singleton those BIFs read, but
