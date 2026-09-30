@@ -27,17 +27,15 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_messaging::Dest;
 use dreamvm_messaging::{IntoDest, ProcessEffectError, ProcessMonitor, ReplyTo, Request};
 use dreamvm_nif::{ConvError, Decode, Encode, OwnedTerm};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
 #[cfg(test)]
 use dreamvm_node_substrate::HostOpSender;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMonitorTarget, HostOp, SubstrateError};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_node_substrate::{SelectedHostSendSource, SelectedNativeExitSource, SendDest};
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
@@ -138,7 +136,7 @@ impl<'a> ServiceContext<'a> {
     /// Returns [`ProcessEffectError::UnroutableDestination`] for `global` or
     /// `via` destinations and [`ProcessEffectError::VmStopped`] when the
     /// scheduler cannot accept the source.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn send(
         &mut self,
         destination: impl IntoDest,
@@ -249,7 +247,7 @@ impl<'a> ServiceContext<'a> {
     }
 
     /// Queue a selected one-shot timer from a scheduler-prepared source.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn start_timer<T>(
         &mut self,
         destination: impl IntoDest,
@@ -263,7 +261,7 @@ impl<'a> ServiceContext<'a> {
     }
 
     /// Queue a selected one-shot timer which delivers the bare message.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn send_after<T>(
         &mut self,
         destination: impl IntoDest,
@@ -286,14 +284,13 @@ impl<'a> ServiceContext<'a> {
     /// Returns [`ProcessEffectError::VmStopped`] after the VM closes its
     /// effect lane.
     pub fn cancel_timer(&mut self, timer: &DreamRef) -> Result<(), ProcessEffectError> {
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         self.host_op_tx
             .send_selected_native_timer_access(self.service_pid.clone(), timer.clone(), true, None)
             .map_err(|_| ProcessEffectError::VmStopped)?;
         Ok(())
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn arm_timer<T>(
         &mut self,
         destination: impl IntoDest,
@@ -402,7 +399,7 @@ pub enum TypedCallReply<R> {
     /// exact reason cannot be built or admitted, the runtime attempts to
     /// submit a `system_limit` terminal and skips the callback because its
     /// reason was never made available.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     DefaultBadCall {
         /// Exact unmatched request owner.
@@ -455,13 +452,13 @@ impl<R> TypedCallReply<R> {
     }
 
     /// Reply and stop with an exact selected reason owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn stop(reply: R, reason: OwnedTerm) -> Self {
         Self::Stop { reply, reason }
     }
 
     /// Stop without replying, retaining the exact selected reason owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn stop_no_reply(reason: OwnedTerm) -> Self {
         Self::StopNoReply { reason }
     }
@@ -491,7 +488,7 @@ pub enum TypedAction {
 
 impl TypedAction {
     /// Stop the selected service with an exact canonical reason owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn stop(reason: OwnedTerm) -> Self {
         Self::Stop { reason }
     }
@@ -548,7 +545,6 @@ impl TypedReplyRouter {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn spawn<R: Encode + Send + 'static>(&self, reply_to: ReplyTo, reply: TypedDeferredReply<R>) {
         let sink = self.sink(reply_to);
         let exit_route = sink.host_op_tx.auxiliary_exit_route(&sink.service_pid);
@@ -577,7 +573,7 @@ struct TypedReplySink {
 }
 
 impl TypedReplySink {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn reply<R: Encode + Send + 'static>(self, reply: R) {
         let mut tx =
             self.host_op_tx
@@ -597,7 +593,7 @@ pub struct TypedReplyContext {
 }
 
 impl TypedReplyContext {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn defer<R: Encode + Send + 'static>(self, reply: TypedDeferredReply<R>) {
         self.router.spawn(self.reply_to, reply);
     }
@@ -611,7 +607,6 @@ impl TypedReplyContext {
 #[derive(Debug)]
 pub enum NoMessage {}
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Decode for NoMessage {
     type State = core::convert::Infallible;
 
@@ -659,7 +654,6 @@ pub enum TypedCallDispatch<S> {
     Continue {
         state: S,
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         reply: Option<SelectedTypedReply>,
         timeout: Option<Duration>,
         hibernate: bool,
@@ -668,26 +662,22 @@ pub enum TypedCallDispatch<S> {
         state: S,
         reason: OwnedTerm,
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         reply: Option<SelectedTypedReply>,
     },
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     Unmatched {
         state: S,
         reply: TypedReplyContext,
         request: OwnedTerm,
     },
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     DefaultBadCall { state: S, request: OwnedTerm },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedTypedReply {
     publish: Box<dyn FnOnce(&mut DreamSubstrateTx) + Send + 'static>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedTypedReply {
     fn new<R: Encode + Send + 'static>(context: TypedReplyContext, reply: R) -> Self {
         Self {
@@ -711,7 +701,7 @@ impl SelectedTypedReply {
 pub trait CallSet<S> {
     /// Decode and dispatch one selected owned call without exposing a raw
     /// execution term to the host task.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn dispatch_owned(
         state: S,
         request: OwnedTerm,
@@ -732,7 +722,7 @@ where
     R::Reply: Send + 'static,
     S: HandleCall<R>,
 {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn dispatch_owned(
         mut state: S,
         request: OwnedTerm,
@@ -769,7 +759,7 @@ where
     S: HandleCall<Head>,
     Tail: CallSet<S>,
 {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn dispatch_owned(
         mut state: S,
         request: OwnedTerm,
@@ -796,7 +786,7 @@ where
 }
 
 impl<S> CallSet<S> for NoMessage {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn dispatch_owned(
         state: S,
         request: OwnedTerm,
@@ -892,7 +882,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
     /// installs `{bad_call, Request}` before invoking `terminate`; a bounded
     /// construction failure instead attempts a `system_limit` terminal and
     /// does not invoke `terminate` without the exact reason.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn handle_foreign_call(
         &mut self,
         request: OwnedTerm,
@@ -902,7 +892,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Handle one selected cast payload that did not match the declared type.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn handle_foreign_cast(
         &mut self,
         _message: OwnedTerm,
@@ -912,7 +902,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Handle one selected info message that did not match the declared type.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn handle_foreign_info(
         &mut self,
         _message: OwnedTerm,
@@ -922,7 +912,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Return an owned selected state value for `sys:get_state`.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn inspect_state(&self) -> Option<OwnedTerm> {
         None
     }
@@ -996,7 +986,6 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
         T::trap_exit()
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn terminate(reason: EtfTerm, state: Self::State) {
         drop((reason, state));
         unreachable!("selected typed termination uses the owned HostedDriver terminal")
@@ -1017,7 +1006,6 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
         unreachable!("typed info is dispatched by the direct DREAM-term driver")
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn handle_sys(state: Self::State, message: SystemMessage) -> SysReply<Self::State> {
         drop((state, message));
         unreachable!("selected typed system messages use the owned HostedDriver classifier")
@@ -1034,7 +1022,6 @@ impl<T: TypedHibernate> Hibernate for TypedAdapter<T> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm> {
         T::resume(dormant.service)
             .map(|service| TypedState {
@@ -1084,7 +1071,6 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
         ContinueControl::Continue(state)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn serve_one_owned(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
@@ -1105,7 +1091,6 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
         unreachable!("typed services do not expose init continue callbacks")
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn terminate_from_vm_exit(
         _tx: &mut DreamSubstrateTx,
         _pid: &DreamPid,
@@ -1119,7 +1104,6 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
     fn shutdown(_tx: &mut DreamSubstrateTx, _pid: &DreamPid, state: Self::State) {
         let mut context = ServiceContext::new(&state.reply_router);
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let reason = OwnedTerm::portable_atom(Atom::known("shutdown"));
         state.service.terminate(reason, &mut context);
     }
@@ -1135,7 +1119,6 @@ impl<T: TypedHibernate> HostedHibernateDriver for TypedDriver<T> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn resume(
         dormant: Self::Dormant,
     ) -> Result<Self::State, crate::gen_server_host::SelectedHostedExitReason> {
@@ -1341,7 +1324,7 @@ where
 /// [`spawn_typed_gen_server`] instead.
 #[doc(hidden)]
 #[doc(hidden)]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn dispatch_call_reply<R: Encode + Send + 'static, S>(
     reply: TypedCallReply<R>,
     state: S,
@@ -1410,7 +1393,6 @@ fn dispatch_call_reply<R: Encode + Send + 'static, S>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn decode_selected_owned<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T), OwnedTerm> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
@@ -1442,7 +1424,6 @@ fn decode_selected_owned<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T),
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tuple_field(source: OwnedTerm, field: usize) -> Result<OwnedTerm, OwnedTerm> {
     let path = match dreamvm_term::OwnedTermRolePath::root().tuple_field(field) {
         Ok(path) => path,
@@ -1458,7 +1439,6 @@ fn selected_tuple_field(source: OwnedTerm, field: usize) -> Result<OwnedTerm, Ow
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 async fn serve_typed_owned<T: TypedGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
@@ -1577,7 +1557,6 @@ async fn serve_typed_owned<T: TypedGenServer>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 async fn apply_call_dispatch<T: TypedGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
@@ -1671,7 +1650,6 @@ async fn apply_call_dispatch<T: TypedGenServer>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn apply_action<T: TypedGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
@@ -1718,7 +1696,7 @@ fn apply_action<T: TypedGenServer>(
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_decode_tests {
     use std::cell::Cell;
     use std::rc::Rc;

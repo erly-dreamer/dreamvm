@@ -1,7 +1,5 @@
 //! Final selected BIF composition retains every supported provider family.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use dreamvm_term::{BifRef, BifResolver};
 
 fn atom(name: &str) -> erly_symbols::Atom {

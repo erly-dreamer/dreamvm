@@ -7,11 +7,10 @@ license.workspace = true
 description = "Runtime integration for embedding DREAM and hosting Rust services as BEAM processes"
 
 [features]
-default = ["beam", "term-heap-kernel-migration"]
+default = ["beam"]
 native-processes = [
     "dreamvm-rust-process/native-processes",
     "dreamvm-sched/native-processes",
-    "term-heap-kernel-migration",
 ]
 beam = [
     "native-processes",
@@ -36,13 +35,6 @@ beam = [
     "dreamvm-ets/term-heap-kernel-migration",
     "dreamvm-logging/term-heap-kernel-migration",
 ]
-term-heap-kernel-migration = [
-    "dreamvm-fiber/term-heap-kernel-migration",
-    "dreamvm-node-substrate/term-heap-kernel-migration",
-    "dreamvm-process/term-heap-kernel-migration",
-    "dreamvm-resources/term-heap-kernel-migration",
-    "dreamvm-sched/term-heap-kernel-migration",
-]
 # Test-only forwarding for active selected scheduler composition tests. The
 # production host runtime does not inspect scheduler internals.
 test-observability = ["beam", "dreamvm/test-observability"]
@@ -64,9 +56,9 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 # - dreamvm-etf (layer 5): etf_to_dream / dream_to_etf at the mailbox boundary.
 # - dreamvm-process (layer 7): PidGenerator the DreamSubstrateTx mints from.
 # - dreamvm-term (already a dep): the RustProcess::handle_message term surface.
-dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
+dreamvm-node-substrate = { path = "../dreamvm-node-substrate", features = ["term-heap-kernel-migration"] }
 dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-process = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
 # The Node handle's typed surface. The codec encodes eval arguments, process
 # handles, and messages, then decodes replies into Rust values. `dreamvm-sched`
 # already depends on it, so the layer-8 -> codec edge is downward and acyclic.
@@ -89,7 +81,7 @@ dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon", optional = true }
 # serve loop. Lives in dreamvm-resources (layer 5) so this host (8) and the BIF
 # surface (6) reach the same queue without an upward edge. Downward + acyclic
 # (resources does not name host-runtime) -- verified by `cargo xtask check-layers`.
-dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
 # The one production host-runtime (8) -> sched (7) edge: `install_file_server_2`
 # boots a SupervisedFileHost into a live Scheduler (new + spawn_rust_process +
 # start + install_rust_host). Downward + acyclic (sched does not name
@@ -97,10 +89,10 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # adapter stays scheduler-agnostic (push-only over the HostOp channel); the
 # install helper is the deliberate exception, since booting a host needs the
 # Scheduler it installs into.
-dreamvm-sched = { path = "../dreamvm-sched", default-features = false }
+dreamvm-sched = { path = "../dreamvm-sched", default-features = false, features = ["term-heap-kernel-migration"] }
 # The fiber tier (v0.8 D3): the Fiber handle + FiberFuture::from_body the
 # ProcessSpec::fiber factory wraps a body into.
-dreamvm-fiber = { path = "../dreamvm-fiber" }
+dreamvm-fiber = { path = "../dreamvm-fiber", features = ["term-heap-kernel-migration"] }
 # ADR 0015 C4 code-host install: `install_code_host` snapshots the loaded
 # module set (LoadedFilename / source_path) from the Scheduler's CodeServer to
 # build the host's read-only `get_object_code` / `all_loaded` answer table.

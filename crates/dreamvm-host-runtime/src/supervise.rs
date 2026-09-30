@@ -60,9 +60,7 @@ impl HostExitRoute {
             role: self.role,
             outcome,
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _ = self.effects.send(op);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if let Err(rejected) = self.effects.send_recovering(op) {
             rejected.into_op().reject_process_gone();
         }
@@ -80,21 +78,10 @@ pub(crate) struct HostTaskPanic {
     pub payload: dreamvm_resources::RustPanicMessage,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn supervised_panic_outcome(
     message: dreamvm_resources::RustPanicMessage,
 ) -> SupervisedHostTaskOutcome {
     SupervisedHostTaskOutcome::Panicked { message }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn supervised_panic_outcome(
-    message: dreamvm_resources::RustPanicMessage,
-) -> SupervisedHostTaskOutcome {
-    let reason = dreamvm_resources::rust_panic_reason(message.as_str());
-    SupervisedHostTaskOutcome::Panicked {
-        reason: dreamvm_term::OffHeapTerm::detach(&reason),
-    }
 }
 
 /// Spawn `fut` on `runtime` as a supervised VM-owned task.

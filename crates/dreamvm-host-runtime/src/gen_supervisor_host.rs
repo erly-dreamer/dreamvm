@@ -29,13 +29,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_etf::dream_to_etf;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_etf::owned_to_etf;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_node_substrate::HostOp;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_node_substrate::SelectedNativeExitSource;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostExitControl, HostMailbox, SubstrateError};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
@@ -44,11 +40,10 @@ use dreamvm_sched::{
     ActiveChildReceipt, ChildAdmission, ChildPlan, ChildSeat, ChildSpawnError, ProcessLinkWitness,
     ResidentChildSpawner, ResidentRuntimeReceiver, Scheduler, SpawnChildRequest,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term as DreamTerm;
+
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServerError;
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent, try_from_down_object};
@@ -72,10 +67,6 @@ pub(crate) type DynamicChildLowerer =
 
 const SUPERVISOR_COMMAND_CAPACITY: usize = 32;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type SupervisorMailboxTerm = dreamvm_term::OffHeapTerm;
-
-#[cfg(feature = "term-heap-kernel-migration")]
 type SupervisorMailboxTerm = OwnedTerm;
 
 pub(crate) struct ReadyProcess {
@@ -560,18 +551,10 @@ impl RustProcess for SupervisedSupervisor {
         Some(self.pending.clone())
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self
-            .inbound_tx
-            .send(self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg)));
-        Vec::new()
-    }
-
     /// Move one selected mailbox owner into the supervisor task. Every
     /// channel-close, cancellation, and tree-stop path retires queued owners
     /// when the receiver drops.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()
@@ -885,20 +868,10 @@ async fn spawn_child_via_scheduler(
             match ack {
                 Ok(InitAck::Ready) => Ok(()),
                 Ok(InitAck::Failed {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    reason,
+
                     cleanup,
                 }) => {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        if let Some(cleanup) = cleanup {
-                            cleanup.wait().await;
-                        }
-                        Err(SupervisorChildStartError::Spawn {
-                            source: SpawnError::InitFailed { reason },
-                        })
-                    }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     {
                         let cleanup = cleanup.ok_or(SupervisorChildStartError::Spawn {
                             source: SpawnError::InitInterrupted,
@@ -1282,32 +1255,8 @@ impl TreeExitMode {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn final_reason(self) -> DreamTerm {
-        match self {
-            Self::Shutdown => exit_atom("shutdown"),
-            Self::Killed => exit_atom("killed"),
-        }
-    }
 }
 
-/// Exit the supervisor after its owned tree has settled.
-///
-/// Restart-intensity exhaustion and ordinary parent shutdown expose
-/// `shutdown`. A controlled `kill` request exposes `killed`, matching the
-/// direct `exit(Pid, kill)` result after the bridge has recursively released
-/// the non-linked Rust subtree.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn stop_supervisor(host_op_tx: &RuntimeHostEffects, supervisor_pid: &DreamPid, mode: TreeExitMode) {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let reason = dreamvm_term::OffHeapTerm::detach(&mode.final_reason());
-    let _ = host_op_tx.send(HostOp::TerminateLocal {
-        pid: supervisor_pid.clone(),
-        reason: Some(reason),
-    });
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn stop_supervisor(host_op_tx: &RuntimeHostEffects, supervisor_pid: &DreamPid, mode: TreeExitMode) {
     let source = match mode {
         TreeExitMode::Shutdown => SelectedNativeExitSource::stop(Atom::known("shutdown")),
@@ -1317,11 +1266,6 @@ fn stop_supervisor(host_op_tx: &RuntimeHostEffects, supervisor_pid: &DreamPid, m
     {
         crate::retire_selected_native_exit_source(source);
     }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn exit_atom(name: &'static str) -> DreamTerm {
-    DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(Atom::known(name), 0, 0))
 }
 
 /// Terminate the supervisor-owned Rust children in reverse start order.
@@ -1445,11 +1389,7 @@ async fn terminate_surviving_children(
 fn supervisor_mailbox_to_etf(
     term: SupervisorMailboxTerm,
 ) -> Result<EtfTerm, dreamvm_etf::EtfError> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        dream_to_etf(term.as_term())
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         owned_to_etf(term)
     }
@@ -1540,11 +1480,7 @@ async fn drive(
         let error = SupervisorStartError::Process {
             source: map_spawn_error(Box::new(error)),
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let cleanup = runtime_authority.fail_initialization_claim(
-            dreamvm_process::ExitReason::Abnormal(exit_atom("shutdown")),
-        );
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let cleanup = match runtime_authority
             .fail_initialization_claim(SelectedNativeExitSource::stop(Atom::known("shutdown")))
         {
@@ -1588,11 +1524,7 @@ async fn drive(
                 TreeExitMode::Shutdown,
             )
             .await;
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let cleanup = runtime_authority.fail_initialization_claim(
-                dreamvm_process::ExitReason::Abnormal(exit_atom("shutdown")),
-            );
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             let cleanup = match runtime_authority
                 .fail_initialization_claim(SelectedNativeExitSource::stop(Atom::known("shutdown")))
             {

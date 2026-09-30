@@ -24,18 +24,15 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_etf::dream_to_etf;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender, SubstrateQuery};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
+
 use erly_etf::Term as EtfTerm;
 use erly_global_host_core::GlobalHost;
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SubstrateEvent, try_from_down_object};
@@ -60,13 +57,10 @@ const GLOBAL_NAME_SERVER: &[u8] = b"global_name_server";
 /// [`Self::start`] receives the pid assigned by typed scheduler admission and
 /// launches the drive task.
 pub struct SupervisedGlobalHost {
-    /// The inbound bridge to the drive task: each mailbox message (a
-    /// `'$gen_call'` envelope, as a DREAM term) is forwarded here.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    inbound_tx: UnboundedSender<PendingMessage<OffHeapTerm>>,
+
     /// The selected inbound bridge retains the exact mailbox owner until the
     /// drive task consumes it for ETF conversion.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     inbound_tx: UnboundedSender<PendingMessage<OwnedTerm>>,
     pending: PendingMessageTracker,
 }
@@ -74,9 +68,7 @@ pub struct SupervisedGlobalHost {
 /// The receiver half of the inbound bridge, returned by
 /// [`SupervisedGlobalHost::new`] and consumed by [`SupervisedGlobalHost::start`].
 pub struct GlobalHostInbound {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    rx: UnboundedReceiver<PendingMessage<OffHeapTerm>>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
 }
 
@@ -174,26 +166,9 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
         Some(self.pending.clone())
     }
 
-    /// Forward an inbound mailbox term to the drive task.
-    ///
-    /// Both shapes the registry serves arrive here: a `'$gen_call'` envelope
-    /// and a `{'DOWN', ...}` from a registration monitor.
-    ///
-    /// Decoding, ETF conversion, and registry work stay on the Tokio task so the
-    /// scheduler does minimal work. A send failure means the drive task has
-    /// ended, so the message is dropped. Replies return through the
-    /// host-operation channel.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self
-            .inbound_tx
-            .send(self.pending.track(OffHeapTerm::detach(&msg)));
-        Vec::new()
-    }
-
     /// Move one selected mailbox owner to the drive task without rebuilding a
     /// raw process term or retaining a resident heap borrow across the channel.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()
@@ -329,10 +304,8 @@ impl GlobalRequest {
 /// [`GlobalHost::handle_event`] turns into the deletion of the registration
 /// whose holder died. Anything else is dropped.
 async fn drive(
-    #[cfg(not(feature = "term-heap-kernel-migration"))] mut inbound_rx: UnboundedReceiver<
-        PendingMessage<OffHeapTerm>,
-    >,
-    #[cfg(feature = "term-heap-kernel-migration")] mut inbound_rx: UnboundedReceiver<
+
+     mut inbound_rx: UnboundedReceiver<
         PendingMessage<OwnedTerm>,
     >,
     host_op_tx: HostOpSender,
@@ -370,11 +343,7 @@ async fn drive(
         let dream_term = dream_term.into_inner();
         // Convert the DREAM mailbox term to erly's etf::Term, then decode the
         // '$gen_call' envelope. A term that does not convert is dropped.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let Ok(etf_term) = dream_to_etf(dream_term.as_term()) else {
-            continue;
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let Ok(etf_term) = owned_to_etf(dream_term) else {
             continue;
         };
@@ -481,159 +450,4 @@ fn decode_monitor_down(etf: &EtfTerm) -> Option<SubstrateEvent> {
 /// Build an `erly_etf::Term` atom from a static ASCII name (reply tags).
 fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("static reply atom is valid"))
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use std::sync::Mutex;
-
-    use dreamvm_bif_erlang::BifTable;
-    use dreamvm_process::ExitReason;
-    use dreamvm_rust_process::RustProcess;
-    use dreamvm_sched::Scheduler;
-
-    use super::*;
-
-    /// Stands in for [`SupervisedGlobalHost`] with the tokio hop removed: it
-    /// keeps every term the scheduler delivers instead of forwarding it to a
-    /// drive task, so the test can feed the same terms to the registry itself.
-    struct RecordingHost {
-        received: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>>,
-    }
-
-    impl RustProcess for RecordingHost {
-        fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-            // Detached exactly as the real host detaches before handing a term
-            // to its drive task: `DreamTerm` is scheduler-local and `!Send`.
-            self.received
-                .lock()
-                .expect("recording host mutex")
-                .push(dreamvm_term::OffHeapTerm::detach(&msg));
-            Vec::new()
-        }
-    }
-
-    /// A registration whose holder dies is deleted, not leaked.
-    ///
-    /// The registry monitors every pid it registers; the drive loop turns the
-    /// resulting `{'DOWN', ...}` back into `GlobalHost::handle_event`, which
-    /// removes the entry (OTP `global`'s `del_name/2`). Without that route the
-    /// host still answers `whereis_name` correctly -- the `where/1` liveness
-    /// gate filters dead holders on the read path -- but `registered_names()`
-    /// keeps reporting them and the map grows for the node's lifetime.
-    ///
-    /// Everything here is real: a real `Scheduler` and resident store, the
-    /// real `DreamSubstrateTx`, the real erly `GlobalHost`, and the `DOWN`
-    /// term the scheduler itself produced when the holder exited. That the
-    /// term arrives at all is half the proof: it is delivered because the
-    /// registry monitors from the host's real, mailbox-backed pid, which is
-    /// what `GlobalHost::with_pid` binds. Only the drive task's channel hop is
-    /// elided, and that is a plain forward.
-    #[test]
-    fn monitor_down_deletes_the_registration_its_holder_held() {
-        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-
-        // The host's identity: a real process the scheduler folds signals into,
-        // exactly as `install_global_host` installs the supervisor. A pid
-        // minted by the substrate's `spawn_local` instead would have no
-        // resident seat, so the monitor below would have nowhere to
-        // deliver its DOWN.
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let host_pid = sched
-            .admit_root_rust_host(
-                RecordingHost {
-                    received: Arc::clone(&received),
-                },
-                RootRustHostConfig::new(SpawnOpts::default(), "global"),
-            )
-            .expect("test process capacity");
-
-        let svc_pid = sched.test_admit_resident(SpawnOpts::default());
-
-        // No query hatch: this test never asks the scheduler about liveness, and
-        // the push-only substrate answers `is_process_alive` without the
-        // blocking round-trip a single-threaded test cannot answer.
-        let mut tx = DreamSubstrateTx::with_self_pid(
-            sched.host_op_sender(),
-            sched.arc_pid_gen(),
-            sched.arc_atom_table(),
-            host_pid.clone(),
-        );
-        let mut host =
-            GlobalHost::<HostMailbox>::with_pid(host_pid.to_erly(), HostMailbox::resident());
-
-        let name = atom("my_service");
-        host.register_name(&mut tx, name.clone(), svc_pid.to_erly())
-            .expect("registering a fresh name to a live pid succeeds");
-        assert_eq!(host.registered_count(), 1, "the name is registered");
-
-        // Apply the queued HostOp::Monitor against the real table.
-        for _ in 0..8 {
-            let _ = sched.run_one();
-        }
-
-        sched.terminate_process(&svc_pid, ExitReason::Normal);
-
-        // Run until the holder's exit has been folded into a DOWN and handed
-        // to the host process.
-        let mut delivered = Vec::new();
-        for _ in 0..200 {
-            let _ = sched.run_one();
-            delivered = std::mem::take(&mut *received.lock().expect("recording host mutex"));
-            if !delivered.is_empty() {
-                break;
-            }
-        }
-        assert!(
-            !delivered.is_empty(),
-            "the holder's exit must deliver a DOWN to the host process"
-        );
-
-        let mut events = 0;
-        for msg in &delivered {
-            let etf = dream_to_etf(msg.as_term()).expect("a delivered term converts to ETF");
-            if let Some(event) = decode_monitor_down(&etf) {
-                host.handle_event(event);
-                events += 1;
-            }
-        }
-        assert_eq!(events, 1, "exactly one DOWN names the registration");
-
-        assert_eq!(
-            host.registered_count(),
-            0,
-            "the DOWN deletes the dead holder's registration"
-        );
-        assert!(
-            host.registered_names().is_empty(),
-            "no name survives its holder"
-        );
-    }
-
-    /// Terms this host does not act on are rejected, so the drive loop drops
-    /// them rather than mistaking one for a registry signal.
-    #[test]
-    fn decode_monitor_down_rejects_other_shapes() {
-        assert!(decode_monitor_down(&atom("hello")).is_none());
-        assert!(
-            decode_monitor_down(&EtfTerm::Tuple(vec![
-                atom("EXIT"),
-                atom("from"),
-                atom("normal"),
-            ]))
-            .is_none(),
-            "an EXIT is a supervisor signal, not a registry one"
-        );
-        assert!(
-            decode_monitor_down(&EtfTerm::Tuple(vec![
-                atom("DOWN"),
-                atom("not_a_ref"),
-                atom("process"),
-                atom("object"),
-                atom("normal"),
-            ]))
-            .is_none(),
-            "a DOWN whose tag is not a reference names no registration"
-        );
-    }
 }

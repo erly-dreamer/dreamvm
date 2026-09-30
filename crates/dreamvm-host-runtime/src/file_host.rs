@@ -33,22 +33,19 @@ use std::sync::mpsc::{
 };
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_etf::dream_to_etf;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_sched::SelectedFileDeviceReceiveSettlement;
 use dreamvm_sched::{
     FileDeviceServiceContext, FileDeviceServiceDriver, RootRustHostConfig, Scheduler,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
+
 use erly_file_host_core::{FileHost, FileHostConfig, FileHostError, FileRoot};
 use erly_node_substrate::{
     GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
@@ -60,10 +57,6 @@ use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, unbounded_channel as tokio_unbounded_channel,
 };
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type FileMailboxTerm = OffHeapTerm;
-
-#[cfg(feature = "term-heap-kernel-migration")]
 type FileMailboxTerm = OwnedTerm;
 
 /// The `RustProcess` that supervises the `file_server_2` drive task.
@@ -322,24 +315,10 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
         Some(self.pending.clone())
     }
 
-    /// Forward an inbound `'$gen_call'` envelope to the drive task.
-    ///
-    /// `msg` is the raw mailbox term delivered by `gen_server:call`. Decoding
-    /// and ETF conversion stay on the Tokio task so the scheduler does minimal
-    /// work. A send failure means the drive task has ended, so the message is
-    /// dropped. Replies return through the host-operation channel.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self
-            .inbound_tx
-            .send(self.pending.track(OffHeapTerm::detach(&msg)));
-        Vec::new()
-    }
-
     /// Move one selected server request into the drive task. Channel close and
     /// host teardown consume every queued owner through the ordinary pending
     /// message drop path.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()
@@ -403,11 +382,10 @@ pub struct FileDeviceDriver {
     /// Set once the lifecycle channel disconnects (the drive task ended).
     closed: bool,
     /// One selected message retained while its receive event settles.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pending_selected_message: Option<PendingSelectedFileDeviceMessage>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PendingSelectedFileDeviceMessage {
     pid: DreamPid,
     message: Option<OwnedTerm>,
@@ -425,7 +403,7 @@ impl FileDeviceDriver {
             device_msg_tx,
             devices: Vec::new(),
             closed: false,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             pending_selected_message: None,
         }
     }
@@ -463,7 +441,7 @@ impl FileDeviceDriver {
                 }
                 Ok(DeviceLifecycle::Terminated(pid)) => {
                     self.devices.retain(|p| p != &pid);
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     if self
                         .pending_selected_message
                         .as_ref()
@@ -490,43 +468,6 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
         std::any::type_name::<Self>()
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32 {
-        self.apply_lifecycle(context);
-
-        // Drain each live device pid's mailbox and ship every message to the
-        // tokio drive task, where `handle_device_event` serves it. Forget a pid
-        // the table no longer owns (the host `terminate_local`'d it on close /
-        // owner-DOWN and the scheduler reclaimed the slot). Count each forwarded
-        // message as the driver's reduction work for the R3 ledger.
-        let mut messages: u32 = 0;
-        let mut still_live = Vec::with_capacity(self.devices.len());
-        for pid in std::mem::take(&mut self.devices) {
-            if !context.mailbox_is_resident(&pid) {
-                // Slot gone (terminated): drop the pid.
-                continue;
-            }
-            while let Some(msg) = context.take_mailbox_message(&pid) {
-                // A closed device_msg channel means the drive task ended; stop
-                // draining (the next slot's apply_lifecycle sees the disconnect
-                // and marks us closed).
-                if self
-                    .device_msg_tx
-                    .send((pid.clone(), dreamvm_term::OffHeapTerm::detach(&msg)))
-                    .is_err()
-                {
-                    self.closed = true;
-                    break;
-                }
-                messages = messages.saturating_add(1);
-            }
-            still_live.push(pid);
-        }
-        self.devices = still_live;
-        messages
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32 {
         self.apply_lifecycle(context);
 
@@ -609,14 +550,12 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
         messages
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn take_pending_receive_settlement(&mut self) -> Option<SelectedFileDeviceReceiveSettlement> {
         self.pending_selected_message
             .as_mut()
             .and_then(|pending| pending.settlement.take())
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn restore_pending_receive_settlement(
         &mut self,
         settlement: SelectedFileDeviceReceiveSettlement,
@@ -630,7 +569,6 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
         pending.settlement = Some(settlement);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_pending_receive_settlement(&mut self) {
         let pending = self
             .pending_selected_message
@@ -995,11 +933,7 @@ fn serve_device_message(
 /// the immutable semantic graph directly and never reconstruct a raw DREAM
 /// term before the file callback consumes it.
 fn file_mailbox_to_etf(term: FileMailboxTerm) -> Result<erly_etf::Term, dreamvm_etf::EtfError> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        dream_to_etf(term.as_term())
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         owned_to_etf(term)
     }

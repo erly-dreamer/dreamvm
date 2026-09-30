@@ -4,7 +4,7 @@
 //! borrowed codec. This focused target keeps the selected owned codec active
 //! while running the same committed BEAM probe through a real scheduler.
 
-#![cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#![cfg(feature = "beam")]
 
 mod common;
 

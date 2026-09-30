@@ -189,15 +189,6 @@ fn colliding_pids_never_cross_vm_process_handles() {
     let destinations = HashSet::from([destination_a, destination_a_clone, destination_b]);
     assert_eq!(destinations.len(), 2);
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        let encoded = dreamvm_nif::encode_to_term(&process_a);
-        assert_eq!(
-            encoded.as_pid().expect("handle encodes as pid"),
-            process_a.pid()
-        );
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
     {
         let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&process_a)
             .unwrap_or_else(|_| panic!("a process handle must encode through its pid"));
@@ -517,7 +508,7 @@ fn dynamic_and_restart_factories_validate_each_fresh_process_spec() {
         .node()
         .spawn_supervisor_blocking(SupervisorSpec::new())
         .expect("spawn empty supervisor");
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         let recipe = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&supervisor)
             .unwrap_or_else(|_| panic!("a supervisor handle must delegate to its process pid"));

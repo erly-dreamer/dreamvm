@@ -75,8 +75,7 @@ only with `beam`. Selected reply, call, send, spawn, and process-home helpers
 remain available to a native-only VM.
 
 The optional `dreamvm` dependency has implicit defaults disabled. The ordinary
-host-runtime build selects the C1 term authority and forwards that choice
-through every feature-split direct dependency, including the embedded `dreamvm`
+host-runtime build fixes the canonical term authority in every direct dependency, including the embedded `dreamvm`
 facade, so one host runtime cannot link a different provider dispatch beside
 selected provider bodies.
 See the
@@ -171,13 +170,12 @@ composition, its indexed one-shot routes move exact owned replies and exit
 reasons into the gather channel. Arrival order never changes input order, and
 neither terminal is cloned or reconstructed through the legacy term family.
 
-In the default composition, `NodeDest::global` and `NodeDest::via` encode an
-arbitrary Rust name into `OwnedTerm` once. The selected composition accepts a
+`NodeDest::global` and `NodeDest::via` accept a
 completed `SelectedSemanticTermDocument`; an `Atom` converts directly for the
 common registry-name case. An open-ended selected `OwnedTerm` must first pass
 through `SelectedSemanticTermDocumentSession`, whose bounded projection keeps
 the exact owner on pending, capacity, and failure outcomes. This deliberate
-pre-1.0 feature-specific narrowing avoids a second raw or resident term
+pre-1.0 contract avoids a second raw or resident term
 authority.
 
 `NodeDest` keeps its representation private and exposes typed `as_*` accessors
@@ -219,8 +217,7 @@ ingress; only the cast's standard `'$gen_cast'` envelope differs. Generic
 `Node` and `ProcessHandle` send and cast payloads in that selected composition
 must implement `Encode + Send + 'static`. A process handle moves the payload
 once to its node, which remains the only authority that constructs the semantic
-source or gen-cast envelope. The default composition continues to require only
-`Encode` and constructs its detached term before ingress.
+source or gen-cast envelope.
 
 Encoding a `ProcessHandle` or `SupervisorHandle` passes its
 provenance-preserving `dreamvm_term::Pid` to the term provider. BEAM code sees
@@ -772,16 +769,15 @@ pids and registered names, plus the same pid lifecycle operations: `exit`,
 lifecycle operations are awaited; thread and fiber operations follow their
 homes' blocking-looking style. A link to a missing local pid returns
 `ProcessEffectError::NoProcess`.
-With `term-heap-kernel-migration`, async, thread, and fiber send, reply, and exit
-payloads must implement `Encode + Send + 'static`. The selected runtime moves
+Async, thread, and fiber send, reply, and exit payloads must implement
+`Encode + Send + 'static`. The runtime moves
 that one semantic source to the scheduler without a resident word, heap borrow,
 or prepared build plan. Borrowed payloads, `Rc` values, and thread-local
 encoders are therefore not accepted. Send and reply report enqueue errors only.
 Once accepted, the source owns its FIFO position; a later construction or
 publication failure exits the source process rather than retroactively changing
 the return value. Exit keeps an acknowledgement and can report a scheduler-side
-construction or publication failure. The default runtime continues to accept
-any `Encode` payload and encodes it before enqueue.
+construction or publication failure.
 An async link validates without publishing state, then queues its commit in the
 same poll that returns success. Dropping the pending future therefore creates
 no link. If the target exits between validation and commit, the source observes
@@ -837,8 +833,8 @@ removes the subscriber. The native-only runtime has no OS-signal watcher and
 returns `ProcessEffectError::SignalUnsupported`; it never reports success for a
 source that cannot deliver.
 
-Default process bodies return `Result<(), ExitReason>`. Selected async,
-thread, and fiber bodies return `Result<(), SelectedNativeExitSource>`; their
+Async, thread, and fiber bodies return
+`Result<(), SelectedNativeExitSource>`; their
 typed `stop` and `shutdown` payloads require `Encode + Send + 'static`. Panics
 are caught at native process boundaries and become abnormal exits. Every
 service and process home uses `SpawnError`: name collisions retain the existing
@@ -866,8 +862,7 @@ reaped before the error returns.
 
 ### BEAM runtime plumbing
 
-The `beam` feature adds link-time native child registration and adapters for
-runtime-owned OTP services:
+The `beam` feature adds adapters for runtime-owned OTP services:
 
 | Adapter | Responsibility |
 | --- | --- |
@@ -956,13 +951,10 @@ supervised task watchers before the old distribution identity can be reset.
 Static hosts keep their existing process-owned lifetime and do not expose that
 owner seam.
 
-`dreamvm:spawn_native/2,3` also crosses this assembly layer. Its erased
-spawner carries detached DREAM terms for both initialization and failure, so
-it does not serialize an in-memory VM operation through ETF or flatten a BEAM
-reason into text. `register_native_typed_gen_server!` decodes the constructor's
-input with the SDK codec and returns its encoded error unchanged. Raw
-`GenServer` and `NativeFiber` registrations convert the init term to ETF only
-at the callback boundary that declares `erly_etf::Term`.
+BEAM-triggered native child registration remains unavailable until its
+separate generated-execution authority cut. The replaced owning-term native
+spawn host and its inactive producer are deleted. Rust-authored services and
+process homes continue to start through their `Node` and supervision APIs.
 
 ## Ownership and lifecycle invariants
 

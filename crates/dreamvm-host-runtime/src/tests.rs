@@ -1404,34 +1404,14 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
                 "the exit targets the backing host pid"
             );
             assert_eq!(found_generation, generation);
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             match outcome {
                 SupervisedHostTaskOutcome::Panicked { message } => {
                     assert_eq!(message.as_str(), "boom with a route");
                 }
                 other => panic!("expected a selected panic payload, got {other:?}"),
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            match outcome {
-                SupervisedHostTaskOutcome::Panicked { reason } => {
-                    let elems = match reason.view() {
-                        dreamvm_term::ReprView::Tuple(elems) => elems,
-                        other => panic!("reason must be a tuple, got {other:?}"),
-                    };
-                    assert_eq!(elems.len(), 2);
-                    assert!(matches!(
-                        elems[0].view(),
-                        dreamvm_term::ReprView::Atom(atom)
-                            if atom.atom().as_str() == "rust_panic"
-                    ));
-                    assert!(matches!(
-                        elems[1].view(),
-                        dreamvm_term::ReprView::Binary(bytes)
-                            if bytes == b"boom with a route"
-                    ));
-                }
-                other => panic!("expected a default panic reason, got {other:?}"),
-            }
+
         }
         other => panic!("expected one exact supervised panic outcome, got {other:?}"),
     }

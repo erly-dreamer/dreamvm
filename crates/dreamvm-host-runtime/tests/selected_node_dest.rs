@@ -1,6 +1,6 @@
 //! Selected public `NodeDest` representation and resolver evidence.
 
-#![cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#![cfg(feature = "beam")]
 
 use std::collections::HashSet;
 

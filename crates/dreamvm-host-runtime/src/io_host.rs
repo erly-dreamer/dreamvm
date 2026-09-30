@@ -17,18 +17,15 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_etf::dream_to_etf;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_sched::{RootRustHostConfig, Scheduler};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
+
 use erly_io_host_core::{IoHost, IoRequest, IoSink};
 use erly_node_substrate::SubstrateEvent;
 use erly_symbols::Atom;
@@ -78,13 +75,10 @@ impl IoSink for BoxedSink {
 /// [`Self::start`] receives the pid assigned by typed scheduler admission and
 /// launches the drive task.
 pub struct SupervisedIoHost {
-    /// The inbound bridge to the drive task: each mailbox message (an
-    /// `{io_request, ...}` term) is forwarded here.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    inbound_tx: UnboundedSender<PendingMessage<OffHeapTerm>>,
+
     /// The selected inbound bridge retains the exact mailbox owner until the
     /// drive task consumes it for ETF conversion.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     inbound_tx: UnboundedSender<PendingMessage<OwnedTerm>>,
     pending: PendingMessageTracker,
 }
@@ -96,9 +90,7 @@ pub struct SupervisedIoHost {
 /// [`SupervisedIoHost`] into runtime ownership, so the drive task can launch
 /// once the supervisor pid is known.
 pub struct IoHostInbound {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    rx: UnboundedReceiver<PendingMessage<OffHeapTerm>>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
 }
 
@@ -201,24 +193,9 @@ impl dreamvm_rust_process::RustProcess for SupervisedIoHost {
         Some(self.pending.clone())
     }
 
-    /// Forward an inbound `{io_request, ...}` term to the drive task.
-    ///
-    /// We do NOT decode here: decoding + the etf conversion belong on the tokio
-    /// task, next to the host, so the scheduler thread does the least work. A
-    /// send failure means the drive task already ended (the host is shutting
-    /// down), so the message is dropped. Returns no inline replies: the reply
-    /// path is the `HostOp::Send` channel, not a `handle_message` return.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let _ = self
-            .inbound_tx
-            .send(self.pending.track(OffHeapTerm::detach(&msg)));
-        Vec::new()
-    }
-
     /// Move one selected mailbox owner to the drive task without rebuilding a
     /// raw process term or retaining a resident heap borrow across the channel.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let _ = self.inbound_tx.send(self.pending.track(msg));
         Vec::new()
@@ -283,10 +260,8 @@ pub fn install_io_host(
 /// own `register("group_leader", _)` (the duplicate registration that loses to
 /// the supervisor's earlier one -- see the module doc).
 async fn drive(
-    #[cfg(not(feature = "term-heap-kernel-migration"))] mut inbound_rx: UnboundedReceiver<
-        PendingMessage<OffHeapTerm>,
-    >,
-    #[cfg(feature = "term-heap-kernel-migration")] mut inbound_rx: UnboundedReceiver<
+
+     mut inbound_rx: UnboundedReceiver<
         PendingMessage<OwnedTerm>,
     >,
     host_op_tx: HostOpSender,
@@ -317,11 +292,7 @@ async fn drive(
         let dream_term = dream_term.into_inner();
         // Convert the DREAM mailbox term to erly's etf::Term. A term that does
         // not convert is dropped (a non-io_request info message gets no reply).
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let Ok(etf_term) = dream_to_etf(dream_term.as_term()) else {
-            continue;
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let Ok(etf_term) = owned_to_etf(dream_term) else {
             continue;
         };

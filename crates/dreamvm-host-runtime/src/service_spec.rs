@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_nif::Encode;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_nif::OwnedTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_node_substrate::SelectedNativeExitSource;
 use dreamvm_process::{PendingWorkLimits, SpawnOpts};
 use dreamvm_sched::ChildSpawnError;
@@ -26,15 +24,7 @@ mod sealed {
     pub trait Sealed<T> {}
 
     impl<T> Sealed<T> for T where T: crate::TypedGenServer {}
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    impl<T, E> Sealed<T> for Result<T, E>
-    where
-        T: crate::TypedGenServer,
-        E: dreamvm_nif::Encode,
-    {
-    }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     impl<T, E> Sealed<T> for Result<T, E>
     where
         T: crate::TypedGenServer,
@@ -53,14 +43,10 @@ mod sealed {
 /// separate constructors.
 #[doc(hidden)]
 pub trait IntoServiceInit<T>: sealed::Sealed<T> {
-    /// Produce the service or its exact encoded initialization reason.
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn into_service_init(self) -> Result<T, OwnedTerm>;
 
     /// Produce the service or a move-only reason for resident construction.
     #[doc(hidden)]
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     fn into_service_init(self) -> Result<T, SelectedNativeExitSource>;
 }
 
@@ -68,29 +54,12 @@ impl<T> IntoServiceInit<T> for T
 where
     T: TypedGenServer,
 {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn into_service_init(self) -> Result<T, OwnedTerm> {
-        Ok(self)
-    }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn into_service_init(self) -> Result<T, SelectedNativeExitSource> {
         Ok(self)
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl<T, E> IntoServiceInit<T> for Result<T, E>
-where
-    T: TypedGenServer,
-    E: Encode,
-{
-    fn into_service_init(self) -> Result<T, OwnedTerm> {
-        self.map_err(OwnedTerm::encode_owned)
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<T, E> IntoServiceInit<T> for Result<T, E>
 where
     T: TypedGenServer,
@@ -404,33 +373,12 @@ fn spawn_opts(pending_work_limits: PendingWorkLimits) -> SpawnOpts {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn hosted_owned_init_reason(reason: OwnedTerm) -> dreamvm_term::OffHeapTerm {
-    reason.into_off_heap()
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn hosted_owned_init_reason(
     reason: SelectedNativeExitSource,
 ) -> crate::gen_server_host::SelectedHostedInitReason {
     crate::gen_server_host::SelectedHostedInitReason::Native(reason)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn map_typed_child_boot_error(
-    error: crate::gen_server_host::ChildGenServerBootError<dreamvm_term::OffHeapTerm>,
-) -> ChildSpawnError {
-    match error {
-        crate::gen_server_host::ChildGenServerBootError::Init(reason) => {
-            Box::new(SpawnError::InitFailed {
-                reason: OwnedTerm::from_off_heap(reason),
-            })
-        }
-        crate::gen_server_host::ChildGenServerBootError::Admission(source) => source,
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn map_typed_child_boot_error(
     error: crate::gen_server_host::ChildGenServerBootError<dreamvm_nif::OwnedTerm>,
 ) -> ChildSpawnError {
@@ -442,21 +390,6 @@ pub(crate) fn map_typed_child_boot_error(
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn map_raw_child_boot_error(
-    error: crate::gen_server_host::ChildGenServerBootError<EtfTerm>,
-) -> ChildSpawnError {
-    match error {
-        crate::gen_server_host::ChildGenServerBootError::Init(reason) => {
-            Box::new(erly_genserver_core::GenServerError::<
-                dreamvm_node_substrate::SubstrateError,
-            >::InitFailed { reason })
-        }
-        crate::gen_server_host::ChildGenServerBootError::Admission(source) => source,
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn map_raw_child_boot_error(
     error: crate::gen_server_host::ChildGenServerBootError<dreamvm_nif::OwnedTerm>,
 ) -> ChildSpawnError {

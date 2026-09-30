@@ -21,9 +21,6 @@ use dreamvm_sched::{RunResult, Scheduler};
 use crate::Node;
 use crate::process_tier::{DEFAULT_THREAD_CEILING, ThreadTierPool};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type RuntimeIngressSender = tokio::sync::mpsc::Sender<HostOp>;
-#[cfg(feature = "term-heap-kernel-migration")]
 type RuntimeIngressSender = dreamvm_node_substrate::SelectedBoundedHostOpSender;
 
 /// Blocking-pool ceiling configured on DREAM-owned embedded runtimes.
@@ -979,16 +976,7 @@ impl SchedulerRuntime {
         let ack = QuiescenceAck::new();
         let mut marker = HostOp::QuiescenceFence { ack: ack.clone() };
         loop {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            match self.ingress_tx.try_send(marker) {
-                Ok(()) => break,
-                Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
-                    marker = returned;
-                    std::thread::yield_now();
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return None,
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             match self.ingress_tx.try_send(marker) {
                 Ok(()) => break,
                 Err(error) if error.is_full() => {
@@ -1334,7 +1322,7 @@ fn park_for_process_capacity_if_needed(_result: &RunResult, _scheduler: &mut Sch
     false
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn park_for_resident_action_if_needed(result: &RunResult, scheduler: &mut Scheduler) -> bool {
     if !matches!(
         result,
@@ -1346,7 +1334,7 @@ fn park_for_resident_action_if_needed(result: &RunResult, scheduler: &mut Schedu
     true
 }
 
-#[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+#[cfg(not (feature = "beam"))]
 fn park_for_resident_action_if_needed(_result: &RunResult, _scheduler: &mut Scheduler) -> bool {
     false
 }

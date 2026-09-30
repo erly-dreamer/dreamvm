@@ -133,15 +133,13 @@ mod handle;
 mod hibernate;
 #[cfg(feature = "beam")]
 mod io_host;
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-mod native_spawn_host;
+
 #[cfg(feature = "beam")]
 mod native_validation;
 #[cfg(feature = "beam")]
 mod net_kernel_host;
 mod node;
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-mod os_mon_host;
+
 mod process_tier;
 pub mod raw_gen_server;
 #[doc(hidden)]
@@ -221,7 +219,6 @@ pub(crate) enum RuntimeHostEffects {
     Resident(dreamvm_node_substrate::ResidentHostEffects),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_host_send_source(source: dreamvm_node_substrate::SelectedHostSendSource) {
     let Some(incident) = source.retire_with_incident() else {
         return;
@@ -233,7 +230,6 @@ fn retire_selected_host_send_source(source: dreamvm_node_substrate::SelectedHost
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_native_exit_source(source: dreamvm_node_substrate::SelectedNativeExitSource) {
     let Some(incident) = source.retire_with_incident() else {
         return;
@@ -245,7 +241,6 @@ fn retire_selected_native_exit_source(source: dreamvm_node_substrate::SelectedNa
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_node_reply_source(source: dreamvm_messaging::SelectedNodeReplySource) {
     let Some(incident) = source.retire_with_incident() else {
         return;
@@ -344,23 +339,7 @@ impl RuntimeHostEffects {
         };
         let resident = effects.pid();
         let op = match op {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Reply { from, to, msg } if &from == resident => {
-                ResidentHostOp::Reply { to, msg }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Send { from, dest, msg } if &from == resident => {
-                ResidentHostOp::Send { dest, msg }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::LargestProcessMemory { requester, tag } if &requester == resident => {
-                ResidentHostOp::LargestProcessMemory { tag }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::TerminateLocal { pid, reason } if &pid == resident => {
-                ResidentHostOp::TerminateSelf { reason }
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             HostOp::CompleteHostedExitOwned { pid } if &pid == resident => {
                 ResidentHostOp::CompleteHostedExitOwned
             }
@@ -405,52 +384,13 @@ impl RuntimeHostEffects {
                 signal,
                 ack,
             } if &subscriber == resident => ResidentHostOp::TrapSignal { signal, ack },
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::Exit {
-                from,
-                to,
-                reason,
-                ack,
-            } if &from == resident => ResidentHostOp::Exit { to, reason, ack },
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::ApplyMfa {
-                device_pid,
-                token,
-                module,
-                function,
-                args,
-            } if &device_pid == resident => ResidentHostOp::ApplyMfa {
-                token,
-                module,
-                function,
-                args,
-            },
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             HostOp::ApplyMfa {
                 device_pid,
                 token,
                 source,
             } if &device_pid == resident => ResidentHostOp::ApplyMfa { token, source },
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::ArmNativeTimer {
-                ref_,
-                dest,
-                after_ms,
-                msg,
-                wrapped,
-                deferred,
-                ack,
-            } => ResidentHostOp::ArmNativeTimer {
-                ref_,
-                dest,
-                after_ms,
-                msg,
-                wrapped,
-                deferred,
-                ack,
-            },
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CommitNativeTimer { ref_ } => ResidentHostOp::CommitNativeTimer { ref_ },
+
             HostOp::ArmSubstrateTimer {
                 owner,
                 dest,
@@ -465,22 +405,14 @@ impl RuntimeHostEffects {
                 wrapped,
                 ack,
             },
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CancelNativeTimer { ref_, ack } => {
-                ResidentHostOp::CancelNativeTimer { ref_, ack }
-            }
+
             HostOp::CancelSubstrateTimer { owner, ref_, ack } if &owner == resident => {
                 ResidentHostOp::CancelSubstrateTimer { ref_, ack }
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::ReadNativeTimer { ref_, ack } => ResidentHostOp::ReadNativeTimer { ref_, ack },
+
             _ => return Err(dreamvm_node_substrate::HostOpSendError),
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            effects.send(op)
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             effects.send_recovering(op).map_err(|rejected| {
                 rejected.into_op().reject_process_gone();
@@ -489,7 +421,6 @@ impl RuntimeHostEffects {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn send_selected_host_source(
         &self,
         subject: dreamvm_term::Pid,
@@ -505,7 +436,6 @@ impl RuntimeHostEffects {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_selected_native_timer_source(
         &self,
@@ -548,7 +478,6 @@ impl RuntimeHostEffects {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn send_selected_native_timer_commit(
         &self,
         subject: dreamvm_term::Pid,
@@ -563,7 +492,6 @@ impl RuntimeHostEffects {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn send_selected_native_timer_access(
         &self,
         subject: dreamvm_term::Pid,
@@ -587,7 +515,6 @@ impl RuntimeHostEffects {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn send_selected_native_exit_source(
         &self,
         subject: dreamvm_term::Pid,
@@ -602,7 +529,6 @@ impl RuntimeHostEffects {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn send_selected_reply_source(
         &self,
         subject: dreamvm_term::Pid,
@@ -635,7 +561,6 @@ impl RuntimeHostEffects {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn send_selected_exit_source(
         &self,
         subject: dreamvm_term::Pid,
@@ -664,11 +589,7 @@ impl RuntimeHostEffects {
 pub use gen_server_host::{SupervisedGenServer, spawn_gen_server, spawn_hibernating_gen_server};
 pub use hibernate::HibernateAfter;
 // Native child registration reached by `dreamvm:spawn_native/2,3`.
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-pub use native_spawn_host::{
-    NativeChildFactory, NativeChildStart, NativeChildStartError, NativeChildType, NativeFiber,
-    SchedulerNativeSpawner, install_native_spawner, raw_native_gen_server_init, spawn_native_fiber,
-};
+
 #[doc(hidden)]
 #[cfg(feature = "beam")]
 pub use native_validation::{NativeBootReport, validate_native_registrations};
@@ -854,9 +775,7 @@ pub use typed_gen_server::{
     TypedCallDispatch, TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate,
     TypedReplyContext,
 };
-#[doc(hidden)]
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-pub use typed_gen_server::{seat_registered_typed_gen_server, spawn_registered_typed_gen_server};
+
 // Run an OTP-style supervisor tree over Rust services.
 pub use gen_supervisor_host::{
     ChildFactory, PlannedChild, StartedChild, SupervisedChildSpec, SupervisedSupervisor,
@@ -918,12 +837,9 @@ pub use process_tier::{
 // Re-export the process `ExitReason` a tier body returns (`Result<(), ExitReason>`),
 // so authors reach it (and `ExitReasonExt`'s ergonomic constructors) from here.
 pub use dreamvm_messaging::{ProcessEffectError, ProcessMonitor};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use dreamvm_node_substrate::SelectedNativeExitSource;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dreamvm_process::ExitReason;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use process_tier::ExitReasonExt;
+
 // Re-export the io sink trait + decoded request enum so consumers can supply a
 // device backend. `IoSink` is the renderer the io device hands
 // each decoded `IoRequest` to.

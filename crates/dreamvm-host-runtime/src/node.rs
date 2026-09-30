@@ -50,7 +50,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use dreamvm_messaging::runtime::ReplyTarget;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_messaging::runtime::into_scoped_node_reply_source;
 
 use dreamvm_messaging::{ReplyScopeError, ReplyTo, Request};
@@ -60,7 +60,7 @@ use dreamvm_nif::imports::{
     AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportError, raised_import_error,
 };
 use dreamvm_nif::{BeamException, ConvError, Decode, Encode, OwnedTerm};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_nif::{
     OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession,
     SelectedDecodeProgress, SelectedEncodeContext, SelectedEncodeSource, SelectedNodeId,
@@ -69,14 +69,14 @@ use dreamvm_nif::{
 };
 
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDest};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_node_substrate::{
     OffVmCallSource, SelectedHostSendSource, SelectedOffVmCallRecipe,
     SelectedOffVmCallRecipeSealFailure,
 };
 use dreamvm_process::CompletionSender;
 pub use dreamvm_process::RegName as RegisteredNameOwner;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_process::SelectedEvalCompletion;
 use dreamvm_sched::{
     ActiveChildReceipt as ChildReceipt, ChildFactoryPanic, ChildPlan, ChildReadyClaim,
@@ -85,7 +85,7 @@ use dreamvm_sched::{
 };
 #[cfg(feature = "beam")]
 use dreamvm_sched::{ResidentChildSpawner, ResidentRuntime};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTermRolePath;
 
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
@@ -237,7 +237,7 @@ pub enum EvalError {
     /// reply. The runner has been cancelled (killed) if it started.
     Timeout,
     /// Selected argument/result construction exhausted its bounded workspace.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     EncodingUnavailable,
     /// The MFA raised. Class, reason, and stacktrace are preserved as detached
     /// BEAM values.
@@ -268,7 +268,7 @@ impl std::fmt::Display for EvalError {
             ),
             Self::VmStopped => f.write_str("VM stopped before eval completed"),
             Self::Timeout => write!(f, "eval timed out (runner cancelled)"),
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::EncodingUnavailable => f.write_str("eval encoding workspace unavailable"),
             Self::Raised(exception) => write!(f, "eval raised {exception}"),
             Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
@@ -833,7 +833,6 @@ impl std::fmt::Debug for SupervisorHandle {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Encode for SupervisorHandle {
     fn encode_selected<'build>(
         &self,
@@ -959,13 +958,12 @@ impl ProcessHandle {
             return Err(WaitError::VmStopped);
         }
         match rx.await {
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Ok(Err(reason)) => {
                 cancellation.disarm();
                 Ok(reason)
             }
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             Ok(Ok(completion)) => {
                 cancellation.disarm();
                 Err(WaitError::UnexpectedCompletion(completion))
@@ -1025,13 +1023,12 @@ impl ProcessHandle {
                 return Err(WaitError::VmStopped);
             }
             match rx.recv() {
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Ok(Err(reason)) => {
                     cancellation.disarm();
                     Ok(reason)
                 }
 
-                #[cfg(feature = "term-heap-kernel-migration")]
                 Ok(Ok(completion)) => {
                     cancellation.disarm();
                     Err(WaitError::UnexpectedCompletion(completion))
@@ -1079,13 +1076,12 @@ impl ProcessHandle {
                 }
             }
             match deadline.recv(&rx) {
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 Ok(Err(reason)) => {
                     cancellation.disarm();
                     Ok(reason)
                 }
 
-                #[cfg(feature = "term-heap-kernel-migration")]
                 Ok(Ok(completion)) => {
                     cancellation.disarm();
                     Err(WaitError::UnexpectedCompletion(completion))
@@ -1148,7 +1144,7 @@ impl ProcessHandle {
 
     /// Selected counterpart that moves one thread-safe semantic value to this
     /// process without constructing a term in the forwarding handle.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub async fn send<T>(&self, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -1182,7 +1178,7 @@ impl ProcessHandle {
     /// Selected blocking counterpart that moves one thread-safe semantic
     /// value to this process without constructing a term in the forwarding
     /// handle.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn send_blocking<T>(&self, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -1208,7 +1204,7 @@ impl ProcessHandle {
 
     /// Selected counterpart that moves one thread-safe semantic value to this
     /// process and leaves gen-cast envelope construction to [`Node`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub async fn cast<T>(&self, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -1219,7 +1215,7 @@ impl ProcessHandle {
     /// Selected blocking counterpart that moves one thread-safe semantic
     /// value to this process and leaves gen-cast envelope construction to
     /// [`Node`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn cast_blocking<T>(&self, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -1272,7 +1268,6 @@ impl std::hash::Hash for ProcessHandle {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Encode for ProcessHandle {
     fn encode_selected<'build>(
         &self,
@@ -1312,10 +1307,10 @@ enum NodeDestRepr {
     #[cfg(feature = "beam")]
     NameOnNode(Atom, NodeName),
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     Global(SelectedSemanticTermDocument),
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     Via(Atom, SelectedSemanticTermDocument),
 }
 
@@ -1341,7 +1336,7 @@ impl NodeDest {
 
     /// Address a process through `global:whereis_name/1` with one source-free
     /// selected semantic name.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[must_use]
     pub fn global(name: impl Into<SelectedSemanticTermDocument>) -> Self {
         Self(NodeDestRepr::Global(name.into()))
@@ -1349,7 +1344,7 @@ impl NodeDest {
 
     /// Address a process through `module:whereis_name/1` with one source-free
     /// selected semantic name.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[must_use]
     pub fn via(module: Atom, name: impl Into<SelectedSemanticTermDocument>) -> Self {
         Self(NodeDestRepr::Via(module, name.into()))
@@ -1384,7 +1379,7 @@ impl NodeDest {
     }
 
     /// Borrow the source-free name, when this is a selected `global` address.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[must_use]
     pub fn as_global(&self) -> Option<&SelectedSemanticTermDocument> {
         match &self.0 {
@@ -1395,7 +1390,7 @@ impl NodeDest {
 
     /// Borrow the registry module and source-free name, when this is a
     /// selected `via` address.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     #[must_use]
     pub fn as_via(&self) -> Option<(&Atom, &SelectedSemanticTermDocument)> {
         match &self.0 {
@@ -1815,7 +1810,7 @@ impl Node {
 
     /// Selected counterpart to [`Self::reply`] retaining the complete reply
     /// source until scheduler-local preparation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub async fn reply<T>(&self, reply_to: ReplyTo, value: T) -> Result<(), DetachedReplyError>
     where
         T: Encode + Send + 'static,
@@ -1840,7 +1835,7 @@ impl Node {
     }
 
     /// Selected blocking counterpart to [`Self::reply`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn reply_blocking<T>(&self, reply_to: ReplyTo, value: T) -> Result<(), DetachedReplyError>
     where
         T: Encode + Send + 'static,
@@ -1866,7 +1861,7 @@ impl Node {
     }
 
     /// Selected owned-source counterpart to [`Self::eval`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub async fn eval<T, A>(
         &self,
         module: &str,
@@ -1885,7 +1880,7 @@ impl Node {
     }
 
     /// Selected owned-source counterpart to [`Self::eval_mfa`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub async fn eval_mfa<T, A>(
         &self,
         target: &Mfa,
@@ -1909,7 +1904,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::eval_terms`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub async fn eval_terms(
         &self,
         module: &str,
@@ -1925,7 +1920,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::eval_terms_mfa`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub async fn eval_terms_mfa(
         &self,
         target: &Mfa,
@@ -1946,7 +1941,7 @@ impl Node {
         .await
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     async fn eval_outcome(
         &self,
         module: &str,
@@ -1959,7 +1954,7 @@ impl Node {
             .await
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     async fn eval_outcome_atoms(
         &self,
         module: Atom,
@@ -2006,7 +2001,7 @@ impl Node {
     }
 
     /// Selected owned-source counterpart to [`Self::eval_blocking`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub fn eval_blocking<T, A>(
         &self,
         module: &str,
@@ -2026,7 +2021,7 @@ impl Node {
     }
 
     /// Selected owned-source counterpart to [`Self::eval_mfa_blocking`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub fn eval_mfa_blocking<T, A>(
         &self,
         target: &Mfa,
@@ -2051,7 +2046,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::eval_terms_blocking`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub fn eval_terms_blocking(
         &self,
         module: &str,
@@ -2078,7 +2073,7 @@ impl Node {
     /// # Errors
     ///
     /// Returns the same [`EvalError`] variants as [`Self::eval_blocking`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub fn eval_selected_sources_blocking(
         &self,
         module: &str,
@@ -2092,7 +2087,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::eval_terms_mfa_blocking`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub fn eval_terms_mfa_blocking(
         &self,
         target: &Mfa,
@@ -2115,7 +2110,7 @@ impl Node {
         })
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn eval_blocking_owned_terms(
         &self,
         module: &str,
@@ -2127,7 +2122,7 @@ impl Node {
         self.eval_blocking_owned_atoms(module, function, args, deadline)
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn eval_blocking_owned_atoms(
         &self,
         module: Atom,
@@ -2166,7 +2161,7 @@ impl Node {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     async fn compile_eval(
         &self,
         stage: CompileStage,
@@ -2200,7 +2195,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::compile_and_load`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub async fn compile_and_load(
         &self,
         src: &str,
@@ -2274,7 +2269,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::compile_and_load_blocking`].
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     pub fn compile_and_load_blocking(
         &self,
         src: &str,
@@ -2386,12 +2381,10 @@ impl Node {
             .await
             .map_err(call_resolution_error)?;
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let request = req;
         self.dispatch_call(dest, request, deadline).await
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn dispatch_call<T: Decode, R: Encode + Send + 'static>(
         &self,
         dest: SendDest,
@@ -2475,7 +2468,6 @@ impl Node {
             let alias = self.eval.mint_alias().map_err(|_| CallError::VmStopped)?;
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             let envelope = build_selected_gen_call_envelope(self.eval.caller(), &alias, req)?;
             let (sender, rx) = blocking_monitored_completion_channel();
             match deadline.run(self.eval.request_call(alias, sender, dest, envelope)) {
@@ -2494,7 +2486,6 @@ impl Node {
                 Ok(Ok(reply)) => {
                     cancellation.disarm();
 
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     {
                         decode_selected_call_reply::<R::Reply>(reply)
                     }
@@ -2502,7 +2493,6 @@ impl Node {
                 Ok(Err(reason)) => {
                     cancellation.disarm();
 
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     {
                         Err(CallError::ServerDown(reason))
                     }
@@ -2547,13 +2537,12 @@ impl Node {
     ) -> Vec<MultiCallOutcome<R::Reply>> {
         let deadline = AsyncDeadline::new(timeout);
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let req = Arc::new(req);
         let calls = dests.into_iter().map(|dest| {
             let dest = dest.into_node_dest();
             let req = Arc::clone(&req);
             async move {
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 let result = match self
                     .resolve_dest(dest.clone(), deadline.remaining())
                     .await
@@ -2612,7 +2601,6 @@ impl Node {
     ) -> Vec<MultiCallOutcome<R::Reply>> {
         let deadline = BlockingDeadline::new(timeout);
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let req = Arc::new(req);
         let mut outcomes: Vec<MultiCallSlot<R::Reply>> = dests
             .into_iter()
@@ -2651,7 +2639,6 @@ impl Node {
             };
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             let envelope = match build_selected_gen_call_envelope(
                 self.eval.caller(),
                 &alias,
@@ -2666,7 +2653,6 @@ impl Node {
             };
             let indexed_tx = completion_tx.clone();
 
-            #[cfg(feature = "term-heap-kernel-migration")]
             let sender = CompletionSender::new_monitored_owned(move |completion| {
                 let _ = indexed_tx.send((index, completion));
             });
@@ -2697,13 +2683,13 @@ impl Node {
                     cancellation.disarm();
                     outcomes[index].result = Some(match completion {
                         Ok(term) => {
-                            #[cfg(feature = "term-heap-kernel-migration")]
+
                             {
                                 decode_selected_call_reply::<R::Reply>(term)
                             }
                         }
                         Err(reason) => {
-                            #[cfg(feature = "term-heap-kernel-migration")]
+
                             {
                                 Err(CallError::ServerDown(reason))
                             }
@@ -2746,7 +2732,7 @@ impl Node {
 
     /// Selected counterpart to [`Self::send`] retaining the Rust value until
     /// the scheduler prepares its bounded semantic build plan.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub async fn send<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -2757,7 +2743,7 @@ impl Node {
 
     /// Selected counterpart to [`Self::send_owned`] retaining the immutable
     /// owner as the semantic source's sole owned role.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub async fn send_owned(
         &self,
         to: impl IntoNodeDest,
@@ -2770,7 +2756,6 @@ impl Node {
         .await
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     async fn send_source(
         &self,
         to: NodeDest,
@@ -2787,7 +2772,7 @@ impl Node {
     }
 
     /// Selected blocking counterpart to [`Self::send`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn send_blocking<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -2796,7 +2781,7 @@ impl Node {
     }
 
     /// Selected blocking counterpart to [`Self::send_owned`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn send_owned_blocking(
         &self,
         to: impl IntoNodeDest,
@@ -2808,7 +2793,6 @@ impl Node {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn send_source_blocking(
         &self,
         to: NodeDest,
@@ -2826,7 +2810,7 @@ impl Node {
 
     /// Selected counterpart to [`Self::cast`] retaining a typed gen-cast
     /// envelope until scheduler-local plan preparation.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub async fn cast<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -2839,7 +2823,7 @@ impl Node {
     }
 
     /// Selected blocking counterpart to [`Self::cast`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn cast_blocking<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
     where
         T: Encode + Send + 'static,
@@ -2939,7 +2923,7 @@ impl Node {
 
     /// Eval `module:whereis_name(Name)` with one selected semantic name and
     /// decode its result without borrowing a process-resident term.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     async fn resolve_whereis(
         &self,
         module: Atom,
@@ -2970,7 +2954,7 @@ impl Node {
 
     /// Selected blocking counterpart to [`Self::resolve_whereis`], sharing
     /// the caller's deadline and retaining one exact result owner.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "beam")]
     fn resolve_whereis_blocking(
         &self,
         module: Atom,
@@ -3239,7 +3223,7 @@ impl Node {
         match ack {
             InitAck::Ready => Ok(receipt),
             InitAck::Failed { cleanup } => {
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 {
                     let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
                     let reason = cleanup
@@ -3530,7 +3514,7 @@ impl Node {
         match ack {
             InitAck::Ready => Ok(receipt),
             InitAck::Failed { cleanup } => {
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 {
                     let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
                     let reason = cleanup
@@ -3571,7 +3555,7 @@ impl Node {
         match ack {
             InitAck::Ready => Ok(receipt),
             InitAck::Failed { cleanup } => {
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 {
                     let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
                     let reason = cleanup
@@ -3899,7 +3883,6 @@ pub(crate) fn map_spawn_error(error: ChildSpawnError) -> SpawnError {
         Err(error) => error,
     };
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     SpawnError::Other { source: error }
 }
 
@@ -4030,7 +4013,7 @@ pub enum ResolveError {
     },
     /// Selected result projection or capacity preparation failed before the
     /// registry result could be classified.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     ResultUnavailable {
         /// Canonical registry module (`global` or the requested `via` module).
         module: Atom,
@@ -4039,7 +4022,7 @@ pub enum ResolveError {
     },
     /// The successfully decoded selected registry result raised an incident
     /// while its final owner was retired.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     ResultRetirementIncident {
         /// Canonical registry module (`global` or the requested `via` module).
         module: Atom,
@@ -4058,14 +4041,14 @@ impl std::fmt::Display for ResolveError {
                     "{module}:whereis_name/1 returned {returned:?}, not a pid"
                 )
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::ResultUnavailable { module, returned } => {
                 write!(
                     f,
                     "{module}:whereis_name/1 result {returned:?} could not be projected"
                 )
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::ResultRetirementIncident { module } => write!(
                 f,
                 "{module}:whereis_name/1 result owner raised a retirement incident"
@@ -4079,18 +4062,18 @@ impl std::error::Error for ResolveError {
         match self {
             Self::Eval { source, .. } => Some(source),
             Self::NotPid { .. } => None,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::ResultUnavailable { .. } | Self::ResultRetirementIncident { .. } => None,
         }
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 const SELECTED_RESOLVE_PID_SLICE_WORK: usize = 256;
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 const SELECTED_RESOLVE_PID_MAX_WORK: usize = 16 * 1024 * 1024;
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_resolved_pid(
     module: Atom,
     outcome: OwnedTerm,
@@ -4408,22 +4391,18 @@ fn name_to_send_dest(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedGenCallEnvelope<T> {
     caller: DreamPid,
     alias: DreamRef,
     request: T,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedGenCastEnvelope<T> {
     request: T,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedSharedEncode<T>(Arc<T>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<T: Encode> Encode for SelectedSharedEncode<T> {
     fn selected_owned_role_count(&self) -> usize {
         self.0.selected_owned_role_count()
@@ -4437,7 +4416,6 @@ impl<T: Encode> Encode for SelectedSharedEncode<T> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<T: Encode> Encode for SelectedGenCallEnvelope<T> {
     fn selected_owned_role_count(&self) -> usize {
         self.request.selected_owned_role_count()
@@ -4458,7 +4436,6 @@ impl<T: Encode> Encode for SelectedGenCallEnvelope<T> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<T: Encode> Encode for SelectedGenCastEnvelope<T> {
     fn selected_owned_role_count(&self) -> usize {
         self.request.selected_owned_role_count()
@@ -4474,7 +4451,6 @@ impl<T: Encode> Encode for SelectedGenCastEnvelope<T> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<T: Encode + Send + 'static> SelectedOffVmCallRecipe for SelectedGenCallEnvelope<T> {
     fn try_seal(
         self: Box<Self>,
@@ -4515,7 +4491,6 @@ impl<T: Encode + Send + 'static> SelectedOffVmCallRecipe for SelectedGenCallEnve
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_selected_gen_call_envelope<T: Encode + Send + 'static>(
     caller: &DreamPid,
     alias: &DreamRef,
@@ -4529,20 +4504,17 @@ fn build_selected_gen_call_envelope<T: Encode + Send + 'static>(
     Ok(OffVmCallSource::new(source))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedCallReply<T> {
     Reply(T),
     Invalid,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedCallReplyDecodeState<T: Decode> {
     Reply(T::State),
     Invalid,
     Terminal,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<T: Decode> Decode for SelectedCallReply<T> {
     type State = SelectedCallReplyDecodeState<T>;
 
@@ -4616,7 +4588,6 @@ impl<T: Decode> Decode for SelectedCallReply<T> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn decode_selected_call_reply<T: Decode>(source: OwnedTerm) -> Result<T, CallError> {
     let mut session = OwnedDecodeSession::<SelectedCallReply<T>>::new(source);
     loop {
@@ -4727,7 +4698,7 @@ impl CompileStage {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[derive(Clone, Debug)]
 enum SelectedCompileRoot {
     Tagged { tag: Atom, arity: usize },
@@ -4737,13 +4708,13 @@ enum SelectedCompileRoot {
     Other,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 struct SelectedCompileRootState {
     root: SelectedNodeId,
     terminal: bool,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl Decode for SelectedCompileRoot {
     type State = SelectedCompileRootState;
 
@@ -4791,7 +4762,7 @@ impl Decode for SelectedCompileRoot {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_decode_with_source<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T), OwnedTerm> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
@@ -4818,19 +4789,19 @@ fn selected_decode_with_source<T: Decode>(source: OwnedTerm) -> Result<(OwnedTer
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 #[derive(Clone, Copy)]
 enum CompileReplyKind {
     Scan,
     Parse,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_compile_protocol_error(stage: &'static str, reply: OwnedTerm) -> CompileError {
     CompileError::Protocol { stage, reply }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_tuple_roles(
     source: OwnedTerm,
     fields: &[usize],
@@ -4857,7 +4828,7 @@ fn selected_tuple_roles(
         .map_err(|failure| selected_compile_protocol_error(stage, failure.source))
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_compile_tagged_value(
     source: OwnedTerm,
     expected: &str,
@@ -4886,7 +4857,7 @@ fn selected_compile_tagged_value(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_split_cons(source: OwnedTerm) -> Result<Option<(OwnedTerm, OwnedTerm)>, CompileError> {
     let stage = "erl_scan:string/1";
     let (source, root) = selected_decode_with_source::<SelectedCompileRoot>(source)
@@ -4919,7 +4890,7 @@ fn selected_split_cons(source: OwnedTerm) -> Result<Option<(OwnedTerm, OwnedTerm
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_token_is_dot(source: OwnedTerm) -> (OwnedTerm, bool) {
     match selected_decode_with_source::<SelectedCompileRoot>(source) {
         Ok((source, SelectedCompileRoot::Tagged { tag, .. })) => {
@@ -4930,7 +4901,7 @@ fn selected_token_is_dot(source: OwnedTerm) -> (OwnedTerm, bool) {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_compile_form_tokens(tokens: OwnedTerm) -> Result<Vec<Vec<OwnedTerm>>, CompileError> {
     let mut forms = Vec::new();
     let mut current = Vec::new();
@@ -4968,7 +4939,7 @@ fn selected_compile_form_tokens(tokens: OwnedTerm) -> Result<Vec<Vec<OwnedTerm>>
     Ok(forms)
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_compile_result(
     source: OwnedTerm,
 ) -> Result<(OwnedTerm, OwnedTerm, Atom), CompileError> {
@@ -5004,7 +4975,7 @@ fn selected_compile_result(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 fn selected_validate_loaded_module(source: OwnedTerm, expected: &Atom) -> Result<(), CompileError> {
     let stage = "erlang:load_module/2";
     let (source, root) = selected_decode_with_source::<SelectedCompileRoot>(source)
@@ -5033,7 +5004,7 @@ fn selected_validate_loaded_module(source: OwnedTerm, expected: &Atom) -> Result
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl BlockingImportHost for Node {
     fn invoke_import(
         &self,
@@ -5049,7 +5020,7 @@ impl BlockingImportHost for Node {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "beam")]
 impl AsyncImportHost for Node {
     fn invoke_import_async(
         &self,
@@ -5072,7 +5043,7 @@ impl AsyncImportHost for Node {
 fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportError {
     match e {
         EvalError::Timeout => ImportError::Timeout,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         EvalError::EncodingUnavailable => ImportError::EncodingUnavailable,
         EvalError::Raised(exception) => raised_import_error(exception, reg),
         error @ (EvalError::InvalidModuleName { .. }
@@ -5086,7 +5057,6 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn encode_args<A>(args: &[A]) -> Vec<SelectedEncodeSource>
 where
     A: Encode + Clone + Send + 'static,
@@ -5097,7 +5067,6 @@ where
         .collect()
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn completion_channel() -> (
     CompletionSender,
     tokio::sync::oneshot::Receiver<SelectedEvalCompletion>,
@@ -5109,7 +5078,6 @@ fn completion_channel() -> (
     (sender, rx)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn blocking_completion_channel() -> (
     CompletionSender,
     std::sync::mpsc::Receiver<SelectedEvalCompletion>,
@@ -5121,7 +5089,6 @@ fn blocking_completion_channel() -> (
     (sender, rx)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 type MonitoredCompletion = Result<OwnedTerm, OwnedTerm>;
 
 fn monitored_completion_channel() -> (
@@ -5130,7 +5097,6 @@ fn monitored_completion_channel() -> (
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     let sender = CompletionSender::new_monitored_owned(move |completion| {
         let _ = tx.send(completion);
     });
@@ -5143,14 +5109,12 @@ fn blocking_monitored_completion_channel() -> (
 ) {
     let (tx, rx) = std::sync::mpsc::channel();
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     let sender = CompletionSender::new_monitored_owned(move |completion| {
         let _ = tx.send(completion);
     });
     (sender, rx)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_eval_outcome(completion: SelectedEvalCompletion) -> Result<OwnedTerm, EvalError> {
     match completion {
         SelectedEvalCompletion::Return(value) => Ok(value),
@@ -5167,7 +5131,6 @@ fn selected_eval_outcome(completion: SelectedEvalCompletion) -> Result<OwnedTerm
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn decode_eval_owned<T: Decode>(source: OwnedTerm) -> Result<T, EvalError> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
@@ -5339,7 +5302,6 @@ mod detached_reply_tests {
     use dreamvm_node_substrate::{EvalHandle, EvalPending, HostOp, LiveNodeIdentity, QueryHandle};
     use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     type TestIngress = dreamvm_node_substrate::SelectedBoundedHostOpSender;
 
     fn fixture() -> (
@@ -5379,7 +5341,6 @@ mod detached_reply_tests {
         let live_node = LiveNodeIdentity::from_domain(domain.clone());
         let notify = Arc::new(tokio::sync::Notify::new());
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let (ingress, cleanup, child_gate) = {
             let gate = dreamvm_node_substrate::SelectedIngressGate::new();
             (
@@ -5407,7 +5368,7 @@ mod detached_reply_tests {
         let (spawn_child, _spawn_child_rx) = std::sync::mpsc::channel();
         let spawn_child = dreamvm_sched::ChildRequestSender::new(
             spawn_child,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             child_gate,
         );
         let node = Node::assemble(
@@ -5534,7 +5495,6 @@ mod detached_reply_tests {
         from
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn fill_ingress(ingress: &TestIngress) {
         assert!(
             ingress
@@ -5546,7 +5506,6 @@ mod detached_reply_tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn assert_reply_op(op: HostOp, target: &DreamPid, value: i64) {
         let HostOp::OffVmSendSource { dest, .. } = op else {
             panic!("expected selected semantic reply send op, got {op:?}");
@@ -5555,7 +5514,6 @@ mod detached_reply_tests {
         let _ = value;
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test]
     async fn async_reply_waits_for_ingress_capacity() {
         let (node, ingress, mut ingress_rx, domain, scope, target, runtime) = fixture();
@@ -5583,7 +5541,6 @@ mod detached_reply_tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test]
     async fn cancelling_reply_before_ingress_acceptance_does_not_queue_it() {
         let (node, ingress, mut ingress_rx, domain, scope, target, runtime) = fixture();
@@ -5637,7 +5594,6 @@ mod detached_reply_tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn blocking_reply_waits_for_capacity_and_uses_the_same_route() {
         let (node, ingress, mut ingress_rx, domain, scope, target, runtime) = fixture();

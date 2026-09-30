@@ -1,6 +1,6 @@
 //! Active selected composition for crypto's private streaming-hash errors.
 
-#![cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#![cfg(feature = "test-observability")]
 
 use std::sync::Arc;
 
