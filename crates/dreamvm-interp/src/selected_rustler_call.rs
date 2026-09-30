@@ -65,10 +65,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub(super) fn prepare_resident_rustler_call(
         &mut self,
         call: &ResidentProcessBifCall,
+        current_owner: &ExecutionModuleDispatchBorrow,
         selected: dreamvm_process::process_bif::SelectedRustlerCall,
         capability: dreamvm_resources::LoadedResourceCallCapability,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        self.validate_direct_process_bif_call(call)?;
+        self.validate_direct_process_bif_invocation(call, current_owner)?;
         if self.resident_rustler_call.is_some()
             || selected.arity as usize != call.argument_count
         {
@@ -92,11 +93,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub(super) fn replay_resident_rustler_call(
         &self,
         call: &ResidentProcessBifCall,
+        current_owner: &ExecutionModuleDispatchBorrow,
     ) -> Result<Option<dreamvm_process::process_bif::SelectedRustlerCall>, ResidentStatelessBifFailure> {
         let Some(holder) = self.resident_rustler_call.as_ref() else {
             return Ok(None);
         };
-        self.validate_direct_process_bif_call(call)?;
+        self.validate_direct_process_bif_invocation(call, current_owner)?;
         if holder.matches(call) {
             Ok(Some(holder.selected))
         } else {

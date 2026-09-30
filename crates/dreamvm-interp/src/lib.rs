@@ -69744,7 +69744,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         call: ResidentProcessBifCall,
     ) -> Result<DispatchStep, InterpError> {
-        if let Some(selected) = self.process.replay_resident_rustler_call(&call)? {
+        let current_owner = self.cur_module.owner().dispatch_borrow();
+        if let Some(selected) = self.process.replay_resident_rustler_call(&call, &current_owner)? {
             return Err(InterpError::ProcessBifSettlementReady {
                 completion: ResidentProcessBifCompletion {
                     call,
@@ -69881,7 +69882,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         current_loaded_resource_call_route(ctx.process_bif_table,
                             call.bif.slot(), entry.module, ctx)
                     }.ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                    self.process.prepare_resident_rustler_call(&call, *selected, route.into_capability())?;
+                    self.process.prepare_resident_rustler_call(&call, &current_owner, *selected, route.into_capability())?;
                 }
                 Err(InterpError::ProcessBifSettlementReady {
                     completion: ResidentProcessBifCompletion { call, invocation, effect },
