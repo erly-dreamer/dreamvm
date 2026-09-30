@@ -555,3 +555,9 @@ only on a complete line. Buffer-only reads remain available after native
 close, as in the pinned `prim_file` wrapper. Writes restore the logical
 position before replacing cached bytes. Malformed-read exception frame
 validation remains part of the integrated closeout.
+
+Selected descriptor positioning, truncate, sync and datasync use the same
+rooted handle producer and resource worker. Current-relative positioning
+subtracts unread cached bytes before clearing that cache. Truncate restores
+the logical position, while sync leaves read-ahead state intact. Offsets are
+classified through canonical numeric observations; host seeks remain signed.

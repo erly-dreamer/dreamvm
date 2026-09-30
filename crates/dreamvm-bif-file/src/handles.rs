@@ -419,7 +419,22 @@ pub(crate) fn selected_open(
     ])))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectedSeekMark {
+    Bof,
+    Cur,
+    Eof,
+    Invalid,
+}
+
 pub(crate) enum SelectedHandleRequest {
+    Position(
+        Arc<PrimFileHandle>,
+        SelectedSeekMark,
+        Option<RegionSetNumber>,
+    ),
+    Truncate(Arc<PrimFileHandle>),
+    Sync(Arc<PrimFileHandle>, bool),
     Close(Arc<PrimFileHandle>),
     Write(Arc<PrimFileHandle>, Vec<u8>),
     Read(Arc<PrimFileHandle>, Option<RegionSetNumber>),
@@ -434,6 +449,53 @@ pub(crate) fn selected_handle_io(
     use crate::trap::{FileReply, FileTrapTerminal};
     use std::io::{ErrorKind, Write};
     let reply = match request {
+        SelectedHandleRequest::Position(handle, mark, offset) => {
+            return selected_seek(&handle, mark, offset, &token);
+        }
+        SelectedHandleRequest::Truncate(handle) => {
+            use std::io::{Seek, SeekFrom};
+            let mut guard = handle
+                .file_ref()
+                .lock()
+                .expect("file truncate lock poisoned");
+            let Some(file) = guard.as_mut() else {
+                return FileTrapTerminal::Return(FileReply::error_named("einval"));
+            };
+            let mut state = handle
+                .read_state
+                .lock()
+                .expect("file read state lock poisoned");
+            if !state.buffer.is_empty() {
+                let offset = state.buffer.len() as i64;
+                state.buffer.clear();
+                let _ = file.seek(SeekFrom::Current(-offset));
+            }
+            return FileTrapTerminal::Return(
+                match file
+                    .stream_position()
+                    .and_then(|offset| file.set_len(offset))
+                {
+                    Ok(()) => FileReply::ok(),
+                    Err(error) => crate::reply::selected_error_posix(io_error_to_posix(&error)),
+                },
+            );
+        }
+        SelectedHandleRequest::Sync(handle, data_only) => {
+            let guard = handle.file_ref().lock().expect("file sync lock poisoned");
+            let Some(file) = guard.as_ref() else {
+                return FileTrapTerminal::Return(FileReply::error_named("einval"));
+            };
+            return FileTrapTerminal::Return(
+                match if data_only {
+                    file.sync_data()
+                } else {
+                    file.sync_all()
+                } {
+                    Ok(()) => FileReply::ok(),
+                    Err(error) => crate::reply::selected_error_posix(io_error_to_posix(&error)),
+                },
+            );
+        }
         SelectedHandleRequest::Read(handle, size) => {
             return selected_read(&handle, Some(size), &token);
         }
@@ -463,11 +525,8 @@ pub(crate) fn selected_handle_io(
                 let offset =
                     i64::try_from(state.buffer.len()).expect("read buffer fits host offset");
                 state.buffer.clear();
-                if let Err(error) = file.seek(SeekFrom::Current(-offset)) {
-                    return FileTrapTerminal::Return(crate::reply::selected_error_posix(
-                        io_error_to_posix(&error),
-                    ));
-                }
+                // prim_file:reset_write_position/1 ignores a seek error value.
+                let _ = file.seek(SeekFrom::Current(-offset));
             }
             let mut remainder = bytes.as_slice();
             while !remainder.is_empty() {
@@ -644,5 +703,61 @@ fn selected_read(
             return reply(FileReply::error_named("enomem"));
         }
         state.buffer.extend(data);
+    }
+}
+
+fn selected_seek(
+    handle: &PrimFileHandle,
+    mark: SelectedSeekMark,
+    offset: Option<RegionSetNumber>,
+    cancel: &dreamvm_resources::CancelToken,
+) -> crate::trap::FileTrapTerminal {
+    use crate::trap::{FileReply, FileTrapTerminal};
+    use num_traits::ToPrimitive;
+    use std::io::{Seek, SeekFrom};
+    let reply = |value| FileTrapTerminal::Return(value);
+    let mut guard = handle.file_ref().lock().expect("file seek lock poisoned");
+    let mut state = handle
+        .read_state
+        .lock()
+        .expect("file read state lock poisoned");
+    let offset = match offset {
+        Some(RegionSetNumber::Small(value)) => Some(num_bigint::BigInt::from(value)),
+        Some(RegionSetNumber::BigInt(value)) => Some(value),
+        Some(RegionSetNumber::Float(_)) => None,
+        None if mark == SelectedSeekMark::Cur && handle.sequential_readable() => {
+            return FileTrapTerminal::RaiseBadarith;
+        }
+        None => None,
+    };
+    let offset = if mark == SelectedSeekMark::Cur && handle.sequential_readable() {
+        offset.map(|offset| offset - num_bigint::BigInt::from(state.buffer.len()))
+    } else {
+        offset
+    };
+    state.buffer.clear();
+    if cancel.is_cancelled() {
+        return reply(FileReply::error_named("closed"));
+    }
+    let Some(file) = guard.as_mut() else {
+        return reply(FileReply::error_named("einval"));
+    };
+    let Some(offset) = offset.and_then(|offset| offset.to_i64()) else {
+        return reply(FileReply::error_named("badarg"));
+    };
+    let seek = match mark {
+        SelectedSeekMark::Bof => match u64::try_from(offset) {
+            Ok(offset) => SeekFrom::Start(offset),
+            Err(_) => return reply(FileReply::error_named("einval")),
+        },
+        SelectedSeekMark::Cur => SeekFrom::Current(offset),
+        SelectedSeekMark::Eof => SeekFrom::End(offset),
+        SelectedSeekMark::Invalid => return reply(FileReply::error_named("badarg")),
+    };
+    match file.seek(seek) {
+        Ok(position) => reply(FileReply::ok_value(FileReply::integer(position))),
+        Err(error) => reply(crate::reply::selected_error_posix(io_error_to_posix(
+            &error,
+        ))),
     }
 }

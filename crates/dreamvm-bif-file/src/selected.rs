@@ -2562,6 +2562,10 @@ enum HandleOperation {
     Write,
     Read,
     ReadLine,
+    Position,
+    Truncate,
+    Sync,
+    Datasync,
 }
 
 struct HandleSeed {
@@ -2572,8 +2576,12 @@ struct HandleSeed {
 impl YieldingBifSeed for HandleSeed {
     fn root_seed_count(&self) -> usize {
         match self.operation {
-            HandleOperation::Close | HandleOperation::ReadLine => 1,
-            HandleOperation::Write | HandleOperation::Read => 2,
+            HandleOperation::Close
+            | HandleOperation::ReadLine
+            | HandleOperation::Truncate
+            | HandleOperation::Sync
+            | HandleOperation::Datasync => 1,
+            HandleOperation::Write | HandleOperation::Read | HandleOperation::Position => 2,
         }
     }
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
@@ -2594,7 +2602,11 @@ impl YieldingBifSeed for HandleSeed {
             handle: None,
             bytes: matches!(self.operation, HandleOperation::Write)
                 .then(|| ByteCollector::new(roots[1])),
-            size: matches!(self.operation, HandleOperation::Read).then(|| roots[1]),
+            size: matches!(
+                self.operation,
+                HandleOperation::Read | HandleOperation::Position
+            )
+            .then(|| roots[1]),
         }))
     }
 }
@@ -2635,6 +2647,38 @@ impl YieldingBifContinuation for HandleContinuation {
             .handle
             .take()
             .ok_or(YieldingResumeFailure::InvalidRoot)?;
+        let seek = if matches!(self.operation, HandleOperation::Position) {
+            use crate::handles::SelectedSeekMark;
+            let root = self.size.take().ok_or(YieldingResumeFailure::InvalidRoot)?;
+            let mark = |atom: Option<Atom>| match atom.as_ref().map(Atom::as_str) {
+                Some("bof") => SelectedSeekMark::Bof,
+                Some("cur") => SelectedSeekMark::Cur,
+                Some("eof") => SelectedSeekMark::Eof,
+                _ => SelectedSeekMark::Invalid,
+            };
+            let result = if context.tuple_arity(root)? == Some(2) {
+                let origin = context.retain_tuple_element(root, 0)?;
+                let offset = context.retain_tuple_element(root, 1)?;
+                let result = (
+                    mark(context.atom_identity(origin)?),
+                    context.number(offset)?,
+                );
+                context.release_root(origin)?;
+                context.release_root(offset)?;
+                result
+            } else if let Some(atom) = context.atom_identity(root)? {
+                match atom.as_str() {
+                    "bof" | "cur" | "eof" => (mark(Some(atom)), Some(RegionSetNumber::Small(0))),
+                    _ => (SelectedSeekMark::Bof, None),
+                }
+            } else {
+                (SelectedSeekMark::Bof, context.number(root)?)
+            };
+            context.release_root(root)?;
+            Some(result)
+        } else {
+            None
+        };
         let size = if let Some(root) = self.size.take() {
             let size = context.number(root)?;
             context.release_root(root)?;
@@ -2643,6 +2687,13 @@ impl YieldingBifContinuation for HandleContinuation {
             None
         };
         let request = match self.operation {
+            HandleOperation::Position => {
+                let (mark, offset) = seek.ok_or(YieldingResumeFailure::InvalidRoot)?;
+                crate::handles::SelectedHandleRequest::Position(handle, mark, offset)
+            }
+            HandleOperation::Truncate => crate::handles::SelectedHandleRequest::Truncate(handle),
+            HandleOperation::Sync => crate::handles::SelectedHandleRequest::Sync(handle, false),
+            HandleOperation::Datasync => crate::handles::SelectedHandleRequest::Sync(handle, true),
             HandleOperation::Read => crate::handles::SelectedHandleRequest::Read(handle, size),
             HandleOperation::ReadLine => crate::handles::SelectedHandleRequest::ReadLine(handle),
             HandleOperation::Close => crate::handles::SelectedHandleRequest::Close(handle),
@@ -2752,4 +2803,76 @@ pub fn prim_file_read_line_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
     start_handle(HandleOperation::ReadLine, caller, call, process)
+}
+
+/// Perform the descriptor position operation through its current owner.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "position",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_position_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::Position, caller, call, process)
+}
+
+/// Perform the descriptor truncate operation through its current owner.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "truncate",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_truncate_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::Truncate, caller, call, process)
+}
+
+/// Perform the descriptor sync operation through its current owner.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "sync",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_sync_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::Sync, caller, call, process)
+}
+
+/// Perform the descriptor datasync operation through its current owner.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "datasync",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_datasync_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::Datasync, caller, call, process)
 }
