@@ -367,6 +367,32 @@ pub enum SelectedSystemInfoIdentityQuery {
     ExternalWordSize,
 }
 
+/// Host observations that do not read VM-owned runtime state.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedSystemInfoHostQuery {
+    /// Configured logical processors from the warmed host cache.
+    LogicalProcessors,
+    /// Logical processors visible through the caller's OS affinity mask.
+    AvailableProcessors,
+    /// Host OS family and name.
+    OsType,
+    /// Host kernel version.
+    OsVersion,
+    /// Compiled target byte order.
+    Endian,
+    /// Compiled Rust target architecture and operating system.
+    SystemArchitecture,
+    /// Compiler identity for the runtime.
+    Compiler,
+    /// The private process heap model.
+    HeapType,
+    /// The compiled external dynamic tracing backend.
+    DynamicTrace,
+    /// Whether external dynamic tracing probes are compiled in.
+    DynamicTraceProbes,
+}
+
 /// A system-information observation settled by the running owner.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
@@ -385,6 +411,8 @@ pub enum SelectedSystemInfoQuery {
     CpuTopology(SelectedCpuTopologyQuery),
     /// Read the interpreter's supported versions and term word ABI.
     Identity(SelectedSystemInfoIdentityQuery),
+    /// Read host or compiled representation capabilities.
+    Host(SelectedSystemInfoHostQuery),
 }
 
 /// Preadmitted scalar reply for one ordered native diagnostic observation.

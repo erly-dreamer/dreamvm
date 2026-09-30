@@ -72,6 +72,14 @@ used by detection. Resetting to `undefined` restores detection. The existing
 emulator CLI probe covers grammar refusal, normalization, read consistency,
 prior-used return, and reset with real BEAM execution.
 
+Host identity and representation capabilities use a closed host query and the
+same caller plan builder: logical processor counts, OS family and version,
+byte order, architecture, compiler, private heaps, and external dynamic trace
+capabilities. Configured processors reuse the warmed detection owner, while
+available and online processors observe the OS affinity mask. OS version uses
+the shared host version authority. The replaced owning-term match arms are
+deleted; no VM registry fallback is involved in these host observations.
+
 The remaining generic and VM-owned `system_info/1` reader is unfinished in the
 selected composition. Its valid atom and tuple query forms fail explicitly
 until the same producer is extended to close that reader. This bounded static

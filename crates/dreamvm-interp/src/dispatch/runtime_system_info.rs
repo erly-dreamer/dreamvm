@@ -83,6 +83,75 @@ pub fn prepare_system_info_identity(
     })
 }
 
+/// Prepare a host observation without the retired owning-term renderer.
+///
+/// # Errors
+/// Returns a typed caller-plan storage refusal before publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn prepare_system_info_host(
+    query: dreamvm_process::process_bif::SelectedSystemInfoHostQuery,
+) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection> {
+    use dreamvm_process::process_bif::SelectedSystemInfoHostQuery as Query;
+    use erly_symbols::Atom;
+    dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let result = match query {
+            Query::LogicalProcessors => builder.small(host_system_info().logical_processors)?,
+            Query::AvailableProcessors => {
+                let count = std::thread::available_parallelism()
+                    .map(|parallelism| parallelism.get() as i64)
+                    .unwrap_or(1);
+                builder.small(count)?
+            }
+            Query::OsType => {
+                let (family, name) = if cfg!(target_os = "windows") {
+                    ("win32", "nt")
+                } else if cfg!(target_os = "linux") {
+                    ("unix", "linux")
+                } else if cfg!(target_os = "macos") {
+                    ("unix", "darwin")
+                } else {
+                    ("unix", "unknown")
+                };
+                let family = builder.atom(Atom::known(family))?;
+                let name = builder.atom(Atom::known(name))?;
+                builder.tuple(&[family, name])?
+            }
+            Query::OsVersion => {
+                let (major, minor, release) = dreamvm_bif_erlang::os_info::os_version_triple();
+                let major = builder.small(major)?;
+                let minor = builder.small(minor)?;
+                let release = builder.small(release)?;
+                builder.tuple(&[major, minor, release])?
+            }
+            Query::Endian => builder.atom(Atom::known(if cfg!(target_endian = "little") {
+                "little"
+            } else {
+                "big"
+            }))?,
+            Query::SystemArchitecture => {
+                let parts = [std::env::consts::ARCH, "-unknown-", std::env::consts::OS, "-gnu"];
+                let mut result = builder.nil()?;
+                for part in parts.iter().rev() {
+                    for byte in part.bytes().rev() {
+                        let byte = builder.small(i64::from(byte))?;
+                        result = builder.cons(byte, result)?;
+                    }
+                }
+                result
+            }
+            Query::Compiler => {
+                let compiler = builder.atom(Atom::known("rustc"))?;
+                let version = builder.atom(Atom::known("undefined"))?;
+                builder.tuple(&[compiler, version])?
+            }
+            Query::HeapType => builder.atom(Atom::known("private"))?,
+            Query::DynamicTrace => builder.atom(Atom::known("none"))?,
+            Query::DynamicTraceProbes => builder.atom(Atom::known("false"))?,
+        };
+        builder.select_result(result)
+    })
+}
+
 /// The ERTS version shipped by the pinned OTP (OTP 29.0.5 -> erts-17.0.5;
 /// authority: the mise install's `releases/*/start_erl.data`, the same
 /// mapping `xtask/src/install.rs::erts_vsn_for_otp` reads when it creates
@@ -760,80 +829,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
                 .unwrap_or(1);
             Some(Term::from(id))
         }
-        // `logical_processors` -- the number of logical CPUs the OS is
-        // *configured* with. OTP: `erts_get_logical_processors` reads the
-        // sysfs online set (Linux). DREAM reads the same
-        // `/sys/devices/system/cpu/online` cardinality, falling back to
-        // `available_parallelism` (the cpuset-visible count) when sysfs is
-        // unreadable. OTP source: `erl_bif_info.c::system_info_1`
-        // `am_logical_processors` -> `erts_get_logical_processors`.
-        "logical_processors" => Some(Term::from(host_system_info().logical_processors)),
-        // `logical_processors_available` -- the CPUs *available* to this VM,
-        // i.e. after the cpuset / CPU-affinity mask is applied.
-        // `available_parallelism` reflects exactly that mask.
-        // `logical_processors_online` is kept identical (the mask-visible
-        // count) so `cpu_quota` -- which OTP couples to it -- stays consistent.
-        "logical_processors_available" | "logical_processors_online" => {
-            let n = std::thread::available_parallelism()
-                .map(|p| p.get() as i64)
-                .unwrap_or(1);
-            Some(Term::from(n))
-        }
-        // BEAM-compat (non-negotiable axis): OTP's `erl_vm.h::EMULATOR`
-        // defines this as `"BEAM"` and `erl_bif_info.c::system_info_1`
-        // returns it as a charlist. Any code that runtime-checks for "BEAM"
-        // (Phoenix, Elixir's `:erlang.system_info(:machine)`, `epp.erl`'s
-        // `-ifdef(BEAM)` preprocessor macro) would silently break if DREAM
-        // returned its own identifier. Return "BEAM" -- DREAM is a
-        // BEAM-compatible VM; identity is established elsewhere
-        // (system_version + the CLI banners; `version` is likewise
-        // ERTS-shaped, see PINNED_ERTS_VERSION).
-        "os_type" => {
-            let family = if cfg!(target_os = "linux") {
-                atom("linux")
-            } else if cfg!(target_os = "macos") {
-                atom("darwin")
-            } else if cfg!(target_os = "windows") {
-                atom("nt")
-            } else {
-                atom("unknown")
-            };
-            Some(tuple(vec![atom("unix"), family]))
-        }
 
-        // `os_version` -- the host OS kernel version as `{Major, Minor, Release}`.
-        //
-        // OTP source: `erl_bif_info.c::system_info_1` `am_os_version` ->
-        //   `os_version(&major, &minor, &build)` (`sys/unix/sys.c`), which
-        //   parses the three leading numbers of `uname`'s release string.
-        // `os:version/0` is just `erlang:system_info(os_version)`
-        //   (`lib/kernel/src/os.erl`). The triple is authored once in
-        //   `dreamvm_bif_erlang::os_info` and shared by both surfaces.
-        // Was previously unhandled (raised `badarg`); OTP always answers it.
-        "os_version" => {
-            let (major, minor, release) = dreamvm_bif_erlang::os_info::os_version_triple();
-            Some(tuple(vec![
-                Term::from(major),
-                Term::from(minor),
-                Term::from(release),
-            ]))
-        }
-
-        // `c_compiler_used` -- `{CompilerName, Version}` for the C toolchain
-        // that built the emulator.
-        //
-        // OTP source: `erl_bif_info.c::c_compiler_used` -- a 2-tuple
-        //   `{gnuc, {Maj, Min, Patch}}` (gcc), `{msc, Vsn}` (MSVC), or
-        //   `{undefined, undefined}` for an unknown compiler.
-        //
-        // DREAM is a Rust VM with no C build. The shape contract is
-        // `{atom(), term()}`; the honest answer names the actual toolchain
-        // (`rustc`) with an `undefined` version (DREAM does not pin the rustc
-        // version at runtime). `system_information:report/0` folds this key, so
-        // it must return the 2-tuple rather than raise `badarg`. Same
-        // "emulated value for tool parity" posture as `version`.
-        // Was previously unhandled (raised `badarg`).
-        "c_compiler_used" => Some(tuple(vec![atom("rustc"), atom("undefined")])),
 
         // `outstanding_system_requests_limit` -- the cap on in-flight async
         // system requests (`+zosrl`).
@@ -862,19 +858,7 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
                 .unwrap_or("false");
             Some(atom(smp))
         }
-        // `endian` -- host endianness as a code-point-stream atom `little` |
-        // `big`. Elixir's `System.endianness/0` exposes this (`lib/elixir/
-        // lib/system.ex` `def endianness do :erlang.system_info(:endian) end`)
-        // and `elixir:check_endianness/0` calls it during `elixir:start/2`'s
-        // boot. OTP source: `erl_bif_info.c::system_info_1` `am_endian`.
-        // Pick from compile-time target.
-        "endian" => {
-            if cfg!(target_endian = "little") {
-                Some(atom("little"))
-            } else {
-                Some(atom("big"))
-            }
-        }
+
 
         // `driver_version` -- the driver ABI version as a charlist
         // `"MAJOR.MINOR"`. OTP source: `erl_bif_info.c:3235-3241`.
@@ -954,31 +938,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             )
         }
 
-        // `heap_type` -- the process heap model. OTP has only ever shipped
-        // `private` since the shared/hybrid heap was removed; the key still
-        // exists and always returns the atom `private`. OTP source:
-        // `erl_bif_info.c::system_info_1` `am_heap_type` -> `am_private`.
-        // DREAM's processes have private heaps, so `private` matches. It is a
-        // valid documented key, so it must return a value rather than fall
-        // through to badarg. OTP 29.0.5 probe: heap_type -> private.
-        "heap_type" => Some(atom("private")),
-
-        // `dynamic_trace` -- the compiled-in dynamic-trace backend:
-        // `none` | `dtrace` | `systemtap` | `lttng`. OTP source:
-        // `erl_bif_info.c::system_info_1` `am_dynamic_trace`. DREAM has no
-        // dynamic-trace backend, so `none` is the faithful answer -- and it is
-        // a valid documented key, so it must return a value rather than fall
-        // through to badarg. OTP 29.0.5 probe: dynamic_trace -> none.
-        "dynamic_trace" => Some(atom("none")),
-
-        // `dynamic_trace_probes` -- whether dynamic-trace PROBES are enabled in
-        // the build: a boolean. The companion key to `dynamic_trace`; OTP's
-        // `dyntrace` docs steer capability checks here. DREAM has no
-        // dynamic-trace backend, so probes are `false` -- the faithful answer,
-        // and a valid documented key, so it must return a value rather than fall
-        // through to badarg. OTP 29.0.5 probe: dynamic_trace_probes -> false.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_dynamic_trace_probes`.
-        "dynamic_trace_probes" => Some(atom("false")),
 
         // ---------------------------------------------------------------------------
         // v0.6 Chain B Batch 2: new system_info keys
@@ -1548,19 +1507,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // the Tokio runtime uses threads. Return `true`.
         "threads" => Some(atom("true")),
 
-        // `system_architecture` -- target triple as a charlist.
-        // OTP source: `erl_bif_info.c::system_info_1` `am_system_architecture`;
-        // returns a null-terminated C string from `erts_sys_info.h` compiled in.
-        // DREAM uses `std::env::consts` for the compile-time triple components.
-        // Format: "<arch>-<vendor>-<os>" mirroring OTP's `$ERTS_BUILD_FLAGS`.
-        "system_architecture" => {
-            let arch = std::env::consts::ARCH;
-            let os = std::env::consts::OS;
-            // Build a string that looks like the OTP triple, e.g.
-            // "x86_64-unknown-linux-gnu" on Linux x86_64.
-            let triple = format!("{arch}-unknown-{os}-gnu");
-            Some(charlist_from_str(&triple))
-        }
 
         // `alloc_util_allocators` -- list of ERTS allocator-name atoms.
         //

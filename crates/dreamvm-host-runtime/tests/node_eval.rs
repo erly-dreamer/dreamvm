@@ -503,3 +503,14 @@ fn internal_walltime_uses_exact_vm_state_and_true_only_enablement() {
     ).expect("internal wall-time returns each prior state");
     assert_eq!(actual, [false, false, true, false]);
 }
+
+#[test]
+fn host_system_information_uses_selected_caller_results() {
+    let vm = boot();
+    let actual: Vec<bool> = vm.node().eval_blocking(
+        "node_eval_probe", "host_capabilities", &[] as &[i64],
+        Duration::from_secs(5),
+    ).expect("host queries return their semantic contracts");
+    assert!(actual.iter().all(|value| *value));
+    assert!(!actual.is_empty());
+}

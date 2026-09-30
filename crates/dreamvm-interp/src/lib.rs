@@ -264,6 +264,10 @@ pub use dispatch::runtime_system_info::prepare_detected_cpu_topology;
 #[doc(hidden)]
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dispatch::runtime_system_info::prepare_system_info_identity;
+/// Prepare host information directly for the selected caller heap.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use dispatch::runtime_system_info::prepare_system_info_host;
 
 /// Prepare an immutable native diagnostic page for the exact caller heap.
 #[doc(hidden)]

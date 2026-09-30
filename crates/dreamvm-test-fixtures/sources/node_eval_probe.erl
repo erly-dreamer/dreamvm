@@ -1,7 +1,8 @@
 -module(node_eval_probe).
 -export([add/2, pair/2, boom/0, stuck/0, shutdown_master/0,
          atom_limit/0, scheduler_info/0, scheduler_mask/2,
-         park_scheduler_workers/2, internal_walltime_values/0]).
+         park_scheduler_workers/2, internal_walltime_values/0,
+         host_capabilities/0]).
 
 add(A, B) ->
     A + B.
@@ -83,3 +84,24 @@ internal_walltime_values() ->
      erts_internal:scheduler_wall_time(true),
      erts_internal:scheduler_wall_time(123),
      erts_internal:scheduler_wall_time(false)].
+
+%% Host observations use runtime facts, so compare their semantic contracts.
+host_capabilities() ->
+    Configured = erlang:system_info(logical_processors),
+    Available = erlang:system_info(logical_processors_available),
+    Online = erlang:system_info(logical_processors_online),
+    {Family, Os} = erlang:system_info(os_type),
+    {Major, Minor, Release} = erlang:system_info(os_version),
+    Endian = erlang:system_info(endian),
+    {Compiler, _Version} = erlang:system_info(c_compiler_used),
+    [is_integer(Configured) andalso Configured > 0,
+     is_integer(Available) andalso Available > 0,
+     is_integer(Online) andalso Online > 0,
+     is_atom(Family) andalso is_atom(Os),
+     is_integer(Major) andalso is_integer(Minor) andalso is_integer(Release),
+     Endian =:= little orelse Endian =:= big,
+     is_atom(Compiler),
+     is_list(erlang:system_info(system_architecture)),
+     erlang:system_info(heap_type) =:= private,
+     is_atom(erlang:system_info(dynamic_trace)),
+     is_boolean(erlang:system_info(dynamic_trace_probes))].

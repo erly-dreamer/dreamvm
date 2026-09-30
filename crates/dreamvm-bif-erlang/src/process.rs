@@ -297,13 +297,15 @@ fn bif_self_selected<'call>(
     }
 }
 
-/// Read runtime capabilities, supported versions, and CPU topology.
+/// Read runtime capabilities, supported versions, host facts, and CPU topology.
 ///
 /// For example, `erlang:system_info(debug_compiled)` reports whether runtime
 /// invariant assertions are compiled into the interpreter, including custom
 /// Cargo profiles that configure assertions independently of optimization.
 /// `system_info({cpu_topology, defined})` reads the configured hierarchy;
 /// `system_flag(cpu_topology, undefined)` resets it to host detection.
+/// Host queries report OS identity, kernel version, byte order, logical CPU
+/// availability, and the compiled runtime's heap, compiler, and trace backend.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erlang", name = "system_info", arity = 1, cost = 1, wants_process = true)]
 fn bif_system_info_selected<'call>(
@@ -314,8 +316,12 @@ fn bif_system_info_selected<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     use dreamvm_process::process_bif::{SelectedSystemInfoQuery as Query, SelectedCpuTopologyQuery as Cpu};
     use dreamvm_process::process_bif::SelectedSystemInfoIdentityQuery as Identity;
+    use dreamvm_process::process_bif::SelectedSystemInfoHostQuery as Host;
     if process.current_pid() != Some(caller) {
         return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    if let Some(outcome) = crate::allocator::selected(call, args) {
+        return outcome;
     }
     let query = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(Some(key))) => match key.as_str() {
@@ -326,6 +332,16 @@ fn bif_system_info_selected<'call>(
             "nif_version" => Query::Identity(Identity::NifVersion),
             "machine" => Query::Identity(Identity::Machine),
             "wordsize" => Query::Identity(Identity::InternalWordSize),
+            "logical_processors" => Query::Host(Host::LogicalProcessors),
+            "logical_processors_available" | "logical_processors_online" => Query::Host(Host::AvailableProcessors),
+            "os_type" => Query::Host(Host::OsType),
+            "os_version" => Query::Host(Host::OsVersion),
+            "endian" => Query::Host(Host::Endian),
+            "system_architecture" => Query::Host(Host::SystemArchitecture),
+            "c_compiler_used" => Query::Host(Host::Compiler),
+            "heap_type" => Query::Host(Host::HeapType),
+            "dynamic_trace" => Query::Host(Host::DynamicTrace),
+            "dynamic_trace_probes" => Query::Host(Host::DynamicTraceProbes),
             "wordsize_internal" | "wordsize_external" => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
             "build_type" => Query::BuildType,
             "emu_type" => Query::EmulatorType,

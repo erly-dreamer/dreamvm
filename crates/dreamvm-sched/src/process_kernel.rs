@@ -31272,6 +31272,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.interp.finish_direct_process_bif_return_build(call, built.built)?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
+        if let Query::Host(query) = query {
+            let plan = dreamvm_interp::prepare_system_info_host(query).map_err(|error| {
+                use dreamvm_term::RegionSetTermBuildRejection as Rejection;
+                match error {
+                    Rejection::Allocation | Rejection::Capacity => dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation,
+                    _ => dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
+                }
+            })?;
+            let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            report_running_resident_stateless_build_retirement(built.retirement_incident, "system-info-host");
+            task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
+        }
         // Resolve in the interpreter crate, whose assertions may differ from
         // this crate's assertions under a custom Cargo profile.
         let capability = match query {
@@ -31281,6 +31294,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::LockChecking => "false",
             Query::CpuTopology(_) => unreachable!("CPU topology settles through its owner"),
             Query::Identity(_) => unreachable!("version metadata settles through its prepared plan"),
+            Query::Host(_) => unreachable!("host metadata settles through its prepared plan"),
         };
         let atom = erly_symbols::Atom::known(capability);
         task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
