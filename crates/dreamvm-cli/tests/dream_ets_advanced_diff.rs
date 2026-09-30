@@ -317,6 +317,19 @@ select_family() ->
         N = ets:select_delete(T, [{{'$1', '_'}, [{'>', '$1', 5}], [true]}]),
         {N, lists:sort(ets:tab2list(T))}
     end),
+    p("select_delete_exact_body_copies", fun() ->
+        T = ets:new(t, [duplicate_bag]),
+        Object = {k, #{nested => [1, <<5:3>>]}},
+        true = ets:insert(T, [Object, Object, {k, keep}]),
+        Head = {k, '$1'}, Guard = [{is_map, '$1'}],
+        N1 = ets:select_delete(T, [{Head, Guard, [false]}]),
+        N2 = ets:select_delete(T, [{Head, Guard, [1]}]),
+        N3 = ets:select_delete(T, [{Head, Guard, [{'div', 1, 0}]}]),
+        Spec = [{Head, Guard, [{'div', 1, 0}, true]}],
+        N4 = ets:select_delete(T, Spec),
+        N5 = ets:select_delete(T, Spec),
+        {[N1, N2, N3, N4, N5], ets:lookup(T, k), ets:info(T, size)}
+    end),
     p("match_delete", fun() ->
         T = ets:new(t, [set]), ets:insert(T, [{a, 1}, {b, 2}, {a, 3}]),
         ets:match_delete(T, {a, '_'}),
