@@ -152,6 +152,7 @@ pub use table::{
     PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
     PreparedPortOpenIdentity, PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink,
     PreparedSelectedIpTrace, PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch,
+    SelectedTracePortCommit,
     SelectedClosedPort, SelectedPortCommandPreparation, SelectedPortDataPreparation,
     SelectedPortDataSet, SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
     SelectedPortOwnerCloseCommit, SelectedPortRemoval, SelectedTracePortBatchError,

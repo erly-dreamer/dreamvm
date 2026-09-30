@@ -269,8 +269,17 @@ pub struct PreparedSelectedIpTraceBatch {
     entries: Vec<PreparedSelectedIpTraceBatchEntry>,
 }
 
-/// One completely admitted ordered NIF trace fanout to local OS, RAM, and IP
-/// ports. It owns each ETF source until commit and holds no port-table borrow.
+/// The only port-table capability lent while a prepared command is pending.
+/// It publishes admitted trace batches without exposing driver replacement,
+/// file mutation, or new command preparation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedTracePortCommit<'table> {
+    table: &'table mut PortTable,
+}
+
+/// One completely admitted ordered trace fanout to local OS, RAM, and IP ports.
+/// It owns each ETF source until commit and holds no port-table borrow.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a prepared trace port batch must commit or retire"]
@@ -327,6 +336,12 @@ impl PreparedSelectedTracePortBatch {
     /// Commit one route in the frozen session order. `false` means its local
     /// Port closed before publication or the IP driver dropped the frame.
     pub fn commit_next(&mut self, table: &mut PortTable) -> Option<bool> {
+        self.commit_next_in(&mut SelectedTracePortCommit { table })
+    }
+
+    /// Publish one admitted route through the command's restricted capability.
+    pub fn commit_next_in(&mut self, authority: &mut SelectedTracePortCommit<'_>) -> Option<bool> {
+        let table = &mut *authority.table;
         match self.entries.pop()? {
             PreparedSelectedTracePortBatchEntry::Skipped(_, _) => Some(false),
             PreparedSelectedTracePortBatchEntry::InetUnconnected(_, id, _) => {
@@ -510,9 +525,11 @@ pub struct PreparedPortCommand<'table> {
 /// Borrowing selected RAM-file command with every reply allocation complete.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-#[must_use = "a prepared RAM-file port command must commit or release its file borrow"]
+#[must_use = "a prepared RAM-file port command must commit or release its table borrow"]
 pub struct PreparedPortRamCommand<'table, 'command> {
-    command: Option<crate::ram_file::PreparedRamFileCommand<'table, 'command>>,
+    table: &'table mut PortTable,
+    port_id: u64,
+    command: Option<crate::ram_file::PreparedRamFileCommand<'command>>,
     profile_activity: Arc<crate::profile_activity::PortActivityToken>,
     io_accounting: Arc<IoAccounting>,
     pending_messages: Arc<AtomicUsize>,
@@ -835,10 +852,17 @@ pub fn selected_inet_bind_reply(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortRamCommand<'_, '_> {
+    /// Lend only trace publication while preserving the prepared file state.
+    pub fn trace_commit_authority(&mut self) -> SelectedTracePortCommit<'_> {
+        SelectedTracePortCommit { table: self.table }
+    }
+
     /// Commit the already-reserved file mutation, reply, and accounting edge.
     /// Returns whether the callback captured a runnable-port profile edge.
     pub fn commit(self) -> bool {
         let Self {
+            table,
+            port_id,
             command,
             profile_activity,
             io_accounting,
@@ -848,7 +872,9 @@ impl PreparedPortRamCommand<'_, '_> {
         let captured = profile_activity.activate();
         io_accounting.record_output(payload_len);
         if let Some(command) = command {
-            command.commit();
+            let (file, _, _) = table.ram_files.get_mut(&port_id)
+                .expect("the command guard retains its exact RAM driver");
+            command.commit(file);
             pending_messages.fetch_add(1, Ordering::Relaxed);
         }
         captured
@@ -857,6 +883,11 @@ impl PreparedPortRamCommand<'_, '_> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortCommand<'_> {
+    /// Lend only trace publication before releasing the dormant worker.
+    pub fn trace_commit_authority(&mut self) -> SelectedTracePortCommit<'_> {
+        SelectedTracePortCommit { table: self.table }
+    }
+
     /// Withdraw the exact destination-scoped completion before commit.
     pub fn take_trap(&mut self) -> dreamvm_error::TrapFuture {
         self.write.take_trap()
@@ -3535,7 +3566,7 @@ impl PortTable {
             };
             self.io_accounting.record_output(data.len());
             if let Some(prepared) = prepared {
-                prepared.commit();
+                prepared.commit(ram);
                 self.pending_messages.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(PortWrite {
@@ -3632,7 +3663,7 @@ impl PortTable {
             )?;
             self.io_accounting.record_output(data.len());
             if let Some(prepared) = prepared {
-                prepared.commit();
+                prepared.commit(ram);
                 self.pending_messages.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(crate::ResidentPortCommandAdmission::Write(PortWrite {
@@ -3755,11 +3786,19 @@ impl PortTable {
         ))
     }
 
+    /// Lend the existing table's closed trace-publication capability.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn trace_commit_authority(&mut self) -> SelectedTracePortCommit<'_> {
+        SelectedTracePortCommit { table: self }
+    }
+
     /// Prepare one RAM-file command without changing file or table state.
     ///
     /// `Ok(None)` means the exact live target is not a RAM-file port. A
-    /// returned guard borrows the file until its allocation-free commit, so
-    /// the table cannot replace that driver between preparation and mutation.
+    /// returned guard borrows the table until its allocation-free commit, so
+    /// the driver and prepared file state remain unchanged. Its restricted
+    /// trace capability can publish preceding events without mutating the file.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn prepare_ram_file_command<'table, 'command>(
@@ -3790,6 +3829,8 @@ impl PortTable {
             .reserve(port.clone(), active_workers)
             .map_err(|()| crate::ResidentPortCommandError::SystemLimit)?;
         Ok(Some(PreparedPortRamCommand {
+            table: self,
+            port_id,
             command,
             profile_activity,
             io_accounting,
@@ -5781,6 +5822,48 @@ fn subtract_pending_messages(pending_messages: &AtomicUsize, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_ram_trace_precedes_prepared_command_without_publishing_it() {
+        for commit_command in [false, true] {
+            let mut table = PortTable::new(VmIdentityDomain::new());
+            let owner = make_pid(&table, 1);
+            let port = table.register_ram_file(true, owner).expect("RAM port");
+            let accounting = Arc::clone(&table.io_accounting);
+            let baseline = accounting.totals().1;
+            let mut traces = table
+                .prepare_selected_trace_port_batch(vec![(port.clone(), vec![131, 97, 1])])
+                .expect("admit same-driver trace");
+            let command = [1, 0, 0, 0, 3];
+            let mut prepared = table
+                .prepare_ram_file_command(&port, &command)
+                .expect("prepare open")
+                .expect("RAM driver");
+            assert_eq!(accounting.totals().1, baseline);
+            assert_eq!(
+                traces.commit_next_in(&mut prepared.trace_commit_authority()),
+                Some(true)
+            );
+            assert_eq!(accounting.totals().1, baseline + 3);
+            assert_eq!(prepared.table.pending_messages.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                prepared.table.ram_files[&prepared.port_id].0.pending_len(),
+                0
+            );
+            if commit_command {
+                prepared.commit();
+                assert_eq!(accounting.totals().1, baseline + 3 + command.len() as u64);
+                assert_eq!(table.pending_messages.load(Ordering::Relaxed), 1);
+                assert_eq!(table.ram_files.values().next().unwrap().0.pending_len(), 1);
+            } else {
+                drop(prepared);
+                assert_eq!(accounting.totals().1, baseline + 3);
+                assert_eq!(table.pending_messages.load(Ordering::Relaxed), 0);
+                assert_eq!(table.ram_files.values().next().unwrap().0.pending_len(), 0);
+            }
+        }
+    }
 
     #[cfg(feature = "term-heap-kernel-migration")]
     #[test]

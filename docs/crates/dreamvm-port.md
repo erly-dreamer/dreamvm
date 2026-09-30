@@ -95,7 +95,13 @@ source into the scheduler-held one-shot resume recipe; the Tokio worker and
 its completion slot carry only host state. `send/3` retains only its rootless
 `ok` role, and preparation rejection returns the exact retained source.
 Settlement chooses a cheap scalar terminal, a destination build plan, a
-host-valued write admission, or an upper-frame effect plan. A close plan never
+host-valued write admission, or an upper-frame effect plan. A prepared OS or
+RAM command retains the exact table borrow while preceding send traces
+publish. Its closed trace capability exposes only already-admitted trace
+batch publication, so callbacks cannot replace the driver, alter a prepared
+RAM mutation, or prepare another command. The RAM mutation and reply remain
+unpublished until that guard commits; the OS worker remains dormant until
+its corresponding commit. A close plan never
 owns or boxes table authority: the exact upper frame borrows
 `PreparedPortClose` through route preparation and commit. Port-info plans
 reserve and own their exact `monitored_by` identity cohort before leaving the

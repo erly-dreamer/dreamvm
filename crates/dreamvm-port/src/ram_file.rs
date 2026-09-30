@@ -218,9 +218,8 @@ impl RamFilePrepareFaultKind {
 
 /// Allocation-complete selected RAM-file mutation and reply.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[must_use = "a prepared RAM-file command must commit before releasing its file borrow"]
-pub(crate) struct PreparedRamFileCommand<'file, 'command> {
-    file: &'file mut RamFilePort,
+#[must_use = "a prepared RAM-file command must commit under its unchanged driver authority"]
+pub(crate) struct PreparedRamFileCommand<'command> {
     mutation: PreparedRamFileMutation<'command>,
     reply: RamReply,
 }
@@ -245,14 +244,10 @@ enum PreparedRamFileMutation<'command> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl PreparedRamFileCommand<'_, '_> {
+impl PreparedRamFileCommand<'_> {
     /// Commit the already-reserved state change and append its reply.
-    pub(crate) fn commit(self) {
-        let Self {
-            file,
-            mutation,
-            reply,
-        } = self;
+    pub(crate) fn commit(self, file: &mut RamFilePort) {
+        let Self { mutation, reply } = self;
         match mutation {
             PreparedRamFileMutation::None => {}
             PreparedRamFileMutation::Open { flags, buffer } => {
@@ -357,10 +352,10 @@ impl RamFilePort {
     /// buffer bytes, cursor, valid length, and the pending queue without an
     /// allocation point between them.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn prepare_command<'file, 'command>(
-        &'file mut self,
+    pub(crate) fn prepare_command<'command>(
+        &mut self,
         cmd: &'command [u8],
-    ) -> Result<Option<PreparedRamFileCommand<'file, 'command>>, RamFilePrepareError> {
+    ) -> Result<Option<PreparedRamFileCommand<'command>>, RamFilePrepareError> {
         let Some((&op, args)) = cmd.split_first() else {
             return Ok(None);
         };
@@ -414,11 +409,7 @@ impl RamFilePort {
             }
             _ => unreachable!("the selected RAM-file opcode was classified above"),
         };
-        Ok(Some(PreparedRamFileCommand {
-            file: self,
-            mutation,
-            reply,
-        }))
+        Ok(Some(PreparedRamFileCommand { mutation, reply }))
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
