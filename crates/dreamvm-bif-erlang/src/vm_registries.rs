@@ -172,6 +172,8 @@ pub struct SystemFlagState {
     trace_control_word: std::sync::Mutex<u32>,
     #[cfg(feature = "term-heap-kernel-migration")]
     cpu_topology: std::sync::Mutex<dreamvm_term::OwnedTerm>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    cpu_topology_generation: AtomicU64,
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     cpu_topology: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
     outstanding_system_requests_limit: AtomicUsize,
@@ -199,6 +201,8 @@ impl SystemFlagState {
             cpu_topology: std::sync::Mutex::new(dreamvm_term::OwnedTerm::portable_atom(
                 erly_symbols::Atom::known("undefined"),
             )),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            cpu_topology_generation: AtomicU64::new(0),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             cpu_topology: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
                 b"undefined",
@@ -321,34 +325,60 @@ impl SystemFlagState {
             .expect("system flag setter lock poisoned")
     }
 
-    /// Observe the canonical topology under the same lock used by its setter.
+    /// Retain the canonical topology for processing outside its owner lock.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub fn read_cpu_topology<R>(&self, read: impl FnOnce(&dreamvm_term::OwnedTerm) -> R) -> R {
-        let current = self.cpu_topology.lock().expect("CPU topology lock poisoned");
-        read(&current)
+    pub fn cpu_topology_snapshot(&self) -> dreamvm_term::OwnedTerm {
+        self.cpu_topology.lock().expect("CPU topology lock poisoned").clone()
     }
 
-    /// Install the exact previous topology before replacing its retained owner.
-    /// A failed result leaves the topology unchanged. The displaced value is
-    /// returned for retirement after the topology lock has been released.
-    /// Refusal returns the incoming owner to the caller for the same retirement.
+    /// Prepare the prior topology outside its lock, then install and replace.
+    ///
+    /// Preparation may allocate, reenter the setter, or retire resources. An
+    /// intervening setter retries preparation against the new generation.
+    /// Installation must only publish its prepared terminal, without resource
+    /// callbacks. Refusal returns the incoming owner for retirement outside
+    /// every owner lock; success likewise returns the displaced owner.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub fn commit_cpu_topology_after<R, E>(
+    pub fn commit_cpu_topology_after<C, R, E>(
         &self,
         next: dreamvm_term::OwnedTerm,
-        render: impl FnOnce(&dreamvm_term::OwnedTerm) -> Result<R, E>,
+        mut prepare: impl FnMut(&dreamvm_term::OwnedTerm) -> Result<C, E>,
+        install: impl FnOnce(C) -> Result<R, E>,
     ) -> Result<(R, dreamvm_term::OwnedTerm), (E, dreamvm_term::OwnedTerm)> {
-        let mut current = self
-            .cpu_topology
-            .lock()
-            .expect("CPU topology lock poisoned");
-        let result = match render(&current) {
-            Ok(result) => result,
-            Err(error) => return Err((error, next)),
-        };
-        Ok((result, std::mem::replace(&mut *current, next)))
+        loop {
+            let (prior, generation) = {
+                let current = self
+                    .cpu_topology
+                    .lock()
+                    .expect("CPU topology lock poisoned");
+                (
+                    current.clone(),
+                    self.cpu_topology_generation.load(Ordering::Relaxed),
+                )
+            };
+            let prepared = match prepare(&prior) {
+                Ok(prepared) => prepared,
+                Err(error) => return Err((error, next)),
+            };
+            drop(prior);
+            let mut current = self
+                .cpu_topology
+                .lock()
+                .expect("CPU topology lock poisoned");
+            if self.cpu_topology_generation.load(Ordering::Relaxed) != generation {
+                drop(current);
+                drop(prepared);
+                continue;
+            }
+            let result = match install(prepared) {
+                Ok(result) => result,
+                Err(error) => return Err((error, next)),
+            };
+            let displaced = std::mem::replace(&mut *current, next);
+            self.cpu_topology_generation.fetch_add(1, Ordering::Relaxed);
+            return Ok((result, displaced));
+        }
     }
-
     /// Read this VM's trace control word (`db_get_trace_control_word` in OTP).
     #[must_use]
     pub fn trace_control_word(&self) -> u32 {
@@ -1712,26 +1742,74 @@ mod selected_system_flag_tests {
     }
 
     #[test]
+    fn topology_preparation_reentry_retries_the_exact_prior_generation() {
+        let flags = SystemFlagState::new(VmIdentityDomain::new());
+        let mut first = true;
+        let (prior, displaced) = flags
+            .commit_cpu_topology_after(
+                OwnedTerm::portable_nil(),
+                |prior| {
+                    if first {
+                        first = false;
+                        flags
+                            .commit_cpu_topology_after(
+                                OwnedTerm::portable_atom(erly_symbols::Atom::known("replacement")),
+                                |_| Ok::<_, ()>(()),
+                                Ok,
+                            )
+                            .map_err(|(error, _)| error)?;
+                    }
+                    Ok::<_, ()>(prior.as_portable_atom().expect("prior atom").clone())
+                },
+                Ok,
+            )
+            .expect("reentrant preparation completes");
+        assert_eq!(prior.as_str(), "replacement");
+        assert_eq!(
+            displaced.as_portable_atom().unwrap().as_str(),
+            "replacement"
+        );
+        let refused = flags.commit_cpu_topology_after(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("refused")),
+            |_| Ok::<_, &str>(()),
+            |_| Err::<(), _>("publication refusal"),
+        );
+        assert!(matches!(refused, Err(("publication refusal", _))));
+        assert!(flags.cpu_topology_snapshot().as_portable_atom().is_none());
+    }
+
+    #[test]
     fn topology_result_refusal_preserves_the_retained_prior_owner() {
         let flags = SystemFlagState::new(VmIdentityDomain::new());
-        let refused = flags.commit_cpu_topology_after(OwnedTerm::portable_nil(), |prior| {
-            assert_eq!(
-                prior.as_portable_atom().expect("default topology atom").as_str(),
-                "undefined"
-            );
-            Err::<(), _>("terminal refusal")
-        });
-        assert!(matches!(refused, Err(("terminal refusal", _))));
-        let (prior_name, displaced) = flags
-            .commit_cpu_topology_after(OwnedTerm::portable_nil(), |prior| {
-                Ok::<_, core::convert::Infallible>(
+        let refused = flags.commit_cpu_topology_after(
+            OwnedTerm::portable_nil(),
+            |prior| {
+                assert_eq!(
                     prior
                         .as_portable_atom()
-                        .expect("retained topology atom")
-                        .as_str()
-                        .to_owned(),
-                )
-            })
+                        .expect("default topology atom")
+                        .as_str(),
+                    "undefined"
+                );
+                Err::<(), _>("terminal refusal")
+            },
+            Ok,
+        );
+        assert!(matches!(refused, Err(("terminal refusal", _))));
+        let (prior_name, displaced) = flags
+            .commit_cpu_topology_after(
+                OwnedTerm::portable_nil(),
+                |prior| {
+                    Ok::<_, core::convert::Infallible>(
+                        prior
+                            .as_portable_atom()
+                            .expect("retained topology atom")
+                            .as_str()
+                            .to_owned(),
+                    )
+                },
+                Ok,
+            )
             .expect("accepted prior topology");
         assert_eq!(prior_name, "undefined");
         assert_eq!(

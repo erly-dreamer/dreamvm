@@ -32680,9 +32680,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
         let plan = match query {
             Query::Detected => dreamvm_interp::prepare_detected_cpu_topology().map_err(|_| Failure::TerminalInstall)?,
-            Query::Used | Query::Defined => vm.system_flags.read_cpu_topology(|value| {
-                Self::prepare_selected_cpu_topology_plan(value.clone(), matches!(query, Query::Used))
-            })?,
+            Query::Used | Query::Defined => Self::prepare_selected_cpu_topology_plan(
+                vm.system_flags.cpu_topology_snapshot(), matches!(query, Query::Used),
+            )?,
         };
         let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
         report_running_resident_stateless_build_retirement(built.retirement_incident, "cpu-topology-read");
@@ -32784,9 +32784,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let cores = if unsupported {
                 Vec::new()
             } else {
-                let topology = vm.system_flags.read_cpu_topology(|value| {
-                    dreamvm_interp::cpu_topology::validate_cpu_topology(value.clone())
-                });
+                let topology = dreamvm_interp::cpu_topology::validate_cpu_topology(
+                    vm.system_flags.cpu_topology_snapshot(),
+                );
                 let topology = match topology {
                     Ok(Some(topology)) => Some(topology),
                     Ok(None) => dreamvm_interp::cpu_topology::detect(),
@@ -32945,6 +32945,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             _ => false,
         };
         if invalid {
+            drop(_setter);
             return self.settle_running_direct_process_bif(
                 task,
                 heap_scope,
@@ -32963,6 +32964,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         if let Flag::CpuTopology { value_argument } = flag {
+            drop(_setter);
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let roots = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
             let next = self
@@ -33016,18 +33018,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     None,
                 );
             }
-            let mut incident = false;
-            let result = vm.system_flags.commit_cpu_topology_after(next, |prior| {
-                let plan = Self::prepare_selected_cpu_topology_plan(prior.clone(), true)?;
-                let built =
-                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-                incident = built.retirement_incident;
-                task.interp
-                    .finish_direct_process_bif_return_build(call, built.built)
-            });
-            report_running_resident_stateless_build_retirement(
-                incident,
-                "cpu-topology-prior-value",
+            let state = std::cell::RefCell::new((self, task, heap_scope));
+            let result = vm.system_flags.commit_cpu_topology_after(
+                next,
+                |prior| {
+                    let plan = Self::prepare_selected_cpu_topology_plan(prior.clone(), true)?;
+                    let mut state = state.borrow_mut();
+                    let (kernel, task, heap_scope) = &mut *state;
+                    let built = kernel.build_running_resident_stateless_term(
+                        task,
+                        heap_scope,
+                        plan,
+                        Vec::new(),
+                    )?;
+                    report_running_resident_stateless_build_retirement(
+                        built.retirement_incident,
+                        "cpu-topology-prior-value",
+                    );
+                    Ok(built.built)
+                },
+                |built| {
+                    state
+                        .borrow_mut()
+                        .1
+                        .interp
+                        .finish_direct_process_bif_return_build(call, built)
+                },
             );
             let displaced = match result {
                 Ok(((), displaced)) => displaced,
@@ -33307,7 +33323,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
-
     /// Prepare the exact alias return before publishing or withdrawing its seat.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_alias(

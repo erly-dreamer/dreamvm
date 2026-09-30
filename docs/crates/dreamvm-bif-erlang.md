@@ -67,6 +67,9 @@ cache. Defined reads never fabricate a detected override; detected reads ignore
 VM overrides. The topology setter validates OTP's external hierarchy grammar,
 automatic IDs, unique logical and physical entities, and NUMA consistency
 before publishing its prior-used result and replacing the retained owner.
+Prior-result preparation and topology validation run outside the topology
+owner lock. Publication rechecks its generation, retries preparation after
+an intervening setter, and retires displaced owners after unlocking.
 Readers normalize that validated owner through the same prepared-plan renderer
 used by detection. Resetting to `undefined` restores detection. The existing
 emulator CLI probe covers grammar refusal, normalization, read consistency,

@@ -255,9 +255,9 @@ fn bind_current_scheduler_thread(
             if policy == "unbound" {
                 None
             } else {
-                let topology = vm
-                    .system_flags
-                    .read_cpu_topology(|value| cpu_topology::validate_cpu_topology(value.clone()))
+                let topology = cpu_topology::validate_cpu_topology(
+                    vm.system_flags.cpu_topology_snapshot(),
+                )
                     .ok()?
                     .or_else(cpu_topology::detect)?;
                 prepare_bindings(
@@ -294,9 +294,7 @@ pub fn configure_boot_binding(
                 Err(error)
             };
         }
-        let topology = vm
-            .system_flags
-            .read_cpu_topology(|value| cpu_topology::validate_cpu_topology(value.clone()))
+        let topology = cpu_topology::validate_cpu_topology(vm.system_flags.cpu_topology_snapshot())
             .map_err(|_| BindingApplyFailure::Owner)?
             .or_else(cpu_topology::detect);
         if topology.is_none() {
