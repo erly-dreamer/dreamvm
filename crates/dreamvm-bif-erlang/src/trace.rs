@@ -3683,7 +3683,13 @@ pub fn forget_module_breakpoints(module: &str) {
 /// tombstone also prevents an earlier wildcard from tracing the new code.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub fn forget_module_breakpoints(module: &str) {
-    let vm = trace_vm();
+    forget_module_breakpoints_on(&trace_vm(), module);
+}
+
+/// Retire one code generation's breakpoints against its explicit VM owner.
+/// Module publication also runs outside a scheduler dispatch slot.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn forget_module_breakpoints_on(vm: &crate::vm_registries::VmRegistries, module: &str) {
     if vm.sessions_with_patterns.load(Ordering::Relaxed) == 0 {
         return;
     }

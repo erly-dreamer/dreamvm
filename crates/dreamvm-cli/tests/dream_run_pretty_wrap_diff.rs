@@ -150,6 +150,11 @@ fn dream_run_result_pretty_print_matches_otp() {
             .env("RUST_LOG", "off")
             .output()
             .expect("spawn dreamvm run");
+        assert!(
+            dream.status.success(),
+            "case {case}: dreamvm run failed: {}",
+            String::from_utf8_lossy(&dream.stderr)
+        );
         let dream_out = String::from_utf8_lossy(&dream.stdout).into_owned();
 
         assert_eq!(

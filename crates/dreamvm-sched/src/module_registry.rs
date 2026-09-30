@@ -95,6 +95,7 @@ struct ModulePublicationSnapshot {
 
 struct ModulePublicationOwner {
     vm: VmIdentityDomain,
+    registries: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
     current: ArcSwap<ModulePublicationSnapshot>,
     writer: Mutex<()>,
     code_load_epoch: Arc<dreamvm_interp::CodeLoadEpoch>,
@@ -178,7 +179,10 @@ impl ExportLookup for ModuleRegistryExportLookup {
     }
 
     fn register_module_functions(&self, module: &Atom, functions: &[(Atom, u32)]) {
-        dreamvm_bif_erlang::trace::forget_module_breakpoints(module.as_str());
+        dreamvm_bif_erlang::trace::forget_module_breakpoints_on(
+            &self.owner.registries,
+            module.as_str(),
+        );
         self.owner.mutate_non_code(|next| {
             next.all_functions.retain(|(owner, _, _)| owner != module);
             next.all_functions.extend(
@@ -229,11 +233,13 @@ impl ModuleRegistry {
     /// Build an empty registry bound to one exact VM and cache epoch.
     pub(crate) fn new(
         vm: VmIdentityDomain,
+        registries: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
         code_load_epoch: Arc<dreamvm_interp::CodeLoadEpoch>,
     ) -> Self {
         Self {
             owner: Arc::new(ModulePublicationOwner {
                 vm,
+                registries,
                 current: ArcSwap::from_pointee(ModulePublicationSnapshot::default()),
                 writer: Mutex::new(()),
                 code_load_epoch,
@@ -510,7 +516,8 @@ impl ModuleRegistry {
         // here through both commits, so no callable replacement can become
         // visible between this pruning and the successor swap.
         for activated in activated {
-            dreamvm_bif_erlang::trace::forget_module_breakpoints(
+            dreamvm_bif_erlang::trace::forget_module_breakpoints_on(
+                &self.owner.registries,
                 activated.module().module_name().as_str(),
             );
         }

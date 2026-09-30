@@ -42,6 +42,11 @@ thread-local registry, or higher-order `ssl:*` BIF table. Its native callback
 handle remains for other selected consumers; the old rustls-specific SNI and
 verification scheduler tests do not describe this runtime authority.
 
+Module publication retains the scheduler's exact VM registry alongside its
+code snapshot owner. Initial support-module activation and later off-slot
+loads retire trace breakpoints through that explicit owner, without requiring
+an installed dispatch slot or constructing process-wide fallback state.
+
 The selected scheduler constructor does not create the retired `EtsRegistry`
 or expose its direct accessor. `ResidentEtsRegistry` is the selected table
 directory. Application status and kernel shutdown environment point reads use

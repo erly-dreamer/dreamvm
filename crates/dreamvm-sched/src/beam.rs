@@ -1857,8 +1857,16 @@ impl Scheduler {
             process_limit,
         );
         state.set_dist_spawn_cleanup_limit(distributed_spawn_cleanup_limit);
+        let environment = environment
+            .unwrap_or_else(|| Arc::new(dreamvm_resources::env_store::EnvStore::from_host()));
+        let vm_registries = Arc::new(VmRegistries::with_spawn_defaults_environment_and_identity(
+            spawn_defaults,
+            environment,
+            state.identity_domain().clone(),
+        ));
         let module_registry = crate::module_registry::ModuleRegistry::new(
             state.identity_domain().clone(),
+            Arc::clone(&vm_registries),
             Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
         );
         let export_lookup = module_registry.export_lookup();
@@ -1910,16 +1918,6 @@ impl Scheduler {
         // pre-existing table. Scheduler-side host/test helpers can still create
         // a compatible table on demand; daemon environment seeding runs after
         // the OTP controller starts.
-        // Compose the VM-owned registries before bundling the scheduler
-        // environment. Environment::new wraps the dispatch and export tables
-        // in its ModuleRegistry.
-        let environment = environment
-            .unwrap_or_else(|| Arc::new(dreamvm_resources::env_store::EnvStore::from_host()));
-        let vm_registries = Arc::new(VmRegistries::with_spawn_defaults_environment_and_identity(
-            spawn_defaults,
-            environment,
-            kernel.state().identity_domain().clone(),
-        ));
         kernel
             .state_mut()
             .set_os_signal_inbox(Arc::clone(&vm_registries.os_signal_inbox));
