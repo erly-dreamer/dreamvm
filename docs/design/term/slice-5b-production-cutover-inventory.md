@@ -1,6 +1,7 @@
 # Slice 5b production cutover inventory
 
-Status: temporary file 02 cut map; the C1 default switch remains open
+Status: temporary file 02 cut map; ordinary C1 defaults are switched,
+and integrated boundary validation remains open
 
 ADR 0049 selects coallocated B5 and amends this inventory. The detailed holder
 names remain the 5b cut set. The rejected B4 implementation and tournament

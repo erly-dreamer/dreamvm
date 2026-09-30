@@ -41,19 +41,18 @@ exhaustive family classifier are mechanically proved. The proof words are now
 inert `Send + Sync` bits while projection and mutation authorities remain
 thread-bound. The proof-only consuming structural seal now implements nonempty
 typed roots, exact coverage, complete reachability, acyclicity, bounded
-iterative work, and exact temporary-memory evidence. The private term-only
-`RegionSetOwner` core now owns its publication marker, two B5 direct
-spaces, qualified typed cold descriptors, stopped relocation, and a private
-full-reachability collection transaction over its admitted universe, but has
-no installer or process-heap embedding. The concrete eight-byte B5 allocation
-owner is now the sole `RegionSetOwner` used by that transaction and by the
-scheduler's higher-ranked shallow root admission. The older Slice-4 attachment
-carrier is deleted; repository history retains it. Fresh unrestricted graph
-admission, the production RegionSet join, remaining concrete owner descriptors,
-and the safe-backend joins named in this document remain unimplemented gates.
+iterative work, and exact temporary-memory evidence. The ordinary
+`ProcessHeap` embeds the sole eight-byte B5 `RegionSetOwner`. Its direct
+spaces, qualified typed cold descriptors, stopped relocation, Fragment and
+owned-input installation, direct construction, and collection compose with
+the scheduler's complete `RootInventory`. The older Slice-4 attachment
+carrier, incompatible owning-term and collector implementations, and temporary
+migration selector are deleted; repository history retains them. Remaining
+terminal and build joins and integrated validation keep file 02 acceptance
+open.
 
-This closes the physical-direction adjudication needed to begin the RA-1 and
-RA-2 production vertical. It does not mark either plan lane complete.
+The selected representation is an ordinary product default. That switch
+alone does not establish complete boundary or validation acceptance.
 
 DREAM will migrate to one 64-bit, copyable, non-owning execution word backed
 by a compacting generational process heap, immutable transferable fragments,
@@ -1482,26 +1481,13 @@ term accessors, and drop its old owner set. It is slower and less dense than a
 bump region, but it neither restores per-`Term` ownership nor changes the word,
 public API, roots, or manifest semantics.
 
-The temporary representation variant is mutually exclusive with the current
-`dreamvm-gc/unsafe-arena` implementation. Cargo feature checks must fail the
-build if both old heap authorities are selected. The new variant uses the safe
-object-owner backend. The production cut deletes the old unsafe heap authority
-and the temporary representation selector. No build has two active
-process-heap authorities.
-
-The current `unsafe-arena` implementation remains useful evidence, but its
-fixed slabs, thread-local allocator, stable box ledger, and bit-48 ownership
-flag are not retained. Reusing the feature name does not retain those
-mechanisms.
-
-Feature off initially builds the old owning runtime as a temporary control.
-Feature on changes the complete interpreter execution-storage slice atomically;
-it never mixes an owning `Term` slot with an `ExecutionWord` slot in one
-process. Once the word, root, and manifest contract passes the vertical, the
-new cons and tuple tags become unconditional and their representation feature
-plus old implementations are deleted. Owner-level descriptors remain only for
-families not yet migrated. The safe build uses `ProcessHeap`-owned stable
-objects or safe chunks as the production collection algorithm.
+The temporary representation selector and incompatible `unsafe-arena`
+implementation are deleted. Ordinary builds use the same B5 owner, inert
+execution words, typed roots, and safe collection algorithm. Fixed cons slabs,
+the thread-local allocator, stable box ledger, and bit-48 ownership flag remain
+only in source history. No feature selects an old owning runtime or a second
+process-heap authority. Current family descriptors live under the selected
+owner and retain explicit child roots and external leases.
 
 Continuation may later open a replacement unsafe allocator and collector only
 when attributed production cost supplies a named question and a fresh ADR 0009
@@ -1510,10 +1496,8 @@ algorithm must preserve the identical word encoding, roots, manifests, public
 API, and BEAM semantics. It cannot restore the deleted arena authority or add a
 second production heap owner.
 
-The fully relative tournament arm may remain test-only for rewrite diagnosis.
-It is not a supported runtime representation. A permanent old owning-word
-control, per-process representation switch, or mixed-tag implementation for a
-migrated family is not an accepted outcome.
+A permanent old owning-word control, per-process representation switch, or
+mixed-tag implementation for a migrated family is not an accepted outcome.
 
 ## Breaking circular prerequisites
 

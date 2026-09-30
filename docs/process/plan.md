@@ -132,9 +132,9 @@ C1's selected composition has the chosen B5 `ProcessHeap`, opaque
 `ExecutionWord` roots, complete scheduler `RootInventory`,
 destination-owned build and collection transactions, and canonical Fragment
 transfer. The selected composition is now wired into ordinary runtime and
-facade defaults. Its old owning-`Term` and `OffHeapTerm` authority and the
-temporary migration feature still need deletion and integrated validation
-before file 02 can be accepted.
+facade defaults. The incompatible owning-`Term`, `OffHeapTerm`, old collector,
+and temporary migration feature are removed. Remaining terminal and build
+joins and integrated validation must pass before file 02 can be accepted.
 
 Finish C1 through direct, complete producer-holder-consumer cuts. Acceptance
 must cover every reachable durable process value and root, including
