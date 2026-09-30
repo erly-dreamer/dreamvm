@@ -4971,12 +4971,28 @@ mod tests {
             vec![
                 call("is_seq_trace", Vec::new()),
                 call("get_tcw", Vec::new()),
-                call("set_tcw", vec![small(0)]),
             ],
-            vec![call("element", vec![vec![atom("$0")], vec![atom("$_")]])],
+            vec![
+                call("set_tcw", vec![small(0)]),
+                call("element", vec![vec![atom("$0")], vec![atom("$_")]]),
+            ],
         )]);
         let mut accepted = build_source_index(&accepted);
         validate_builder(&mut accepted, TraceMatchSpecTarget::Call).unwrap();
+
+        // OTP guard_tab marks set_tcw/1 DBIF_TRACE_BODY only.
+        let rejected_guard = list(vec![clause(
+            vec![atom("_")],
+            vec![call("set_tcw", vec![small(0)])],
+            vec![vec![atom("true")]],
+        )]);
+        let mut rejected_guard = build_source_index(&rejected_guard);
+        assert!(matches!(
+            validate_builder(&mut rejected_guard, TraceMatchSpecTarget::Call),
+            Err(SelectedTraceMatchCompileRejection::Invalid(
+                "trace action found in match-spec guard"
+            ))
+        ));
 
         for depth in [small(-1), vec![atom("$0")]] {
             let rejected = list(vec![clause(
