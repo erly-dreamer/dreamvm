@@ -7,7 +7,7 @@ use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
-#[cfg(feature = "beam")]
 use dreamvm_host_runtime::CallError;
 use dreamvm_host_runtime::raw_gen_server::{
     Call, CallReply, CastReply, GenServer, Hibernate, InfoReply,
@@ -482,9 +481,31 @@ fn supervised_service_restarts_with_fresh_state_and_retains_its_spec() {
     );
 }
 
+struct TerminationPanicService(Arc<AtomicBool>);
+
+impl TypedGenServer for TerminationPanicService {
+    type Calls = calls![Generation];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn terminate(self, _reason: dreamvm_nif::OwnedTerm, _: &mut SvcCtx<'_>) {
+        panic!("resident termination failed");
+    }
+}
+
+impl HandleCall<Generation> for TerminationPanicService {
+    fn handle_call(&mut self, _: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64> {
+        // Reaching this callback proves the request's DOWN route is installed.
+        self.0.store(true, Ordering::SeqCst);
+        TypedCallReply::defer(std::future::pending())
+    }
+}
+
 #[test]
 fn supervisor_policy_is_distinct_from_its_child_service_policy() {
     let vm = runtime();
+    let entered = Arc::new(AtomicBool::new(false));
+    let factory_entered = Arc::clone(&entered);
     let supervisor = vm
         .node()
         .spawn_supervisor_blocking(
@@ -492,7 +513,10 @@ fn supervisor_policy_is_distinct_from_its_child_service_policy() {
                 .pending_work_limits(limits(2, 3))
                 .child(Child::service(
                     atom("policy_child"),
-                    ServiceSpec::typed(|| IdleService).pending_work_limits(limits(5, 7)),
+                    ServiceSpec::typed(move || {
+                        TerminationPanicService(Arc::clone(&factory_entered))
+                    })
+                    .pending_work_limits(limits(5, 7)),
                 )),
         )
         .expect("start policy tree");
@@ -518,6 +542,24 @@ fn supervisor_policy_is_distinct_from_its_child_service_policy() {
         .expect("child alive");
     assert_eq!(child_summary.pending_message_limit, Some(5));
     assert_eq!(child_summary.pending_signal_limit, Some(7));
+
+    let waiting_call = std::thread::spawn(move || child.call_blocking(Generation, TIMEOUT));
+    wait_until(|| entered.load(Ordering::SeqCst), "monitored child call");
+    supervisor
+        .terminate_child_blocking(atom("policy_child"))
+        .expect("terminate the exact resident child");
+    let error = waiting_call
+        .join()
+        .expect("caller thread completes")
+        .expect_err("termination panic completes the pending call through DOWN");
+    let CallError::ServerDown(reason) = error else {
+        panic!("expected panic DOWN, got {error:?}");
+    };
+    let (kind, message) = reason
+        .decode::<(Atom, Bytes)>()
+        .expect("structured termination panic reason");
+    assert_eq!(kind, atom("rust_panic"));
+    assert_eq!(message.as_slice(), b"resident termination failed");
 }
 
 #[test]

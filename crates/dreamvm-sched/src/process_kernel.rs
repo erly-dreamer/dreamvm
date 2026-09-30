@@ -54663,6 +54663,24 @@ impl ProcessKernel {
         self.access_selected_native_timer_admitted(owner, generation, timer_ref, cancel, ack);
     }
 
+    /// Admit a terminal effect only against its captured live generation or
+    /// the same retained close, according to the purpose.
+    pub(crate) fn hosted_terminal_effect_matches(
+        &mut self,
+        owner: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        allow_live: bool,
+    ) -> bool {
+        (allow_live
+            && self
+                .state()
+                .pid_directory_handle()
+                .directory_generation(owner)
+                == Some(generation)
+            && self.contains_resident(owner))
+            || self.hosted_callback_close_matches(owner, generation)
+    }
+
     /// Check the terminal callback against its sole parked owner-exit authority.
     fn hosted_callback_close_matches(
         &mut self,
@@ -57953,6 +57971,25 @@ impl ProcessKernel {
                 op,
             } => {
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned => {
+                        if self.hosted_terminal_effect_matches(&subject, generation, false) {
+                            self.apply_host_op(HostOp::CompleteHostedExitOwned { pid: subject });
+                        }
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::SupervisedHostTaskStopped {
+                        role,
+                        outcome,
+                    } => {
+                        if self.hosted_terminal_effect_matches(&subject, generation, true) {
+                            self.apply_host_op(HostOp::SupervisedHostTaskStopped {
+                                pid: subject,
+                                role,
+                                outcome,
+                            });
+                        }
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::HostedCallbackSendSource { dest, source } => {
                         self.accept_hosted_callback_send_source(subject, generation, dest, source);
                         return;

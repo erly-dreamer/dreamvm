@@ -3762,6 +3762,25 @@ impl Scheduler {
                 op,
             } => {
                 let op = match op {
+                    dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned => {
+                        if self.kernel.hosted_terminal_effect_matches(&subject, generation, false) {
+                            self.apply_host_op(HostOp::CompleteHostedExitOwned { pid: subject });
+                        }
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::SupervisedHostTaskStopped {
+                        role,
+                        outcome,
+                    } => {
+                        if self.kernel.hosted_terminal_effect_matches(&subject, generation, true) {
+                            self.apply_host_op(HostOp::SupervisedHostTaskStopped {
+                                pid: subject,
+                                role,
+                                outcome,
+                            });
+                        }
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::HostedCallbackSendSource { dest, source } => {
                         self.kernel.accept_hosted_callback_send_source(subject, generation, dest, source);
                         return;

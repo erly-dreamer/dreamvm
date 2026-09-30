@@ -1943,9 +1943,9 @@ async fn drive_inner<D: HostedDriver>(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
                         }));
-                    complete_hosted_exit_owned(&mut tx, &pid);
-                    if let Err(payload) = termination {
-                        std::panic::resume_unwind(payload);
+                    match termination {
+                        Ok(()) => complete_hosted_exit_owned(&mut tx, &pid),
+                        Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
                 return;
@@ -2124,9 +2124,9 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             D::terminate_from_vm_exit(&mut tx, &pid, reason, state);
                         }));
-                    complete_hosted_exit_owned(&mut tx, &pid);
-                    if let Err(payload) = termination {
-                        std::panic::resume_unwind(payload);
+                    match termination {
+                        Ok(()) => complete_hosted_exit_owned(&mut tx, &pid),
+                        Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
                 return;

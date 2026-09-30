@@ -15,7 +15,7 @@
 //! log-only; DREAM does not invent an owner for them.
 
 use dreamvm_node_substrate::{
-    HostOpSender, ResidentHostEffects, ResidentHostOp, SupervisedHostTaskOutcome,
+    HostOpSender, ResidentHostEffects, SupervisedHostTaskOutcome,
     SupervisedHostTaskRole,
 };
 use std::any::Any;
@@ -56,12 +56,10 @@ impl HostExitRoute {
     }
 
     fn stopped(self, outcome: SupervisedHostTaskOutcome) {
-        let op = ResidentHostOp::SupervisedHostTaskStopped {
-            role: self.role,
-            outcome,
-        };
-
-        if let Err(rejected) = self.effects.send_recovering(op) {
+        if let Err(rejected) = self
+            .effects
+            .supervised_host_task_stopped(self.role, outcome)
+        {
             rejected.into_op().reject_process_gone();
         }
     }
@@ -92,7 +90,7 @@ fn supervised_panic_outcome(
 /// runtime-shutdown cancellation stay log-quiet.
 ///
 /// When `exit_route` is `Some`, a panic or cancellation also pushes
-/// [`ResidentHostOp::SupervisedHostTaskStopped`] carrying the exact resident
+/// [`dreamvm_node_substrate::ResidentHostOp::SupervisedHostTaskStopped`] carrying the exact resident
 /// generation and the task's lifecycle role. A panic carries
 /// `{rust_panic, Msg}`; cancellation is a distinct typed outcome because no
 /// future remains that could finish an orderly completion fence. `None` keeps

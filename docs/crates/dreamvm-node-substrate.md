@@ -171,9 +171,11 @@ pending-future retirement drops it and the source under unwind containment.
 Selected hosted-service exits publish a generation-bound
 `BeginHostedExitSource`, then keep its prepared owner-exit transaction with the
 resident while the callback runs. `CompleteHostedExitOwned` is an ordered,
-rootless completion fence. The inverse begin and completion entry points now
-return `HostedExitUnavailable`; their detached reason HostOps have been
-retired pending final removal of the inverse feature tree.
+rootless completion fence. Resident completion and supervised task outcomes
+retain the generation captured at admission. Their purpose-specific enqueue
+may cross Closing, but scheduler consumption requires the same retained close
+(or the same live generation for a task failure). Ordinary resident effects
+still require a live directory entry.
 
 ## Authoritative reads
 

@@ -540,7 +540,11 @@ failure rather than the requested stop reason.
 An orderly exit keeps the process in `Exiting` while `terminate` runs. Cleanup
 sends, timer cancellation, the promised reply, and the final completion use one
 FIFO host-effect lane; only completion removes the pid and publishes links or
-monitors. Untrappable kill cancels the shared drive task without invoking
+monitors. Successful termination publishes completion; a termination panic
+leaves the same close armed for the task watcher to replace its final reason.
+Both notifications retain the admission generation, including resident service
+composition after the live PID directory entry has entered Closing.
+Untrappable kill cancels the shared drive task without invoking
 `terminate`; it preserves `killed` for links and monitors. Contained-panic
 paths still tear down immediately.
 `ServiceSpec::typed` describes codec-driven request, cast, and info protocols

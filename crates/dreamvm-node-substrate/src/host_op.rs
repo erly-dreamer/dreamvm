@@ -3040,6 +3040,38 @@ impl ResidentHostEffects {
         self.send_recover(op)
     }
 
+    /// Publish successful hosted cleanup using the generation captured at
+    /// admission. The scheduler must prove the same retained close.
+    #[doc(hidden)]
+    pub fn complete_hosted_exit_owned(&self) -> Result<(), ResidentHostOpRejected> {
+        self.send_terminal_recover(ResidentHostOp::CompleteHostedExitOwned)
+    }
+
+    /// Publish a supervised task outcome for the exact admitted generation.
+    /// The scheduler validates either its live owner or its retained close.
+    #[doc(hidden)]
+    pub fn supervised_host_task_stopped(
+        &self,
+        role: SupervisedHostTaskRole,
+        outcome: SupervisedHostTaskOutcome,
+    ) -> Result<(), ResidentHostOpRejected> {
+        self.send_terminal_recover(ResidentHostOp::SupervisedHostTaskStopped { role, outcome })
+    }
+
+    fn send_terminal_recover(&self, op: ResidentHostOp) -> Result<(), ResidentHostOpRejected> {
+        let wrapped = HostOp::Resident {
+            subject: self.pid.clone(),
+            generation: self.generation,
+            op,
+        };
+        self.sender.send_recover(wrapped).map_err(|rejected| {
+            let HostOp::Resident { op, .. } = rejected.into_op() else {
+                unreachable!("terminal recovery returns the exact resident wrapper")
+            };
+            ResidentHostOpRejected(Some(Box::new(op)))
+        })
+    }
+
     /// Queue one move-only selected resident effect, returning it unchanged on
     /// a stale generation or closed scheduler lane.
 
@@ -3347,7 +3379,6 @@ impl ResidentHostEffects {
     pub(crate) fn send_substrate_op(&self, op: HostOp) -> Result<(), HostOpSendError> {
         let resident = &self.pid;
         let op = match op {
-
             HostOp::BeginHostedExitSource { pid, source, ack } if &pid == resident => {
                 ResidentHostOp::BeginHostedExitSource { source, ack }
             }
@@ -3425,7 +3456,14 @@ impl ResidentHostEffects {
         };
 
         {
-            self.send_recovering(op).map_err(|rejected| {
+            let result = match op {
+                ResidentHostOp::CompleteHostedExitOwned => self.complete_hosted_exit_owned(),
+                ResidentHostOp::SupervisedHostTaskStopped { role, outcome } => {
+                    self.supervised_host_task_stopped(role, outcome)
+                }
+                op => self.send_recovering(op),
+            };
+            result.map_err(|rejected| {
                 rejected.into_op().reject_process_gone();
                 HostOpSendError
             })
