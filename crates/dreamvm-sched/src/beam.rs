@@ -9455,22 +9455,27 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let from = make_erl_pid_remote("remote@host");
 
-        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("normal").unwrap());
-
-        // Drain any init-time wakeups before the test event.
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::Exit {
+        let resident_count = sched.test_resident_count();
+        sched.claim_test_resident_home();
+        sched.dist_inbox_sender().push(DistEvent::Exit {
             to: absent_local_pid(&sched, &dead),
             from: DreamPid::external(from),
-            reason: off(reason_term),
+            envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                dreamvm_resources::SelectedEtfExitReason::Normal,
+                None,
+            ),
             link_exit: false,
-            trace_token: None,
-        }]);
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
+        assert_eq!(sched.test_resident_count(), resident_count);
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
         assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "Exit to dead pid must not record a wakeup"
+            !sched
+                .kernel
+                .residents
+                .resident_has_pending_action(&absent_local_pid(&sched, &dead))
+                .unwrap()
         );
     }
 
@@ -9520,18 +9525,16 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let from = make_erl_pid_remote("remote@host");
 
-        // Drain any init-time wakeups before the test event.
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::Link {
+        let resident_count = sched.test_resident_count();
+        sched.claim_test_resident_home();
+        sched.dist_inbox_sender().push(DistEvent::Link {
             to: absent_local_pid(&sched, &dead),
             from: DreamPid::external(from.clone()),
-        }]);
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
-        assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "Link to dead pid must not record a wakeup"
-        );
+        assert_eq!(sched.test_resident_count(), resident_count);
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
         assert_eq!(
             sched.dist_outbox().take_relationship_noprocs(),
             vec![PendingDistRelationshipNoproc::Link {
@@ -9593,66 +9596,63 @@ mod tests {
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 91);
 
-        // Drain any init-time wakeups before the test event.
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::MonitorP {
+        let resident_count = sched.test_resident_count();
+        sched.claim_test_resident_home();
+        sched.dist_inbox_sender().push(DistEvent::MonitorP {
             to: absent_local_pid(&sched, &dead),
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             ref_: ref_.clone(),
             by: DreamPid::external(watcher.clone()),
-        }]);
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
-        // No wakeup (the dead pid has no process entry).
-        assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "MonitorP to dead pid must not produce a wakeup"
-        );
+        assert_eq!(sched.test_resident_count(), resident_count);
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
 
         // A NoprocReply must be parked for the distribution runtime to flush.
-        let replies = sched.take_pending_dist_replies();
+        let replies = sched.dist_outbox().take_relationship_noprocs();
         assert_eq!(
             replies.len(),
             1,
             "MonitorP to dead pid must push exactly one NoprocReply"
         );
-        let reply = &replies[0];
         assert_eq!(
-            reply.peer_node,
-            erly_symbols::NodeName::parse(watcher.node().as_str()).expect("valid watcher node"),
-            "NoprocReply::peer_node must be extracted from the watcher pid's node"
-        );
-        assert_eq!(
-            reply.watcher,
-            DreamPid::external(watcher.clone()),
-            "NoprocReply::watcher must be the remote monitoring pid"
-        );
-        assert_eq!(
-            reply.watched,
-            DistMonitorTarget::Pid(absent_local_pid(&sched, &dead)),
-            "NoprocReply::watched must be the non-existent local target pid"
-        );
-        assert_eq!(
-            reply.ref_, ref_,
-            "NoprocReply::ref_ must match the monitor reference"
+            replies,
+            vec![dreamvm_process::PendingDistRelationshipNoproc::Monitor {
+                local: absent_local_pid(&sched, &dead),
+                watcher: DreamPid::external(watcher),
+                ref_,
+            }]
         );
     }
 
     #[test]
     fn distribution_incarnation_reset_discards_pending_wire_replies() {
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
-        sched.apply_dist_events(vec![DistEvent::MonitorP {
+        sched.claim_test_resident_home();
+        sched.dist_inbox_sender().push(DistEvent::MonitorP {
             to: absent_local_pid(&sched, &make_erl_pid_remote("nonode@nohost")),
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             ref_: make_local_ref(&sched, 92),
             by: DreamPid::external(make_erl_pid_remote("watcher@host")),
-        }]);
-        assert_eq!(sched.io.pending_dist_replies.len(), 1);
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
+        let mut replies = sched.dist_outbox().take_relationship_noprocs();
+        assert_eq!(replies.len(), 1);
+        let pending = sched
+            .kernel
+            .state_mut()
+            .prepare_dist_relationship_noproc(replies.pop().unwrap())
+            .expect("the exact old-incarnation reply retains admission");
+        sched
+            .kernel
+            .state_mut()
+            .commit_dist_relationship_noproc(pending);
 
         sched.reset_distribution_incarnation();
 
         assert!(
-            sched.take_pending_dist_replies().is_empty(),
+            sched.dist_outbox().take_relationship_noprocs().is_empty(),
             "a noproc reply from the old peer connection must not reach a new incarnation"
         );
     }
@@ -9672,36 +9672,34 @@ mod tests {
 
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_local_ref(&sched, 71);
-        let watched_node = sched.test_with_resident_ops(|residents| residents.local_node());
+        sched.claim_test_resident_home();
 
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::MonitorPName {
+        let resident_count = sched.test_resident_count();
+        sched.dist_inbox_sender().push(DistEvent::MonitorPName {
             name: "no_such_name".to_string(),
             peer_node: erly_symbols::NodeName::parse("watcher@host").unwrap(),
             ref_: ref_.clone(),
             by: DreamPid::external(watcher.clone()),
-        }]);
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
+        assert_eq!(sched.test_resident_count(), resident_count);
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
 
-        let replies = sched.take_pending_dist_replies();
+        let replies = sched.dist_outbox().take_relationship_noprocs();
         assert_eq!(
             replies.len(),
             1,
             "unregistered name must push one NoprocReply"
         );
-        assert!(
-            matches!(
-                &replies[0].watched,
-                DistMonitorTarget::Name { node, name }
-                    if node == &watched_node
-                        && name.as_str() == "no_such_name"
-            ),
-            "name-target noproc reply must carry the watched name, not a pid"
-        );
         assert_eq!(
-            replies[0].watcher,
-            DreamPid::external(watcher),
-            "reply watcher must be the remote monitoring pid"
+            replies,
+            vec![
+                dreamvm_process::PendingDistRelationshipNoproc::MonitorName {
+                    name: erly_symbols::Atom::known("no_such_name"),
+                    watcher: DreamPid::external(watcher),
+                    ref_,
+                }
+            ]
         );
     }
 
@@ -9897,23 +9895,22 @@ mod tests {
         let mut sched = make_scheduler_with_atom_table(atom_table);
 
         let from = make_erl_pid_remote("remote@host");
-        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("shutdown").unwrap());
-
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::RegExit {
+        let resident_count = sched.test_resident_count();
+        sched.claim_test_resident_home();
+        sched.dist_inbox_sender().push(DistEvent::RegExit {
             name: "nobody".to_string(),
             from: DreamPid::external(from),
-            reason: off(reason_term),
-            trace_token: None,
-        }]);
+            envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                dreamvm_resources::SelectedEtfExitReason::Kill,
+                None,
+            ),
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
+        assert_eq!(sched.test_resident_count(), resident_count);
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
         assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "RegExit to an unregistered name must not record a wakeup"
-        );
-        assert!(
-            sched.take_pending_dist_replies().is_empty(),
+            sched.dist_outbox().take_relationship_noprocs().is_empty(),
             "RegExit must NOT push a noproc reply (OTP drops the message)"
         );
     }
@@ -9974,22 +9971,22 @@ mod tests {
 
         let from = make_erl_pid_remote("remote@host");
         let alias_ref = make_local_ref(&sched, 82); // never inserted into alias_table
-        let reason_term = Term::atom_indexed(sched.env.atom_table().intern("kill").unwrap());
-
-        sched.test_with_resident_ops(|residents| residents.take_pending_wakeups());
-
-        sched.apply_dist_events(vec![DistEvent::AliasExit {
+        let resident_count = sched.test_resident_count();
+        sched.claim_test_resident_home();
+        sched.dist_inbox_sender().push(DistEvent::AliasExit {
             alias: local_fixture_ref(&sched, &alias_ref),
             from: DreamPid::external(from),
-            reason: off(reason_term),
+            envelope: dreamvm_resources::SelectedEtfExitEnvelope::new(
+                dreamvm_resources::SelectedEtfExitReason::Kill,
+                None,
+            ),
             priority: false,
-            trace_token: None,
-        }]);
+        });
+        assert!(matches!(sched.run_one(), RunResult::Drained));
 
-        assert!(
-            sched.test_pending_wakeup_nominations().is_empty(),
-            "AliasExit to an absent alias must not record a wakeup"
-        );
+        assert_eq!(sched.test_resident_count(), resident_count);
+        assert_eq!(sched.kernel.residents.run_queue_observer().len(), 0);
+        assert!(sched.dist_outbox().take_relationship_noprocs().is_empty());
     }
 
     #[test]
