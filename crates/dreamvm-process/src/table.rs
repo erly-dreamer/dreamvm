@@ -4534,7 +4534,9 @@ impl PreparedSelectedOwnerExit {
     /// covers only the prepared transaction's remaining destinations: external
     /// cleanup, established local link/monitor recipes, distribution, and
     /// off-VM callers. Fixed queued `noproc` replies and identity signals are
-    /// deliberately excluded.
+    /// deliberately excluded. Lifecycle commit may already have consumed its
+    /// queued spawn cleanup; those published effects are not replaced or
+    /// committed again.
     #[doc(hidden)]
     pub fn replace_deferred_reason(
         &mut self,
@@ -4567,11 +4569,14 @@ impl PreparedSelectedOwnerExit {
         let attachment = include_supplemental
             .then_some(&mut self.rust_host_attachment_reason)
             .and_then(Option::as_mut);
-        let dist_spawn_replies = &mut self
-            .lifecycle
-            .as_mut()
-            .expect("reason replacement precedes selected lifecycle commit")
-            .dist_spawn_replies;
+        let dist_spawn_replies = match self.lifecycle.as_mut() {
+            Some(lifecycle) => lifecycle.dist_spawn_replies.as_mut_slice(),
+            // Deferred callbacks retain the external publication owners after
+            // lifecycle commit consumes queued spawn cleanup. Only those
+            // still-owned destinations can adopt the callback's final reason.
+            None if !include_supplemental => &mut [],
+            None => panic!("preselection replacement precedes selected lifecycle commit"),
+        };
         replace_selected_owner_exit_reason_owners(
             replacement,
             external,
