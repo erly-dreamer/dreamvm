@@ -12,7 +12,6 @@
 mod access;
 mod iteration;
 mod next;
-mod snapshot;
 
 /// Retain lexical map providers in the final binary.
 #[doc(hidden)]

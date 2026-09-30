@@ -46,7 +46,7 @@ fn selected_map_snapshot<'call>(
     let terminal = args.with_term_ref(0, |map| match map.class() {
         Ok(LexicalTermClass::Map { .. }) => {
             Ok(dreamvm_bif_traits::NativeOutcome::YieldingBifStart(
-                crate::snapshot::selected_map_snapshot_start(role),
+                crate::next::selected_map_enumeration_start(role),
             ))
         }
         Ok(_) => call.raise_badmap(map),

@@ -21,19 +21,39 @@ pub fn map_next_selected<'call>(
     _call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed))
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed { enumeration: None }))
 }
 
-struct Seed;
+pub(crate) fn selected_map_enumeration_start(role: YieldingMapSnapshotRole) -> YieldingBifStart {
+    assert!(matches!(
+        role,
+        YieldingMapSnapshotRole::Key | YieldingMapSnapshotRole::Value
+    ));
+    YieldingBifStart::new(Seed {
+        enumeration: Some(role),
+    })
+}
+
+struct Seed {
+    enumeration: Option<YieldingMapSnapshotRole>,
+}
 impl YieldingBifSeed for Seed {
     fn root_seed_count(&self) -> usize {
         6
     }
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
         [
-            YieldingRootSeed::Argument(0),
-            YieldingRootSeed::Argument(1),
-            YieldingRootSeed::Argument(2),
+            if self.enumeration.is_some() {
+                YieldingRootSeed::Nil
+            } else {
+                YieldingRootSeed::Argument(0)
+            },
+            YieldingRootSeed::Argument(if self.enumeration.is_some() { 0 } else { 1 }),
+            if self.enumeration.is_some() {
+                YieldingRootSeed::Nil
+            } else {
+                YieldingRootSeed::Argument(2)
+            },
             YieldingRootSeed::Nil,
             YieldingRootSeed::Nil,
             YieldingRootSeed::Nil,
@@ -59,6 +79,7 @@ impl YieldingBifSeed for Seed {
             entries: *entries,
             output: *output,
             reversed: *reversed,
+            enumeration: self.enumeration,
             phase: Phase::Validate,
             list: false,
             ordered: false,
@@ -109,6 +130,7 @@ struct Row {
 }
 
 struct Next {
+    enumeration: Option<YieldingMapSnapshotRole>,
     path: YieldingRootId,
     map: YieldingRootId,
     mode: YieldingRootId,
@@ -174,17 +196,18 @@ impl YieldingBifContinuation for Next {
                     let LexicalTermClass::Map { pairs } = context.etf_term_class(self.map)? else {
                         return self.badarg(context, reductions);
                     };
-                    self.list = match context.etf_term_class(self.mode)? {
-                        LexicalTermClass::Nil | LexicalTermClass::ListCell => true,
-                        LexicalTermClass::Atom
-                            if context
-                                .atom_identity(self.mode)?
-                                .is_some_and(|atom| atom.as_str() == "iterator") =>
-                        {
-                            false
-                        }
-                        _ => return self.badarg(context, reductions),
-                    };
+                    self.list = self.enumeration.is_some()
+                        || match context.etf_term_class(self.mode)? {
+                            LexicalTermClass::Nil | LexicalTermClass::ListCell => true,
+                            LexicalTermClass::Atom
+                                if context
+                                    .atom_identity(self.mode)?
+                                    .is_some_and(|atom| atom.as_str() == "iterator") =>
+                            {
+                                false
+                            }
+                            _ => return self.badarg(context, reductions),
+                        };
                     let path_class = context.etf_term_class(self.path)?;
                     self.ordered = !self.list
                         && matches!(
@@ -193,7 +216,7 @@ impl YieldingBifContinuation for Next {
                         );
                     self.pair_count = pairs;
                     self.large = pairs > 32 && !self.ordered;
-                    if !self.ordered {
+                    if !self.ordered && self.enumeration.is_none() {
                         if let Some(path) = context.small_integer(self.path)? {
                             if pairs <= 32 {
                                 if path < 0 || path as u64 > pairs as u64 {
@@ -300,7 +323,7 @@ impl YieldingBifContinuation for Next {
                     self.wanted = None;
                 }
                 Phase::Open => {
-                    let direction = if self.list || self.ordered {
+                    let direction = if (self.list && self.enumeration.is_none()) || self.ordered {
                         YieldingMapSnapshotDirection::Reverse
                     } else {
                         YieldingMapSnapshotDirection::Forward
@@ -326,7 +349,7 @@ impl YieldingBifContinuation for Next {
                         YieldingMapSnapshotStep::Advanced { has_more: true } => reductions += 4,
                         YieldingMapSnapshotStep::End
                         | YieldingMapSnapshotStep::Advanced { has_more: false } => {
-                            if self.list && !self.large {
+                            if self.list && !self.large && self.enumeration.is_none() {
                                 context.return_root(self.entries)?;
                                 return Ok(YieldingBifStep::Complete { reductions });
                             }
@@ -569,6 +592,7 @@ impl YieldingBifContinuation for Next {
                     }
                     let key = self.wanted.unwrap_or(self.key.unwrap());
                     let list = self.large && self.list;
+                    let enumeration = self.enumeration;
                     context.replace_root(
                         self.output,
                         &[key, self.value.unwrap(), self.output],
@@ -576,7 +600,16 @@ impl YieldingBifContinuation for Next {
                             let key = builder.existing(roots.get(0).unwrap())?;
                             let value = builder.existing(roots.get(1).unwrap())?;
                             let tail = builder.existing(roots.get(2).unwrap())?;
-                            let result = if list {
+                            let result = if let Some(role) = enumeration {
+                                let element = match role {
+                                    YieldingMapSnapshotRole::Key => key,
+                                    YieldingMapSnapshotRole::Value => value,
+                                    YieldingMapSnapshotRole::Association => {
+                                        unreachable!("enumeration seed restricts its role")
+                                    }
+                                };
+                                builder.cons(element, tail)?
+                            } else if list {
                                 let association = builder.tuple(&[key, value])?;
                                 builder.cons(association, tail)?
                             } else {

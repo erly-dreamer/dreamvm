@@ -20,16 +20,14 @@ constructing an owning map from BIF arguments would lose the resident
 root and bypass the map transaction.
 
 `maps:keys/1` and `maps:values/1` classify the live map through
-`NativeCall` and start one `YieldingBifStart`. The continuation seeds
-the map root and an empty accumulator, opens a reverse representation
-snapshot, and publishes the result in bounded slices through
-`YieldingResumeContext`. It charges four reductions per committed
-association. A scalar overlay prefix can commit up to 64 associations
-in one owner admission; a non-scalar entry uses the ordinary
-single-association path. Pending semantic work keeps the map,
-accumulator, and cursor rooted across retries. The two functions share
-one representation order, so their corresponding positions refer to
-the same map association.
+`NativeCall` and start the same purpose-owned continuation used by
+`erts_internal:map_next/3`. Their seeds retain the actual map argument
+and empty list seats. Small maps project an exact-key snapshot; large
+maps share the bounded canonical routing-hash ordering and collision
+comparison used by `maps:to_list/1`. Key and value lists therefore retain
+the same association order as that function. Pending semantic work keeps
+the map, association roots, accumulator, and cursor in the existing
+root slab across retries. No alternate map owner is constructed.
 
 Map representation, exact key ordering, point transactions, complete
 root inventory, and list construction belong to `dreamvm-term`,
