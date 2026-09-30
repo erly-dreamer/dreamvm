@@ -121,7 +121,7 @@ while a scheduler VM state is installed without its required pid attribution.
 ## Dispatch and module loading
 
 The package-facing kernels register through lexical `dreamvm-bif-traits`
-inventory. The provider reads binary, integer, and bounded LATIN-1 list
+inventory without a term-storage feature selector. The provider reads binary, integer, and bounded LATIN-1 list
 arguments from call-local resident projections. Heavy operations copy plain
 host bytes before worker admission and return typed resume recipes; no owning
 `BifFn` registry, `[Term]` shim, off-slot term bridge, or module selector

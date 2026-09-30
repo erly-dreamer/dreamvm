@@ -6,11 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "Native implementation of OTP zstd NIF primitives for DREAM"
 
-[features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-]
-
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }

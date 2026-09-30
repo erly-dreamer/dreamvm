@@ -6,11 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "Native Argon2id, bcrypt, and scrypt password hashing for DREAM"
 
-[features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-]
-
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }

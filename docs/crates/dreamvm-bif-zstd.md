@@ -25,7 +25,8 @@ the `-nifs` leaves and letting OTP's own bytecode drive them is both simpler and
 strictly more faithful: one-shot, streaming, dictionary, parameters, and frame
 introspection all work through one mechanism.
 
-The crate registers its complete leaf set through the selected BIF inventory.
+The crate registers its complete leaf set through the ordinary lexical BIF
+inventory without a term-storage feature selector.
 Each body starts a process-owned yielding continuation, so no owning `Term`,
 execution word, or prepared build plan crosses the provider boundary. The raw
 registry and callback family have been deleted.
@@ -63,7 +64,7 @@ bounded context and inspection leaves run as regular BIF continuations.
 
 OTP marks exactly four leaves dirty CPU: loading a byte dictionary into a
 compression or decompression context, and constructing a prepared compression
-or decompression dictionary. In the selected composition, the continuation
+or decompression dictionary. The continuation
 first copies the complete byte source and projects the exact typed resource.
 It then atomically transfers those host-owned values into DREAM's bounded,
 cancellable blocking pool. The worker returns a semantic result or exception
@@ -151,6 +152,6 @@ covered by `zstd_diff.rs`; the multi-thread codec loop by the same.
 ## Layer
 
 Layer 6 (a BIF crate), depends on `dreamvm-term`, `dreamvm-error`,
-`dreamvm-bif-traits`, `dreamvm-bif-macro`, `dreamvm-resources`, `dreamvm-nif`,
+`dreamvm-bif-traits`, `dreamvm-bif-macro`, `dreamvm-resources`,
 `erly-symbols`, `inventory`, `num-traits`, `tokio`, and the C-backed `zstd` crate
 (`experimental` feature).
