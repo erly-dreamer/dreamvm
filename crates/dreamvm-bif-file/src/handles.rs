@@ -437,7 +437,7 @@ pub(crate) enum SelectedHandleRequest {
     Truncate(Arc<PrimFileHandle>),
     Sync(Arc<PrimFileHandle>, bool),
     Close(Arc<PrimFileHandle>),
-    Write(Arc<PrimFileHandle>, Vec<u8>),
+    Write(Arc<PrimFileHandle>, Option<Vec<u8>>),
     Read(Arc<PrimFileHandle>, Option<RegionSetNumber>),
     ReadLine(Arc<PrimFileHandle>),
 }
@@ -512,11 +512,6 @@ pub(crate) fn selected_handle_io(
         }
         SelectedHandleRequest::Write(handle, bytes) => {
             let mut guard = handle.file_ref().lock().expect("file write lock poisoned");
-            let Some(file) = guard.as_mut() else {
-                return FileTrapTerminal::Return(crate::reply::selected_error_posix(
-                    PosixError::Einval,
-                ));
-            };
             let mut state = handle
                 .read_state
                 .lock()
@@ -527,8 +522,16 @@ pub(crate) fn selected_handle_io(
                     i64::try_from(state.buffer.len()).expect("read buffer fits host offset");
                 state.buffer.clear();
                 // prim_file:reset_write_position/1 ignores a seek error value.
-                let _ = file.seek(SeekFrom::Current(-offset));
+                if let Some(file) = guard.as_mut() {
+                    let _ = file.seek(SeekFrom::Current(-offset));
+                }
             }
+            let Some(bytes) = bytes else {
+                return FileTrapTerminal::Return(FileReply::error_named("badarg"));
+            };
+            let Some(file) = guard.as_mut() else {
+                return FileTrapTerminal::Return(FileReply::error_named("einval"));
+            };
             let mut remainder = bytes.as_slice();
             while !remainder.is_empty() {
                 if token.is_cancelled() {

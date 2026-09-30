@@ -109,6 +109,25 @@ main([Dir]) ->
     end,
     emit(wrong_owner, WrongOwner),
 
+    %% A rejected write still resets the wrapper's cached read position.
+    {ok, AheadFd} = file:open(Path, [raw, binary, read, write, {read_ahead, 8}]),
+    AheadFirst = prim_file:read(AheadFd, 2),
+    InvalidWrite = prim_file:write(AheadFd, invalid_iodata),
+    ok = file:write_file(Path, <<"0123456789">>),
+    AheadAfterWrite = prim_file:read(AheadFd, 2),
+    AheadPosition = prim_file:position(AheadFd, cur),
+    ok = file:close(AheadFd),
+    LinePath = filename:join(Dir, "read-ahead-line.bin"),
+    ok = file:write_file(LinePath, <<"a\r\nb\r\ntrail">>),
+    {ok, LineFd} = file:open(LinePath, [raw, binary, read, {read_ahead, 32}]),
+    FirstLine = prim_file:read_line(LineFd),
+    ok = file:close(LineFd),
+    CachedLine = prim_file:read_line(LineFd),
+    CachedTail = prim_file:read(LineFd, 4),
+    ok = file:delete(LinePath),
+    emit(read_ahead_reset, {AheadFirst, InvalidWrite, AheadAfterWrite, AheadPosition,
+                           {FirstLine, CachedLine, CachedTail}}),
+
     ok = file:close(ExclusiveFd),
     ok = file:close(AppendFd),
     ok = file:close(WriteFd),
@@ -158,7 +177,7 @@ fn prim_file_read_size_and_descriptor_order_match_otp() {
 
     assert_eq!(
         expected.len(),
-        7,
+        8,
         "OTP read-size oracle was incomplete:\n{otp}"
     );
     assert_result_lines_match(&actual, &expected, &dream, "prim_file read size");

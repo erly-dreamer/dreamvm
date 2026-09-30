@@ -2636,12 +2636,12 @@ impl YieldingBifContinuation for HandleContinuation {
                 ByteCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
                 ByteCollection::Invalid => {
                     collector.release_pending(context)?;
-                    return finish_reply(context, FileReply::error_named("badarg"));
+                    None
                 }
-                ByteCollection::Complete(bytes) => bytes,
+                ByteCollection::Complete(bytes) => Some(bytes),
             }
         } else {
-            Vec::new()
+            Some(Vec::new())
         };
         let handle = self
             .handle
