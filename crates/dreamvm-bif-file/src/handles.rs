@@ -450,6 +450,7 @@ pub(crate) enum SelectedHandleRequest {
     Write(Arc<PrimFileHandle>, Option<Vec<u8>>),
     Read(Arc<PrimFileHandle>, Option<RegionSetNumber>),
     ReadLine(Arc<PrimFileHandle>),
+    ReadHandleInfo(Arc<PrimFileHandle>, erly_file::FileTimeFormat, bool),
 }
 
 /// Serialize native descriptor effects with close and the owner-down hook.
@@ -463,6 +464,23 @@ pub(crate) fn selected_handle_io(
         return FileTrapTerminal::Return(FileReply::error_named("closed"));
     }
     let reply = match request {
+        SelectedHandleRequest::ReadHandleInfo(handle, time, badarg_on_success) => {
+            let guard = handle
+                .file_ref()
+                .lock()
+                .expect("handle metadata lock poisoned");
+            if token.is_cancelled() {
+                return FileTrapTerminal::Return(FileReply::error_named("closed"));
+            }
+            let Some(file) = guard.as_ref() else {
+                return FileTrapTerminal::Return(FileReply::error_named("einval"));
+            };
+            match erly_file_host_core::fs_ops::read_handle_info(file, time) {
+                Ok(_) if badarg_on_success => FileReply::error_named("badarg"),
+                Ok(info) => crate::reply::selected_ok_file_info(info),
+                Err(error) => crate::reply::selected_error_posix(error),
+            }
+        }
         SelectedHandleRequest::Position(handle, mark, offset) => {
             return selected_seek(&handle, mark, offset, &token);
         }

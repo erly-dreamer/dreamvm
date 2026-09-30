@@ -855,8 +855,10 @@ impl YieldingBifSeed for MetadataSeed {
         Ok(Box::new(MetadataContinuation {
             follow_links: self.follow_links,
             path: PathCollector::for_mutation(*path, self.encoding),
-            opts: Some(*opts),
-            time: None,
+            options: MetadataOptions {
+                opts: Some(*opts),
+                time: None,
+            },
         }))
     }
 }
@@ -864,11 +866,15 @@ impl YieldingBifSeed for MetadataSeed {
 struct MetadataContinuation {
     follow_links: bool,
     path: PathCollector,
+    options: MetadataOptions,
+}
+
+struct MetadataOptions {
     opts: Option<YieldingRootId>,
     time: Option<MetadataTime>,
 }
 
-impl MetadataContinuation {
+impl MetadataOptions {
     fn parse_options(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -885,7 +891,6 @@ impl MetadataContinuation {
                 YieldingListCell::Improper => {
                     context.release_root(opts)?;
                     self.opts = None;
-                    context.release_root(self.path.root)?;
                     return finish_function_clause(context).map(Some);
                 }
                 YieldingListCell::Cons { head } => {
@@ -931,8 +936,8 @@ impl YieldingBifContinuation for MetadataContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        if self.time.is_none()
-            && let Some(step) = self.parse_options(context)?
+        if self.options.time.is_none()
+            && let Some(step) = self.options.parse_options(context)?
         {
             return Ok(step);
         }
@@ -946,7 +951,10 @@ impl YieldingBifContinuation for MetadataContinuation {
             }
             PathCollection::Complete(path) => path,
         };
-        let time = self.time.ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let time = self
+            .options
+            .time
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
         let fmt = time.host_format();
         let badarg_on_success = matches!(time, MetadataTime::Badarg);
         let follow_links = self.follow_links;
@@ -2551,6 +2559,8 @@ enum HandleOperation {
     Truncate,
     Sync,
     Datasync,
+    ReadHandleInfo,
+    ReadHandleInfoOptions,
 }
 
 struct HandleSeed {
@@ -2565,8 +2575,12 @@ impl YieldingBifSeed for HandleSeed {
             | HandleOperation::ReadLine
             | HandleOperation::Truncate
             | HandleOperation::Sync
-            | HandleOperation::Datasync => 1,
-            HandleOperation::Write | HandleOperation::Read | HandleOperation::Position => 2,
+            | HandleOperation::Datasync
+            | HandleOperation::ReadHandleInfo => 1,
+            HandleOperation::Write
+            | HandleOperation::Read
+            | HandleOperation::Position
+            | HandleOperation::ReadHandleInfoOptions => 2,
         }
     }
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
@@ -2592,6 +2606,17 @@ impl YieldingBifSeed for HandleSeed {
                 HandleOperation::Read | HandleOperation::Position
             )
             .then(|| roots[1]),
+            metadata: match self.operation {
+                HandleOperation::ReadHandleInfo => Some(MetadataOptions {
+                    opts: None,
+                    time: Some(MetadataTime::Local),
+                }),
+                HandleOperation::ReadHandleInfoOptions => Some(MetadataOptions {
+                    opts: Some(roots[1]),
+                    time: None,
+                }),
+                _ => None,
+            },
         }))
     }
 }
@@ -2603,6 +2628,7 @@ struct HandleContinuation {
     handle: Option<std::sync::Arc<crate::handles::PrimFileHandle>>,
     bytes: Option<ByteCollector>,
     size: Option<YieldingRootId>,
+    metadata: Option<MetadataOptions>,
 }
 
 impl YieldingBifContinuation for HandleContinuation {
@@ -2610,9 +2636,18 @@ impl YieldingBifContinuation for HandleContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if let Some(options) = &mut self.metadata
+            && options.time.is_none()
+            && let Some(step) = options.parse_options(context)?
+        {
+            return Ok(step);
+        }
         if let Some(root) = self.descriptor.take() {
             self.handle = Some(match descriptor(context, root, Some(&self.owner))? {
                 Ok(handle) => handle,
+                Err(_) if self.metadata.is_some() => {
+                    return finish_reply(context, FileReply::error_named("badarg"));
+                }
                 Err(error) => return handle_failure(context, error),
             });
         }
@@ -2672,6 +2707,18 @@ impl YieldingBifContinuation for HandleContinuation {
             None
         };
         let request = match self.operation {
+            HandleOperation::ReadHandleInfo | HandleOperation::ReadHandleInfoOptions => {
+                let time = self
+                    .metadata
+                    .as_ref()
+                    .and_then(|options| options.time)
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?;
+                crate::handles::SelectedHandleRequest::ReadHandleInfo(
+                    handle,
+                    time.host_format(),
+                    matches!(time, MetadataTime::Badarg),
+                )
+            }
             HandleOperation::Position => {
                 let (mark, offset) = seek.ok_or(YieldingResumeFailure::InvalidRoot)?;
                 crate::handles::SelectedHandleRequest::Position(handle, mark, offset)
@@ -2860,4 +2907,45 @@ pub fn prim_file_datasync_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
     start_handle(HandleOperation::Datasync, caller, call, process)
+}
+
+/// Read metadata from the existing descriptor resource without reopening its path.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_handle_info",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_read_handle_info1_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::ReadHandleInfo, caller, call, process)
+}
+
+/// Read metadata from the existing descriptor resource without reopening its path.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_handle_info",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_read_handle_info2_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(
+        HandleOperation::ReadHandleInfoOptions,
+        caller,
+        call,
+        process,
+    )
 }

@@ -568,3 +568,10 @@ rooted handle producer and resource worker. Current-relative positioning
 subtracts unread cached bytes before clearing that cache. Truncate restores
 the logical position, while sync leaves read-ahead state intact. Offsets are
 classified through canonical numeric observations; host seeks remain signed.
+
+Selected `read_handle_info/{1,2}` reads metadata under that same descriptor
+lock without reopening its path, including after unlink. Its options use the
+same bounded `time` proplist parser as path metadata before descriptor
+admission. The wrapper catches descriptor and controller errors as the value
+`{error, badarg}`, while malformed options outside that catch still raise
+`function_clause`. Invalid time formats reach native metadata before refusal.
