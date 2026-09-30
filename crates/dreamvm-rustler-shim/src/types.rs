@@ -13,8 +13,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 
-use dreamvm_term::{ReprView, Term as RawTerm};
-
 #[cfg(feature = "big_integer")]
 pub use crate::BigInt;
 pub use crate::{Atom, Binary, Decoder, Encoder, LocalPid, NewBinary, OwnedBinary, Reference};
@@ -142,7 +140,8 @@ impl<'a> Iterator for ListIterator<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let env = self.term.get_env();
-        if let Some(selected) = self.term.selected() {
+        {
+            let selected = self.term.selected().expect("lexical Rustler term");
             if let Some((head, tail)) = selected.cons_head_tail() {
                 let head = Term::from_selected(env, head);
                 self.term = Term::from_selected(env, tail);
@@ -152,15 +151,6 @@ impl<'a> Iterator for ListIterator<'a> {
                 return None;
             }
             panic!("list iterator found improper list");
-        }
-        match self.term.raw().view() {
-            ReprView::Cons(head, tail) => {
-                let head = Term::from_raw(env, head.clone());
-                self.term = Term::from_raw(env, tail.clone());
-                Some(head)
-            }
-            ReprView::Nil => None,
-            _ => panic!("list iterator found improper list"),
         }
     }
 }
@@ -173,16 +163,18 @@ impl<'a> Decoder<'a> for ListIterator<'a> {
 }
 
 #[inline]
-fn raw_map_pairs(term: Term<'_>) -> Option<Vec<(RawTerm, RawTerm)>> {
-    match term.raw().view() {
-        ReprView::Map(map) => Some(map.iter().cloned().collect()),
-        ReprView::HamtMap(map) => Some(
-            map.iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        ),
-        _ => None,
-    }
+fn selected_map_pairs(
+    term: Term<'_>,
+) -> Option<
+    Vec<(
+        std::sync::Arc<crate::SelectedCallTerm>,
+        std::sync::Arc<crate::SelectedCallTerm>,
+    )>,
+> {
+    let document = term.selected()?;
+    (0..document.map_pair_count()?)
+        .map(|index| document.map_pair(index))
+        .collect()
 }
 
 /// A double-ended iterator over one map's key-value pairs.
@@ -196,21 +188,20 @@ fn raw_map_pairs(term: Term<'_>) -> Option<Vec<(RawTerm, RawTerm)>> {
 /// DREAM snapshots the map's pairs when this iterator is constructed, so
 /// construction takes O(map size) time and storage. The iterator and the
 /// terms it yields remain tied to the normal NIF call and cannot cross threads.
-/// This raw-term iterator is unavailable in selected resource callbacks;
-/// construction panics before inspecting a selected document.
+/// Pair snapshots retain canonical semantic documents in the same call arena.
 pub struct MapIterator<'a> {
     map: Term<'a>,
-    pairs: VecDeque<(RawTerm, RawTerm)>,
+    pairs: VecDeque<(
+        std::sync::Arc<crate::SelectedCallTerm>,
+        std::sync::Arc<crate::SelectedCallTerm>,
+    )>,
 }
 
 impl<'a> MapIterator<'a> {
     /// Construct an iterator for `map`, or return `None` for another term.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected resource-callback document.
     pub fn new(map: Term<'a>) -> Option<MapIterator<'a>> {
-        let pairs = raw_map_pairs(map)?;
+        let pairs = selected_map_pairs(map)?;
         Some(Self {
             map,
             pairs: pairs.into(),
@@ -218,9 +209,18 @@ impl<'a> MapIterator<'a> {
     }
 
     #[inline]
-    fn root_pair(&self, pair: (RawTerm, RawTerm)) -> (Term<'a>, Term<'a>) {
+    fn root_pair(
+        &self,
+        pair: (
+            std::sync::Arc<crate::SelectedCallTerm>,
+            std::sync::Arc<crate::SelectedCallTerm>,
+        ),
+    ) -> (Term<'a>, Term<'a>) {
         let env = self.map.get_env();
-        (Term::from_raw(env, pair.0), Term::from_raw(env, pair.1))
+        (
+            Term::from_selected(env, pair.0),
+            Term::from_selected(env, pair.1),
+        )
     }
 }
 
@@ -248,18 +248,24 @@ impl<'a> Decoder<'a> for MapIterator<'a> {
 }
 
 #[inline]
-fn raw_map_get<'a>(map: &'a RawTerm, key: &RawTerm) -> Option<&'a RawTerm> {
-    match map.view() {
-        ReprView::Map(map) => map
-            .iter()
-            .find_map(|(candidate, value)| (candidate == key).then_some(value)),
-        ReprView::HamtMap(map) => map.get(key),
-        _ => None,
-    }
+fn selected_map_get(
+    map: &crate::SelectedCallTerm,
+    key: &crate::SelectedCallTerm,
+) -> Option<std::sync::Arc<crate::SelectedCallTerm>> {
+    (0..map.map_pair_count()?).find_map(|index| {
+        let (candidate, value) = map.map_pair(index)?;
+        (candidate.as_ref() == key).then_some(value)
+    })
 }
 
 #[inline]
-fn map_from_exact_pairs<'a>(env: Env<'a>, pairs: Vec<(RawTerm, RawTerm)>) -> NifResult<Term<'a>> {
+fn map_from_exact_pairs<'a>(
+    env: Env<'a>,
+    pairs: Vec<(
+        std::sync::Arc<crate::SelectedCallTerm>,
+        std::sync::Arc<crate::SelectedCallTerm>,
+    )>,
+) -> NifResult<Term<'a>> {
     // `enif_make_map_from_arrays` rejects duplicate BEAM keys. Detect against
     // exact term equality before DREAM's ordinary map constructor can
     // canonicalize and de-duplicate them.
@@ -269,7 +275,10 @@ fn map_from_exact_pairs<'a>(env: Env<'a>, pairs: Vec<(RawTerm, RawTerm)>) -> Nif
             return Err(Error::BadArg);
         }
     }
-    Ok(Term::from_raw(env, RawTerm::map_from_pairs(pairs)))
+    Ok(Term::from_selected(
+        env,
+        std::sync::Arc::new(crate::SelectedCallTerm::map(pairs)),
+    ))
 }
 
 impl<'a> Term<'a> {
@@ -281,7 +290,6 @@ impl<'a> Term<'a> {
     /// valid iolist (see [`Binary::from_term`] and [`Binary::from_iolist`],
     /// the two paths this dispatches to).
     #[inline]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn decode_as_binary(self) -> NifResult<Binary<'a>> {
         if self.is_binary() {
             Binary::from_term(self)
@@ -306,12 +314,7 @@ impl<'a> Term<'a> {
     ///
     #[inline]
     pub fn list_new_empty(env: Env<'a>) -> Term<'a> {
-        match env.term_backend {
-            crate::CallTermBackend::Legacy => Term::from_raw(env, RawTerm::nil()),
-            crate::CallTermBackend::Selected => {
-                Term::from_selected(env, std::sync::Arc::new(crate::SelectedCallTerm::Nil))
-            }
-        }
+        { Term::from_selected(env, std::sync::Arc::new(crate::SelectedCallTerm::Nil)) }
     }
 
     /// Iterate over this list's cells.
@@ -341,7 +344,8 @@ impl<'a> Term<'a> {
     ///
     #[inline]
     pub fn list_length(self) -> NifResult<usize> {
-        if let Some(selected) = self.selected() {
+        {
+            let selected = self.selected().expect("lexical Rustler term");
             let mut cursor = std::sync::Arc::clone(selected);
             let mut length = 0_usize;
             loop {
@@ -351,18 +355,6 @@ impl<'a> Term<'a> {
                 let (_, tail) = cursor.cons_head_tail().ok_or(Error::BadArg)?;
                 length = length.checked_add(1).ok_or(Error::BadArg)?;
                 cursor = tail;
-            }
-        }
-        let mut cursor = self.raw();
-        let mut length = 0_usize;
-        loop {
-            match cursor.view() {
-                ReprView::Nil => return Ok(length),
-                ReprView::Cons(_, tail) => {
-                    length = length.checked_add(1).ok_or(Error::BadArg)?;
-                    cursor = tail;
-                }
-                _ => return Err(Error::BadArg),
             }
         }
     }
@@ -376,23 +368,14 @@ impl<'a> Term<'a> {
     ///
     #[inline]
     pub fn list_get_cell(self) -> NifResult<(Term<'a>, Term<'a>)> {
-        if let Some(selected) = self.selected() {
+        {
+            let selected = self.selected().expect("lexical Rustler term");
             let (head, tail) = selected.cons_head_tail().ok_or(Error::BadArg)?;
             let env = self.get_env();
             return Ok((
                 Term::from_selected(env, head),
                 Term::from_selected(env, tail),
             ));
-        }
-        match self.raw().view() {
-            ReprView::Cons(head, tail) => {
-                let env = self.get_env();
-                Ok((
-                    Term::from_raw(env, head.clone()),
-                    Term::from_raw(env, tail.clone()),
-                ))
-            }
-            _ => Err(Error::BadArg),
         }
     }
 
@@ -403,47 +386,51 @@ impl<'a> Term<'a> {
     /// Returns `Error::BadArg` when the spine reaches anything other than
     /// nil (an improper tail or a non-list term).
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected callback document.
     #[inline]
     pub fn list_reverse(self) -> NifResult<Term<'a>> {
-        let mut reversed = RawTerm::nil();
-        let mut cursor = self.raw();
-        loop {
-            match cursor.view() {
-                ReprView::Nil => return Ok(Term::from_raw(self.get_env(), reversed)),
-                ReprView::Cons(head, tail) => {
-                    reversed = RawTerm::cons(head.clone(), reversed);
-                    cursor = tail;
-                }
-                _ => return Err(Error::BadArg),
-            }
+        let mut heads = Vec::new();
+        let mut cursor = self;
+        while !cursor.is_empty_list() {
+            let (head, tail) = cursor.list_get_cell()?;
+            heads
+                .try_reserve(1)
+                .map_err(|_| Error::RaiseAtom("system_limit"))?;
+            heads.push(head.selected().expect("lexical Rustler term").clone());
+            cursor = tail;
         }
+        heads.reverse();
+        Ok(Term::from_selected(
+            self.get_env(),
+            std::sync::Arc::new(crate::SelectedCallTerm::flat_list(
+                heads,
+                std::sync::Arc::new(crate::SelectedCallTerm::Nil),
+            )),
+        ))
     }
 
     /// Prepend one encoded head, permitting either a proper or improper tail.
     ///
-    /// # Panics
-    ///
-    /// Panics in a selected resource callback because this constructor requires
-    /// legacy raw terms for both values.
     #[inline]
     pub fn list_prepend(self, head: impl Encoder) -> Term<'a> {
         let env = self.get_env();
         let head = head.encode(env);
-        Term::from_raw(env, RawTerm::cons(head.raw().clone(), self.raw().clone()))
+        Term::from_selected(
+            env,
+            std::sync::Arc::new(crate::SelectedCallTerm::cons(
+                head.selected().expect("lexical Rustler term").clone(),
+                self.selected().expect("lexical Rustler term").clone(),
+            )),
+        )
     }
 
     /// Construct an empty map in `env`.
     ///
-    /// # Panics
-    ///
-    /// Panics in a selected resource callback because this constructor requires
-    /// the legacy raw-term backend.
     #[inline]
     pub fn map_new(env: Env<'a>) -> Term<'a> {
-        Term::from_raw(env, RawTerm::map_from_pairs(Vec::new()))
+        Term::from_selected(
+            env,
+            std::sync::Arc::new(crate::SelectedCallTerm::map(Vec::new())),
+        )
     }
 
     /// Construct a map from parallel key/value arrays.
@@ -455,10 +442,6 @@ impl<'a> Term<'a> {
     /// equality (matching `enif_make_map_from_arrays`, which rejects
     /// duplicate keys rather than silently keeping the last one).
     ///
-    /// # Panics
-    ///
-    /// Panics in a selected resource callback before converting encoded values
-    /// to legacy raw terms.
     #[inline]
     pub fn map_from_arrays(
         env: Env<'a>,
@@ -470,11 +453,22 @@ impl<'a> Term<'a> {
         }
         let keys: Vec<_> = keys
             .iter()
-            .map(|key| key.encode(env).raw().clone())
+            .map(|key| {
+                key.encode(env)
+                    .selected()
+                    .expect("lexical Rustler term")
+                    .clone()
+            })
             .collect();
         let values: Vec<_> = values
             .iter()
-            .map(|value| value.encode(env).raw().clone())
+            .map(|value| {
+                value
+                    .encode(env)
+                    .selected()
+                    .expect("lexical Rustler term")
+                    .clone()
+            })
             .collect();
         map_from_exact_pairs(env, keys.into_iter().zip(values).collect())
     }
@@ -487,10 +481,6 @@ impl<'a> Term<'a> {
     /// lengths, or when `keys` contains a duplicate under exact term
     /// equality.
     ///
-    /// # Panics
-    ///
-    /// Panics in a selected resource callback before inspecting the term
-    /// arrays as legacy raw terms.
     #[inline]
     pub fn map_from_term_arrays(
         env: Env<'a>,
@@ -504,7 +494,12 @@ impl<'a> Term<'a> {
             env,
             keys.iter()
                 .zip(values)
-                .map(|(key, value)| (key.raw().clone(), value.raw().clone()))
+                .map(|(key, value)| {
+                    (
+                        key.selected().expect("lexical Rustler term").clone(),
+                        value.selected().expect("lexical Rustler term").clone(),
+                    )
+                })
                 .collect(),
         )
     }
@@ -516,10 +511,6 @@ impl<'a> Term<'a> {
     /// Returns `Error::BadArg` when `pairs` contains a duplicate key under
     /// exact term equality.
     ///
-    /// # Panics
-    ///
-    /// Panics in a selected resource callback before converting encoded pairs
-    /// to legacy raw terms.
     #[inline]
     pub fn map_from_pairs(
         env: Env<'a>,
@@ -529,8 +520,15 @@ impl<'a> Term<'a> {
             .iter()
             .map(|(key, value)| {
                 (
-                    key.encode(env).raw().clone(),
-                    value.encode(env).raw().clone(),
+                    key.encode(env)
+                        .selected()
+                        .expect("lexical Rustler term")
+                        .clone(),
+                    value
+                        .encode(env)
+                        .selected()
+                        .expect("lexical Rustler term")
+                        .clone(),
                 )
             })
             .collect();
@@ -544,17 +542,16 @@ impl<'a> Term<'a> {
     /// Returns `Error::BadArg` when this term is not a map, or when the
     /// encoded `key` is not present under exact term equality.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected callback document as a legacy map.
     #[inline]
     pub fn map_get(self, key: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
         let key = key.encode(env);
-        raw_map_get(self.raw(), key.raw())
-            .cloned()
-            .map(|value| Term::from_raw(env, value))
-            .ok_or(Error::BadArg)
+        selected_map_get(
+            self.selected().expect("lexical Rustler term"),
+            key.selected().expect("lexical Rustler term"),
+        )
+        .map(|value| Term::from_selected(env, value))
+        .ok_or(Error::BadArg)
     }
 
     /// Return this map's number of entries.
@@ -563,16 +560,12 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when this term is not a map.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected callback document as a legacy map.
     #[inline]
     pub fn map_size(self) -> NifResult<usize> {
-        match self.raw().view() {
-            ReprView::Map(map) => Ok(map.len()),
-            ReprView::HamtMap(map) => Ok(map.len()),
-            _ => Err(Error::BadArg),
-        }
+        self.selected()
+            .expect("lexical Rustler term")
+            .map_pair_count()
+            .ok_or(Error::BadArg)
     }
 
     /// Return a map with `key` inserted or replaced.
@@ -581,19 +574,26 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when this term is not a map.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected callback document or encoded value
-    /// as a legacy raw term.
     #[inline]
     pub fn map_put(self, key: impl Encoder, value: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
-        let key = key.encode(env).raw().clone();
-        let value = value.encode(env).raw().clone();
-        let mut pairs = raw_map_pairs(self).ok_or(Error::BadArg)?;
+        let key = key
+            .encode(env)
+            .selected()
+            .expect("lexical Rustler term")
+            .clone();
+        let value = value
+            .encode(env)
+            .selected()
+            .expect("lexical Rustler term")
+            .clone();
+        let mut pairs = selected_map_pairs(self).ok_or(Error::BadArg)?;
         pairs.retain(|(candidate, _)| candidate != &key);
         pairs.push((key, value));
-        Ok(Term::from_raw(env, RawTerm::map_from_pairs(pairs)))
+        Ok(Term::from_selected(
+            env,
+            std::sync::Arc::new(crate::SelectedCallTerm::map(pairs)),
+        ))
     }
 
     /// Return a map without `key`; a missing key leaves the same map value.
@@ -602,17 +602,20 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when this term is not a map.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected callback document or encoded key as
-    /// a legacy raw term.
     #[inline]
     pub fn map_remove(self, key: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
-        let key = key.encode(env).raw().clone();
-        let mut pairs = raw_map_pairs(self).ok_or(Error::BadArg)?;
+        let key = key
+            .encode(env)
+            .selected()
+            .expect("lexical Rustler term")
+            .clone();
+        let mut pairs = selected_map_pairs(self).ok_or(Error::BadArg)?;
         pairs.retain(|(candidate, _)| candidate != &key);
-        Ok(Term::from_raw(env, RawTerm::map_from_pairs(pairs)))
+        Ok(Term::from_selected(
+            env,
+            std::sync::Arc::new(crate::SelectedCallTerm::map(pairs)),
+        ))
     }
 
     /// Replace an existing map key, returning `BadArg` when it is absent.
@@ -622,21 +625,28 @@ impl<'a> Term<'a> {
     /// Returns `Error::BadArg` when this term is not a map, or when the
     /// encoded `key` is not already present under exact term equality.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected callback document or encoded value
-    /// as a legacy raw term.
     #[inline]
     pub fn map_update(self, key: impl Encoder, new_value: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
-        let key = key.encode(env).raw().clone();
-        let value = new_value.encode(env).raw().clone();
-        let mut pairs = raw_map_pairs(self).ok_or(Error::BadArg)?;
+        let key = key
+            .encode(env)
+            .selected()
+            .expect("lexical Rustler term")
+            .clone();
+        let value = new_value
+            .encode(env)
+            .selected()
+            .expect("lexical Rustler term")
+            .clone();
+        let mut pairs = selected_map_pairs(self).ok_or(Error::BadArg)?;
         let Some((_, current)) = pairs.iter_mut().find(|(candidate, _)| candidate == &key) else {
             return Err(Error::BadArg);
         };
         *current = value;
-        Ok(Term::from_raw(env, RawTerm::map_from_pairs(pairs)))
+        Ok(Term::from_selected(
+            env,
+            std::sync::Arc::new(crate::SelectedCallTerm::map(pairs)),
+        ))
     }
 }
 
@@ -679,17 +689,13 @@ pub mod atom {
 
     /// Apply BEAM truthiness: only `false` and `nil` are falsey.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected resource-callback document because
-    /// this compatibility helper still requires a legacy raw term.
     #[inline]
     pub fn is_truthy(term: Term<'_>) -> bool {
-        !matches!(
-            term.raw().view(),
-            dreamvm_term::ReprView::Atom(atom)
-                if matches!(atom.atom().as_str(), "false" | "nil")
-        )
+        !term
+            .selected()
+            .expect("lexical Rustler term")
+            .atom()
+            .is_some_and(|atom| matches!(atom.as_str(), "false" | "nil"))
     }
 }
 
@@ -707,10 +713,6 @@ pub mod elixir_struct {
     /// Returns `Error::BadArg` when `map` is not a map, has no `__struct__`
     /// key, or that key's value is not an atom.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected resource-callback document because
-    /// the map helpers remain legacy-only.
     #[inline]
     pub fn get_ex_struct_name(map: Term<'_>) -> NifResult<Atom> {
         map.map_get(super::atom::__struct__())
@@ -727,10 +729,6 @@ pub mod elixir_struct {
     /// Returns `Error::BadArg` when `struct_module` is not valid Latin-1,
     /// or is too long for the atom table (see [`Atom::from_str`]).
     ///
-    /// # Panics
-    ///
-    /// Panics in a selected resource callback because map construction remains
-    /// legacy-only.
     #[inline]
     pub fn make_ex_struct<'a>(env: Env<'a>, struct_module: &str) -> NifResult<Term<'a>> {
         let module = Atom::from_str(env, struct_module)?;
@@ -756,10 +754,6 @@ pub mod map {
 
     /// Construct an empty map in `env`.
     ///
-    /// # Panics
-    ///
-    /// Panics in a selected resource callback because map construction remains
-    /// legacy-only.
     #[inline]
     pub fn map_new(env: Env<'_>) -> Term<'_> {
         Term::map_new(env)
@@ -776,29 +770,30 @@ pub mod tuple {
     ///
     /// Returns `Error::BadArg` when `term` is not a tuple.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected resource-callback document. Typed
-    /// tuple decoding through [`crate::Decoder`] remains supported.
     pub fn get_tuple(term: Term<'_>) -> Result<Vec<Term<'_>>, Error> {
-        let values = term.raw().as_tuple().ok_or(Error::BadArg)?;
-        let env = term.get_env();
-        Ok(values
-            .iter()
-            .map(|value| Term::from_raw(env, value.clone()))
-            .collect())
+        let document = term.selected().expect("lexical Rustler term");
+        let count = document.tuple_arity().ok_or(Error::BadArg)?;
+        (0..count)
+            .map(|index| {
+                document
+                    .tuple_field(index)
+                    .map(|value| Term::from_selected(term.get_env(), value))
+                    .ok_or(Error::BadArg)
+            })
+            .collect()
     }
 
     /// Construct a tuple from call-scoped terms.
     ///
-    /// # Panics
-    ///
-    /// Panics in a selected resource callback. Encode a Rust tuple through
-    /// [`crate::Encoder`] for the supported selected path.
     pub fn make_tuple<'a>(env: Env<'a>, terms: &[Term<'_>]) -> Term<'a> {
-        Term::from_raw(
+        Term::from_selected(
             env,
-            dreamvm_term::Term::tuple(terms.iter().map(|term| term.raw().clone()).collect()),
+            dreamvm_term::Term::tuple(
+                terms
+                    .iter()
+                    .map(|term| term.selected().expect("lexical Rustler term").clone())
+                    .collect(),
+            ),
         )
     }
 }

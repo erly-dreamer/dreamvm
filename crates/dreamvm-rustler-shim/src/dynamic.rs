@@ -2,8 +2,6 @@
 //!
 //! Rustler exposes this module as hidden-but-public compatibility surface.
 
-use dreamvm_term::ReprView;
-
 use crate::Term;
 
 /// Rustler 0.37's broad term categories.
@@ -48,20 +46,7 @@ pub fn get_type(term: Term<'_>) -> TermType {
             _ => TermType::Unknown,
         };
     }
-    match term.raw().view() {
-        ReprView::Atom(_) => TermType::Atom,
-        ReprView::Binary(_) | ReprView::BitBinary(_) => TermType::Binary,
-        ReprView::Fun(_) => TermType::Fun,
-        ReprView::Nil | ReprView::Cons(_, _) => TermType::List,
-        ReprView::Map(_) | ReprView::HamtMap(_) => TermType::Map,
-        ReprView::Int(_) | ReprView::BigInt(_) => TermType::Integer,
-        ReprView::Float(_) => TermType::Float,
-        ReprView::Pid(_) => TermType::Pid,
-        ReprView::Port(_) => TermType::Port,
-        ReprView::Ref(_) | ReprView::Resource(_) => TermType::Ref,
-        ReprView::Tuple(_) => TermType::Tuple,
-        _ => TermType::Unknown,
-    }
+    unreachable!("every Rustler term belongs to the lexical document arena")
 }
 
 impl Term<'_> {
@@ -77,18 +62,15 @@ impl Term<'_> {
 
     #[inline]
     pub fn is_binary(self) -> bool {
-        self.selected().map_or_else(
-            || self.raw().is_binary(),
-            |term| term.binary_bytes().is_some(),
-        )
+        self.selected()
+            .expect("lexical Rustler term")
+            .binary_bytes()
+            .is_some()
     }
 
     #[inline]
     pub fn is_empty_list(self) -> bool {
-        self.selected().map_or_else(
-            || matches!(self.raw().view(), ReprView::Nil),
-            |term| term.kind_name() == "nil",
-        )
+        self.selected().expect("lexical Rustler term").kind_name() == "nil"
     }
 
     #[inline]

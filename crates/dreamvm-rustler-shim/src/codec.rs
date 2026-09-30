@@ -16,7 +16,6 @@ use crate::BigInt;
 use crate::types::Truthy;
 use crate::{Atom, Binary, Env, ErlOption, Error, LocalPid, NifResult, Reference, Term};
 use dreamvm_nif::BigInt as TermBigInt;
-use dreamvm_term::{ReprView, Term as RawTerm};
 
 /// Encode a Rust value into a term owned by `env`.
 ///
@@ -169,25 +168,10 @@ where
         let env = term.get_env();
         let size = term.map_size()?;
         let mut decoded = HashMap::with_capacity(size);
-        match term.raw().view() {
-            ReprView::Map(map) => {
-                for (key, value) in map.iter() {
-                    decoded.insert(
-                        K::decode(root(env, key.clone()))?,
-                        V::decode(root(env, value.clone()))?,
-                    );
-                }
-            }
-            ReprView::HamtMap(map) => {
-                for (key, value) in map.iter() {
-                    decoded.insert(
-                        K::decode(root(env, key.clone()))?,
-                        V::decode(root(env, value.clone()))?,
-                    );
-                }
-            }
-            _ => return Err(Error::BadArg),
+        for (key, value) in crate::types::MapIterator::new(term).ok_or(Error::BadArg)? {
+            decoded.insert(K::decode(key)?, V::decode(value)?);
         }
+
         Ok(decoded)
     }
 }
@@ -286,22 +270,8 @@ impl<'a, T: Decoder<'a>> Decoder<'a> for ErlOption<T> {
 }
 
 #[inline]
-fn root<'a>(env: Env<'a>, raw: RawTerm) -> Term<'a> {
-    assert_eq!(
-        env.term_backend,
-        crate::CallTermBackend::Legacy,
-        "selected Rustler calls must not root owning RawTerm values"
-    );
-    Term::from_raw(env, raw)
-}
-
 #[inline]
 fn root_selected<'a>(env: Env<'a>, term: crate::SelectedCallTerm) -> Term<'a> {
-    assert_eq!(
-        env.term_backend,
-        crate::CallTermBackend::Selected,
-        "legacy Rustler calls must not root selected call terms"
-    );
     Term::from_selected(env, std::sync::Arc::new(term))
 }
 
@@ -310,22 +280,18 @@ macro_rules! impl_base_integer {
         impl Encoder for $ty {
             #[inline]
             fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-                match env.term_backend {
-                    crate::CallTermBackend::Legacy => {
-                        root(env, RawTerm::bigint(TermBigInt::from(*self)))
-                    }
-                    crate::CallTermBackend::Selected => root_selected(
-                        env,
-                        crate::SelectedCallTerm::Integer(TermBigInt::from(*self)),
-                    ),
-                }
+                root_selected(
+                    env,
+                    crate::SelectedCallTerm::Integer(TermBigInt::from(*self)),
+                )
             }
         }
 
         impl<'a> Decoder<'a> for $ty {
             #[inline]
             fn decode(term: Term<'a>) -> NifResult<Self> {
-                if let Some(selected) = term.selected() {
+                {
+                    let selected = term.selected().expect("lexical Rustler term");
                     return match selected.as_ref() {
                         crate::SelectedCallTerm::Integer(value) => value.$to().ok_or(Error::BadArg),
                         crate::SelectedCallTerm::Bounded { document, node } => match document
@@ -352,11 +318,6 @@ macro_rules! impl_base_integer {
                         },
                         _ => Err(Error::BadArg),
                     };
-                }
-                match term.raw().view() {
-                    ReprView::Int(value) => <$ty>::try_from(value).map_err(|_| Error::BadArg),
-                    ReprView::BigInt(value) => value.$to().ok_or(Error::BadArg),
-                    _ => Err(Error::BadArg),
                 }
             }
         }
@@ -401,12 +362,7 @@ impl Encoder for f64 {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         if self.is_finite() {
-            match env.term_backend {
-                crate::CallTermBackend::Legacy => root(env, RawTerm::float(*self)),
-                crate::CallTermBackend::Selected => {
-                    root_selected(env, crate::SelectedCallTerm::Float(self.to_bits()))
-                }
-            }
+            { root_selected(env, crate::SelectedCallTerm::Float(self.to_bits())) }
         } else {
             env.make_badarg_term()
         }
@@ -415,7 +371,8 @@ impl Encoder for f64 {
 
 impl<'a> Decoder<'a> for f64 {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        if let Some(selected) = term.selected() {
+        {
+            let selected = term.selected().expect("lexical Rustler term");
             return match selected.as_ref() {
                 crate::SelectedCallTerm::Float(bits) => Ok(f64::from_bits(*bits)),
                 crate::SelectedCallTerm::Bounded { document, node } => match document.kind(*node) {
@@ -434,15 +391,6 @@ impl<'a> Decoder<'a> for f64 {
                     .map(|value| value as f64)
                     .ok_or(Error::BadArg),
             };
-        }
-        match term.raw().view() {
-            ReprView::Float(value) => Ok(value),
-            ReprView::Int(value) => Ok(value as f64),
-            ReprView::BigInt(value) => value
-                .to_i64()
-                .map(|value| value as f64)
-                .ok_or(Error::BadArg),
-            _ => Err(Error::BadArg),
         }
     }
 }
@@ -469,28 +417,19 @@ impl Encoder for bool {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
         let atom = erly_symbols::Atom::known(if *self { "true" } else { "false" });
-        match env.term_backend {
-            crate::CallTermBackend::Legacy => root(env, RawTerm::atom(atom)),
-            crate::CallTermBackend::Selected => {
-                root_selected(env, crate::SelectedCallTerm::Atom(atom))
-            }
-        }
+        { root_selected(env, crate::SelectedCallTerm::Atom(atom)) }
     }
 }
 
 impl<'a> Decoder<'a> for bool {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        if let Some(selected) = term.selected() {
+        {
+            let selected = term.selected().expect("lexical Rustler term");
             return match selected.atom().map(erly_symbols::Atom::as_str) {
                 Some("true") => Ok(true),
                 Some("false") => Ok(false),
                 _ => Err(Error::BadArg),
             };
-        }
-        match term.raw().view() {
-            ReprView::Atom(atom) if atom.atom().as_str() == "true" => Ok(true),
-            ReprView::Atom(atom) if atom.atom().as_str() == "false" => Ok(false),
-            _ => Err(Error::BadArg),
         }
     }
 }
@@ -498,13 +437,10 @@ impl<'a> Decoder<'a> for bool {
 impl Encoder for str {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        match env.term_backend {
-            crate::CallTermBackend::Legacy => root(env, RawTerm::binary(self.as_bytes().to_vec())),
-            crate::CallTermBackend::Selected => root_selected(
-                env,
-                crate::SelectedCallTerm::Binary(std::sync::Arc::from(self.as_bytes())),
-            ),
-        }
+        root_selected(
+            env,
+            crate::SelectedCallTerm::Binary(std::sync::Arc::from(self.as_bytes())),
+        )
     }
 }
 
@@ -524,11 +460,11 @@ impl Encoder for String {
 
 impl<'a> Decoder<'a> for &'a str {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        let bytes = if let Some(selected) = term.selected() {
-            selected.binary_bytes().ok_or(Error::BadArg)?
-        } else {
-            term.raw().as_binary().ok_or(Error::BadArg)?
-        };
+        let bytes = term
+            .selected()
+            .expect("lexical Rustler term")
+            .binary_bytes()
+            .ok_or(Error::BadArg)?;
         std::str::from_utf8(bytes).map_err(|_| Error::BadArg)
     }
 }
@@ -555,31 +491,24 @@ where
     T: Encoder,
 {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        if matches!(env.term_backend, crate::CallTermBackend::Selected) {
-            let heads = self
-                .iter()
-                .map(|value| {
-                    std::sync::Arc::clone(
-                        value
-                            .encode(env)
-                            .selected()
-                            .expect("a selected encoder must return a selected document"),
-                    )
-                })
-                .collect();
-            return root_selected(
-                env,
-                crate::SelectedCallTerm::flat_list(
-                    heads,
-                    std::sync::Arc::new(crate::SelectedCallTerm::Nil),
-                ),
-            );
-        }
-        let mut list = RawTerm::nil();
-        for value in self.iter().rev() {
-            list = RawTerm::cons(value.encode(env).raw().clone(), list);
-        }
-        root(env, list)
+        let heads = self
+            .iter()
+            .map(|value| {
+                std::sync::Arc::clone(
+                    value
+                        .encode(env)
+                        .selected()
+                        .expect("a selected encoder must return a selected document"),
+                )
+            })
+            .collect();
+        return root_selected(
+            env,
+            crate::SelectedCallTerm::flat_list(
+                heads,
+                std::sync::Arc::new(crate::SelectedCallTerm::Nil),
+            ),
+        );
     }
 }
 
@@ -603,47 +532,24 @@ where
             return iter.map(T::decode).collect();
         }
         let env = term.get_env();
-        let mut cursor = term.raw();
-        if !matches!(cursor.view(), ReprView::Nil | ReprView::Cons(_, _)) {
-            return Err(Error::BadArg);
-        }
-
-        let mut values = Vec::new();
-        loop {
-            match cursor.view() {
-                ReprView::Nil => return Ok(values),
-                ReprView::Cons(head, tail) => {
-                    values.push(T::decode(root(env, head.clone()))?);
-                    cursor = tail;
-                }
-                _ => panic!("list iterator found improper list"),
-            }
-        }
+        term.into_list_iterator()?.map(T::decode).collect()
     }
 }
 
 impl Encoder for () {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        match env.term_backend {
-            crate::CallTermBackend::Legacy => root(env, RawTerm::tuple(Vec::new())),
-            crate::CallTermBackend::Selected => {
-                root_selected(env, crate::SelectedCallTerm::Tuple(Vec::new()))
-            }
-        }
+        { root_selected(env, crate::SelectedCallTerm::Tuple(Vec::new())) }
     }
 }
 
 impl<'a> Decoder<'a> for () {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        if let Some(selected) = term.selected() {
+        {
+            let selected = term.selected().expect("lexical Rustler term");
             return (selected.tuple_arity() == Some(0))
                 .then_some(())
                 .ok_or(Error::BadArg);
-        }
-        match term.raw().as_tuple() {
-            Some([]) => Ok(()),
-            _ => Err(Error::BadArg),
         }
     }
 }
@@ -652,12 +558,7 @@ macro_rules! impl_tuple {
     ($len:literal; $($ty:ident $index:tt),+) => {
         impl<$($ty: Encoder),+> Encoder for ($($ty,)+) {
             fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-                match env.term_backend {
-                    crate::CallTermBackend::Legacy => root(
-                        env,
-                        RawTerm::tuple(vec![$(self.$index.encode(env).raw().clone()),+]),
-                    ),
-                    crate::CallTermBackend::Selected => {
+                {
                         let fields = vec![$(
                             std::sync::Arc::clone(
                                 self.$index
@@ -668,13 +569,12 @@ macro_rules! impl_tuple {
                         )+];
                         root_selected(env, crate::SelectedCallTerm::Tuple(fields))
                     }
-                }
             }
         }
 
         impl<'a, $($ty: Decoder<'a>),+> Decoder<'a> for ($($ty,)+) {
             fn decode(term: Term<'a>) -> NifResult<Self> {
-                if let Some(selected) = term.selected() {
+                { let selected = term.selected().expect("lexical Rustler term");
                     if selected.tuple_arity() != Some($len) {
                         return Err(Error::BadArg);
                     }
@@ -683,14 +583,8 @@ macro_rules! impl_tuple {
                         env,
                         selected.tuple_field($index).ok_or(Error::BadArg)?,
                     ))?,)+));
-                }
-                let values = term.raw().as_tuple().ok_or(Error::BadArg)?;
-                if values.len() != $len {
-                    return Err(Error::BadArg);
-                }
-                let env = term.get_env();
-                Ok(($($ty::decode(root(env, values[$index].clone()))?,)+))
-            }
+
+}}
         }
     };
 }
@@ -706,31 +600,20 @@ impl_tuple!(7; A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 impl Encoder for Atom {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        match env.term_backend {
-            crate::CallTermBackend::Legacy => {
-                let admitted = env
-                    .intern_atom(self.as_str())
-                    .expect("Rustler Atom encoding exceeded this DREAM VM's atom capacity");
-                root(env, admitted)
-            }
-            crate::CallTermBackend::Selected => {
-                let admitted = env
-                    .intern_atom_identity(&self.0)
-                    .expect("Rustler Atom encoding exceeded this DREAM VM's atom capacity");
-                root_selected(env, crate::SelectedCallTerm::Atom(admitted))
-            }
+        {
+            let admitted = env
+                .intern_atom_identity(&self.0)
+                .expect("Rustler Atom encoding exceeded this DREAM VM's atom capacity");
+            root_selected(env, crate::SelectedCallTerm::Atom(admitted))
         }
     }
 }
 
 impl<'a> Decoder<'a> for Atom {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        if let Some(selected) = term.selected() {
+        {
+            let selected = term.selected().expect("lexical Rustler term");
             return selected.atom().cloned().map(Atom).ok_or(Error::BadArg);
-        }
-        match term.raw().view() {
-            ReprView::Atom(atom) => Ok(Atom(atom.atom().clone())),
-            _ => Err(Error::BadArg),
         }
     }
 }
@@ -755,31 +638,19 @@ impl Encoder for LocalPid {
             self.belongs_to(&env.local_pid_domain()),
             "cannot encode a LocalPid in a different DREAM VM"
         );
-        match env.term_backend {
-            crate::CallTermBackend::Legacy => root(env, RawTerm::pid(self.0.clone())),
-            crate::CallTermBackend::Selected => {
-                root_selected(env, crate::SelectedCallTerm::Pid(self.0.clone()))
-            }
-        }
+        { root_selected(env, crate::SelectedCallTerm::Pid(self.0.clone())) }
     }
 }
 
 impl<'a> Decoder<'a> for LocalPid {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        if let Some(selected) = term.selected() {
+        {
+            let selected = term.selected().expect("lexical Rustler term");
             return term
                 .get_env()
                 .canonical_local_pid(selected.pid().ok_or(Error::BadArg)?)
                 .map(|pid| LocalPid::bound(pid, term.get_env().local_pid_domain()))
                 .ok_or(Error::BadArg);
-        }
-        match term.raw().view() {
-            ReprView::Pid(pid) => term
-                .get_env()
-                .canonical_local_pid(pid)
-                .map(|pid| LocalPid::bound(pid, term.get_env().local_pid_domain()))
-                .ok_or(Error::BadArg),
-            _ => Err(Error::BadArg),
         }
     }
 }
@@ -802,26 +673,19 @@ impl<'a> Decoder<'a> for Reference<'a> {
 impl Encoder for BigInt {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        match env.term_backend {
-            crate::CallTermBackend::Legacy => root(env, RawTerm::bigint(self.clone())),
-            crate::CallTermBackend::Selected => root_selected(
-                env,
-                crate::SelectedCallTerm::Integer(TermBigInt::from(self.clone())),
-            ),
-        }
+        root_selected(
+            env,
+            crate::SelectedCallTerm::Integer(TermBigInt::from(self.clone())),
+        )
     }
 }
 
 #[cfg(feature = "big_integer")]
 impl<'a> Decoder<'a> for BigInt {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        if let Some(selected) = term.selected() {
+        {
+            let selected = term.selected().expect("lexical Rustler term");
             return selected.integer_value().ok_or(Error::BadArg);
-        }
-        match term.raw().view() {
-            ReprView::Int(value) => Ok(BigInt::from(value)),
-            ReprView::BigInt(value) => Ok(value.clone()),
-            _ => Err(Error::BadArg),
         }
     }
 }
@@ -856,7 +720,6 @@ mod tests {
                     send: None,
                     resource_binary_domain: None,
                     scope: Some(scope),
-                    term_backend: crate::CallTermBackend::Legacy,
                     process_caller: false,
                     call_id: PhantomData,
                 })
@@ -953,7 +816,6 @@ mod tests {
                     send: Some(&*TEST_PROCESS),
                     resource_binary_domain: None,
                     scope: Some(scope),
-                    term_backend: crate::CallTermBackend::Legacy,
                     process_caller: true,
                     call_id: PhantomData,
                 })

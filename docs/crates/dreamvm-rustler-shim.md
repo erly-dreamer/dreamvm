@@ -40,26 +40,19 @@ Two crates, one substrate:
   tagged enums, and untagged newtype enums. ADR 0003 keeps `#[bif]` as *the*
   BIF surface: these macros are a pre-processor emitting ordinary `#[bif]`
   and codec impls, wearing Rustler's names.
-- `rustler` (this facade): re-exports the macros and codec types. Its hidden
-  `__private` module contains a purpose-built generated-code ABI rather than
-  whole DREAM crates: the registration rows, raw dispatch signatures,
-  dirty-worker helpers, and load descriptors emitted by the compatibility
-  macros. A Rustler crate depends only on `rustler`, never on
-  `dreamvm-native`. The necessary raw `Term` type and full `EnvOps` trait remain
-  technically reachable through that doc-hidden ABI because external inventory
-  callbacks must have DREAM's exact function-pointer signatures. They are not
-  supported application APIs. Methods travel with types and trait operations
-  travel with traits, so every public `Term` constructor and every `EnvOps`
-  operation is technically nameable through this ABI; only a DREAM-created
-  dispatch call supplies real runtime authority. Other implementation types,
-  code-server handles, and environment capability types are not re-exported.
-  Two generated-only seams are deliberately narrow: `OwnedTerm` transports
-  detached dirty argv, and `CaughtDispatch` marks a joined dirty-worker panic
-  as contained before the daemon hook runs. Neither is re-exported from
-  Rustler's author-visible root or `types` module, and neither is a stable
-  application API.
-  Hiding `Term` and `EnvOps` themselves requires redesigning the registration
-  ABI around an opaque trampoline rather than further facade pruning.
+- `rustler` (this facade): re-exports macros and call-scoped codec types. Its
+  hidden `__private` module exposes the lexical registration, dispatch, load,
+  and resource callback capabilities needed by generated code. Call terms name
+  immutable canonical semantic documents in one branded arena. Owning VM terms,
+  raw environment operations, and inverse dirty dispatch are absent. Ordinary,
+  dirty, load, and resource callbacks use the same document helpers for lists,
+  maps, tuples, scalar codecs, and resource edges. Detached dirty arguments keep
+  their existing canonical carrier; no call handle escapes its arena.
+
+Serialization, portable term hashing, and checked subbinary construction retain
+source-compatible method signatures but are unavailable in the lexical call
+profile. Their explicit refusal replaces the deleted raw executable body;
+internal hashing uses the document's existing semantic hash.
 
 `init!` accepts Rustler 0.37.4's module string and its optional function-list
 argument, reproducing Rustler's deprecation warning before ignoring that list.

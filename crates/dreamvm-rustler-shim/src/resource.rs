@@ -9,7 +9,6 @@ use dreamvm_resources::{
 };
 #[cfg(test)]
 use dreamvm_term::MagicPayload;
-use dreamvm_term::Term as RawTerm;
 
 use crate::{Decoder, Encoder, Env, Error, LocalPid, Monitor, NifResult, Resource, Term};
 
@@ -197,32 +196,19 @@ where
             );
         }
 
-        let term = match env.term_backend {
-            crate::CallTermBackend::Legacy => {
-                let raw = self
-                    .allocation
-                    .compat_binary_from_selector(selector)
-                    .unwrap_or_else(|_| {
-                        std::panic::resume_unwind(Box::new(
-                            "rustler::ResourceArc::make_binary selector panicked",
-                        ))
-                    });
-                Term::from_raw(env, raw)
-            }
-            crate::CallTermBackend::Selected => {
-                let lease = self
-                    .allocation
-                    .compat_binary_lease_from_selector(selector)
-                    .unwrap_or_else(|_| {
-                        std::panic::resume_unwind(Box::new(
-                            "rustler::ResourceArc::make_binary selector panicked",
-                        ))
-                    });
-                Term::from_selected(
-                    env,
-                    std::sync::Arc::new(crate::SelectedCallTerm::NativeResourceBinary(lease)),
-                )
-            }
+        let term = {
+            let lease = self
+                .allocation
+                .compat_binary_lease_from_selector(selector)
+                .unwrap_or_else(|_| {
+                    std::panic::resume_unwind(Box::new(
+                        "rustler::ResourceArc::make_binary selector panicked",
+                    ))
+                });
+            Term::from_selected(
+                env,
+                std::sync::Arc::new(crate::SelectedCallTerm::NativeResourceBinary(lease)),
+            )
         };
         crate::Binary::from_term(term)
             .expect("a resource-owned byte selector must produce a complete binary")
@@ -244,22 +230,13 @@ where
             "rustler::ResourceArc cannot be encoded into another DREAM VM"
         );
         let resource = self.allocation.erase();
-        match env.term_backend {
-            crate::CallTermBackend::Legacy => Term::from_raw(
-                env,
-                RawTerm::magic_reference(
-                    self.allocation.reference().clone(),
-                    resource.magic_payload(),
-                ),
-            ),
-            crate::CallTermBackend::Selected => Term::from_selected(
-                env,
-                Arc::new(crate::SelectedCallTerm::MagicReference {
-                    identity: self.allocation.reference().clone(),
-                    payload: resource.magic_payload(),
-                }),
-            ),
-        }
+        Term::from_selected(
+            env,
+            Arc::new(crate::SelectedCallTerm::MagicReference {
+                identity: self.allocation.reference().clone(),
+                payload: resource.magic_payload(),
+            }),
+        )
     }
 
     /// Monitor one live local process on behalf of this resource.
@@ -418,18 +395,14 @@ where
             .flatten();
     }
 
-    if let Some(document) = term.selected() {
+    {
+        let document = term.selected().expect("lexical Rustler term");
         let crate::SelectedCallTerm::NativeResourceBinary(binary) = document.as_ref() else {
             return None;
         };
         let (lease, value) = ErasedNativeResource::borrow_selected_binary::<T>(binary)?;
         return expected.same_type(lease).then_some(value);
     }
-    let lease = ErasedNativeResource::binary_type_lease(term.raw())?;
-    if !expected.same_type(lease) {
-        return None;
-    }
-    ErasedNativeResource::binary_downcast_ref::<T>(term.raw())?.ok()
 }
 
 fn owned_matching_resource<T>(term: Term<'_>) -> Option<ErasedNativeResource>
@@ -446,7 +419,7 @@ where
                 }
                 _ => None,
             },
-            None => ErasedNativeResource::from_binary(term.raw()),
+            None => unreachable!("lexical Rustler term"),
         })?;
     expected.same_type(allocation.lease()).then_some(allocation)
 }
@@ -463,10 +436,7 @@ fn magic_resource(term: Term<'_>) -> Option<&ErasedNativeResource> {
             }
             _ => None,
         },
-        None => term
-            .raw()
-            .magic_payload()?
-            .downcast_ref::<ErasedNativeResource>(),
+        None => unreachable!("lexical Rustler term"),
     }
 }
 
@@ -861,7 +831,6 @@ mod tests {
                         send: None,
                         resource_binary_domain: None,
                         scope: Some(scope),
-                        term_backend: crate::CallTermBackend::Selected,
                         process_caller: false,
                         call_id: std::marker::PhantomData,
                     };

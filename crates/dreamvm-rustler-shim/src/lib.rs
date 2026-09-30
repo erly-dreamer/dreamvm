@@ -90,10 +90,9 @@
 //! UTF-8 strings and whole binaries, local pids, references, decoded ETF
 //! subtrees, resource references, and resource-backed binaries. Dynamic
 //! predicates and typed projection over those values are supported.
-//! Legacy-only list, map, tuple-helper, serialization, Rustler term-hash,
-//! and sub-binary operations panic before they can create or inspect a
-//! mixed-backend term. The default backend
-//! retains its existing legacy term behavior.
+//! Lists, maps, tuple helpers and scalar codecs share that document arena.
+//! Serialization, portable term hashing, and checked subbinary construction
+//! remain unavailable and fail explicitly when called.
 //! Linking these functions is not activation authority. Before a local call,
 //! ordinary MFA dispatch, or synchronous external-fun re-entry can decode
 //! arguments or enter a shimmed body, the declaring native crate's BEAM module
@@ -242,21 +241,13 @@ pub mod r#return {
 pub mod types;
 
 use call_arena::{CallScope, RootHandle};
-use dreamvm_term::Term as RawTerm;
 
 #[derive(Clone)]
 enum CallTerm {
-    Legacy(RawTerm),
     Selected(Arc<SelectedCallTerm>),
 }
 
 type SelectedCallTerm = dreamvm_bif_traits::NifCallTermDocument;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CallTermBackend {
-    Legacy,
-    Selected,
-}
 
 pub use codec::{Decoder, Encoder};
 pub use dreamvm_rustler_macros::{
@@ -333,7 +324,6 @@ impl fmt::Debug for Term<'_> {
     #[inline]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.root.get() {
-            CallTerm::Legacy(raw) => raw.fmt(formatter),
             CallTerm::Selected(selected) => selected.fmt(formatter),
         }
     }
@@ -343,7 +333,6 @@ impl PartialEq for Term<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         match (self.root.get(), other.root.get()) {
-            (CallTerm::Legacy(left), CallTerm::Legacy(right)) => left == right,
             (CallTerm::Selected(left), CallTerm::Selected(right)) => left == right,
             _ => false,
         }
@@ -363,7 +352,6 @@ impl Ord for Term<'_> {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self.root.get(), other.root.get()) {
-            (CallTerm::Legacy(left), CallTerm::Legacy(right)) => left.cmp(right),
             (CallTerm::Selected(left), CallTerm::Selected(right)) => left.cmp(right),
             _ => panic!("Rustler terms from different call backends cannot be compared"),
         }
@@ -374,7 +362,6 @@ impl Hash for Term<'_> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         match self.root.get() {
-            CallTerm::Legacy(_) => state.write_u32(self.hash_internal(0)),
             CallTerm::Selected(selected) => selected.hash(state),
         }
     }
@@ -459,10 +446,6 @@ impl<'call> Term<'call> {
     /// Returns [`Error::BadArg`] when this term is not an atom.
     pub fn atom_to_string(&self) -> NifResult<String> {
         match self.root.get() {
-            CallTerm::Legacy(raw) => match raw.view() {
-                dreamvm_term::ReprView::Atom(atom) => Ok(atom.atom().as_str().to_owned()),
-                _ => Err(Error::BadArg),
-            },
             CallTerm::Selected(selected) => selected
                 .atom()
                 .map(|atom| atom.as_str().to_owned())
@@ -494,10 +477,7 @@ impl<'call> Term<'call> {
     /// rather than a caller mistake.
     #[inline]
     pub fn to_binary(self) -> OwnedBinary {
-        OwnedBinary(
-            dreamvm_etf::term_to_binary(self.raw())
-                .expect("rustler::Term::to_binary failed to encode a term"),
-        )
+        panic!("Rustler term serialization is unavailable in the lexical call profile")
     }
 
     /// Hash this term using the VM-local Rustler hash contract.
@@ -515,7 +495,9 @@ impl<'call> Term<'call> {
     pub fn hash_internal(&self, salt: u32) -> u32 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         hasher.write_u32(salt);
-        self.raw().hash(&mut hasher);
+        self.selected()
+            .expect("lexical Rustler term")
+            .hash(&mut hasher);
         hasher.finish() as u32
     }
 
@@ -531,7 +513,7 @@ impl<'call> Term<'call> {
     /// when the portable BEAM value is needed by a BEAM process.
     #[inline]
     pub fn hash_phash2(&self) -> u32 {
-        dreamvm_bif_erlang::phash2(self.raw())
+        panic!("Rustler portable term hashing is unavailable in the lexical call profile")
     }
 
     #[inline]
@@ -560,10 +542,8 @@ impl<'call> Term<'call> {
     fn selected(self) -> Option<&'call Arc<SelectedCallTerm>> {
         match self.root.get() {
             CallTerm::Selected(selected) => Some(selected),
-            CallTerm::Legacy(_) => None,
         }
     }
-
 }
 
 /// The call-scoped Rustler environment accepted by supported `#[nif]` bodies.
@@ -591,12 +571,10 @@ pub struct Env<'call> {
     timeslice: &'call dyn TimesliceCapability,
     registration: Option<&'call dyn RegistrationCapability>,
     reference: Option<&'call dyn ReferenceCapability>,
-    vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'call>>,
     process: Option<&'call dyn ProcessCapability>,
     send: Option<&'call dyn SendCapability>,
     resource_binary_domain: Option<&'call std::sync::Arc<dreamvm_resources::NativeResourceDomain>>,
     scope: Option<CallScope<'call, CallTerm>>,
-    term_backend: CallTermBackend,
     process_caller: bool,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
     // widen a short call capability into an environment that appears to live
@@ -637,10 +615,7 @@ impl<'call> Env<'call> {
         // ordinary generated-NIF term return into badarg; a later explicit
         // raise can replace it, and initialization callbacks use their own
         // bool/panic contract, matching ERTS in both cases.
-        match self.term_backend {
-            CallTermBackend::Legacy => Term::from_raw(self, RawTerm::nil()),
-            CallTermBackend::Selected => Term::from_selected(self, Arc::new(SelectedCallTerm::Nil)),
-        }
+        Term::from_selected(self, Arc::new(SelectedCallTerm::Nil))
     }
 
     #[inline]
@@ -656,11 +631,7 @@ impl<'call> Env<'call> {
 
     #[inline]
     fn intern_atom_latin1(self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()> {
-        if let Some(vm) = self.vm {
-            vm.intern_atom_latin1(bytes).map_err(|_| ())
-        } else {
-            self.process_capability().intern_atom_latin1(bytes)
-        }
+        self.process_capability().intern_atom_latin1(bytes)
     }
 
     #[inline]
@@ -681,31 +652,18 @@ impl<'call> Env<'call> {
             return self.intern_atom_latin1(&latin1[..len]);
         }
 
-        if self.term_backend == CallTermBackend::Selected && self.vm.is_none() {
-            return self.process_capability().intern_atom_utf8(atom.as_str());
-        }
-
-        match self.intern_atom(atom.as_str())?.view() {
-            dreamvm_term::ReprView::Atom(admitted) => Ok(admitted.atom().clone()),
-            _ => Err(()),
-        }
+        self.process_capability().intern_atom_utf8(atom.as_str())
     }
 
     #[inline]
     fn existing_atom_latin1(self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
-        if let Some(vm) = self.vm {
-            vm.existing_atom_latin1(bytes)
-        } else {
-            self.process_capability().existing_atom_latin1(bytes)
-        }
+        self.process_capability().existing_atom_latin1(bytes)
     }
 
     #[inline]
     fn mint_reference(self) -> dreamvm_term::Ref {
         if let Some(reference) = self.reference {
             reference.make_ref()
-        } else if let Some(vm) = self.vm {
-            vm.make_ref()
         } else {
             self.process
                 .expect(
@@ -779,15 +737,10 @@ impl<'call> Env<'call> {
     #[inline]
     pub fn make_ref(self) -> Reference<'call> {
         let reference = self.mint_reference();
-        match self.term_backend {
-            CallTermBackend::Legacy => {
-                Reference(Term::from_raw(self, RawTerm::reference(reference)))
-            }
-            CallTermBackend::Selected => Reference(Term::from_selected(
-                self,
-                Arc::new(SelectedCallTerm::Reference(reference)),
-            )),
-        }
+        Reference(Term::from_selected(
+            self,
+            Arc::new(SelectedCallTerm::Reference(reference)),
+        ))
     }
 
     /// Decode the first external-format term in `data` without admitting new
@@ -806,15 +759,9 @@ impl<'call> Env<'call> {
     /// [`Env::send`] can publish the complete decoded subtree as the same BEAM value.
     #[inline]
     pub fn binary_to_term(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
-        match self.term_backend {
-            CallTermBackend::Legacy => {
-                let (term, consumed) = self.timeslice.decode_external_term(data, true)?;
-                Some((Term::from_raw(self, term), consumed))
-            }
-            CallTermBackend::Selected => {
-                let (term, consumed) = self.timeslice.decode_external_term_selected(data, true)?;
-                Some((Term::from_selected(self, term), consumed))
-            }
+        {
+            let (term, consumed) = self.timeslice.decode_external_term_selected(data, true)?;
+            Some((Term::from_selected(self, term), consumed))
         }
     }
 
@@ -837,15 +784,9 @@ impl<'call> Env<'call> {
     #[allow(unsafe_code)]
     #[inline]
     pub unsafe fn binary_to_term_trusted(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
-        match self.term_backend {
-            CallTermBackend::Legacy => {
-                let (term, consumed) = self.timeslice.decode_external_term(data, false)?;
-                Some((Term::from_raw(self, term), consumed))
-            }
-            CallTermBackend::Selected => {
-                let (term, consumed) = self.timeslice.decode_external_term_selected(data, false)?;
-                Some((Term::from_selected(self, term), consumed))
-            }
+        {
+            let (term, consumed) = self.timeslice.decode_external_term_selected(data, false)?;
+            Some((Term::from_selected(self, term), consumed))
         }
     }
 
@@ -930,7 +871,6 @@ impl<'call> Env<'call> {
         }
         let message = message.encode(self);
         let delivered = match message.root.get() {
-            CallTerm::Legacy(raw) => send.nif_send(&pid.0, raw.clone()),
             CallTerm::Selected(document) => send.nif_send_selected(&pid.0, Arc::clone(document)),
         };
         delivered.then_some(()).ok_or(SendError)
@@ -1502,15 +1442,10 @@ impl<'a> NewBinary<'a> {
 impl<'a> From<NewBinary<'a>> for Term<'a> {
     #[inline]
     fn from(new_binary: NewBinary<'a>) -> Self {
-        match new_binary.env.term_backend {
-            CallTermBackend::Legacy => {
-                Term::from_raw(new_binary.env, RawTerm::binary(new_binary.bytes))
-            }
-            CallTermBackend::Selected => Term::from_selected(
-                new_binary.env,
-                Arc::new(SelectedCallTerm::Binary(Arc::from(new_binary.bytes))),
-            ),
-        }
+        Term::from_selected(
+            new_binary.env,
+            Arc::new(SelectedCallTerm::Binary(Arc::from(new_binary.bytes))),
+        )
     }
 }
 
@@ -1561,13 +1496,10 @@ impl<'a> Binary<'a> {
     /// backend, so [`Self::from_term`] always finds a whole-binary shape.
     #[inline]
     pub fn from_owned(owned: OwnedBinary, env: Env<'a>) -> Self {
-        let term = match env.term_backend {
-            CallTermBackend::Legacy => Term::from_raw(env, RawTerm::binary(owned.into_vec())),
-            CallTermBackend::Selected => Term::from_selected(
-                env,
-                Arc::new(SelectedCallTerm::Binary(Arc::from(owned.into_vec()))),
-            ),
-        };
+        let term = Term::from_selected(
+            env,
+            Arc::new(SelectedCallTerm::Binary(Arc::from(owned.into_vec()))),
+        );
         Self::from_term(term).expect("a freshly rooted binary is a binary")
     }
 
@@ -1584,31 +1516,59 @@ impl<'a> Binary<'a> {
     /// Returns `Error::BadArg` when `term` is not a binary.
     #[inline]
     pub fn from_term(term: Term<'a>) -> Result<Self, Error> {
-        let bytes = if let Some(selected) = term.selected() {
-            selected.binary_bytes().ok_or(Error::BadArg)?
-        } else {
-            term.raw().as_binary().ok_or(Error::BadArg)?
-        };
+        let bytes = term
+            .selected()
+            .expect("lexical Rustler term")
+            .binary_bytes()
+            .ok_or(Error::BadArg)?;
         Ok(Binary { bytes, term })
     }
 
-    /// Flatten a binary or iolist into a call-scoped binary.
+    /// Flatten byte iodata in the current call arena.
     ///
-    /// DREAM delegates the shape walk to its OTP-pinned iodata decoder. The
-    /// flattened bytes are rooted in this call's arena before the borrow is
-    /// returned, including for nested lists and a binary improper tail.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::BadArg` when `term` is not valid iodata (a binary,
-    /// or a possibly-nested list of bytes, binaries, and a binary improper
-    /// tail).
-    ///
-    /// # Panics
-    ///
-    /// Never panics. The flattened bytes are rooted immediately above from
-    /// `RawTerm::binary(..)`, so the trailing `as_binary()` always succeeds.
-    #[inline]
+    /// Nested proper lists and binary tails are accepted. Integer tails and
+    /// integers outside the byte range return `BadArg`.
+    pub fn from_iolist(term: Term<'a>) -> NifResult<Self> {
+        let env = term.get_env();
+        let mut pending = Vec::new();
+        pending
+            .try_reserve(1)
+            .map_err(|_| Error::RaiseAtom("system_limit"))?;
+        pending.push((
+            term.selected().expect("lexical Rustler term").clone(),
+            false,
+        ));
+        let mut bytes = Vec::new();
+        while let Some((value, head)) = pending.pop() {
+            if let Some(binary) = value.binary_bytes() {
+                bytes
+                    .try_reserve(binary.len())
+                    .map_err(|_| Error::RaiseAtom("system_limit"))?;
+                bytes.extend_from_slice(binary);
+            } else if value.kind_name() == "nil" {
+                continue;
+            } else if let Some((first, tail)) = value.cons_head_tail() {
+                pending
+                    .try_reserve(2)
+                    .map_err(|_| Error::RaiseAtom("system_limit"))?;
+                pending.push((tail, false));
+                pending.push((first, true));
+            } else if head {
+                let byte = u32::decode(Term::from_selected(env, value))?;
+                let byte = u8::try_from(byte).map_err(|_| Error::BadArg)?;
+                bytes
+                    .try_reserve(1)
+                    .map_err(|_| Error::RaiseAtom("system_limit"))?;
+                bytes.push(byte);
+            } else {
+                return Err(Error::BadArg);
+            }
+        }
+        Self::from_term(Term::from_selected(
+            env,
+            Arc::new(SelectedCallTerm::Binary(Arc::from(bytes))),
+        ))
+    }
 
     /// Return this binary as a term in the supplied call environment.
     #[inline]
@@ -1649,13 +1609,8 @@ impl<'a> Binary<'a> {
     /// binary instead.
     #[inline]
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Binary<'a>> {
-        let term = self
-            .term
-            .raw()
-            .binary_subrange(offset, length)
-            .ok_or(Error::BadArg)?;
-        let term = Term::from_raw(self.term.get_env(), term);
-        Binary::from_term(term)
+        let _ = (offset, length);
+        panic!("Rustler checked subbinary construction is unavailable in the lexical call profile")
     }
 }
 
@@ -1954,13 +1909,10 @@ impl fmt::Debug for Atom {
 impl PartialEq<Term<'_>> for Atom {
     #[inline]
     fn eq(&self, other: &Term<'_>) -> bool {
-        if let Some(selected) = other.selected() {
+        {
+            let selected = other.selected().expect("lexical Rustler term");
             return selected.atom() == Some(&self.0);
         }
-        matches!(
-            other.raw().view(),
-            dreamvm_term::ReprView::Atom(atom) if atom.atom() == &self.0
-        )
     }
 }
 
@@ -2131,18 +2083,6 @@ pub mod __private {
         super::Atom::from_name(name).expect("rustler::atoms!: bad atom string")
     }
 
-    /// Exact admission-aware dirty ABI names emitted by generated code.
-    ///
-    /// In particular, this is not a re-export of `dreamvm-bif-erlang`: its
-    /// `BifTable`, VM binder, export registry, and unrelated APIs stay
-    /// unreachable through the Rustler facade.
-    #[doc(hidden)]
-    pub mod bif_erlang {
-        /// Call-bounded companion ABI emitted by the BIF macro.
-        #[doc(hidden)]
-
-    }
-
     pub use dreamvm_bif_macro::bif;
 
     /// Exact process-environment types emitted by normal Rustler NIF glue.
@@ -2185,8 +2125,8 @@ pub mod __private {
 
         pub use dreamvm_bif_traits::{
             BifCostMetadata, BifCostModel, BifDeclaration, BifSchedule, BifVisibility,
-            DeclaredBifCostKind, DeclaredBifCostProvenance, NativeAuthoringSurface,
-            NativeOutcome, ReductionChargeOwner,
+            DeclaredBifCostKind, DeclaredBifCostProvenance, NativeAuthoringSurface, NativeOutcome,
+            ReductionChargeOwner,
         };
     }
 
@@ -2194,7 +2134,6 @@ pub mod __private {
     #[doc(hidden)]
     pub mod nif {
         pub use dreamvm_nif::{Decode, OwnedTerm};
-
     }
 
     /// Exact process registration vocabulary emitted by `#[bif]`.
@@ -2337,12 +2276,10 @@ pub mod __private {
                             timeslice: capabilities.0,
                             registration: None,
                             reference: Some(capabilities.1),
-                            vm: None,
                             process: Some(&callback_capabilities),
                             send: Some(&callback_capabilities),
                             resource_binary_domain: None,
                             scope: Some(scope),
-                            term_backend: super::CallTermBackend::Selected,
                             process_caller: false,
                             call_id: std::marker::PhantomData,
                         };
@@ -2385,12 +2322,10 @@ pub mod __private {
                             timeslice: capabilities.0,
                             registration: None,
                             reference: Some(capabilities.1),
-                            vm: None,
                             process: Some(&callback_capabilities),
                             send: Some(&callback_capabilities),
                             resource_binary_domain: None,
                             scope: Some(scope),
-                            term_backend: super::CallTermBackend::Selected,
                             process_caller: false,
                             call_id: std::marker::PhantomData,
                         };
@@ -2444,12 +2379,10 @@ pub mod __private {
                                         timeslice: capabilities.0,
                                         registration: Some(capabilities.1),
                                         reference: Some(capabilities.2),
-                                        vm: None,
                                         process: Some(&timeslice),
                                         send: Some(&timeslice),
                                         resource_binary_domain: Some(resource_domain),
                                         scope: Some(scope),
-                                        term_backend: super::CallTermBackend::Selected,
                                         process_caller: true,
                                         call_id: std::marker::PhantomData,
                                     };
@@ -2521,12 +2454,10 @@ pub mod __private {
                         timeslice: capabilities,
                         registration: None,
                         reference: None,
-                        vm: None,
                         process: Some(capabilities),
                         send: Some(capabilities),
                         resource_binary_domain: None,
                         scope: Some(scope),
-                        term_backend: super::CallTermBackend::Selected,
                         process_caller: true,
                         call_id: std::marker::PhantomData,
                     };
@@ -2608,17 +2539,12 @@ pub mod __private {
     impl NifReturnable for super::OwnedBinary {
         #[inline]
         fn into_returned<'call>(self, env: super::Env<'call>) -> NifReturned<'call> {
-            NifReturned::Term(match env.term_backend {
-                super::CallTermBackend::Legacy => {
-                    super::Term::from_raw(env, super::RawTerm::binary(self.into_vec()))
-                }
-                super::CallTermBackend::Selected => super::Term::from_selected(
-                    env,
-                    std::sync::Arc::new(super::SelectedCallTerm::Binary(std::sync::Arc::from(
-                        self.into_vec(),
-                    ))),
-                ),
-            })
+            NifReturned::Term(super::Term::from_selected(
+                env,
+                std::sync::Arc::new(super::SelectedCallTerm::Binary(std::sync::Arc::from(
+                    self.into_vec(),
+                ))),
+            ))
         }
     }
 
@@ -2657,26 +2583,6 @@ pub mod __private {
             }
         }
     }
-
-    /// Run one dirty NIF's Rustler codec boundary in a fresh worker-local arena.
-    ///
-    /// The scheduler has already detached every argv term into `OwnedTerm`.
-    /// Rehydrating all of them here gives borrowed decoders and call-scoped
-    /// term handles one stable lifetime without moving an arena handle across
-    /// threads. The returned raw term or exception is detached immediately by
-    /// the outer dirty-BIF worker adapter.
-    #[doc(hidden)]
-
-    /// Root one incoming raw DREAM term in `env`'s normal-call arena.
-    ///
-    /// Generated `#[nif]` glue owns this seam. The incoming term is cloned
-    /// before it is moved into the arena. Production builds using DREAM's
-    /// unsafe arena feature preserve shared backing for normal term graphs;
-    /// the safe fallback may rebuild compound structures while retaining the
-    /// same value semantics.
-    #[doc(hidden)]
-    #[inline]
-
 }
 
 #[cfg(test)]
@@ -2755,12 +2661,10 @@ mod tests {
                             timeslice,
                             registration: None,
                             reference: None,
-                            vm: None,
                             process: None,
                             send: None,
                             resource_binary_domain: None,
                             scope: Some(scope),
-                            term_backend: CallTermBackend::Legacy,
                             process_caller: false,
                             call_id: PhantomData,
                         };
@@ -2782,12 +2686,10 @@ mod tests {
                             timeslice,
                             registration: None,
                             reference: None,
-                            vm: None,
                             process: None,
                             send: None,
                             resource_binary_domain: None,
                             scope: Some(scope),
-                            term_backend: CallTermBackend::Legacy,
                             process_caller: false,
                             call_id: PhantomData,
                         };
@@ -3194,12 +3096,10 @@ mod tests {
                     timeslice: capabilities.0,
                     registration: None,
                     reference: None,
-                    vm: None,
                     process: Some(capabilities.1),
                     send: None,
                     resource_binary_domain: None,
                     scope: Some(scope),
-                    term_backend: CallTermBackend::Selected,
                     process_caller: true,
                     call_id: PhantomData,
                 };
