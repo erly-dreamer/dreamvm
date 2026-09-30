@@ -16,7 +16,7 @@ use dreamvm_ir::{
 use dreamvm_native_code::{
     AbiLayout, NativeDiagnosticProduct, NativeExitKind, NativeFunctionIdentity,
     NativeGuardDisposition, NativeGuardKind, NativeHelper, NativeSemanticDecision, NativeSourceId,
-    NativeSourceLocation, NativeSourceSite, NativeTarget, RuntimeHelperBinding,
+    NativeSourceLocation, NativeSourceSite,
     SyntheticSourceKind,
 };
 use dreamvm_term::AtomIndex;
@@ -848,8 +848,8 @@ fn current_native_layouts() -> JitCurrentNativeLayouts {
         scratch_continuation_bytes,
         runtime_context: AbiLayout::of::<crate::legacy_layout::LegacyRuntimeLayout>(),
         code_context: AbiLayout::of::<crate::legacy_layout::LegacyCodeLayout>(),
-        native_target: AbiLayout::of::<NativeTarget>(),
-        helper_binding: AbiLayout::of::<RuntimeHelperBinding>(),
+        native_target: AbiLayout::of::<crate::legacy_layout::LegacyTargetLayout>(),
+        helper_binding: AbiLayout::of::<crate::legacy_layout::LegacyHelperBindingLayout>(),
         entry_return_word: AbiLayout::of::<u64>(),
         status_field: AbiLayout::of::<u32>(),
     }

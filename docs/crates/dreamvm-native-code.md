@@ -40,7 +40,7 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-native-code` is the backend-neutral contract between native-code
 producers, static build assembly, and runtime binding. It owns versioned opaque
-entry/context vocabulary, stable helper identifiers, deterministic persistent
+layout vocabulary, stable helper identifiers, deterministic persistent
 artifact keys and artifact-local function symbols, the initial target-support
 decision, the deterministic per-module object-manifest format, and inert
 descriptors for statically linked entries, embedded manifests, and exact
@@ -52,11 +52,11 @@ native code.
 
 - `AbiHeader`, version/layout requirements, and compatibility errors for
   versioned native contexts.
-- Opaque `RuntimeCtx`, `CodeCtx`, and `NativeFrame` pointer types plus the
-  generated entry and immutable entry/context target contracts.
+- Passive historical layout requirements. Callable entry, frame, context, and
+  entry/context target types are absent.
 - Typed `NativeHelper` operations with explicit persistent ordinals, one pinned
-  calling-signature ID, the append-only catalog version, runtime bindings, and
-  complete table validation without exposing current JIT shim names.
+  calling-signature ID and the append-only catalog version. Object inspection
+  uses these scalar identities without runtime helper addresses or bindings.
 - `NativeExecutionProduct` and `PersistentArtifactKey`, including the exact
   value-only artifact-key-v2 dimensions, canonical binary encoding and strict
   decoder, runtime-archive identities, and digest.

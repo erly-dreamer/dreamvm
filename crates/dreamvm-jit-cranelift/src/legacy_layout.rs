@@ -70,7 +70,7 @@ pub(crate) struct LegacyCodeLayout {
 
 #[repr(C)]
 #[allow(dead_code)]
-struct LegacyTargetLayout {
+pub(crate) struct LegacyTargetLayout {
     entry: usize,
     code_ctx: usize,
 }
@@ -156,4 +156,17 @@ pub(crate) struct LegacyRecursionSite {
     pub(crate) id: usize,
     pub(crate) resume_ip: usize,
     pub(crate) y_len: usize,
+}
+
+/// Historical dense helper slot geometry, without a callable address.
+#[repr(C)]
+#[allow(dead_code)]
+pub(crate) struct LegacyHelperBindingLayout {
+    ordinal: u32,
+    signature: u32,
+    address: usize,
+}
+
+impl LegacyHelperBindingLayout {
+    pub(crate) const ADDRESS_OFFSET: usize = std::mem::offset_of!(Self, address);
 }

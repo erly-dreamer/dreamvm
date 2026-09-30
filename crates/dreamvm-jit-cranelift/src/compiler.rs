@@ -62,7 +62,7 @@ use dreamvm_native_code::{
     NativeGuardKind, NativeHelper, NativeMachineSourceRange, NativeRejectionDiagnostic,
     NativeRejectionPhase, NativeRejectionReason, NativeSemanticDecision, NativeSourceId,
     NativeSourceLocation, NativeSourceSite, NativeTypeFact, NativeTypeFactId, ObjectFormat,
-    PersistentArtifactError, PersistentArtifactKey, RuntimeHelperBinding, RuntimeIdentity,
+    PersistentArtifactError, PersistentArtifactKey, RuntimeIdentity,
     StaticArtifactProvider, SyntheticSourceKind, TargetSpec, UnsupportedTarget,
 };
 
@@ -11941,7 +11941,7 @@ fn emit_instrs(
                 }
                 let call = if let Some(ordinal) = ext.slot_ordinal(&key) {
                     // SLOT DISPATCH: atomically load one pointer to the callee's
-                    // immutable NativeTarget, then load BOTH its entry and exact
+                    // immutable then load BOTH its entry and exact
                     // code context. The target is either a compiled native pair
                     // or the interpreter-trampoline pair (which returns
                     // JITFRAME_DEOPT). The epoch guard stays per-site: it bounds
@@ -13486,8 +13486,8 @@ fn emit_helper_call(
     );
     let ordinal = usize::try_from(helper.ordinal().get()).expect("helper ordinal fits usize");
     let byte_offset = ordinal
-        .checked_mul(std::mem::size_of::<RuntimeHelperBinding>())
-        .and_then(|offset| offset.checked_add(RuntimeHelperBinding::ADDRESS_OFFSET))
+        .checked_mul(std::mem::size_of::<crate::legacy_layout::LegacyHelperBindingLayout>())
+        .and_then(|offset| offset.checked_add(crate::legacy_layout::LegacyHelperBindingLayout::ADDRESS_OFFSET))
         .and_then(|offset| i32::try_from(offset).ok())
         .expect("runtime-helper address offset fits i32");
     let address = builder.ins().load(

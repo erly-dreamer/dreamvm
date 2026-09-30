@@ -38,8 +38,7 @@
 //! runtime through a fixed two-argument entry and a table of typed helpers
 //! rather than calling runtime internals directly. Native code also cannot
 //! persist raw pointers across a process restart, so DREAM separates three
-//! opaque contexts: a call-scoped [`NativeFrame`], a VM-scoped [`RuntimeCtx`],
-//! and a module-generation-scoped [`CodeCtx`]. [`AbiHeader`] negotiates the
+//! historical frame, runtime, and code context layouts. [`AbiHeader`] describes the
 //! version and layout of each at the boundary. This crate owns that contract;
 //! the lowering, object emission, and execution live in the consumer crates.
 //!
@@ -47,11 +46,8 @@
 //!
 //! - [`AbiHeader`] and [`AbiRequirement`] negotiate a concrete native layout
 //!   against a consumer's minimum version, kind, and size.
-//! - [`NativeEntry`] and [`NativeTarget`] name the generated entry ABI and its
-//!   inseparable entry/context binding.
-//! - [`NativeHelper`] and [`validate_runtime_helper_table`] pin the typed
-//!   runtime-helper catalog and reject an incompatible dense table before
-//!   generated code can use it.
+//! - [`NativeHelper`] and [`helper_abi_fingerprint`] describe the typed
+//!   historical helper catalog without retaining callable addresses.
 //! - [`PersistentArtifactKey`] canonically fingerprints every compiler, target,
 //!   runtime, and schema dimension of one native artifact.
 //! - [`ArtifactManifest`] binds that exact key to one finished object, its
@@ -99,8 +95,7 @@
 //! management. The nondefault `test-observability` feature permits one
 //! process-wide, RAII-scoped exact-site probe; it publishes no runtime entry
 //! and changes no native ABI. The crate contains no `unsafe` block:
-//! the unsafe [`NativeEntry`] type records the caller's obligation, but this
-//! crate never invokes it. Only the deterministic baseline x86_64 Linux ELF
+//! it exposes no callable entry or runtime binding address. Only the baseline x86_64 Linux ELF
 //! target is initially supported.
 
 #![forbid(unsafe_code)]
@@ -123,7 +118,7 @@ mod vm_text_plan;
 
 pub use abi::{
     ABI_MAGIC, AbiCompatibilityError, AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion,
-    CodeCtx, HelperOrdinal, HelperSignatureId, NativeEntry, NativeFrame, NativeTarget, RuntimeCtx,
+    HelperOrdinal, HelperSignatureId,
 };
 pub use artifact::{
     ARTIFACT_KEY_ENCODING_VERSION, ArtifactDimensionKind, ArtifactDimensions,
@@ -150,9 +145,8 @@ pub use diagnostics::{
     SyntheticSourceKind,
 };
 pub use helper::{
-    FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, HelperTableError, NativeHelper,
-    RuntimeHelperBinding, UnknownHelperOrdinal, helper_abi_fingerprint,
-    validate_runtime_helper_table,
+    FRAME_CODE_3_U64_TO_U64, HELPER_CATALOG_VERSION, NativeHelper,
+    UnknownHelperOrdinal, helper_abi_fingerprint,
 };
 pub use live_code_index::{
     NativeLiveCodeAddressRange, NativeLiveCodeEntry, NativeLiveCodeIndex, NativeLiveCodeIndexError,

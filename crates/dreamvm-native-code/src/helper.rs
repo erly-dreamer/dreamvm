@@ -1,4 +1,4 @@
-//! Stable runtime-helper catalog for generated native code.
+//! Stable helper ordinals and signatures for native object inspection.
 
 use core::fmt;
 
@@ -391,182 +391,6 @@ impl fmt::Display for UnknownHelperOrdinal {
 
 impl std::error::Error for UnknownHelperOrdinal {}
 
-/// One dense runtime-vtable entry.
-///
-/// `address` is process-local runtime state. It is never serialized into an
-/// artifact or artifact key.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeHelperBinding {
-    ordinal: HelperOrdinal,
-    signature: HelperSignatureId,
-    address: usize,
-}
-
-impl RuntimeHelperBinding {
-    /// Byte offset of the callable address in the stable binding layout.
-    pub const ADDRESS_OFFSET: usize = std::mem::offset_of!(Self, address);
-
-    /// Bind the catalog operation to one live implementation address.
-    pub const fn new(helper: NativeHelper, address: usize) -> Self {
-        Self {
-            ordinal: helper.ordinal(),
-            signature: helper.signature(),
-            address,
-        }
-    }
-
-    /// Stable operation ordinal stored in this entry.
-    pub const fn ordinal(self) -> HelperOrdinal {
-        self.ordinal
-    }
-
-    /// Complete calling signature stored in this entry.
-    pub const fn signature(self) -> HelperSignatureId {
-        self.signature
-    }
-
-    /// Process-local implementation address.
-    pub const fn address(self) -> usize {
-        self.address
-    }
-}
-
-/// Reject an incompatible dense helper table before generated code can use it.
-///
-/// # Errors
-///
-/// Returns [`HelperTableError`] when the catalog version is too old, the table
-/// is shorter than the required entry count, an entry's ordinal or signature
-/// is wrong, or a required entry has a null implementation address.
-pub fn validate_runtime_helper_table(
-    provided_version: AbiVersion,
-    entries: &[RuntimeHelperBinding],
-) -> Result<(), HelperTableError> {
-    if !provided_version.supports(HELPER_CATALOG_VERSION) {
-        return Err(HelperTableError::Version {
-            required: HELPER_CATALOG_VERSION,
-            actual: provided_version,
-        });
-    }
-    if entries.len() < NativeHelper::COUNT {
-        return Err(HelperTableError::TooShort {
-            required: NativeHelper::COUNT,
-            actual: entries.len(),
-        });
-    }
-    for (index, expected) in NativeHelper::ALL.into_iter().enumerate() {
-        let actual = entries[index];
-        if actual.ordinal != expected.ordinal() {
-            return Err(HelperTableError::Ordinal {
-                index,
-                required: expected.ordinal(),
-                actual: actual.ordinal,
-            });
-        }
-        if actual.signature != expected.signature() {
-            return Err(HelperTableError::Signature {
-                ordinal: expected.ordinal(),
-                required: expected.signature(),
-                actual: actual.signature,
-            });
-        }
-        if actual.address == 0 {
-            return Err(HelperTableError::NullAddress {
-                ordinal: expected.ordinal(),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Why a runtime helper table cannot satisfy generated code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HelperTableError {
-    /// The provider is older or belongs to a different major catalog.
-    Version {
-        /// Minimum catalog version requested by generated code.
-        required: AbiVersion,
-        /// Version supplied by the runtime.
-        actual: AbiVersion,
-    },
-    /// The dense table omits at least one required ordinal.
-    TooShort {
-        /// Minimum entry count requested by generated code.
-        required: usize,
-        /// Entry count supplied by the runtime.
-        actual: usize,
-    },
-    /// The operation stored at one dense index has the wrong ordinal.
-    Ordinal {
-        /// Dense table index being validated.
-        index: usize,
-        /// Operation ordinal required at this index.
-        required: HelperOrdinal,
-        /// Operation ordinal supplied at this index.
-        actual: HelperOrdinal,
-    },
-    /// The operation's complete call signature does not match.
-    Signature {
-        /// Operation whose signature did not match.
-        ordinal: HelperOrdinal,
-        /// Complete signature requested by generated code.
-        required: HelperSignatureId,
-        /// Complete signature supplied by the runtime.
-        actual: HelperSignatureId,
-    },
-    /// A required operation has no live implementation.
-    NullAddress {
-        /// Operation missing a callable address.
-        ordinal: HelperOrdinal,
-    },
-}
-
-impl fmt::Display for HelperTableError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Version { required, actual } => write!(
-                f,
-                "helper catalog version {}.{} does not satisfy {}.{}",
-                actual.major(),
-                actual.minor(),
-                required.major(),
-                required.minor()
-            ),
-            Self::TooShort { required, actual } => write!(
-                f,
-                "helper table has {actual} entries but {required} are required"
-            ),
-            Self::Ordinal {
-                index,
-                required,
-                actual,
-            } => write!(
-                f,
-                "helper table index {index} contains ordinal {} instead of {}",
-                actual.get(),
-                required.get()
-            ),
-            Self::Signature {
-                ordinal,
-                required,
-                actual,
-            } => write!(
-                f,
-                "helper ordinal {} has signature {} instead of {}",
-                ordinal.get(),
-                actual.get(),
-                required.get()
-            ),
-            Self::NullAddress { ordinal } => {
-                write!(f, "helper ordinal {} has a null address", ordinal.get())
-            }
-        }
-    }
-}
-
-impl std::error::Error for HelperTableError {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,13 +415,7 @@ mod tests {
         );
     }
 
-    fn valid_table() -> Vec<RuntimeHelperBinding> {
-        NativeHelper::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(index, helper)| RuntimeHelperBinding::new(helper, index + 1))
-            .collect()
-    }
+
 
     #[test]
     fn catalog_ordinals_and_audit_order_are_pinned() {
@@ -613,66 +431,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn runtime_binding_layout_is_pinned() {
-        assert_eq!(core::mem::size_of::<RuntimeHelperBinding>(), 16);
-        assert_eq!(core::mem::align_of::<RuntimeHelperBinding>(), 8);
-        assert_eq!(core::mem::offset_of!(RuntimeHelperBinding, ordinal), 0);
-        assert_eq!(core::mem::offset_of!(RuntimeHelperBinding, signature), 4);
-        assert_eq!(core::mem::offset_of!(RuntimeHelperBinding, address), 8);
-    }
 
-    #[test]
-    fn table_validation_accepts_current_and_append_only_newer_providers() {
-        let mut table = valid_table();
-        assert_eq!(
-            validate_runtime_helper_table(HELPER_CATALOG_VERSION, &table),
-            Ok(())
-        );
-        table.push(RuntimeHelperBinding::new(NativeHelper::MoveXX, usize::MAX));
-        assert_eq!(
-            validate_runtime_helper_table(AbiVersion::new(1, 1), &table),
-            Ok(())
-        );
-    }
 
-    #[test]
-    fn table_validation_rejects_every_binding_axis() {
-        let table = valid_table();
-        assert!(matches!(
-            validate_runtime_helper_table(AbiVersion::new(0, 9), &table),
-            Err(HelperTableError::Version { .. })
-        ));
-        assert!(matches!(
-            validate_runtime_helper_table(AbiVersion::new(2, 0), &table),
-            Err(HelperTableError::Version { .. })
-        ));
-        assert!(matches!(
-            validate_runtime_helper_table(HELPER_CATALOG_VERSION, &table[..68]),
-            Err(HelperTableError::TooShort { .. })
-        ));
 
-        let mut wrong_ordinal = table.clone();
-        wrong_ordinal[1].ordinal = NativeHelper::MoveXX.ordinal();
-        assert!(matches!(
-            validate_runtime_helper_table(HELPER_CATALOG_VERSION, &wrong_ordinal),
-            Err(HelperTableError::Ordinal { index: 1, .. })
-        ));
 
-        let mut wrong_signature = table.clone();
-        wrong_signature[2].signature = HelperSignatureId::new(99);
-        assert!(matches!(
-            validate_runtime_helper_table(HELPER_CATALOG_VERSION, &wrong_signature),
-            Err(HelperTableError::Signature { ordinal, .. })
-                if ordinal == NativeHelper::MoveXY.ordinal()
-        ));
 
-        let mut null = table;
-        null[3].address = 0;
-        assert!(matches!(
-            validate_runtime_helper_table(HELPER_CATALOG_VERSION, &null),
-            Err(HelperTableError::NullAddress { ordinal })
-                if ordinal == NativeHelper::MoveYX.ordinal()
-        ));
-    }
 }
