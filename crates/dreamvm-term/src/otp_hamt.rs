@@ -21,6 +21,9 @@ use std::sync::Arc;
 use erly_symbols::Atom;
 use smallvec::SmallVec;
 
+mod map_iteration_path;
+pub use map_iteration_path::{SelectedMapIterationPath, SelectedMapIterationPathStep};
+
 #[cfg(test)]
 std::thread_local! {
     static CURSOR_COLLISION_VALIDATION_VISITS: std::cell::Cell<usize> = const {
@@ -5153,13 +5156,20 @@ where
     Ok(())
 }
 
-fn nibble_reversed_route(hash: MapKeyHash64) -> u64 {
+pub(crate) fn nibble_reversed_route(hash: MapKeyHash64) -> u64 {
     let mut reversed = 0_u64;
     for depth in 0..LEVELS {
         let nibble = route_index(hash, depth) as u64;
         reversed |= nibble << (60 - depth as u32 * BITS_PER_LEVEL);
     }
     reversed
+}
+
+/// Return the existing canonical trie route order for one exact-key hash.
+#[doc(hidden)]
+#[must_use]
+pub fn selected_map_iteration_route_order(hash: u64) -> u64 {
+    nibble_reversed_route(MapKeyHash64::from_raw(hash))
 }
 
 fn validate_bulk_strict_rows<K, V, B>(

@@ -68,6 +68,19 @@ impl YieldingBifSeed for Seed {
             item: None,
             key: None,
             value: None,
+            pair_count: 0,
+            large: false,
+            path_digits: [0; 2],
+            rows: Vec::new(),
+            hashes: Vec::new(),
+            sorted: 0,
+            low: 0,
+            high: 0,
+            shift: 0,
+            moving: None,
+            path_scan: None,
+            emit: 0,
+            emit_end: 0,
         }))
     }
 }
@@ -82,7 +95,19 @@ enum Phase {
     Scan,
     Convert,
     Build,
+    Collect,
+    Sort,
+    Shift,
+    Path,
+    Emit,
 }
+#[derive(Clone, Copy)]
+struct Row {
+    item: YieldingRootId,
+    key: YieldingRootId,
+    hash: u64,
+}
+
 struct Next {
     path: YieldingRootId,
     map: YieldingRootId,
@@ -99,6 +124,19 @@ struct Next {
     item: Option<YieldingRootId>,
     key: Option<YieldingRootId>,
     value: Option<YieldingRootId>,
+    pair_count: usize,
+    large: bool,
+    path_digits: [u64; 2],
+    rows: Vec<Row>,
+    hashes: Vec<u64>,
+    sorted: usize,
+    low: usize,
+    high: usize,
+    shift: usize,
+    moving: Option<Row>,
+    path_scan: Option<dreamvm_term::SelectedMapIterationPath>,
+    emit: usize,
+    emit_end: usize,
 }
 
 impl Next {
@@ -153,22 +191,73 @@ impl YieldingBifContinuation for Next {
                             path_class,
                             LexicalTermClass::Nil | LexicalTermClass::ListCell
                         );
+                    self.pair_count = pairs;
+                    self.large = pairs > 32 && !self.ordered;
                     if !self.ordered {
-                        let Some(path) = context.small_integer(self.path)? else {
-                            return self.badarg(context, reductions);
-                        };
-                        if path < 0 || (pairs <= 32 && path as u64 > pairs as u64) {
+                        if let Some(path) = context.small_integer(self.path)? {
+                            if pairs <= 32 {
+                                if path < 0 || path as u64 > pairs as u64 {
+                                    return self.badarg(context, reductions);
+                                }
+                            } else {
+                                // OTP unsigned_val drops its immediate tag. DREAM's
+                                // wider small storage must still follow OTP's range.
+                                let payload_bits = usize::BITS - 4;
+                                let minimum = -(1_i64 << (payload_bits - 1));
+                                if path < 0 && path < minimum {
+                                    return self.badarg(context, reductions);
+                                }
+                                self.path_digits = [
+                                    if path < 0 {
+                                        path as u64 & ((1_u64 << payload_bits) - 1)
+                                    } else {
+                                        path as u64
+                                    },
+                                    0,
+                                ];
+                            }
+                        } else if pairs > 32 {
+                            use dreamvm_term::RegionSetIntegerSignMagnitude as Sign;
+                            self.path_digits = match context.integer_sign_magnitude(self.path)? {
+                                Sign::Nonnegative(value) => [value, 0],
+                                Sign::PositiveOverflow => {
+                                    let mut digits = [0; 2];
+                                    if context
+                                        .copy_integer_limb_window(self.path, 0, &mut digits)?
+                                        .is_none()
+                                    {
+                                        return Err(YieldingResumeFailure::BackendInvariant);
+                                    }
+                                    // Higher digits are ignored after a leaf, as
+                                    // in OTP's packed path walk. Existing hashes
+                                    // have only sixteen routing nibbles.
+                                    digits
+                                }
+                                _ => return self.badarg(context, reductions),
+                            };
+                        } else {
                             return self.badarg(context, reductions);
                         }
-                        // Loaded maps:iterator starts at zero. No private HAMT
-                        // path escapes because this continuation returns the
-                        // complete chain through bounded resident slices.
-                        if pairs > 32 && path != 0 {
-                            return Err(YieldingResumeFailure::BackendInvariant);
+                    }
+                    if self.large {
+                        if self.rows.capacity() < pairs {
+                            self.rows
+                                .try_reserve_exact(pairs - self.rows.len())
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        }
+                        if self.hashes.capacity() < pairs {
+                            self.hashes
+                                .try_reserve_exact(pairs - self.hashes.len())
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
                         }
                     }
                     if self.list {
-                        context.replace_root(self.entries, &[self.mode], |builder, roots| {
+                        let target = if self.large {
+                            self.output
+                        } else {
+                            self.entries
+                        };
+                        context.replace_root(target, &[self.mode], |builder, roots| {
                             let tail = builder.existing(roots.get(0).unwrap())?;
                             builder.select_result(tail)
                         })?;
@@ -237,17 +326,166 @@ impl YieldingBifContinuation for Next {
                         YieldingMapSnapshotStep::Advanced { has_more: true } => reductions += 4,
                         YieldingMapSnapshotStep::End
                         | YieldingMapSnapshotStep::Advanced { has_more: false } => {
-                            if self.list {
+                            if self.list && !self.large {
                                 context.return_root(self.entries)?;
                                 return Ok(YieldingBifStep::Complete { reductions });
                             }
-                            self.phase = if self.ordered {
+                            self.phase = if self.large {
+                                Phase::Collect
+                            } else if self.ordered {
                                 Phase::NextKey
                             } else {
                                 Phase::Convert
                             };
                         }
                     }
+                }
+                Phase::Collect => {
+                    if self.item.is_none() {
+                        match context.pop_list_root(self.entries)? {
+                            YieldingListCell::Nil => {
+                                if self.rows.len() != self.pair_count {
+                                    return Err(YieldingResumeFailure::BackendInvariant);
+                                }
+                                self.sorted = 1;
+                                self.low = 0;
+                                self.high = 1;
+                                self.phase = Phase::Sort;
+                                continue;
+                            }
+                            YieldingListCell::Cons { head } => self.item = Some(head),
+                            YieldingListCell::Improper => {
+                                return Err(YieldingResumeFailure::BackendInvariant);
+                            }
+                        }
+                    }
+                    if self.key.is_none() {
+                        self.key = Some(context.retain_tuple_element(self.item.unwrap(), 0)?);
+                    }
+                    let key = self.key.unwrap();
+                    match context.advance_semantic_pair(
+                        key,
+                        key,
+                        YieldingSemanticPurpose::ExactHash,
+                        64,
+                    )? {
+                        YieldingSemanticStep::Pending { reductions: work } => {
+                            return Ok(YieldingBifStep::Yielded {
+                                reductions: reductions.saturating_add(work),
+                            });
+                        }
+                        YieldingSemanticStep::Ready {
+                            result: YieldingSemanticResult::Hash(hash),
+                            reductions: work,
+                        } => {
+                            reductions = reductions.saturating_add(work);
+                            if self.rows.len() >= self.pair_count {
+                                return Err(YieldingResumeFailure::BackendInvariant);
+                            }
+                            self.rows.push(Row {
+                                item: self.item.take().unwrap(),
+                                key: self.key.take().unwrap(),
+                                hash,
+                            });
+                            self.hashes.push(hash);
+                        }
+                        _ => return Err(YieldingResumeFailure::BackendInvariant),
+                    }
+                }
+                Phase::Sort => {
+                    if self.sorted >= self.rows.len() {
+                        self.path_scan = Some(dreamvm_term::SelectedMapIterationPath::new(
+                            self.path_digits,
+                            self.list,
+                            self.rows.len(),
+                        ));
+                        self.phase = Phase::Path;
+                        continue;
+                    }
+                    if self.low == self.high {
+                        self.moving = Some(self.rows[self.sorted]);
+                        self.shift = self.sorted;
+                        self.phase = Phase::Shift;
+                        continue;
+                    }
+                    let midpoint = self.low + (self.high - self.low) / 2;
+                    let left = self.rows[self.sorted];
+                    let right = self.rows[midpoint];
+                    let mut order = dreamvm_term::selected_map_iteration_route_order(left.hash)
+                        .cmp(&dreamvm_term::selected_map_iteration_route_order(
+                            right.hash,
+                        ));
+                    if order == core::cmp::Ordering::Equal {
+                        match context.advance_semantic_pair(
+                            left.key,
+                            right.key,
+                            YieldingSemanticPurpose::TotalOrder,
+                            64,
+                        )? {
+                            YieldingSemanticStep::Pending { reductions: work } => {
+                                return Ok(YieldingBifStep::Yielded {
+                                    reductions: reductions.saturating_add(work),
+                                });
+                            }
+                            YieldingSemanticStep::Ready {
+                                result: YieldingSemanticResult::Ordering(compared),
+                                reductions: work,
+                            } => {
+                                reductions = reductions.saturating_add(work);
+                                order = compared;
+                            }
+                            _ => return Err(YieldingResumeFailure::BackendInvariant),
+                        }
+                    }
+                    match order {
+                        core::cmp::Ordering::Less => self.high = midpoint,
+                        core::cmp::Ordering::Greater => self.low = midpoint + 1,
+                        core::cmp::Ordering::Equal => {
+                            return Err(YieldingResumeFailure::BackendInvariant);
+                        }
+                    }
+                }
+                Phase::Shift => {
+                    // Move one source-free row per charged step. Actual terms
+                    // stay in their existing inventoried primary slab seats.
+                    if self.shift > self.low {
+                        self.rows[self.shift] = self.rows[self.shift - 1];
+                        self.hashes[self.shift] = self.hashes[self.shift - 1];
+                        self.shift -= 1;
+                    } else {
+                        let row = self.moving.take().unwrap();
+                        self.rows[self.low] = row;
+                        self.hashes[self.low] = row.hash;
+                        self.sorted += 1;
+                        self.low = 0;
+                        self.high = self.sorted;
+                        self.phase = Phase::Sort;
+                    }
+                }
+                Phase::Path => match self.path_scan.as_mut().unwrap().step(&self.hashes) {
+                    dreamvm_term::SelectedMapIterationPathStep::Pending => {}
+                    dreamvm_term::SelectedMapIterationPathStep::Badarg => {
+                        return self.badarg(context, reductions);
+                    }
+                    dreamvm_term::SelectedMapIterationPathStep::Ready { ordinal } => {
+                        self.emit = if self.list {
+                            ordinal
+                        } else {
+                            self.rows.len() - 1
+                        };
+                        self.emit_end = if self.list { 0 } else { ordinal };
+                        self.phase = Phase::Emit;
+                    }
+                },
+                Phase::Emit => {
+                    let row = self.rows[self.emit];
+                    if self.item.is_none() {
+                        self.item = Some(context.retain_root(row.item)?);
+                    }
+                    if self.key.is_none() {
+                        self.key = Some(context.retain_root(row.key)?);
+                    }
+                    self.phase = Phase::Build;
                 }
                 Phase::NextKey => {
                     if self.wanted.is_none() {
@@ -330,6 +568,7 @@ impl YieldingBifContinuation for Next {
                         self.value = Some(context.retain_tuple_element(item, 1)?);
                     }
                     let key = self.wanted.unwrap_or(self.key.unwrap());
+                    let list = self.large && self.list;
                     context.replace_root(
                         self.output,
                         &[key, self.value.unwrap(), self.output],
@@ -337,11 +576,25 @@ impl YieldingBifContinuation for Next {
                             let key = builder.existing(roots.get(0).unwrap())?;
                             let value = builder.existing(roots.get(1).unwrap())?;
                             let tail = builder.existing(roots.get(2).unwrap())?;
-                            let result = builder.tuple(&[key, value, tail])?;
+                            let result = if list {
+                                let association = builder.tuple(&[key, value])?;
+                                builder.cons(association, tail)?
+                            } else {
+                                builder.tuple(&[key, value, tail])?
+                            };
                             builder.select_result(result)
                         },
                     )?;
                     self.clear_pair(context)?;
+                    if self.large {
+                        if self.emit == self.emit_end {
+                            context.return_root(self.output)?;
+                            return Ok(YieldingBifStep::Complete { reductions });
+                        }
+                        self.emit -= 1;
+                        self.phase = Phase::Emit;
+                        continue;
+                    }
                     if let Some(wanted) = self.wanted.take() {
                         context.release_root(wanted)?;
                     }

@@ -206,6 +206,10 @@ pub use native_resource::{
 };
 pub use otp_hamt::MapKeyHasher64;
 #[doc(hidden)]
+pub use otp_hamt::{
+    SelectedMapIterationPath, SelectedMapIterationPathStep, selected_map_iteration_route_order,
+};
+#[doc(hidden)]
 pub use otp_hamt::{exact_hash_atom, exact_hash_atom_tuple3};
 pub use resource::{ErasedResource, ResourceRef};
 #[doc(hidden)]

@@ -2378,6 +2378,8 @@ pub enum YieldingSemanticPurpose {
     ArithmeticOrder,
     /// Exact total term order used by `erts_internal:cmp_term/2`.
     TotalOrder,
+    /// Canonical DREAM exact-key hash of the retained left operand.
+    ExactHash,
 }
 
 /// Completed result of one yielding semantic pair operation.
@@ -2386,6 +2388,8 @@ pub enum YieldingSemanticPurpose {
 pub enum YieldingSemanticResult {
     Equality(bool),
     Ordering(core::cmp::Ordering),
+    /// The canonical exact-key hash from the existing semantic workspace.
+    Hash(u64),
 }
 
 /// Progress from one bounded yielding semantic pair operation.

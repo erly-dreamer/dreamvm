@@ -46,13 +46,19 @@ keys, values, and output tuples stay in the existing yielding root slab;
 snapshot advancement and result construction retain their current atomic
 retry contracts.
 
-Small-map integer paths follow OTP's validation and whole-map result. Direct
-nonzero paths for large maps encode OTP's private HAMT geometry and are not
-yet admitted by the selected producer. They fail as a framework invariant
-rather than being silently interpreted as representation ordinals. The
-loaded `maps` iterator path does not produce them because the selected
-continuation returns the complete chain. Resolving that internal direct-call
-boundary remains required before accepting complete map iterator parity.
+Small-map integer paths follow OTP's validation and whole-map result. Large
+map paths decode packed child indices against the same map's canonical
+DREAM trie geometry. Integer digits beyond the selected leaf are ignored;
+negative small paths use OTP's unsigned immediate payload, while negative
+bignum paths raise `badarg`. The producer obtains each retained key's hash
+through the existing bounded semantic workspace, including maps stored in a
+flat descriptor. Row ordering shares the term owner's nibble route policy and
+exact collision comparison. One source-free row moves per charged sorting
+step, and the path scan examines one scalar coordinate per step. Terms stay
+in their existing slab seats throughout hashing, ordering, path selection,
+and final construction. DREAM's internal routing hashes and default map
+iteration order are VM-local; this does not promise OTP's private hash bits
+or the same raw numeric path sequence across VM implementations.
 
 ## Semantics and verification
 

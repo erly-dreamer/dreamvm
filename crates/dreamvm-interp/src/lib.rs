@@ -11281,6 +11281,8 @@ pub enum YieldingSemanticPairReservation {
     Binding,
     ResidentIdentity,
     Schedule,
+    /// Bounded exact-hash traversal capacity.
+    Hash,
 }
 
 /// One lower portable-hash outcome or an OTP `badarg` source classification.
@@ -44502,38 +44504,60 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let left_word = wrapper.roots.word(left)?;
         let right_word = wrapper.roots.word(right)?;
         let base_roots = [left_word, right_word];
-        let purpose = match purpose {
-            dreamvm_error::YieldingSemanticPurpose::ExactEquality => {
-                PreparedLexicalSemanticPurpose::ExactEquality
+        let progress = if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash {
+            if left != right {
+                wrapper.semantic_pair.clear();
+                return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
             }
-            dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
-                PreparedLexicalSemanticPurpose::EquivalentEquality
-            }
-            dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
-                PreparedLexicalSemanticPurpose::ArithmeticOrder
-            }
-            dreamvm_error::YieldingSemanticPurpose::TotalOrder => {
-                PreparedLexicalSemanticPurpose::TotalOrder
-            }
+            terms.start_or_resume_map_update_rooted_hash(
+                lease,
+                wrapper.roots.wrapper_generation.get(),
+                0,
+                PreparedMapUpdateResidentRootSet::new(
+                    &base_roots,
+                    &wrapper.semantic_pair.semantic_roots,
+                ),
+                &mut wrapper.semantic_pair.semantics,
+                &capability,
+                work_budget,
+            )
+        } else {
+            let purpose = match purpose {
+                dreamvm_error::YieldingSemanticPurpose::ExactEquality => {
+                    PreparedLexicalSemanticPurpose::ExactEquality
+                }
+                dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
+                    PreparedLexicalSemanticPurpose::EquivalentEquality
+                }
+                dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
+                    PreparedLexicalSemanticPurpose::ArithmeticOrder
+                }
+                dreamvm_error::YieldingSemanticPurpose::ExactHash => {
+                    unreachable!("hash uses its existing rooted operation")
+                }
+                dreamvm_error::YieldingSemanticPurpose::TotalOrder => {
+                    PreparedLexicalSemanticPurpose::TotalOrder
+                }
+            };
+            terms.start_or_resume_map_update_semantic_pair(
+                lease,
+                wrapper.roots.wrapper_generation.get(),
+                &mut wrapper.semantic_pair.semantics,
+                PreparedMapUpdateResidentRootSet::new(
+                    &base_roots,
+                    &wrapper.semantic_pair.semantic_roots,
+                ),
+                &capability,
+                purpose,
+                PreparedLexicalSemanticOperandRef::Resident(left_word),
+                Some(0),
+                None,
+                PreparedLexicalSemanticOperandRef::Resident(right_word),
+                Some(1),
+                None,
+                work_budget,
+            )
         };
-        let progress = terms.start_or_resume_map_update_semantic_pair(
-            lease,
-            wrapper.roots.wrapper_generation.get(),
-            &mut wrapper.semantic_pair.semantics,
-            PreparedMapUpdateResidentRootSet::new(
-                &base_roots,
-                &wrapper.semantic_pair.semantic_roots,
-            ),
-            &capability,
-            purpose,
-            PreparedLexicalSemanticOperandRef::Resident(left_word),
-            Some(0),
-            None,
-            PreparedLexicalSemanticOperandRef::Resident(right_word),
-            Some(1),
-            None,
-            work_budget,
-        );
         if progress.is_err() {
             wrapper.semantic_pair.clear();
         }
@@ -44727,6 +44751,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
         let reserved = match reservation {
+            YieldingSemanticPairReservation::Hash => {
+                pair.semantics.try_reserve_pending_hash_capacity()
+            }
             YieldingSemanticPairReservation::Pair => {
                 pair.semantics.try_reserve_pending_pair_capacity()
             }

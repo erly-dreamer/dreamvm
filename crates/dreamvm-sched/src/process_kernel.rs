@@ -40392,6 +40392,29 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         };
         match progress {
             Progress::Pending { work_charged } => pending(work_charged),
+            Progress::NeedHashCapacity { work_charged, .. } => {
+                if purpose != dreamvm_error::YieldingSemanticPurpose::ExactHash {
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                match self.task.interp.reserve_resident_yielding_semantic_pair(
+                    dreamvm_interp::YieldingSemanticPairReservation::Hash,
+                ) {
+                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                        pending(work_charged)
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
+            Progress::ReadyHash { work_charged, hash } => {
+                if purpose != dreamvm_error::YieldingSemanticPurpose::ExactHash {
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                self.task.interp.finish_resident_yielding_semantic_pair()?;
+                Ok(dreamvm_error::YieldingSemanticStep::Ready {
+                    result: dreamvm_error::YieldingSemanticResult::Hash(hash),
+                    reductions: u32::try_from(work_charged).unwrap_or(u32::MAX),
+                })
+            }
             Progress::NeedPairCapacity { work_charged, .. } => {
                 match self.task.interp.reserve_resident_yielding_semantic_pair(
                     dreamvm_interp::YieldingSemanticPairReservation::Pair,
@@ -40494,10 +40517,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 work_charged,
                 equal,
             } => {
-                if matches!(
+                if !matches!(
                     purpose,
-                    dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder
-                        | dreamvm_error::YieldingSemanticPurpose::TotalOrder
+                    dreamvm_error::YieldingSemanticPurpose::ExactEquality
+                        | dreamvm_error::YieldingSemanticPurpose::EquivalentEquality
                 ) {
                     return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
                 }
@@ -40524,9 +40547,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     reductions: u32::try_from(work_charged).unwrap_or(u32::MAX),
                 })
             }
-            Progress::NeedHashCapacity { .. }
-            | Progress::ReadyHash { .. }
-            | Progress::ReadyMembership { .. } => {
+            Progress::ReadyMembership { .. } => {
                 Err(dreamvm_error::YieldingResumeFailure::BackendInvariant)
             }
         }
