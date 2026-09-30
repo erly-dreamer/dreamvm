@@ -579,8 +579,8 @@ reclaiming. All five were PRINTED at 10:38:02-03, some 27 minutes after the
 events they describe, so the reports also sat undelivered or unlogged for most
 of the run.
 
-Measured on the shipped `dreamvm` release binary, so the arena collector
-(`unsafe-arena`), not the safe snapshot arm.
+This recorded release uses the retired arena collector. Its heap plateau
+is historical evidence and does not measure the current process heap.
 
 Next step is a re-record on a quiet host with the orphans reaped
 (`cargo xtask corpus reap --all-slots` now finds the ones that name no path in
