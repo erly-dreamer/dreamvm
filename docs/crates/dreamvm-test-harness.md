@@ -23,8 +23,9 @@ owning `dreamvm_term::Term` has no fixture or parser path here.
 
 ## VM harness
 
-`Harness::new` creates a VM and preloads the embedded `otp/lists` and
-`otp/maps` fixtures. Load another committed fixture with
+`Harness::new` creates a VM and preloads the embedded `otp/erlang`,
+`otp/erts_internal`, `otp/lists`, and `otp/maps` fixtures. The preloaded
+runtime modules own OTP's numeric and map-comprehension wrappers. Load another committed fixture with
 `Harness::load_fixture`.
 
 `Harness::call` and the fluent `given_module` / `when_called` / `then_returns`

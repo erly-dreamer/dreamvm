@@ -1268,11 +1268,11 @@ pub fn bif_erts_internal_get_creation_selected<'call>(
 // disabled, the BEAM NIF stub raises undef, matching a direct OTP 29.0.5
 // probe. A native ok fallback would suppress both outcomes.
 
-// NOTE: erts_internal:mc_iterator/1 + mc_refill/1 are MAP-comprehension
-// iterators (OTP 26+, used by code generated from `[ ... || K := V <- Map ]`).
-// They are implemented in dreamvm-bif-maps (where map_next/3 lives) so they
-// can delegate to map_next directly. They accept map and map-iterator inputs,
-// not binary match contexts.
+// Pinned erts_internal.beam owns mc_iterator/1 and mc_refill/1, the
+// compiler-generated map-comprehension wrappers. Their Erlang bodies validate
+// map/iterator shapes and delegate to the map_next/3 lexical provider in
+// dreamvm-bif-maps. They are not binary-match-context operations or native
+// wrappers in this crate.
 
 // ---------------------------------------------------------------------------
 // erts_internal:prepare_loading/2

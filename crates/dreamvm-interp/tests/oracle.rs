@@ -202,10 +202,6 @@ fn interp_oracle_passes() {
                 .load_fixture("otp/json")
                 .expect("otp/json.beam must load for the json fixtures");
         }
-        if fixture_name == "heap_need_probe" {
-            harness.load_fixture("otp/erlang")
-                .expect("OTP spawn wrappers load for the heap fixture");
-        }
         if fixture_name == "bitstring_badarg" {
             harness
                 .load_fixture("otp/binary")

@@ -160,7 +160,7 @@ pub struct Harness {
 impl Harness {
     /// Construct a new harness with a fresh [`Vm`].
     ///
-    /// Delegates to [`Vm::new`] then preloads `otp/lists` and `otp/maps`.
+    /// Delegates to [`Vm::new`] then preloads OTP runtime wrappers and iterators.
     ///
     /// The preloads are a baseline for fixtures that call any of the
     /// iterator-shaped HO BIFs (`lists:*` map/fold/foreach/etc.; `maps:*`
@@ -174,12 +174,16 @@ impl Harness {
     ///
     /// # Panics
     ///
-    /// Panics if the baseline `otp/lists` or `otp/maps` fixture fails to load.
-    /// Both fixtures are committed and ship with the workspace, so a failure
+    /// Panics if a baseline OTP fixture fails to load.
+    /// These fixtures are committed and ship with the workspace, so a failure
     /// here is an invariant break rather than a test-input error.
     pub fn new() -> Self {
         init_tracing();
         let mut vm = Vm::new();
+        for module in ["otp/erlang", "otp/erts_internal"] {
+            vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(module))
+                .unwrap_or_else(|error| panic!("{module}.beam must load: {error}"));
+        }
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
             .expect("otp/lists.beam must load (test-harness baseline preload)");
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/maps"))
