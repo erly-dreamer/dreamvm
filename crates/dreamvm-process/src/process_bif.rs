@@ -405,6 +405,8 @@ pub enum SelectedSystemInfoVmQuery {
     OutstandingSystemRequestsLimit,
     /// Current emulator report destination in the exact VM.
     SystemLogger,
+    /// The calling VM's shared trace match-spec control word.
+    TraceControlWord,
     /// The canonical production scheduler slot budget.
     ContextReductions,
     /// Actual current normal scheduler identity.

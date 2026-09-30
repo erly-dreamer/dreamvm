@@ -169,6 +169,7 @@ pub struct SystemFlagState {
     system_logger: std::sync::Mutex<SystemLoggerDestination>,
     identity_domain: dreamvm_term::VmIdentityDomain,
     selected_setter: std::sync::Mutex<()>,
+    trace_control_word: std::sync::Mutex<u32>,
     #[cfg(feature = "term-heap-kernel-migration")]
     cpu_topology: std::sync::Mutex<dreamvm_term::OwnedTerm>,
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -193,6 +194,7 @@ impl SystemFlagState {
             system_logger: std::sync::Mutex::new(SystemLoggerDestination::Registered),
             identity_domain,
             selected_setter: std::sync::Mutex::new(()),
+            trace_control_word: std::sync::Mutex::new(0),
             #[cfg(feature = "term-heap-kernel-migration")]
             cpu_topology: std::sync::Mutex::new(dreamvm_term::OwnedTerm::portable_atom(
                 erly_symbols::Atom::known("undefined"),
@@ -345,6 +347,46 @@ impl SystemFlagState {
             Err(error) => return Err((error, next)),
         };
         Ok((result, std::mem::replace(&mut *current, next)))
+    }
+
+    /// Read this VM's trace control word (`db_get_trace_control_word` in OTP).
+    #[must_use]
+    pub fn trace_control_word(&self) -> u32 {
+        *self
+            .trace_control_word
+            .lock()
+            .expect("trace control word lock poisoned")
+    }
+
+    /// Prepare a prior result outside the owner lock, then publish and replace.
+    ///
+    /// Preparation may allocate or retire resources and can be repeated after
+    /// an intervening setter. Installation must only publish the prepared
+    /// result; it must not allocate, run callbacks, or reenter this owner.
+    /// A refusal preserves the word. Both system flags and match-spec setters
+    /// use this same VM-local transaction, as OTP's `db_set_trace_control_word`.
+    pub fn commit_trace_control_word_after<C, R, E>(
+        &self,
+        value: u32,
+        mut prepare: impl FnMut(u32) -> Result<C, E>,
+        install: impl FnOnce(C) -> Result<R, E>,
+    ) -> Result<R, E> {
+        loop {
+            let prior = self.trace_control_word();
+            let prepared = prepare(prior)?;
+            let mut current = self
+                .trace_control_word
+                .lock()
+                .expect("trace control word lock poisoned");
+            if *current != prior {
+                drop(current);
+                drop(prepared);
+                continue;
+            }
+            let result = install(prepared)?;
+            *current = value;
+            return Ok(result);
+        }
     }
 
     /// Read the current outstanding-system-request limit.
@@ -1640,6 +1682,34 @@ mod tests {
 mod selected_system_flag_tests {
     use super::SystemFlagState;
     use dreamvm_term::{OwnedTerm, VmIdentityDomain};
+
+    #[test]
+    fn trace_control_word_preparation_reenters_and_refusal_preserves_each_vm() {
+        let a = SystemFlagState::new(VmIdentityDomain::new());
+        let b = SystemFlagState::new(VmIdentityDomain::new());
+        let refused = a.commit_trace_control_word_after(7, |prior| {
+            assert_eq!(prior, 0);
+            assert_eq!(a.trace_control_word(), 0);
+            Err::<u32, _>("result preparation refused")
+        }, Ok);
+        assert_eq!(refused, Err("result preparation refused"));
+        let mut first = true;
+        let prior = a.commit_trace_control_word_after(9, |prior| {
+            if first {
+                first = false;
+                a.commit_trace_control_word_after(5, Ok::<_, ()>, Ok)?;
+            }
+            Ok::<_, ()>(prior)
+        }, Ok).unwrap();
+        assert_eq!(prior, 5);
+        assert_eq!(a.trace_control_word(), 9);
+        assert_eq!(b.trace_control_word(), 0);
+        let refused = a.commit_trace_control_word_after(11, Ok::<_, &str>, |_| {
+            Err::<(), _>("terminal publication refused")
+        });
+        assert_eq!(refused, Err("terminal publication refused"));
+        assert_eq!(a.trace_control_word(), 9);
+    }
 
     #[test]
     fn topology_result_refusal_preserves_the_retained_prior_owner() {

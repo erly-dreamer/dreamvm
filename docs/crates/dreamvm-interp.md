@@ -230,9 +230,21 @@ the ordered routes and their exact registry generation, downcasts each
 immutable program to the selected ETS implementation, and drives its evaluator
 under the process reduction budget.
 
-The live program subset is one wildcard clause with no guards and an empty
-body. Other programs are rejected before publication. An emitting match
-freezes the tracee, MFA, argument payload or arity, and timestamp in a
+Pattern source selection uses the existing ETS evaluator for container shape,
+qualified literals, repeated variables and exact map-key lookup. Guard and
+body expression recipes use bounded canonical input projection and the existing
+term build session for tuples, lists and maps. Map keys remain literal as in
+OTP. Ordinary selected primitives borrow purpose-owned operand seats and
+publish their results into the same counted, rewritten trace root role.
+Rootless terminal plans retain their once-only decision across inventory retry;
+transaction-local pins settle within the invocation lease. Yielding primitives
+use the existing single yielding slab with an exact trace result destination.
+The dispatcher resumes that slab before bytecode, so traced callback entry
+cannot replace a suspended ordinary yielding owner. Special trace actions,
+process-aware primitives and complete return-route fanout still require their
+own joined consumers before raw trace authority can retire.
+
+An emitting match freezes the tracee, MFA, argument payload or arity, and timestamp in a
 destination recipe. Argument routes first build one list from the exact live
 X-register prefix under the selected process heap. The same-instruction holder
 inventories that list and its bounded cohort-detach roots. Every route then

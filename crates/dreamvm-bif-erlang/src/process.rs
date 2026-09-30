@@ -355,6 +355,7 @@ fn bif_system_info_selected<'call>(
             "dynamic_trace_probes" => Query::Host(Host::DynamicTraceProbes),
             "outstanding_system_requests_limit" => Query::Vm(Vm::OutstandingSystemRequestsLimit),
             "system_logger" => Query::Vm(Vm::SystemLogger),
+            "trace_control_word" => Query::Vm(Vm::TraceControlWord),
             "scheduler_bind_type" => Query::Vm(Vm::SchedulerBindType),
             "scheduler_bindings" => Query::Vm(Vm::SchedulerBindings),
             "context_reductions" => Query::Vm(Vm::ContextReductions),

@@ -278,8 +278,7 @@ pub use process::{
     PendingSystemCodeCheck, PendingSystemGc, PortMonitorOut, Process, ProcessFlags,
     ProcessPriority, ProcessStatus, PurgeReturnShape, ResidentMessageAdmission, SpawnDefaults,
     SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,
-    commit_trace_control_word_after, set_time_warp_mode, set_trace_control_word,
-    time_warp_mode_atom_name, trace_control_word,
+    set_time_warp_mode, time_warp_mode_atom_name,
 };
 
 #[doc(hidden)]

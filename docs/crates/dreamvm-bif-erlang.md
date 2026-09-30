@@ -2573,3 +2573,9 @@ Absent support raises `notsup`, except an already unbound VM can remain unbound.
 Supported malformed policies or missing topology raise `badarg`. Realized
 bindings remain distinct from requested policy until actual scheduler-thread
 syscalls complete; no process-global binding cells or TLS fallback participate.
+
+The trace control word is owned by the calling VM. Match-spec access and
+`system_flag` share its prior-result transaction; `system_info` reads the
+same scalar. Result preparation runs outside the word's lock and rechecks
+the observed prior value before callback-free publication and replacement.
+The replaced process-global cell and its setters are deleted.

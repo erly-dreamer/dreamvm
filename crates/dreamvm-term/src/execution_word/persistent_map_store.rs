@@ -17,7 +17,7 @@
 mod owned_comparison;
 pub use owned_comparison::{
     OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure,
-    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace, OwnedTermMapLookupFinishFailure,
+    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace, OwnedTermMapLookupFinishFailure, OwnedTermValueProjectionProgress,
 };
 
 use core::cmp::Ordering;

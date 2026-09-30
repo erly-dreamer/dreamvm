@@ -100,6 +100,34 @@ impl LiteralBuild {
         }
     }
 
+    pub(super) fn with_session(
+        cursor: SelectedTraceProgramLiteralCursor,
+        session: SelectedTermBuildSession,
+    ) -> Self {
+        let mut build = Self::new(cursor);
+        build.session = session;
+        build
+    }
+
+    /// Append one qualified literal without sealing the enclosing expression.
+    pub(super) fn resume_child(&mut self) -> Result<Option<SelectedTermBuildSession>, Failure> {
+        if self.source_ready
+            && self.frames.is_empty()
+            && self.close.is_none()
+            && self.event.0.is_none()
+        {
+            return Ok(Some(core::mem::replace(
+                &mut self.session,
+                SelectedTermBuildSession::new(),
+            )));
+        }
+        match self.resume(1) {
+            Ok(Progress::Pending { .. }) => Ok(None),
+            Ok(Progress::Ready { .. }) => Err(Failure::Semantic),
+            Err((failure, _)) => Err(failure),
+        }
+    }
+
     fn push(&mut self, frame: Frame) -> Result<(), Failure> {
         self.frames.try_reserve(1).map_err(|_| Failure::Storage)?;
         self.frames.push(frame);

@@ -2717,56 +2717,6 @@ impl Default for SpawnDefaultsStore {
 }
 
 // ---------------------------------------------------------------------------
-// Trace control word -- the VM-global 32-bit word behind the match-spec
-// `set_tcw` / `get_tcw` PAM opcodes and `erlang:system_flag(trace_control_word,
-// _)` / `erlang:system_info(trace_control_word)`.
-//
-// OTP stores it as a single `Uint32` atomic (`erl_db_util.c::trace_control_word`)
-// shared by the setter (`db_set_trace_control_word`, called from
-// `bif.c::system_flag_2`) and the readers (`db_get_trace_control_word`, the
-// PAM VM, and `system_info`). It lives here in `dreamvm-process` -- below both
-// `dreamvm-bif-erlang` (the setter) and `dreamvm-interp` (the match-spec engine
-// and `system_info` read side) -- so a single canonical cell backs every access.
-// ---------------------------------------------------------------------------
-
-static TRACE_CONTROL_WORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static TRACE_CONTROL_WORD_SETTER: Mutex<()> = Mutex::new(());
-
-/// Read the current trace control word (OTP `db_get_trace_control_word`).
-///
-/// The read side for `erlang:system_info(trace_control_word)` and the
-/// match-spec `get_tcw` opcode.
-pub fn trace_control_word() -> u32 {
-    TRACE_CONTROL_WORD.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// Set the trace control word, returning the previous value
-/// (OTP `db_set_trace_control_word`: `erts_atomic32_xchg_relb`).
-///
-/// The write side for `erlang:system_flag(trace_control_word, V)` and the
-/// match-spec `set_tcw` opcode. Callers are responsible for validating that
-/// `value` fits in 32 bits before calling (OTP raises `badarg` otherwise).
-pub fn set_trace_control_word(value: u32) -> u32 {
-    let _setter = TRACE_CONTROL_WORD_SETTER.lock().expect("trace control word setter lock poisoned");
-    TRACE_CONTROL_WORD.swap(value, std::sync::atomic::Ordering::Release)
-}
-
-/// Admit the exact previous trace control word before replacing its value.
-/// All setters, including match-spec `set_tcw`, share this publication order.
-pub fn commit_trace_control_word_after<R, E>(
-    value: u32,
-    admit_prior: impl FnOnce(u32) -> Result<R, E>,
-) -> Result<R, E> {
-    let _setter = TRACE_CONTROL_WORD_SETTER.lock().expect("trace control word setter lock poisoned");
-    let prior = trace_control_word();
-    let result = admit_prior(prior)?;
-    TRACE_CONTROL_WORD.store(value, Ordering::Release);
-    Ok(result)
-}
-
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Time-warp mode -- the VM-global time-warp setting selected by the
 // `+C no_time_warp | single_time_warp | multi_time_warp` emulator flag at boot
 // and read back by `erlang:system_info(time_warp_mode)` (the read side, in

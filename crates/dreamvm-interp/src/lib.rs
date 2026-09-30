@@ -244,6 +244,8 @@ pub mod map_update_observation;
 mod selected_receive_trace_match;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_call_trace;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_config_fd;
 
 /// Cache host facts needed by `erlang:system_info/1` before BEAM work starts.
 #[doc(hidden)]
@@ -795,10 +797,11 @@ fn maybe_emit_call_trace(
 // InitArgs -- the parsed command-line flags `init:get_argument/1` reads back.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, Clone)]
 enum ConfigDescriptor {
     /// A launch artifact that has not entered this VM's identity domain yet.
-    Artifact(erly_etf::Term),
+    Artifact(Arc<erly_etf::Term>),
     /// A value supplied by a running process and detached from its heap.
     Vm(OffHeapTerm),
 }
@@ -878,7 +881,10 @@ pub struct InitArgs {
     /// Values supplied by `init:set_configfd/2` stay as detached DREAM terms
     /// so internal pid/reference and resource identity is not erased by an ETF
     /// round trip.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     config_descriptors: Arc<std::sync::RwLock<HashMap<i32, ConfigDescriptor>>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    config_descriptors: Arc<std::sync::RwLock<selected_config_fd::ConfigFdCache>>,
 }
 
 impl InitArgs {
@@ -916,7 +922,7 @@ impl InitArgs {
             script_name: None,
             interactive_shell: false,
             node_name_mode: None,
-            config_descriptors: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            config_descriptors: Arc::new(std::sync::RwLock::new(Default::default())),
         }
     }
 
@@ -985,17 +991,26 @@ impl InitArgs {
     where
         I: IntoIterator<Item = (i32, erly_etf::Term)>,
     {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.config_descriptors
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .seed(descriptors);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.config_descriptors
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .extend(
                 descriptors
                     .into_iter()
-                    .map(|(descriptor, term)| (descriptor, ConfigDescriptor::Artifact(term))),
+                    .map(|(descriptor, term)| {
+                        (descriptor, ConfigDescriptor::Artifact(Arc::new(term)))
+                    }),
             );
         self
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn config_descriptor(&self, descriptor: i32) -> Option<ConfigDescriptor> {
         self.config_descriptors
             .read()
@@ -1004,6 +1019,7 @@ impl InitArgs {
             .cloned()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn set_config_descriptor(&self, descriptor: i32, config: OffHeapTerm) {
         self.config_descriptors
             .write()
@@ -2158,6 +2174,7 @@ pub struct SelectedTracePatternSourceRequest {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedCallTraceSourceRequest {
+    primitive_result: bool,
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     tracee: Pid,
@@ -6218,6 +6235,17 @@ enum SelectedCallTraceSource {
     Ready(dreamvm_term::OwnedTerm),
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedCallTracePrimitive {
+    opcode: dreamvm_ets::SelectedTraceCallOpcode,
+    sources: Vec<dreamvm_term::OwnedTerm>,
+    arguments: Vec<ProcessWord>,
+    next: usize,
+    invoked: bool,
+    once_plan: Option<PreparedTermBuildPlan>,
+    result: Option<SelectedCallTraceSource>,
+}
+
 /// Continuation spanning selected call matching and publication.
 ///
 /// The synthetic argument list and bounded detach retain exact process roots
@@ -6246,6 +6274,8 @@ struct SelectedCallTraceEvaluationHolder {
     arguments_source: Option<SelectedCallTraceSource>,
     exact_inputs: Option<selected_call_trace::SourceRequest>,
     source_cache: selected_call_trace::SourceCache,
+    expression_result: Option<dreamvm_term::OwnedTerm>,
+    primitive: Option<SelectedCallTracePrimitive>,
 }
 
 /// Same-IP holder for one selected process send and its bounded detach.
@@ -6563,6 +6593,8 @@ pub enum ResidentBifTarget {
     },
     /// DREAM's resident `init:get_argument/1` compatibility intercept.
     InitGetArgument,
+    /// One arbitrary-key init configuration cache transaction.
+    InitConfigFd { set: bool },
     /// DREAM's resident `erlang:system_info(sequential_tracer)` result.
     SystemInfoSequentialTracer,
     /// The VM-owned `erlang:system_flag(system_logger, Value)` transaction.
@@ -6722,6 +6754,7 @@ struct ResidentStatelessBifCohort {
     arguments: Box<[ProcessWord]>,
     literals_ready: bool,
     init_get_argument: Option<InitGetArgumentAnswer>,
+    config_fd: Option<selected_config_fd::ConfigFdCall>,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
     system_logger_next: Option<dreamvm_bif_erlang::vm_registries::SystemLoggerDestination>,
     net_kernel_result: Option<NetKernelResultAnswer>,
@@ -11008,6 +11041,7 @@ impl ResidentSelectValResultPartition<'_> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedYieldingBuildTargetKind {
+    TraceResult { generation: core::num::NonZeroU64, resume_ip: usize },
     Retained {
         wrapper_generation: core::num::NonZeroU64,
         slot_index: usize,
@@ -12155,6 +12189,7 @@ mod selected_resident_yielding_root_tests {
                 session: Some(session),
                 semantic_root_admission: false,
             },
+            trace_origin: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         };
@@ -12845,6 +12880,7 @@ struct ResidentYieldingBif {
     continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
     roots: ResidentYieldingRootSlab,
     origin: Option<ResidentYieldingBifOrigin>,
+    trace_origin: Option<(core::num::NonZeroU64, usize)>,
     map_snapshots: ResidentYieldingMapSnapshotSlab,
     semantic_pair: ResidentYieldingSemanticPair,
     portable_hash: ResidentYieldingPortableHash,
@@ -12882,6 +12918,7 @@ impl ResidentYieldingBif {
             map_snapshots,
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
+            trace_origin: None,
             parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         })
@@ -27445,6 +27482,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             arguments: arguments.into_boxed_slice(),
             literals_ready: literal_slots.is_empty(),
             init_get_argument,
+            config_fd: None,
             system_info_sequential_tracer: None,
             system_logger_next: None,
             net_kernel_result: None,
@@ -28200,6 +28238,218 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .compatibility_build = Some(answer);
         }
         result
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_init_config_fd(
+        &mut self,
+        site: ResidentStatelessBifSite,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        init: Arc<InitArgs>,
+        domain: dreamvm_term::VmIdentityDomain,
+        set: bool,
+    ) -> Result<(), InterpError> {
+        let target = ResidentBifTarget::InitConfigFd { set };
+        let count = if set { 2 } else { 1 };
+        if let Some(holder) = self.resident_stateless_bif.as_ref() {
+            if holder.resume_ip != self.ip
+                || holder.target != target
+                || holder.site != site
+                || holder.destination != Register::X(0)
+                || holder.fail != Label::NO_FAIL
+                || holder.tail != tail
+                || !holder.owner.same_dispatch_owner(&owner)
+                || holder.arguments.len() != count
+                || !holder.config_fd.as_ref().is_some_and(|call| {
+                    Arc::ptr_eq(&call.init, &init) && call.domain.same_vm(&domain)
+                })
+            {
+                return Err(ResidentStatelessBifFailure::StaleRequest.into());
+            }
+            if holder.terminal.is_some() {
+                return Ok(());
+            }
+            return Err(InterpError::StatelessBifDispatchRequested {
+                request: ResidentStatelessBifRequest {
+                    generation: holder.generation,
+                    resume_ip: holder.resume_ip,
+                    target,
+                    site,
+                    destination: Register::X(0),
+                    fail: Label::NO_FAIL,
+                    tail,
+                    owner,
+                    activated: Box::default(),
+                    literal_slots: Box::default(),
+                    _thread_bound: core::marker::PhantomData,
+                },
+            });
+        }
+        let snapshot = init
+            .config_descriptors
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot(&domain)
+            .map_err(|failure| match failure {
+                selected_config_fd::ConfigFdCacheFailure::Capacity => {
+                    ResidentStatelessBifFailure::HolderAllocation
+                }
+                selected_config_fd::ConfigFdCacheFailure::ForeignVm => {
+                    ResidentStatelessBifFailure::ForeignOperand
+                }
+            })?;
+        let inputs = self
+            .x_regs
+            .get(..count)
+            .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
+        let mut arguments = Vec::new();
+        arguments
+            .try_reserve_exact(count)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        arguments.extend_from_slice(inputs);
+        let result = self.reserve_resident_stateless_bif(
+            target,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            tail,
+            owner,
+            arguments,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        if matches!(&result, Err(InterpError::StatelessBifDispatchRequested { .. })) {
+            self.resident_stateless_bif
+                .as_mut()
+                .expect("the configuration request installs its holder")
+                .config_fd = Some(selected_config_fd::ConfigFdCall {
+                init,
+                domain,
+                set,
+                snapshot,
+                detach: None,
+                sources: None,
+            });
+        }
+        result
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn config_fd_call_mut(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<&mut selected_config_fd::ConfigFdCall, ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation || holder.terminal.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        holder
+            .config_fd
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)
+    }
+
+    /// Whether this exact configuration call owns its bounded source detach.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn init_config_fd_detach_installed(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        Ok(self.config_fd_call_mut(target)?.detach.is_some())
+    }
+
+    /// Detach arbitrary authored keys and values under the complete inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn start_init_config_fd_detach(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        ResidentStatelessBifFailure,
+    > {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let call = holder
+            .config_fd
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.terminal.is_some()
+            || call.detach.is_some()
+            || call.sources.is_some()
+            || holder.arguments.len() != if call.set { 2 } else { 1 }
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        match scope.start_owned_term_cohort_detach(lease, &holder.arguments) {
+            Ok(detach) => {
+                call.detach = Some(detach);
+                Ok(Ok(()))
+            }
+            Err(failure) => Ok(Err(failure)),
+        }
+    }
+
+    /// Resume the retained configuration source session without input replay.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_init_config_fd_detach_mut<R>(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
+    ) -> Result<R, ResidentStatelessBifFailure> {
+        let detach = self
+            .config_fd_call_mut(target)?
+            .detach
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        Ok(use_detach(detach))
+    }
+
+    /// Withdraw the ready session before its existing cohort publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_init_config_fd_detach(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
+        self.config_fd_call_mut(target)?
+            .detach
+            .take()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)
+    }
+
+    /// Retain the exact authored source cohort across every cache retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_init_config_fd_detach(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<(), (ResidentStatelessBifFailure, dreamvm_term::OwnedTermCohort)> {
+        let call = match self.config_fd_call_mut(target) {
+            Ok(call) => call,
+            Err(failure) => return Err((failure, cohort)),
+        };
+        if call.detach.is_some()
+            || call.sources.is_some()
+            || cohort.len() != if call.set { 2 } else { 1 }
+        {
+            return Err((ResidentStatelessBifFailure::StaleRequest, cohort));
+        }
+        call.sources = Some(cohort);
+        Ok(())
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -35856,17 +36106,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn selected_call_trace_source_request(&self) -> Option<SelectedCallTraceSourceRequest> {
         let holder = self.selected_call_trace.as_ref()?;
-        if matches!(
-            holder.arguments_source.as_ref()?,
-            SelectedCallTraceSource::Ready(_)
-        ) && !holder
-            .exact_inputs
-            .as_ref()
-            .is_some_and(|request| request.literal_plan_pending() || request.map_finish_pending())
+        if holder.primitive.is_none()
+            && matches!(
+                holder.arguments_source.as_ref()?,
+                SelectedCallTraceSource::Ready(_)
+            )
+            && !holder.exact_inputs.as_ref().is_some_and(|request| {
+                request.literal_plan_pending()
+                    || request.map_finish_pending()
+                    || request.expression_service_pending()
+            })
         {
             return None;
         }
         Some(SelectedCallTraceSourceRequest {
+            primitive_result: holder
+                .primitive
+                .as_ref()
+                .is_some_and(|primitive| primitive.result.is_some()),
             generation: holder.generation,
             resume_ip: holder.resume_ip,
             tracee: self.pid.clone(),
@@ -35893,6 +36150,46 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_call_trace_source_slot(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<&Option<SelectedCallTraceSource>, SelectedCallTraceEmissionFailure> {
+        let holder = self
+            .selected_call_trace
+            .as_ref()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if request.primitive_result {
+            Ok(&holder
+                .primitive
+                .as_ref()
+                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?
+                .result)
+        } else {
+            Ok(&holder.arguments_source)
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_call_trace_source_slot_mut(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<&mut Option<SelectedCallTraceSource>, SelectedCallTraceEmissionFailure> {
+        let holder = self
+            .selected_call_trace
+            .as_mut()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if request.primitive_result {
+            Ok(&mut holder
+                .primitive
+                .as_mut()
+                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?
+                .result)
+        } else {
+            Ok(&mut holder.arguments_source)
+        }
+    }
+
     /// Publish the completed map value at its exact call boundary.
     /// Returns `Some(true)` only for a retained storage retry.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -35916,6 +36213,500 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         source
             .finish_map_lookup(lease)
             .map(Some)
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)
+    }
+
+    /// Admit exact argument seats before moving the pending primitive recipe.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_call_trace_primitive(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        nil: ProcessWord,
+    ) -> Result<bool, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let holder = self
+            .selected_call_trace
+            .as_mut()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if holder.primitive.is_some() {
+            return Ok(true);
+        }
+        let Some(source) = holder.exact_inputs.as_mut() else {
+            return Ok(false);
+        };
+        let Some(count) = source.expression_primitive_argument_count() else {
+            return Ok(false);
+        };
+        let mut arguments = Vec::new();
+        arguments
+            .try_reserve_exact(count)
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?;
+        arguments.resize(count, nil);
+        let primitive = source
+            .take_expression_primitive()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        holder.primitive = Some(SelectedCallTracePrimitive {
+            opcode: primitive.opcode,
+            sources: primitive.arguments,
+            arguments,
+            next: 0,
+            invoked: false,
+            once_plan: None,
+            result: None,
+        });
+        Ok(true)
+    }
+
+    /// Borrow one retained canonical operand for its exact prepared seat.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_primitive_operand(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<Option<OwnedTerm>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_ref()
+            .and_then(|holder| holder.primitive.as_ref())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        Ok(primitive.sources.get(primitive.next).cloned())
+    }
+
+    /// Publish one imported operand before the primitive invocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_selected_call_trace_primitive_operand(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        built: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if primitive.invoked {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        built.publish_into(
+            primitive
+                .arguments
+                .get_mut(primitive.next)
+                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?,
+        );
+        primitive.next += 1;
+        Ok(())
+    }
+
+    /// Invoke the existing selected primitive exactly once over inventoried seats.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn invoke_selected_call_trace_primitive(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+    ) -> Result<Option<ResidentStatelessBifInvocation>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if primitive.invoked {
+            return Ok(None);
+        }
+        if primitive.next != primitive.arguments.len() {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        let bif = table
+            .lookup(
+                "erlang",
+                primitive.opcode.operator_name(),
+                u32::try_from(primitive.arguments.len())
+                    .map_err(|_| SelectedCallTraceEmissionFailure::ProgramGeneration)?,
+            )
+            .ok_or(SelectedCallTraceEmissionFailure::ProgramGeneration)?;
+        let backend = ResidentStatelessBifTermBackend {
+            arguments: &primitive.arguments,
+            scope: std::cell::RefCell::new(scope),
+        };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+        let raw_cost = table
+            .reduction_cost(bif, args)
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?;
+        let scaled = raw_cost
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32;
+        self.fcalls = self.fcalls.saturating_sub(scaled);
+        primitive.invoked = true;
+        let mut call_backend = ResidentStatelessBifCallBackend::new(true);
+        let mut call = NativeCall::from_backend(&brand, &mut call_backend);
+        let dispatch = table.dispatch(bif, &mut call, args);
+        let extra = call
+            .take_extra_reductions()
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32;
+        self.fcalls = self.fcalls.saturating_sub(extra);
+        let asynchronous = match dispatch {
+            Ok(SelectedNativeOutcome::Return(_) | SelectedNativeOutcome::Except(_)) => None,
+            Ok(SelectedNativeOutcome::YieldingBifStart(start)) => {
+                Some(ResidentStatelessBifInvocation::Yielding(start))
+            }
+            Ok(SelectedNativeOutcome::TrapFuture(future)) => {
+                Some(ResidentStatelessBifInvocation::Trap(future))
+            }
+            _ => return Err(SelectedCallTraceEmissionFailure::Publication),
+        };
+        drop(call);
+        Ok(Some(match asynchronous {
+            Some(invocation) => invocation,
+            None => ResidentStatelessBifInvocation::Synchronous {
+                terminal: call_backend
+                    .terminal
+                    .take()
+                    .ok_or(SelectedCallTraceEmissionFailure::Publication)?,
+                retained_pins: call_backend.retained_pins,
+            },
+        }))
+    }
+
+    /// Move primitive operands into the one yielding slab before resuming it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_selected_call_trace_primitive_yielding(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        start: dreamvm_error::YieldingBifStart,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        if self.yielding_bif.is_some() {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        let primitive = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if !primitive.invoked || primitive.result.is_some() {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        let generation = self
+            .next_yielding_bif_generation
+            .ok_or(SelectedCallTraceEmissionFailure::Publication)?;
+        let mut candidate = ResidentYieldingBif::prepare(
+            generation,
+            start,
+            &primitive.arguments,
+            None,
+            self.nil_word,
+        )
+        .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?;
+        candidate.trace_origin = Some((request.generation, request.resume_ip));
+        primitive.result = Some(SelectedCallTraceSource::Building(self.nil_word));
+        primitive.arguments.clear();
+        self.next_yielding_bif_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        self.yielding_bif = Some(candidate);
+        Ok(())
+    }
+
+    /// Whether the sole yielding slab belongs to the current trace expression.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_is_call_trace(&self) -> bool {
+        self.yielding_bif
+            .as_ref()
+            .is_some_and(|wrapper| wrapper.trace_origin.is_some())
+    }
+
+    /// Catch only a semantic primitive exception in the retained ETS expression.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_selected_call_trace_yielding_exception(
+        &mut self,
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        let Some((generation, resume_ip)) = self
+            .yielding_bif
+            .as_ref()
+            .and_then(|wrapper| wrapper.trace_origin)
+        else {
+            return Ok(false);
+        };
+        let holder = self
+            .selected_call_trace
+            .as_mut()
+            .filter(|holder| {
+                holder.generation == generation
+                    && holder.resume_ip == resume_ip
+                    && self.ip == resume_ip
+            })
+            .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+        holder
+            .exact_inputs
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?
+            .finish_expression_primitive(Err(()))
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+        holder.primitive = None;
+        Ok(true)
+    }
+
+    /// Mark the exact yielding result ready for bounded canonical detachment.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn complete_selected_call_trace_yielding_result(
+        &mut self,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let Some((generation, resume_ip)) = self
+            .yielding_bif
+            .as_ref()
+            .and_then(|wrapper| wrapper.trace_origin)
+        else {
+            return Ok(());
+        };
+        let holder = self
+            .selected_call_trace
+            .as_mut()
+            .filter(|holder| {
+                holder.generation == generation
+                    && holder.resume_ip == resume_ip
+                    && self.ip == resume_ip
+            })
+            .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+        let primitive = holder
+            .primitive
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+        let Some(SelectedCallTraceSource::Building(root)) = primitive.result.take() else {
+            return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+        };
+        primitive.result = Some(SelectedCallTraceSource::AwaitingDetach(root));
+        Ok(())
+    }
+
+    /// Pin one exact primitive operand only for the current terminal lease.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn pin_selected_call_trace_primitive_operand(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        index: usize,
+    ) -> Result<RegionSetPinnedTerm, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let word = *self
+            .selected_call_trace
+            .as_ref()
+            .and_then(|holder| holder.primitive.as_ref())
+            .and_then(|primitive| primitive.arguments.get(index))
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        scope
+            .with_term_ref(word, |value| {
+                dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+            })
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)
+    }
+
+    /// Finish an argument alias or an OTP semantic exception without replay.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_selected_call_trace_primitive_owned(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        result: Result<OwnedTerm, ()>,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let holder = self
+            .selected_call_trace
+            .as_mut()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if !holder
+            .primitive
+            .as_ref()
+            .is_some_and(|primitive| primitive.invoked)
+        {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        holder
+            .exact_inputs
+            .as_mut()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?
+            .finish_expression_primitive(result)
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?;
+        holder.primitive = None;
+        Ok(())
+    }
+
+    /// Publish the result into an inventoried seat before bounded detachment.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_selected_call_trace_primitive_result(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        built: dreamvm_gc::ProcessBuiltTerm,
+        nil: ProcessWord,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if !primitive.invoked || primitive.result.is_some() {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        let mut result = nil;
+        built.publish_into(&mut result);
+        primitive.result = Some(SelectedCallTraceSource::AwaitingDetach(result));
+        Ok(())
+    }
+
+    /// Preserve a callback-complete rootless plan across inventory retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_selected_call_trace_primitive_plan(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if !primitive.invoked || primitive.once_plan.is_some() || primitive.result.is_some() {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        primitive.once_plan = Some(plan);
+        Ok(())
+    }
+
+    /// Transfer the retained once-only plan at its exact call boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_call_trace_primitive_plan(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<Option<PreparedTermBuildPlan>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        Ok(self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .and_then(|primitive| primitive.once_plan.take()))
+    }
+
+    /// Identify a result which must finish detachment before more expression work.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub const fn selected_call_trace_source_is_primitive_result(
+        request: &SelectedCallTraceSourceRequest,
+    ) -> bool {
+        request.primitive_result
+    }
+
+    /// Resolve an exact canonical argument alias selected by the primitive.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_primitive_argument_source(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+        index: usize,
+    ) -> Result<OwnedTerm, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        self.selected_call_trace
+            .as_ref()
+            .and_then(|holder| holder.primitive.as_ref())
+            .and_then(|primitive| primitive.sources.get(index))
+            .cloned()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)
+    }
+
+    /// Finish the bounded source projection at the exact call boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_selected_call_trace_expression_projection(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Option<bool>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        self.selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.exact_inputs.as_mut())
+            .map(|source| source.finish_expression_projection(lease))
+            .transpose()
+            .map(|result| result.flatten())
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)
+    }
+
+    /// Transfer the compound plan and its canonical source mapping together.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_call_trace_expression_build(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<
+        Option<(
+            Vec<dreamvm_term::OwnedTerm>,
+            dreamvm_term::PreparedTermBuildPlan,
+        )>,
+        SelectedCallTraceEmissionFailure,
+    > {
+        self.validate_selected_call_trace_source(request)?;
+        Ok(self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.exact_inputs.as_mut())
+            .and_then(|source| source.take_expression_build())
+            .map(|build| (build.sources, build.plan)))
+    }
+
+    /// Retain the same compound source mapping after a rootless build refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_selected_call_trace_expression_build(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        sources: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        self.selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.exact_inputs.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?
+            .restore_expression_build(selected_call_trace::ExpressionBuild { sources, plan })
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)
+    }
+
+    /// Publish the once-built canonical compound into the retained expression.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_selected_call_trace_expression_build(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        source: dreamvm_term::OwnedTerm,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        self.selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.exact_inputs.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?
+            .finish_expression_build(source)
             .map_err(|_| SelectedCallTraceEmissionFailure::Publication)
     }
 
@@ -35984,10 +36775,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_call_trace
             .as_ref()
             .expect("validated call source holder");
-        Ok(matches!(
-            holder.arguments_source,
-            Some(SelectedCallTraceSource::Building(_))
-        )
+        Ok((!request.primitive_result
+            && matches!(
+                holder.arguments_source,
+                Some(SelectedCallTraceSource::Building(_))
+            ))
         .then_some(holder.arity as usize))
     }
 
@@ -36020,10 +36812,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<bool, SelectedCallTraceEmissionFailure> {
         self.validate_selected_call_trace_source(request)?;
         Ok(matches!(
-            self.selected_call_trace
-                .as_ref()
-                .expect("validated call source holder")
-                .arguments_source,
+            self.selected_call_trace_source_slot(request)?,
             Some(SelectedCallTraceSource::Detaching(_))
         ))
     }
@@ -36040,19 +36829,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         SelectedCallTraceEmissionFailure,
     > {
         self.validate_selected_call_trace_source(request)?;
-        let holder = self
-            .selected_call_trace
-            .as_mut()
-            .expect("validated call source holder");
-        let Some(SelectedCallTraceSource::AwaitingDetach(root)) = holder.arguments_source.as_ref()
-        else {
+        let source = self.selected_call_trace_source_slot_mut(request)?;
+        let Some(SelectedCallTraceSource::AwaitingDetach(root)) = source.as_ref() else {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         };
         let detach = match scope.start_owned_term_cohort_detach(lease, &[*root]) {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };
-        holder.arguments_source = Some(SelectedCallTraceSource::Detaching(detach));
+        *source = Some(SelectedCallTraceSource::Detaching(detach));
         Ok(Ok(()))
     }
 
@@ -36064,12 +36849,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
     ) -> Result<R, SelectedCallTraceEmissionFailure> {
         self.validate_selected_call_trace_source(request)?;
-        let Some(SelectedCallTraceSource::Detaching(detach)) = self
-            .selected_call_trace
-            .as_mut()
-            .expect("validated call source holder")
-            .arguments_source
-            .as_mut()
+        let Some(SelectedCallTraceSource::Detaching(detach)) =
+            self.selected_call_trace_source_slot_mut(request)?.as_mut()
         else {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         };
@@ -36084,11 +36865,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, SelectedCallTraceEmissionFailure>
     {
         self.validate_selected_call_trace_source(request)?;
-        let source = &mut self
-            .selected_call_trace
-            .as_mut()
-            .expect("validated call source holder")
-            .arguments_source;
+        let source = self.selected_call_trace_source_slot_mut(request)?;
         match source.take() {
             Some(SelectedCallTraceSource::Detaching(detach)) => Ok(detach),
             other => {
@@ -36117,10 +36894,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_call_trace
             .as_mut()
             .expect("validated call source holder");
-        if holder.arguments_source.is_some() {
-            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        if request.primitive_result {
+            let primitive = holder
+                .primitive
+                .as_ref()
+                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+            if primitive.result.is_some() {
+                return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+            }
+            holder
+                .exact_inputs
+                .as_mut()
+                .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?
+                .finish_expression_primitive(Ok(source))
+                .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?;
+            holder.primitive = None;
+        } else {
+            if holder.arguments_source.is_some() {
+                return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+            }
+            holder.arguments_source = Some(SelectedCallTraceSource::Ready(source));
         }
-        holder.arguments_source = Some(SelectedCallTraceSource::Ready(source));
         Ok(())
     }
 
@@ -37410,6 +38204,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     (arguments.into_boxed_slice(), plan)
                 }
                 ResidentBifTarget::Stateless(_)
+                | ResidentBifTarget::InitConfigFd { .. }
                 | ResidentBifTarget::ProcessDictionary { .. }
                 | ResidentBifTarget::SystemLoggerSwap
                 | ResidentBifTarget::InlineProcessBif(_) => {
@@ -44376,6 +45171,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     slot_generation,
                 }
             }
+            dreamvm_error::YieldingBuildTarget::Return if wrapper.trace_origin.is_some() => {
+                let (generation, resume_ip) =
+                    wrapper.trace_origin.expect("trace return owns its origin");
+                let holder = self
+                    .selected_call_trace
+                    .as_ref()
+                    .filter(|holder| {
+                        holder.generation == generation
+                            && holder.resume_ip == resume_ip
+                            && self.ip == resume_ip
+                    })
+                    .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+                if !holder.primitive.as_ref().is_some_and(|primitive| {
+                    matches!(primitive.result, Some(SelectedCallTraceSource::Building(_)))
+                }) {
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                PreparedYieldingBuildTargetKind::TraceResult {
+                    generation,
+                    resume_ip,
+                }
+            }
             dreamvm_error::YieldingBuildTarget::Return => match self.yielding_bif_dst {
                 Register::X(index) => {
                     let index = usize::from(index);
@@ -44412,6 +45229,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         target: PreparedYieldingBuildTarget,
     ) -> &mut ProcessWord {
         match target.kind {
+            PreparedYieldingBuildTargetKind::TraceResult {
+                generation,
+                resume_ip,
+            } => {
+                let holder = self
+                    .selected_call_trace
+                    .as_mut()
+                    .filter(|holder| {
+                        holder.generation == generation
+                            && holder.resume_ip == resume_ip
+                            && self.ip == resume_ip
+                    })
+                    .expect("prepared trace result retains its exact call owner");
+                let Some(SelectedCallTraceSource::Building(root)) = holder
+                    .primitive
+                    .as_mut()
+                    .and_then(|primitive| primitive.result.as_mut())
+                else {
+                    panic!("prepared trace result retains its exact seat");
+                };
+                root
+            }
             PreparedYieldingBuildTargetKind::Retained {
                 wrapper_generation,
                 slot_index,
@@ -44521,6 +45360,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn publish_resident_yielding_guard_failure(
         &mut self,
     ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        if self.publish_selected_call_trace_yielding_exception()? {
+            return Ok(true);
+        }
         if self.yielding_bif_fail == Label::NO_FAIL {
             return Ok(false);
         }
@@ -44966,22 +45808,31 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     });
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
-                if let Some(source) = self
-                    .selected_call_trace
-                    .as_mut()
-                    .and_then(|holder| holder.arguments_source.as_mut())
-                {
-                    match source {
-                        SelectedCallTraceSource::Building(root)
-                        | SelectedCallTraceSource::AwaitingDetach(root) => {
-                            visit(InterpreterExecutionRootRole::ResidentCallTraceSource, root)
+                if let Some(holder) = self.selected_call_trace.as_mut() {
+                    if let Some(source) = holder.arguments_source.as_mut() {
+                        match source {
+                            SelectedCallTraceSource::Building(root) | SelectedCallTraceSource::AwaitingDetach(root) => {
+                                visit(InterpreterExecutionRootRole::ResidentCallTraceSource, root);
+                            }
+                            SelectedCallTraceSource::Detaching(detach) => detach.visit_roots_mut(|root| {
+                                visit(InterpreterExecutionRootRole::ResidentCallTraceSource, root);
+                            }),
+                            SelectedCallTraceSource::Ready(_) => {}
                         }
-                        SelectedCallTraceSource::Detaching(detach) => {
-                            detach.visit_roots_mut(|root| {
-                                visit(InterpreterExecutionRootRole::ResidentCallTraceSource, root)
-                            })
+                    }
+                    if let Some(primitive) = holder.primitive.as_mut() {
+                        for root in &mut primitive.arguments {
+                            visit(InterpreterExecutionRootRole::ResidentCallTraceSource, root);
                         }
-                        SelectedCallTraceSource::Ready(_) => {}
+                        match primitive.result.as_mut() {
+                            Some(SelectedCallTraceSource::Building(root) | SelectedCallTraceSource::AwaitingDetach(root)) => {
+                                visit(InterpreterExecutionRootRole::ResidentCallTraceSource, root);
+                            }
+                            Some(SelectedCallTraceSource::Detaching(detach)) => detach.visit_roots_mut(|root| {
+                                visit(InterpreterExecutionRootRole::ResidentCallTraceSource, root);
+                            }),
+                            Some(SelectedCallTraceSource::Ready(_)) | None => {}
+                        }
                     }
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -45084,6 +45935,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                     if let Some(terminal) = holder.once_terminal.as_mut() {
                         terminal.visit_execution_roots_mut();
+                    }
+                    if let Some(call) = holder.config_fd.as_mut() {
+                        call.visit_roots_mut(|slot| {
+                            visit(InterpreterExecutionRootRole::ResidentStatelessBif, slot);
+                        });
                     }
                 }
             }
@@ -45365,6 +46221,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             SelectedCallTraceSource::Detaching(detach) => detach.root_count(),
                             SelectedCallTraceSource::Ready(_) => 0,
                         });
+                    if let Some(primitive) = self.selected_call_trace.as_ref().and_then(|holder| holder.primitive.as_ref()) {
+                        let result_roots = match primitive.result.as_ref() {
+                            Some(SelectedCallTraceSource::Building(_) | SelectedCallTraceSource::AwaitingDetach(_)) => 1,
+                            Some(SelectedCallTraceSource::Detaching(detach)) => detach.root_count(),
+                            Some(SelectedCallTraceSource::Ready(_)) | None => 0,
+                        };
+                        counts[InterpreterExecutionRootRole::ResidentCallTraceSource as usize] = counts[InterpreterExecutionRootRole::ResidentCallTraceSource as usize]
+                            .checked_add(primitive.arguments.len()).and_then(|count| count.checked_add(result_roots))
+                            .expect("retained call primitive root geometry fits usize");
+                    }
                     counts[InterpreterExecutionRootRole::ResidentLexicalSemantic as usize] =
                         self.resident_lexical_semantic.root_count();
                     counts[InterpreterExecutionRootRole::ResidentNifInit as usize] = self
@@ -45422,6 +46288,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                     count.checked_add(holder.once_terminal.as_ref().map_or(
                                         0,
                                         ResidentStatelessBifOnceTerminal::execution_root_count,
+                                    ))
+                                })
+                                .and_then(|count| {
+                                    count.checked_add(holder.config_fd.as_ref().map_or(
+                                        0,
+                                        selected_config_fd::ConfigFdCall::root_count,
                                     ))
                                 })
                                 .expect("stateless BIF root count overflowed")
@@ -53767,6 +54639,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .then(|| SelectedCallTraceSource::Building(self.process.nil_word)),
                 exact_inputs: None,
                 source_cache: Default::default(),
+                expression_result: None,
+                primitive: None,
             });
         }
 
@@ -53802,6 +54676,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .resume(
                         holder.workspace.as_ref().expect("retained ETS evaluator"),
                         &mut holder.source_cache,
+                        selected_call_trace::ExpressionContext {
+                            tracee: &holder.tracee,
+                            caller: &holder.caller_mfa,
+                            dump: &holder.process_dump,
+                        },
                         budget,
                     );
                 match progress {
@@ -53862,6 +54741,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         work_charged,
                         reply,
                     }) => {
+                        holder.expression_result = holder
+                            .exact_inputs
+                            .as_mut()
+                            .and_then(|source| source.take_body_result());
                         holder.exact_inputs = None;
                         if holder
                             .workspace
@@ -53993,6 +54876,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     | SelectedTraceSemanticOperation::Describe { .. }
                                     | SelectedTraceSemanticOperation::ExactInputLiteral { .. }
                                     | SelectedTraceSemanticOperation::MapLookup { .. }
+                                    | SelectedTraceSemanticOperation::EvaluateGuard { .. }
+                                    | SelectedTraceSemanticOperation::EvaluateBody { .. }
                             ) {
                                 let holder = self
                                     .process
@@ -54033,7 +54918,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 Self::settle_rootless_selected_call_semantic(
                                     workspace,
                                     request,
-                                    self.process.selected_call_trace.as_ref().expect("a semantic request retains its holder"),
+                                    self.process
+                                        .selected_call_trace
+                                        .as_ref()
+                                        .expect("a semantic request retains its holder"),
                                 )
                             };
                             if allocation_retry {
@@ -54071,7 +54959,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }) => {
                             self.process
                                 .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                            if outcome.result_slot.is_some()
+                            if outcome.result_slot.is_some_and(|slot| slot != 0)
+                                || (outcome.result_slot.is_some()
+                                    && self
+                                        .process
+                                        .selected_call_trace
+                                        .as_ref()
+                                        .is_none_or(|holder| holder.expression_result.is_none()))
                                 || outcome.return_trace != outcome.exception_trace
                                 || outcome.silent.is_some()
                                 || !outcome.flag_actions.is_empty()
@@ -54160,7 +55054,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     } else {
                         None
                     },
-                    None,
+                    holder.expression_result.take(),
                 ),
             });
         }

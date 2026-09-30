@@ -16476,12 +16476,49 @@ impl SelectedTermBuildSession {
     /// Start one zero-root decoded graph build.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_source_root_count(0)
+    }
+
+    /// Start a bounded postfix build over an exact canonical source cohort.
+    ///
+    /// Source ordinals address only this plan's retained input cohort. The
+    /// selected installer resolves that same cohort before publication; no
+    /// execution word or builder-branded root handle enters this session.
+    #[must_use]
+    pub fn with_source_root_count(source_root_count: usize) -> Self {
         Self {
-            builder: TermBuilder::new(0),
+            builder: TermBuilder::new(source_root_count),
             stack: Vec::new(),
             pending: None,
             seal: None,
         }
+    }
+
+    /// Push one retained canonical source root as one bounded postfix step.
+    ///
+    /// Refusal leaves the stack and source mapping unchanged, allowing the
+    /// exact ordinal to retry after storage becomes available.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an ordinal outside the exact source cohort, an unfinished
+    /// instruction or seal, or planning storage that cannot be reserved.
+    pub fn apply_existing_source_root(
+        &mut self,
+        ordinal: usize,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        if self.pending.is_some() || self.seal.is_some() || ordinal >= self.builder.local_root_count
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        self.stack
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let value = self
+            .builder
+            .push_value(TermBuildValue::ExistingRoot(ordinal))?;
+        self.stack.push(value);
+        Ok(())
     }
 
     /// Adopt one exact-capacity signed magnitude without copying its limbs.

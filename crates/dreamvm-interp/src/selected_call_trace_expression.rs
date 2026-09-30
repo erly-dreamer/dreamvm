@@ -1,0 +1,778 @@
+//! Bounded assembly of the ETS evaluator's already validated expression recipes.
+
+use super::{Failure, SourceCache, SourcePath, literal};
+use dreamvm_ets::{
+    SelectedTraceBodyOutcome, SelectedTraceCallOpcode as Call, SelectedTraceInputRole,
+    SelectedTraceMatchEvaluationWorkspace as Workspace, SelectedTraceValueRecipeId as Recipe,
+    SelectedTraceValueRecipeOpcode as Op,
+};
+use dreamvm_term::{
+    CanonicalMapBuildBudget, OwnedTerm, OwnedTermExactCompareWorkspace,
+    OwnedTermValueProjectionProgress, PreparedTermBuildPlan, RegionSetTermBuildRejection,
+    SelectedTermBuildSession, SelectedTermBuildStep,
+};
+use erly_symbols::Atom;
+
+pub(crate) struct Context<'a> {
+    pub tracee: &'a dreamvm_term::Pid,
+    pub caller: &'a Option<(Atom, Atom, u32)>,
+    pub dump: &'a [u8],
+}
+
+struct Frame {
+    recipe: Recipe,
+    opcode: Op,
+    values: Vec<Option<OwnedTerm>>,
+    count: usize,
+    next: usize,
+    selected: usize,
+    gathered: Vec<OwnedTerm>,
+    gather_next: usize,
+    boolean_result: Result<bool, ()>,
+    map_keys: Vec<dreamvm_ets::SelectedTraceProgramNode>,
+}
+
+struct Projection {
+    path: SourcePath,
+    source: OwnedTerm,
+    cursor: Option<OwnedTermExactCompareWorkspace>,
+    ready: bool,
+}
+
+enum Leaf {
+    Literal {
+        node: dreamvm_ets::SelectedTraceProgramNode,
+        build: literal::LiteralBuild,
+    },
+    Projection(Projection),
+    Compound {
+        session: SelectedTermBuildSession,
+        opcode: Op,
+        sources: Vec<OwnedTerm>,
+        next: usize,
+        closed: bool,
+        tail: bool,
+        map_keys: Vec<dreamvm_ets::SelectedTraceProgramNode>,
+        key_build: Option<literal::LiteralBuild>,
+        key_ready: bool,
+    },
+}
+
+pub(crate) struct OwnedBuild {
+    pub sources: Vec<OwnedTerm>,
+    pub plan: PreparedTermBuildPlan,
+}
+
+pub(crate) struct Primitive {
+    pub opcode: Call,
+    pub arguments: Vec<OwnedTerm>,
+}
+
+pub(super) enum Progress {
+    Pending {
+        work_charged: usize,
+        allocation_retry: bool,
+    },
+    Guard {
+        work_charged: usize,
+        matched: bool,
+    },
+    Body {
+        work_charged: usize,
+        outcome: SelectedTraceBodyOutcome,
+        result: Option<OwnedTerm>,
+    },
+}
+
+pub(super) struct Expression {
+    body: bool,
+    next: Option<Recipe>,
+    frames: Vec<Frame>,
+    returned: Option<OwnedTerm>,
+    leaf: Option<Leaf>,
+    build: Option<OwnedBuild>,
+    build_taken: bool,
+    virtual_projection: Option<SourcePath>,
+    primitive: Option<Primitive>,
+    primitive_taken: bool,
+    failed_guard: bool,
+    message: Option<OwnedTerm>,
+    return_trace: bool,
+    exception_trace: bool,
+    silent: Option<bool>,
+}
+
+impl Expression {
+    pub(super) fn new(recipe: Recipe, body: bool) -> Self {
+        Self {
+            body,
+            next: Some(recipe),
+            frames: Vec::new(),
+            returned: None,
+            leaf: None,
+            build: None,
+            build_taken: false,
+            virtual_projection: None,
+            primitive: None,
+            primitive_taken: false,
+            failed_guard: false,
+            message: None,
+            return_trace: false,
+            exception_trace: false,
+            silent: None,
+        }
+    }
+
+    pub(super) fn build_pending(&self) -> bool {
+        self.build.is_some()
+    }
+    pub(super) fn take_build(&mut self) -> Option<OwnedBuild> {
+        let build = self.build.take()?;
+        self.build_taken = true;
+        Some(build)
+    }
+    pub(super) fn restore_build(&mut self, build: OwnedBuild) -> Result<(), Failure> {
+        if !self.build_taken || self.build.is_some() {
+            return Err(Failure::Semantic);
+        }
+        self.build_taken = false;
+        self.build = Some(build);
+        Ok(())
+    }
+    pub(super) fn finish_build(&mut self, source: OwnedTerm) -> Result<(), Failure> {
+        if !self.build_taken || self.build.is_some() {
+            return Err(Failure::Semantic);
+        }
+        self.build_taken = false;
+        if let Some(path) = self.virtual_projection.take() {
+            self.leaf = Some(Leaf::Projection(Projection {
+                path,
+                source,
+                cursor: None,
+                ready: false,
+            }));
+        } else {
+            self.returned = Some(source);
+        }
+        Ok(())
+    }
+    pub(super) fn projection_pending(&self) -> bool {
+        matches!(
+            self.leaf,
+            Some(Leaf::Projection(Projection { ready: true, .. }))
+        )
+    }
+    pub(super) fn finish_projection(
+        &mut self,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<bool, Failure> {
+        let Some(Leaf::Projection(projection)) = self.leaf.as_mut() else {
+            return Err(Failure::Semantic);
+        };
+        if !projection.ready {
+            return Err(Failure::Semantic);
+        }
+        match projection
+            .cursor
+            .as_mut()
+            .ok_or(Failure::Semantic)?
+            .finish_value_projection(lease)
+        {
+            Ok(value) => {
+                self.leaf = None;
+                self.returned = Some(value);
+                Ok(false)
+            }
+            Err(failure) if failure.is_storage_refusal() => Ok(true),
+            Err(_) => Err(Failure::Semantic),
+        }
+    }
+    pub(super) fn primitive_pending(&self) -> bool {
+        self.primitive.is_some()
+    }
+    pub(super) fn primitive_argument_count(&self) -> Option<usize> {
+        self.primitive
+            .as_ref()
+            .map(|primitive| primitive.arguments.len())
+    }
+    pub(super) fn take_primitive(&mut self) -> Option<Primitive> {
+        let primitive = self.primitive.take()?;
+        self.primitive_taken = true;
+        Some(primitive)
+    }
+    pub(super) fn finish_primitive(
+        &mut self,
+        result: Result<OwnedTerm, ()>,
+    ) -> Result<(), Failure> {
+        if !self.primitive_taken || self.primitive.is_some() {
+            return Err(Failure::Semantic);
+        }
+        self.primitive_taken = false;
+        match result {
+            Ok(value) => self.returned = Some(value),
+            Err(()) => self.semantic_failure(),
+        }
+        Ok(())
+    }
+    fn semantic_failure(&mut self) {
+        if self.body {
+            self.returned = Some(OwnedTerm::portable_atom(Atom::known("EXIT")));
+        } else {
+            self.failed_guard = true;
+        }
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        workspace: &Workspace,
+        source: &OwnedTerm,
+        cache: &SourceCache,
+        context: Context<'_>,
+        budget: usize,
+    ) -> Result<Progress, Failure> {
+        for charged in 0..budget {
+            if self.failed_guard {
+                return Ok(Progress::Guard {
+                    work_charged: charged,
+                    matched: false,
+                });
+            }
+            if self.build_pending()
+                || self.build_taken
+                || self.primitive_pending()
+                || self.primitive_taken
+                || self.projection_pending()
+            {
+                return Ok(Progress::Pending {
+                    work_charged: charged,
+                    allocation_retry: false,
+                });
+            }
+            match self.step(workspace, source, cache, &context) {
+                Ok(Some(value)) => {
+                    if self.body {
+                        let emit = self.message.as_ref().and_then(boolean) != Some(false);
+                        let result = self.message.take().filter(|value| boolean(value).is_none());
+                        return Ok(Progress::Body {
+                            work_charged: charged + 1,
+                            outcome: SelectedTraceBodyOutcome {
+                                emit,
+                                result_slot: result.as_ref().map(|_| 0),
+                                return_trace: self.return_trace,
+                                exception_trace: self.exception_trace,
+                                silent: self.silent,
+                                flag_actions: Vec::new().into_boxed_slice(),
+                            },
+                            result,
+                        });
+                    }
+                    return Ok(Progress::Guard {
+                        work_charged: charged + 1,
+                        matched: boolean(&value) == Some(true),
+                    });
+                }
+                Ok(None) => {}
+                Err(Failure::Storage) => {
+                    return Ok(Progress::Pending {
+                        work_charged: charged,
+                        allocation_retry: true,
+                    });
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+        Ok(Progress::Pending {
+            work_charged: budget,
+            allocation_retry: false,
+        })
+    }
+
+    fn step(
+        &mut self,
+        workspace: &Workspace,
+        source: &OwnedTerm,
+        cache: &SourceCache,
+        context: &Context<'_>,
+    ) -> Result<Option<OwnedTerm>, Failure> {
+        if let Some(leaf) = self.leaf.as_mut() {
+            match leaf {
+                Leaf::Literal { node, build } => match build.resume(1) {
+                    Ok(literal::Progress::Pending { .. }) => {}
+                    Ok(literal::Progress::Ready { plan, .. }) => {
+                        self.build = Some(OwnedBuild {
+                            sources: Vec::new(),
+                            plan,
+                        });
+                        self.leaf = None;
+                    }
+                    Err((literal::Failure::RetainedStorage, _)) => return Err(Failure::Storage),
+                    Err((literal::Failure::Storage, _)) => {
+                        *build = literal::LiteralBuild::new(
+                            workspace
+                                .literal_cursor(*node)
+                                .map_err(|_| Failure::Semantic)?,
+                        );
+                        return Err(Failure::Storage);
+                    }
+                    Err((literal::Failure::Resource, _)) => return Err(Failure::Resource),
+                    Err(_) => return Err(Failure::Semantic),
+                },
+                Leaf::Projection(projection) => {
+                    if !projection.path.complete {
+                        projection.path.step(workspace, cache)?;
+                    } else if projection.cursor.is_none() {
+                        if !projection.path.matched {
+                            let role = workspace
+                                .input_path_root(projection.path.current)
+                                .ok_or(Failure::Semantic)?;
+                            let plan = virtual_plan(role, context)?;
+                            projection.path.matched = true;
+                            let current = projection.path.current;
+                            self.virtual_projection = Some(std::mem::replace(
+                                &mut projection.path,
+                                SourcePath::new(current),
+                            ));
+                            self.build = Some(OwnedBuild {
+                                sources: Vec::new(),
+                                plan,
+                            });
+                            self.leaf = None;
+                        } else {
+                            let retained = projection
+                                .path
+                                .resolved
+                                .take()
+                                .unwrap_or_else(|| projection.source.clone());
+                            projection.cursor =
+                                Some(OwnedTermExactCompareWorkspace::for_value_projection(
+                                    retained,
+                                    std::mem::take(&mut projection.path.steps),
+                                ));
+                        }
+                    } else {
+                        match projection
+                            .cursor
+                            .as_mut()
+                            .ok_or(Failure::Semantic)?
+                            .resume_value_projection(1)
+                        {
+                            Ok(OwnedTermValueProjectionProgress::Pending { .. }) => {}
+                            Ok(OwnedTermValueProjectionProgress::Ready { .. }) => {
+                                projection.ready = true
+                            }
+                            Err(failure) if failure.is_storage_refusal() => {
+                                return Err(Failure::Storage);
+                            }
+                            Err(_) => return Err(Failure::Semantic),
+                        }
+                    }
+                }
+                Leaf::Compound {
+                    session,
+                    opcode,
+                    sources,
+                    next,
+                    closed,
+                    tail,
+                    map_keys,
+                    key_build,
+                    key_ready,
+                } => {
+                    if *opcode == Op::Map && *next < sources.len() && !*key_ready {
+                        if key_build.is_none() {
+                            let node = *map_keys
+                                .get(map_keys.len() - 1 - *next)
+                                .ok_or(Failure::Semantic)?;
+                            let retained =
+                                core::mem::replace(session, SelectedTermBuildSession::new());
+                            *key_build = Some(literal::LiteralBuild::with_session(
+                                workspace
+                                    .literal_cursor(node)
+                                    .map_err(|_| Failure::Semantic)?,
+                                retained,
+                            ));
+                        }
+                        match key_build.as_mut().ok_or(Failure::Semantic)?.resume_child() {
+                            Ok(Some(ready)) => {
+                                *session = ready;
+                                *key_build = None;
+                                *key_ready = true;
+                            }
+                            Ok(None) => {}
+                            Err(literal::Failure::RetainedStorage) => return Err(Failure::Storage),
+                            Err(literal::Failure::Storage) => {
+                                *key_build = None;
+                                *session =
+                                    SelectedTermBuildSession::with_source_root_count(sources.len());
+                                *next = 0;
+                                *key_ready = false;
+                                return Err(Failure::Storage);
+                            }
+                            Err(literal::Failure::Resource) => return Err(Failure::Resource),
+                            Err(_) => return Err(Failure::Semantic),
+                        }
+                    } else if *next < sources.len() {
+                        session
+                            .apply_existing_source_root(*next)
+                            .map_err(build_failure)?;
+                        *next += 1;
+                        *key_ready = false;
+                    } else if *opcode == Op::AllVariables && !*tail {
+                        session
+                            .apply_bounded(SelectedTermBuildStep::Nil, 1)
+                            .map_err(build_failure)?;
+                        *tail = true;
+                    } else if !*closed {
+                        let instruction = match opcode {
+                            Op::Tuple => SelectedTermBuildStep::Tuple(sources.len()),
+                            Op::Cons => SelectedTermBuildStep::List(1),
+                            Op::Map => SelectedTermBuildStep::Map {
+                                pair_count: sources.len(),
+                                budget: CanonicalMapBuildBudget::new(
+                                    usize::MAX,
+                                    usize::MAX,
+                                    usize::MAX,
+                                    usize::MAX,
+                                ),
+                            },
+                            Op::AllVariables => SelectedTermBuildStep::List(sources.len()),
+                            _ => return Err(Failure::Semantic),
+                        };
+                        match session.apply_bounded(instruction, 1) {
+                            Ok(dreamvm_term::SelectedTermBuildProgress::Pending { .. }) => {}
+                            Ok(dreamvm_term::SelectedTermBuildProgress::Complete { .. }) => {
+                                *closed = true
+                            }
+                            Err(error) => {
+                                *session =
+                                    SelectedTermBuildSession::with_source_root_count(sources.len());
+                                *next = 0;
+                                *closed = false;
+                                *tail = false;
+                                *key_ready = false;
+                                *key_build = None;
+                                return Err(build_failure(error));
+                            }
+                        }
+                    } else {
+                        match session.finish_bounded(1) {
+                            Ok((None, _)) => {}
+                            Ok((Some(plan), _)) => {
+                                self.build = Some(OwnedBuild {
+                                    sources: std::mem::take(sources),
+                                    plan,
+                                });
+                                self.leaf = None;
+                            }
+                            Err(error) => {
+                                *session =
+                                    SelectedTermBuildSession::with_source_root_count(sources.len());
+                                *next = 0;
+                                *closed = false;
+                                *tail = false;
+                                *key_ready = false;
+                                *key_build = None;
+                                return Err(build_failure(error));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if let Some(value) = self.returned.take() {
+            let Some(frame) = self.frames.last_mut() else {
+                return Ok(Some(value));
+            };
+            frame.values[frame.selected] = Some(value);
+            return Ok(None);
+        }
+        if let Some(recipe) = self.next {
+            let view = workspace.value_recipe(recipe).ok_or(Failure::Semantic)?;
+            match view.opcode {
+                Op::PortableTrue => {
+                    self.returned = Some(OwnedTerm::portable_atom(Atom::known("true")));
+                    self.next = None;
+                }
+                Op::ProgramLiteral(node) => {
+                    self.leaf = Some(Leaf::Literal {
+                        node,
+                        build: literal::LiteralBuild::new(
+                            workspace
+                                .literal_cursor(node)
+                                .map_err(|_| Failure::Semantic)?,
+                        ),
+                    });
+                    self.next = None;
+                }
+                Op::Input(path) => {
+                    self.leaf = Some(Leaf::Projection(Projection {
+                        path: SourcePath::new(path),
+                        source: source.clone(),
+                        cursor: None,
+                        ready: false,
+                    }));
+                    self.next = None;
+                }
+                Op::InputRole(role) => {
+                    self.build = Some(OwnedBuild {
+                        sources: Vec::new(),
+                        plan: virtual_plan(role, context)?,
+                    });
+                    self.next = None;
+                }
+                opcode => {
+                    let count = if opcode == Op::AllVariables {
+                        workspace.variable_slot_count()
+                    } else {
+                        view.operands.len()
+                    };
+                    self.frames.try_reserve(1).map_err(|_| Failure::Storage)?;
+                    let mut values = Vec::new();
+                    values
+                        .try_reserve_exact(count)
+                        .map_err(|_| Failure::Storage)?;
+                    let mut gathered = Vec::new();
+                    gathered
+                        .try_reserve_exact(count)
+                        .map_err(|_| Failure::Storage)?;
+                    self.frames.push(Frame {
+                        recipe,
+                        opcode,
+                        values,
+                        count,
+                        next: 0,
+                        selected: 0,
+                        gathered,
+                        gather_next: 0,
+                        boolean_result: Ok(opcode == Op::Call(Call::And)),
+                        map_keys: Vec::new(),
+                    });
+                    self.next = None;
+                }
+            }
+            return Ok(None);
+        }
+        let frame = self.frames.last_mut().ok_or(Failure::Semantic)?;
+        if frame.values.len() < frame.count {
+            frame.values.push(None);
+            return Ok(None);
+        }
+        if frame.next < frame.count {
+            if frame.opcode == Op::AllVariables {
+                let index = frame.next;
+                frame.next += 1;
+                frame.selected = index;
+                if let Some(path) = workspace
+                    .variable_input_path(u32::try_from(index).map_err(|_| Failure::Resource)?)
+                {
+                    self.leaf = Some(Leaf::Projection(Projection {
+                        path: SourcePath::new(path),
+                        source: source.clone(),
+                        cursor: None,
+                        ready: false,
+                    }));
+                }
+                return Ok(None);
+            }
+            let forward = matches!(
+                frame.opcode,
+                Op::Sequence | Op::Cons | Op::Call(Call::AndAlso | Call::OrElse)
+            );
+            if matches!(frame.opcode, Op::Call(Call::AndAlso | Call::OrElse)) && frame.next > 0 {
+                let previous = frame.values[frame.next - 1]
+                    .as_ref()
+                    .ok_or(Failure::Semantic)?;
+                match boolean(previous) {
+                    Some(value)
+                        if (frame.opcode == Op::Call(Call::AndAlso) && !value)
+                            || (frame.opcode == Op::Call(Call::OrElse) && value) =>
+                    {
+                        let value = previous.clone();
+                        self.frames.pop();
+                        self.returned = Some(value);
+                        return Ok(None);
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.frames.pop();
+                        self.semantic_failure();
+                        return Ok(None);
+                    }
+                }
+            }
+            let index = if forward {
+                frame.next
+            } else if frame.opcode == Op::Map {
+                let pairs = frame.count / 2;
+                if frame.next < pairs {
+                    2 * (pairs - 1 - frame.next) + 1
+                } else {
+                    2 * (frame.count - 1 - frame.next)
+                }
+            } else {
+                frame.count - 1 - frame.next
+            };
+            let view = workspace
+                .value_recipe(frame.recipe)
+                .ok_or(Failure::Semantic)?;
+            let operand = *view.operands.get(index).ok_or(Failure::Semantic)?;
+            if frame.opcode == Op::Map && index % 2 == 0 {
+                let key = workspace.value_recipe(operand).ok_or(Failure::Semantic)?;
+                let Op::ProgramLiteral(node) = key.opcode else {
+                    return Err(Failure::Semantic);
+                };
+                frame
+                    .map_keys
+                    .try_reserve(1)
+                    .map_err(|_| Failure::Storage)?;
+                frame.map_keys.push(node);
+                frame.next += 1;
+                return Ok(None);
+            }
+            self.next = Some(operand);
+            frame.selected = index;
+            frame.next += 1;
+            return Ok(None);
+        }
+        if frame.gather_next < frame.count {
+            if let Some(value) = frame.values[frame.gather_next].take() {
+                match frame.opcode {
+                    Op::Call(Call::And | Call::Or) => {
+                        frame.boolean_result = match (frame.boolean_result, boolean(&value)) {
+                            (Ok(previous), Some(value)) => {
+                                Ok(if frame.opcode == Op::Call(Call::And) {
+                                    previous && value
+                                } else {
+                                    previous || value
+                                })
+                            }
+                            _ => Err(()),
+                        };
+                    }
+                    Op::Sequence | Op::Call(Call::AndAlso | Call::OrElse) => {
+                        frame.gathered.clear();
+                        frame.gathered.push(value);
+                    }
+                    _ => frame.gathered.push(value),
+                }
+            } else if frame.opcode != Op::AllVariables
+                && !(frame.opcode == Op::Map && frame.gather_next % 2 == 0)
+            {
+                return Err(Failure::Semantic);
+            }
+            frame.gather_next += 1;
+            return Ok(None);
+        }
+        let frame = self.frames.pop().ok_or(Failure::Semantic)?;
+        match frame.opcode {
+            Op::Tuple | Op::Cons | Op::Map | Op::AllVariables => {
+                self.leaf = Some(Leaf::Compound {
+                    session: SelectedTermBuildSession::with_source_root_count(frame.gathered.len()),
+                    opcode: frame.opcode,
+                    sources: frame.gathered,
+                    next: 0,
+                    closed: false,
+                    tail: false,
+                    map_keys: frame.map_keys,
+                    key_build: None,
+                    key_ready: false,
+                });
+            }
+            Op::Sequence | Op::Call(Call::AndAlso | Call::OrElse) => {
+                self.returned = Some(
+                    frame
+                        .gathered
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| OwnedTerm::portable_atom(Atom::known("true"))),
+                );
+            }
+            Op::Call(Call::And | Call::Or) => {
+                let Ok(result) = frame.boolean_result else {
+                    self.semantic_failure();
+                    return Ok(None);
+                };
+                self.returned = Some(OwnedTerm::portable_atom(Atom::known(if result {
+                    "true"
+                } else {
+                    "false"
+                })));
+            }
+            Op::Call(Call::ReturnTrace) if frame.gathered.is_empty() => {
+                self.return_trace = true;
+                self.returned = Some(OwnedTerm::portable_atom(Atom::known("true")));
+            }
+            Op::Call(Call::ExceptionTrace) if frame.gathered.is_empty() => {
+                self.exception_trace = true;
+                self.return_trace = true;
+                self.returned = Some(OwnedTerm::portable_atom(Atom::known("true")));
+            }
+            Op::Call(Call::Message) if frame.gathered.len() == 1 => {
+                self.message = frame.gathered.into_iter().next();
+                self.returned = Some(OwnedTerm::portable_atom(Atom::known("true")));
+            }
+            Op::Call(Call::Silent) if frame.gathered.len() == 1 => {
+                if let Some(value) = frame.gathered.first().and_then(boolean) {
+                    self.silent = Some(value);
+                    self.returned = Some(OwnedTerm::portable_atom(Atom::known("true")));
+                } else {
+                    self.semantic_failure();
+                }
+            }
+            Op::Call(opcode) => {
+                self.primitive = Some(Primitive {
+                    opcode,
+                    arguments: frame.gathered,
+                })
+            }
+            _ => return Err(Failure::Semantic),
+        }
+        Ok(None)
+    }
+}
+
+fn boolean(value: &OwnedTerm) -> Option<bool> {
+    match value.as_portable_atom()?.as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+fn build_failure(error: RegionSetTermBuildRejection) -> Failure {
+    match error {
+        RegionSetTermBuildRejection::Allocation => Failure::Storage,
+        RegionSetTermBuildRejection::Capacity => Failure::Resource,
+        _ => Failure::Semantic,
+    }
+}
+fn virtual_plan(
+    role: SelectedTraceInputRole,
+    context: &Context<'_>,
+) -> Result<PreparedTermBuildPlan, Failure> {
+    PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = match role {
+            SelectedTraceInputRole::SelfPid => builder.pid(context.tracee.clone())?,
+            SelectedTraceInputRole::CallerMfa => match context.caller {
+                Some((module, function, arity)) => {
+                    let module = builder.atom(module.clone())?;
+                    let function = builder.atom(function.clone())?;
+                    let arity = builder.small(i64::from(*arity))?;
+                    builder.tuple(&[module, function, arity])?
+                }
+                None => builder.atom(Atom::known("undefined"))?,
+            },
+            SelectedTraceInputRole::ProcessDump => {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(context.dump.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                bytes.extend_from_slice(context.dump);
+                builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?
+            }
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        builder.select_result(value)
+    })
+    .map_err(build_failure)
+}

@@ -5,6 +5,12 @@ use std::collections::VecDeque;
 #[path = "selected_call_trace_literal.rs"]
 mod literal;
 
+#[path = "selected_call_trace_expression.rs"]
+mod expression;
+pub(super) use expression::{
+    Context as ExpressionContext, OwnedBuild as ExpressionBuild, Primitive as ExpressionPrimitive,
+};
+
 use dreamvm_ets::{
     SelectedTraceInputPathId, SelectedTraceInputPathStep, SelectedTraceInputRole,
     SelectedTraceMatchEvaluationWorkspace, SelectedTraceProgramNode,
@@ -114,8 +120,10 @@ enum LiteralSource {
 pub(super) struct SourceRequest {
     request: Option<SelectedTraceSemanticRequest>,
     source: Option<OwnedTerm>,
-    left: SourcePath,
-    right: SourcePath,
+    left: Option<SourcePath>,
+    right: Option<SourcePath>,
+    expression: Option<expression::Expression>,
+    body_result: Option<OwnedTerm>,
     pair: Option<OwnedTermExactCompareWorkspace>,
     literal_node: Option<SelectedTraceProgramNode>,
     literal_source: Option<LiteralSource>,
@@ -128,6 +136,30 @@ impl SourceRequest {
         request: SelectedTraceSemanticRequest,
         source: OwnedTerm,
     ) -> Result<Self, Failure> {
+        let expression = match request.operation() {
+            SelectedTraceSemanticOperation::EvaluateGuard { recipe } => {
+                Some(expression::Expression::new(recipe, false))
+            }
+            SelectedTraceSemanticOperation::EvaluateBody { recipe } => {
+                Some(expression::Expression::new(recipe, true))
+            }
+            _ => None,
+        };
+        if let Some(expression) = expression {
+            return Ok(Self {
+                request: Some(request),
+                source: Some(source),
+                left: None,
+                right: None,
+                expression: Some(expression),
+                body_result: None,
+                pair: None,
+                literal_node: None,
+                literal_source: None,
+                lookup_done: false,
+                lookup_value: None,
+            });
+        }
         let (left, right, describe, literal_node) = match request.operation() {
             SelectedTraceSemanticOperation::ExactInputs { left, right } => {
                 (left, right, false, None)
@@ -142,14 +174,16 @@ impl SourceRequest {
         Ok(Self {
             request: Some(request),
             source: Some(source),
-            left: SourcePath::new(left),
+            left: Some(SourcePath::new(left)),
+            expression: None,
+            body_result: None,
             right: {
                 let mut path = SourcePath::new(right);
                 if describe || literal_node.is_some() {
                     path.complete = true;
                     path.matched = true;
                 }
-                path
+                Some(path)
             },
             pair: None,
             literal_node,
@@ -157,6 +191,62 @@ impl SourceRequest {
             lookup_value: None,
             literal_source: literal_node.map(|_| LiteralSource::Building(None)),
         })
+    }
+
+    pub(super) fn expression_service_pending(&self) -> bool {
+        self.expression.as_ref().is_some_and(|expression| {
+            expression.build_pending()
+                || expression.projection_pending()
+                || expression.primitive_pending()
+        })
+    }
+    pub(super) fn take_body_result(&mut self) -> Option<OwnedTerm> {
+        self.body_result.take()
+    }
+    pub(super) fn take_expression_build(&mut self) -> Option<ExpressionBuild> {
+        self.expression.as_mut()?.take_build()
+    }
+    pub(super) fn restore_expression_build(
+        &mut self,
+        build: ExpressionBuild,
+    ) -> Result<(), Failure> {
+        self.expression
+            .as_mut()
+            .ok_or(Failure::Semantic)?
+            .restore_build(build)
+    }
+    pub(super) fn finish_expression_build(&mut self, source: OwnedTerm) -> Result<(), Failure> {
+        self.expression
+            .as_mut()
+            .ok_or(Failure::Semantic)?
+            .finish_build(source)
+    }
+    pub(super) fn finish_expression_projection(
+        &mut self,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Option<bool>, Failure> {
+        let Some(expression) = self.expression.as_mut() else {
+            return Ok(None);
+        };
+        if !expression.projection_pending() {
+            return Ok(None);
+        }
+        expression.finish_projection(lease).map(Some)
+    }
+    pub(super) fn expression_primitive_argument_count(&self) -> Option<usize> {
+        self.expression.as_ref()?.primitive_argument_count()
+    }
+    pub(super) fn take_expression_primitive(&mut self) -> Option<ExpressionPrimitive> {
+        self.expression.as_mut()?.take_primitive()
+    }
+    pub(super) fn finish_expression_primitive(
+        &mut self,
+        result: Result<OwnedTerm, ()>,
+    ) -> Result<(), Failure> {
+        self.expression
+            .as_mut()
+            .ok_or(Failure::Semantic)?
+            .finish_primitive(result)
     }
 
     pub(super) fn map_finish_pending(&self) -> bool {
@@ -221,10 +311,54 @@ impl SourceRequest {
         &mut self,
         workspace: &SelectedTraceMatchEvaluationWorkspace,
         cache: &mut SourceCache,
+        context: expression::Context<'_>,
         budget: usize,
     ) -> Result<Progress, Failure> {
         if budget == 0 {
             return Err(Failure::Semantic);
+        }
+        if let Some(expression) = self.expression.as_mut() {
+            return match expression.resume(
+                workspace,
+                self.source.as_ref().ok_or(Failure::Semantic)?,
+                cache,
+                context,
+                budget,
+            )? {
+                expression::Progress::Pending {
+                    work_charged,
+                    allocation_retry,
+                } => Ok(Progress::Pending {
+                    work_charged,
+                    allocation_retry,
+                }),
+                expression::Progress::Guard {
+                    work_charged,
+                    matched,
+                } => Ok(Progress::Ready {
+                    work_charged,
+                    reply: self
+                        .request
+                        .take()
+                        .ok_or(Failure::Semantic)?
+                        .reply_boolean(matched),
+                }),
+                expression::Progress::Body {
+                    work_charged,
+                    outcome,
+                    result,
+                } => {
+                    self.body_result = result;
+                    Ok(Progress::Ready {
+                        work_charged,
+                        reply: self
+                            .request
+                            .take()
+                            .ok_or(Failure::Semantic)?
+                            .reply_body(outcome),
+                    })
+                }
+            };
         }
         if let Some(LiteralSource::Building(build)) = self.literal_source.as_mut() {
             if build.is_none() {
@@ -299,19 +433,21 @@ impl SourceRequest {
         }
         let mut charged = 0;
         while charged < budget && self.pair.is_none() {
-            let step = if !self.left.complete {
-                self.left.step(workspace, cache)
-            } else if !self.right.complete {
-                self.right.step(workspace, cache)
+            let left = self.left.as_mut().ok_or(Failure::Semantic)?;
+            let right = self.right.as_mut().ok_or(Failure::Semantic)?;
+            let step = if !left.complete {
+                left.step(workspace, cache)
+            } else if !right.complete {
+                right.step(workspace, cache)
             } else {
-                if !self.left.matched || !self.right.matched {
+                if !left.matched || !right.matched {
                     return Ok(Progress::Rootless {
                         work_charged: charged,
                         request: self.request.take().ok_or(Failure::Semantic)?,
                     });
                 }
                 let base = self.source.take().ok_or(Failure::Semantic)?;
-                let source = self.left.resolved.take().unwrap_or_else(|| base.clone());
+                let source = left.resolved.take().unwrap_or_else(|| base.clone());
                 self.pair = Some(
                     if matches!(
                         self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
@@ -319,12 +455,12 @@ impl SourceRequest {
                     ) {
                         OwnedTermExactCompareWorkspace::for_container_shape(
                             source,
-                            std::mem::take(&mut self.left.steps),
+                            std::mem::take(&mut left.steps),
                         )
                     } else {
-                        let right = match self.literal_source.as_ref() {
+                        let right_source = match self.literal_source.as_ref() {
                             Some(LiteralSource::Ready(literal)) => literal.clone(),
-                            None => self.right.resolved.take().unwrap_or(base),
+                            None => right.resolved.take().unwrap_or(base),
                             _ => return Err(Failure::Semantic),
                         };
                         if matches!(
@@ -333,15 +469,15 @@ impl SourceRequest {
                         ) {
                             OwnedTermExactCompareWorkspace::for_map_lookup(
                                 source,
-                                right,
-                                std::mem::take(&mut self.left.steps),
+                                right_source,
+                                std::mem::take(&mut left.steps),
                             )
                         } else {
                             OwnedTermExactCompareWorkspace::new(
                                 source,
-                                right,
-                                std::mem::take(&mut self.left.steps),
-                                std::mem::take(&mut self.right.steps),
+                                right_source,
+                                std::mem::take(&mut left.steps),
+                                std::mem::take(&mut right.steps),
                             )
                         }
                     },

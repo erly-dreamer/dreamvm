@@ -1715,6 +1715,22 @@ fn retain_atom(
 }
 
 impl SelectedEtfTermBuildRecipe {
+    /// Observe the source compilation work retained by this recipe.
+    ///
+    /// One unit represents a visited ETF value or a retained scalar byte.
+    /// This excludes plan construction, whose bounded resume operations report
+    /// their own work. A caller charges this observation once when retaining
+    /// the compiled recipe, rather than again on a destination retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns capacity refusal if the combined work cannot fit in `usize`.
+    pub fn compilation_work(&self) -> Result<usize, SelectedEtfTermBuildRecipeFailure> {
+        self.semantic_work
+            .checked_add(self.scalar_bytes)
+            .ok_or(SelectedEtfTermBuildRecipeFailure::Capacity)
+    }
+
     /// Start one rootless decoded-graph plan attempt.
     #[must_use]
     pub fn start_plan_session(&self) -> SelectedEtfPlanSession {

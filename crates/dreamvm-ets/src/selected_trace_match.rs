@@ -182,6 +182,105 @@ pub enum SelectedTraceCallOpcode {
     ProcessDump,
 }
 
+impl SelectedTraceCallOpcode {
+    /// Return the canonical operator spelling selected by the validated catalog.
+    #[must_use]
+    pub const fn operator_name(self) -> &'static str {
+        match self {
+            Self::Constant => "const",
+            Self::Element => "element",
+            Self::Add => "+",
+            Self::Subtract => "-",
+            Self::Multiply => "*",
+            Self::FloatDivide => "/",
+            Self::IntegerDivide => "div",
+            Self::Remainder => "rem",
+            Self::UnaryPlus => "+",
+            Self::UnaryMinus => "-",
+            Self::BitAnd => "band",
+            Self::BitOr => "bor",
+            Self::BitXor => "bxor",
+            Self::BitNot => "bnot",
+            Self::BitShiftLeft => "bsl",
+            Self::BitShiftRight => "bsr",
+            Self::Absolute => "abs",
+            Self::Float => "float",
+            Self::Round => "round",
+            Self::Truncate => "trunc",
+            Self::Ceiling => "ceil",
+            Self::Floor => "floor",
+            Self::Head => "hd",
+            Self::Tail => "tl",
+            Self::Length => "length",
+            Self::Size => "size",
+            Self::TupleSize => "tuple_size",
+            Self::ByteSize => "byte_size",
+            Self::BitSize => "bit_size",
+            Self::MapSize => "map_size",
+            Self::MapGet => "map_get",
+            Self::NodeSelf => "node",
+            Self::Node => "node",
+            Self::SelfPid => "self",
+            Self::Minimum => "min",
+            Self::Maximum => "max",
+            Self::BinaryPart2 => "binary_part",
+            Self::BinaryPart3 => "binary_part",
+            Self::AndAlso => "andalso",
+            Self::OrElse => "orelse",
+            Self::Equal => "==",
+            Self::NotEqual => "/=",
+            Self::ExactEqual => "=:=",
+            Self::ExactNotEqual => "=/=",
+            Self::Less => "<",
+            Self::Greater => ">",
+            Self::LessEqual => "=<",
+            Self::GreaterEqual => ">=",
+            Self::IsInteger => "is_integer",
+            Self::IsIntegerRange => "is_integer",
+            Self::IsAtom => "is_atom",
+            Self::IsBitstring => "is_bitstring",
+            Self::IsFloat => "is_float",
+            Self::IsList => "is_list",
+            Self::IsTuple => "is_tuple",
+            Self::IsBinary => "is_binary",
+            Self::IsPid => "is_pid",
+            Self::IsNumber => "is_number",
+            Self::IsReference => "is_reference",
+            Self::IsPort => "is_port",
+            Self::IsFunction => "is_function",
+            Self::IsFunctionArity => "is_function",
+            Self::IsRecord => "is_record",
+            Self::IsMap => "is_map",
+            Self::IsMapKey => "is_map_key",
+            Self::IsBoolean => "is_boolean",
+            Self::Not => "not",
+            Self::And => "and",
+            Self::Or => "or",
+            Self::Xor => "xor",
+            Self::GetTraceControlWord => "get_tcw",
+            Self::SetTraceControlWord => "set_tcw",
+            Self::Message => "message",
+            Self::IsSequentialTrace => "is_seq_trace",
+            Self::SetSequentialTraceToken => "set_seq_token",
+            Self::GetSequentialTraceToken => "get_seq_token",
+            Self::ReturnTrace => "return_trace",
+            Self::ExceptionTrace => "exception_trace",
+            Self::Display => "display",
+            Self::Silent => "silent",
+            Self::EnableTrace => "enable_trace",
+            Self::EnableTraceFor => "enable_trace",
+            Self::DisableTrace => "disable_trace",
+            Self::DisableTraceFor => "disable_trace",
+            Self::Trace => "trace",
+            Self::TraceFor => "trace",
+            Self::Caller => "caller",
+            Self::CallerLine => "caller_line",
+            Self::CurrentStacktrace => "current_stacktrace",
+            Self::ProcessDump => "process_dump",
+        }
+    }
+}
+
 struct SourceNode {
     kind: SourceNodeKind,
     parent: Option<SourceNodeId>,
@@ -1883,6 +1982,13 @@ enum ValidationTask {
         node: SourceNodeId,
         saw_expression: bool,
     },
+    Literal(SourceNodeId),
+    ExprMapChildren {
+        next: Option<u32>,
+        remaining: usize,
+        key: bool,
+        scope: SelectedTraceExpressionScope,
+    },
     Expr {
         node: SourceNodeId,
         scope: SelectedTraceExpressionScope,
@@ -2062,6 +2168,14 @@ fn install_validation_opcode(
                 }
                 bound_variables[index] = true;
             }
+        }
+        ValidationTask::Literal(node) => {
+            let slot = &mut builder.nodes.get_mut(node.0 as usize)
+                .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?.expression_opcode;
+            if slot.is_some_and(|installed| installed != SelectedTraceExpressionOpcode::Literal) {
+                return Err(SelectedTraceMatchCompileRejection::SourceProjection);
+            }
+            *slot = Some(SelectedTraceExpressionOpcode::Literal);
         }
         ValidationTask::Expr { node, scope } => {
             let opcode = expression_opcode_for(builder, target, node)?;
@@ -2369,17 +2483,35 @@ fn validation_expansion(
                     None,
                 ]),
                 SourceNodeKind::Map { pair_count } => Ok([
-                    Some(ValidationTask::ExprChildren {
+                    Some(ValidationTask::ExprMapChildren {
                         next: source.first_child,
                         remaining: pair_count
                             .checked_mul(2)
                             .ok_or(SelectedTraceMatchCompileRejection::SystemLimit)?,
+                        key: true,
                         scope,
                     }),
                     None,
                 ]),
                 _ => Ok(none),
             }
+        }
+        ValidationTask::Literal(_) => Ok(none),
+        ValidationTask::ExprMapChildren { next, remaining, key, scope } => {
+            if remaining == 0 {
+                return if next.is_none() { Ok(none) } else {
+                    Err(SelectedTraceMatchCompileRejection::SourceProjection)
+                };
+            }
+            let edge = source_edge(builder, next.ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?)?;
+            Ok([
+                Some(if key { ValidationTask::Literal(edge.child) } else {
+                    ValidationTask::Expr { node: edge.child, scope }
+                }),
+                Some(ValidationTask::ExprMapChildren {
+                    next: edge.next, remaining: remaining - 1, key: !key, scope,
+                }),
+            ])
         }
         ValidationTask::ExprChildren {
             next,
@@ -3164,6 +3296,11 @@ impl SelectedTraceMatchEvaluationWorkspace {
     ) -> Result<SelectedTraceProgramLiteralCursor, SelectedTraceProgramLiteralRejection<()>> {
         self.program.literal_cursor(node)
     }
+
+    /// Number of variable slots in the current evaluator-owned binding cohort.
+    /// Unbound slots remain absent from the ordered all-variables result.
+    #[must_use]
+    pub fn variable_slot_count(&self) -> usize { self.bindings.len() }
 
     /// Resolve one variable slot to its exact input path for the current
     /// clause. OTP accepts the canonical `$0` spelling as variable zero.

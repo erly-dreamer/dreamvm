@@ -13223,6 +13223,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) => {
                 task.interp.charge_resident_yielding_reductions(reductions);
                 if matches!(terminal, dreamvm_error::YieldingResumeTerminal::Returned) {
+                    task.interp.complete_selected_call_trace_yielding_result()?;
                     task.interp.complete_direct_yielding_tail_return();
                 }
                 task.interp.retire_resident_yielding_bif();
@@ -18170,6 +18171,184 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(true)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_call_trace_primitive(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::SelectedCallTraceSourceRequest,
+    ) -> Result<Option<bool>, dreamvm_interp::SelectedCallTraceEmissionFailure> {
+        use dreamvm_interp::{
+            ResidentStatelessBifInvocation as Invocation,
+            ResidentStatelessBifStagedTerminal as Terminal,
+            SelectedCallTraceEmissionFailure as Failure,
+        };
+        if let Some(source) = task.interp.selected_call_trace_primitive_operand(request)? {
+            let built = self
+                .build_running_owned_value(task, heap_scope, source)
+                .map_err(|_| Failure::Publication)?;
+            if built.retirement_incident {
+                return Err(Failure::Publication);
+            }
+            task.interp
+                .install_selected_call_trace_primitive_operand(request, built.built)?;
+            task.interp.charge_reductions(1);
+            return Ok(Some(false));
+        }
+        let invocation = match task
+            .interp
+            .take_selected_call_trace_primitive_plan(request)?
+        {
+            Some(plan) => Invocation::Synchronous {
+                terminal: Terminal::ReturnBuild {
+                    arguments: Box::new([]),
+                    pins: Box::new([]),
+                    plan,
+                },
+                retained_pins: Vec::new(),
+            },
+            None => {
+                let table = task
+                    .interp
+                    .bif_table
+                    .clone()
+                    .ok_or(Failure::ProgramGeneration)?;
+                let Some(invocation) = task
+                    .interp
+                    .invoke_selected_call_trace_primitive(request, heap_scope, &table)?
+                else {
+                    return Err(Failure::Publication);
+                };
+                invocation
+            }
+        };
+        let (terminal, mut retained_pins) = match invocation {
+            Invocation::Synchronous {
+                terminal,
+                retained_pins,
+            } => (terminal, retained_pins),
+            Invocation::Yielding(start) => {
+                task.interp
+                    .install_selected_call_trace_primitive_yielding(request, start)?;
+                return Ok(None);
+            }
+            _ => return Err(Failure::Publication),
+        };
+        match terminal {
+            Terminal::Exception {
+                spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                ..
+            } => return Err(Failure::Publication),
+            Terminal::GuardFailed | Terminal::Exception { .. } | Terminal::UserRaise { .. } => {
+                task.interp
+                    .finish_selected_call_trace_primitive_owned(request, Err(()))?;
+            }
+            Terminal::ReturnArgument(index) => {
+                let source = task
+                    .interp
+                    .selected_call_trace_primitive_argument_source(request, index)?;
+                task.interp
+                    .finish_selected_call_trace_primitive_owned(request, Ok(source))?;
+            }
+            Terminal::ReturnAtom(atom) => {
+                task.interp.finish_selected_call_trace_primitive_owned(
+                    request,
+                    Ok(dreamvm_term::OwnedTerm::portable_atom(atom)),
+                )?;
+            }
+            Terminal::ReturnTerm(pin) => {
+                let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let value = builder.existing(
+                        roots
+                            .first()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| Failure::Publication)?;
+                let mut pins = Vec::new();
+                pins.try_reserve_exact(1)
+                    .map_err(|_| Failure::Publication)?;
+                pins.push(pin);
+                let built = self
+                    .build_running_resident_stateless_term(task, heap_scope, plan, pins)
+                    .map_err(|_| Failure::Publication)?;
+                if built.retirement_incident {
+                    return Err(Failure::Publication);
+                }
+                task.interp.install_selected_call_trace_primitive_result(
+                    request,
+                    built.built,
+                    heap_scope.nil(),
+                )?;
+            }
+            Terminal::ReturnBuild {
+                arguments,
+                pins,
+                plan,
+            } => {
+                if arguments.is_empty() && pins.is_empty() {
+                    match self.build_running_resident_once_rootless_term(task, heap_scope, plan) {
+                        RunningResidentOnceBuild::Built {
+                            built,
+                            retirement_incident,
+                        } => {
+                            if retirement_incident {
+                                return Err(Failure::Publication);
+                            }
+                            task.interp.install_selected_call_trace_primitive_result(
+                                request,
+                                built,
+                                heap_scope.nil(),
+                            )?;
+                        }
+                        RunningResidentOnceBuild::Retry(plan) => {
+                            task.interp
+                                .restore_selected_call_trace_primitive_plan(request, plan)?;
+                            return Ok(Some(true));
+                        }
+                        RunningResidentOnceBuild::Fatal(_) => return Err(Failure::Publication),
+                    }
+                } else {
+                    let mut selected = Vec::new();
+                    selected
+                        .try_reserve_exact(
+                            arguments
+                                .len()
+                                .checked_add(pins.len())
+                                .ok_or(Failure::Publication)?,
+                        )
+                        .map_err(|_| Failure::Publication)?;
+                    for index in arguments {
+                        selected.push(task.interp.pin_selected_call_trace_primitive_operand(
+                            request, heap_scope, index,
+                        )?);
+                    }
+                    for index in pins {
+                        selected.push(
+                            retained_pins
+                                .get_mut(index)
+                                .and_then(Option::take)
+                                .ok_or(Failure::Publication)?,
+                        );
+                    }
+                    let built = self
+                        .build_running_resident_stateless_term(task, heap_scope, plan, selected)
+                        .map_err(|_| Failure::Publication)?;
+                    if built.retirement_incident {
+                        return Err(Failure::Publication);
+                    }
+                    task.interp.install_selected_call_trace_primitive_result(
+                        request,
+                        built.built,
+                        heap_scope.nil(),
+                    )?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Advance argument preparation before matching or publishing any route.
     /// `Some` reports whether a retry needs allocation; `None` is ready.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -18183,10 +18362,53 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningSelectedCallTraceSourceFailure as Failure,
             RunningSelectedTracePatternDetachOutcome as Outcome,
         };
+        if !dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::selected_call_trace_source_is_primitive_result(request)
+            && task.interp.prepare_selected_call_trace_primitive(request, heap_scope.nil())? {
+            return self.settle_running_selected_call_trace_primitive(task, heap_scope, request);
+        }
         if let Some(retry) = task
             .interp
-            .finish_selected_call_trace_map_lookup(request, self.context.state.term_domain_lease())?
+            .finish_selected_call_trace_expression_projection(
+                request,
+                self.context.state.term_domain_lease(),
+            )?
         {
+            task.interp.charge_reductions(1);
+            return Ok(if retry { Some(true) } else { None });
+        }
+        if let Some((sources, plan)) = task
+            .interp
+            .take_selected_call_trace_expression_build(request)?
+        {
+            let atom_table = self.context.state.arc_atom_table();
+            let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.context.state.term_domain_lease(),
+                sources,
+                plan,
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            );
+            task.interp.charge_reductions(1);
+            return match result {
+                Ok((source, false)) => {
+                    task.interp
+                        .finish_selected_call_trace_expression_build(request, source)?;
+                    Ok(None)
+                }
+                Ok((_, true)) => Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication),
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    task.interp
+                        .restore_selected_call_trace_expression_build(request, owned, plan)?;
+                    Ok(Some(true))
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                    Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication)
+                }
+            };
+        }
+        if let Some(retry) = task.interp.finish_selected_call_trace_map_lookup(
+            request,
+            self.context.state.term_domain_lease(),
+        )? {
             task.interp.charge_reductions(1);
             return Ok(if retry { Some(true) } else { None });
         }
@@ -31549,6 +31771,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     })?;
                     builder.tuple(&values)?
                 }
+                Query::TraceControlWord => builder.unsigned_integer(u64::from(vm.system_flags.trace_control_word()))?,
                 Query::SystemLogger => {
                     use dreamvm_bif_erlang::vm_registries::SystemLoggerDestination;
                     match vm.system_flags.system_logger_destination() {
@@ -32037,10 +32260,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use std::sync::atomic::Ordering;
 
         if let Flag::SchedulerBindType(name) = &flag {
-            return self.settle_running_selected_scheduler_binding(task, heap_scope, process_table, port_table, call, name.clone());
+            return self.settle_running_selected_scheduler_binding(
+                task,
+                heap_scope,
+                process_table,
+                port_table,
+                call,
+                name.clone(),
+            );
         }
         if matches!(flag, Flag::ResetSeqTrace) {
-            return self.settle_running_selected_seq_trace_reset(task, heap_scope, process_table, port_table, call);
+            return self.settle_running_selected_seq_trace_reset(
+                task,
+                heap_scope,
+                process_table,
+                port_table,
+                call,
+            );
         }
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
         let _setter = vm.system_flags.lock_selected_setter();
@@ -32096,8 +32332,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }));
             let rejection = match validation {
                 Ok(Ok(_)) => None,
-                Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Badarg)) => Some(dreamvm_bif_traits::ExceptionSpec::Badarg),
-                Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation)) => Some(dreamvm_bif_traits::ExceptionSpec::SystemLimit),
+                Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Badarg)) => {
+                    Some(dreamvm_bif_traits::ExceptionSpec::Badarg)
+                }
+                Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation)) => {
+                    Some(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+                }
                 Ok(Err(_)) => Some(dreamvm_bif_traits::ExceptionSpec::RustPanic),
                 Err(payload) => {
                     crate::host_attachment::retire_panic_contained(payload);
@@ -32105,21 +32345,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             if let Some(spec) = rejection {
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(next))) {
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(next)))
+                {
                     crate::host_attachment::retire_panic_contained(payload);
                 }
                 return self.settle_running_direct_process_bif(
-                    task, heap_scope, process_table, port_table, call,
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
                     ResidentStatelessBifInvocation::Synchronous {
-                        terminal: ResidentStatelessBifStagedTerminal::Exception { spec, value: None },
+                        terminal: ResidentStatelessBifStagedTerminal::Exception {
+                            spec,
+                            value: None,
+                        },
                         retained_pins: Vec::new(),
-                    }, None,
+                    },
+                    None,
                 );
             }
             let mut incident = false;
             let result = vm.system_flags.commit_cpu_topology_after(next, |prior| {
                 let plan = Self::prepare_selected_cpu_topology_plan(prior.clone(), true)?;
-                let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+                let built =
+                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
                 incident = built.retirement_incident;
                 task.interp
                     .finish_direct_process_bif_return_build(call, built.built)
@@ -32254,31 +32505,40 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         if let Flag::TraceControlWord(value) = &flag {
-            let mut incident = false;
-            let result = dreamvm_process::commit_trace_control_word_after(*value, |prior| {
-                let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-                    if !roots.is_empty() {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    }
-                    let value = builder.unsigned_integer(prior as u64)?;
-                    builder.select_result(value)
-                })
-                .map_err(|_| Failure::TerminalInstall)?;
-                let built =
-                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-                incident = built.retirement_incident;
-                task.interp
-                    .finish_direct_process_bif_return_build(call, built.built)
-            });
-            report_running_resident_stateless_build_retirement(
-                incident,
-                "trace-control-prior-value",
-            );
-            result?;
+            drop(_setter);
+            let state = std::cell::RefCell::new((self, task, heap_scope));
+            vm.system_flags.commit_trace_control_word_after(
+                *value,
+                |prior| {
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+                        let value = builder.unsigned_integer(u64::from(prior))?;
+                        builder.select_result(value)
+                    })
+                    .map_err(|_| Failure::TerminalInstall)?;
+                    let mut state = state.borrow_mut();
+                    let (kernel, task, heap_scope) = &mut *state;
+                    let built = kernel.build_running_resident_stateless_term(
+                        task,
+                        heap_scope,
+                        plan,
+                        Vec::new(),
+                    )?;
+                    report_running_resident_stateless_build_retirement(
+                        built.retirement_incident,
+                        "trace-control-prior-value",
+                    );
+                    Ok(built.built)
+                },
+                |built| {
+                    let mut state = state.borrow_mut();
+                    state
+                        .1
+                        .interp
+                        .finish_direct_process_bif_return_build(call, built)
+                },
+            )?;
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
-
-
 
         enum Prior {
             Atom(erly_symbols::Atom),
@@ -32306,7 +32566,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Prior::Unsigned(vm.system_flags.outstanding_system_requests_limit() as u64)
             }
             Flag::SchedulersOnline(_) => Prior::Unsigned(online as u64),
-            Flag::SchedulerBindType(_) => unreachable!("binding policy settles through exact home controls"),
+            Flag::SchedulerBindType(_) => {
+                unreachable!("binding policy settles through exact home controls")
+            }
             Flag::MicrostateAccounting(_) => boolean(vm.msacc_enabled.load(Ordering::Relaxed)),
             Flag::SchedulerWallTime(_) => boolean(vm.wall_time_enabled.load(Ordering::Relaxed)),
             Flag::SequentialTracer(_) => match vm
@@ -32319,9 +32581,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 None => boolean(false),
             },
             Flag::ResetSeqTrace => boolean(true),
-            Flag::TraceControlWord(_) => {
-                Prior::Unsigned(dreamvm_process::trace_control_word() as u64)
-            }
+            Flag::TraceControlWord(_) => unreachable!("trace control word has already settled"),
             Flag::TimeOffset => Prior::Atom(erly_symbols::Atom::known("volatile")),
             Flag::CpuTopology { .. } => {
                 unreachable!("topology uses the canonical owned-value transaction")
@@ -32376,7 +32636,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 vm.dirty_cpu_schedulers_online
                     .store(adjusted, Ordering::Relaxed);
             }
-            Flag::SchedulerBindType(_) => unreachable!("binding policy settles through exact home controls"),
+            Flag::SchedulerBindType(_) => {
+                unreachable!("binding policy settles through exact home controls")
+            }
             Flag::MicrostateAccounting(state) => {
                 dreamvm_bif_erlang::msacc::set_enabled_on(vm, state);
             }
@@ -32389,9 +32651,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .expect("sequential tracer lock poisoned") = pid;
             }
             Flag::ResetSeqTrace => unreachable!("reset settles through its admitted owner fences"),
-            Flag::TraceControlWord(value) => {
-                dreamvm_process::set_trace_control_word(value);
-            }
+            Flag::TraceControlWord(_) => unreachable!("trace control word has already settled"),
             Flag::MultiScheduling(_) | Flag::TimeOffset => {}
             Flag::CpuTopology { .. } => unreachable!("topology has already settled"),
         }
@@ -40628,6 +40888,9 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     }
 
     fn install_system_limit(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if self.task.interp.resident_yielding_is_call_trace() {
+            return Err(dreamvm_error::YieldingResumeFailure::Build);
+        }
         if self.task.interp.publish_resident_yielding_guard_failure()? {
             return Ok(());
         }
@@ -40653,6 +40916,13 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         plan: PreparedTermBuildPlan,
         local_roots: &[dreamvm_error::YieldingRootId],
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if self
+            .task
+            .interp
+            .publish_selected_call_trace_yielding_exception()?
+        {
+            return Ok(());
+        }
         self.install_exception_plan(
             plan,
             local_roots,

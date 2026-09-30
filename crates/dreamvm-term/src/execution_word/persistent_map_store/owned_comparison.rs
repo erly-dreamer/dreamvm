@@ -85,6 +85,7 @@ enum Phase {
     Compare,
     Shape,
     Lookup,
+    Projection,
     Ready(Ordering),
 }
 
@@ -98,6 +99,8 @@ enum Phase {
 pub struct OwnedTermExactCompareWorkspace {
     shape_only: bool,
     lookup_mode: bool,
+    projection_mode: bool,
+    projected: Option<OwnedSemanticRetainedMapValue>,
     lookup: Option<OwnedSemanticMapLookupCursor>,
     shape: Option<OwnedTermContainerShape>,
     left: OwnedTerm,
@@ -124,6 +127,8 @@ impl OwnedTermExactCompareWorkspace {
         Self {
             shape_only: false,
             lookup_mode: false,
+            projection_mode: false,
+            projected: None,
             lookup: None,
             shape: None,
             left,
@@ -144,6 +149,60 @@ impl OwnedTermExactCompareWorkspace {
         let mut workspace = Self::new(source.clone(), source, path, Default::default());
         workspace.shape_only = true;
         workspace
+    }
+
+    /// Retain one canonical source and select an independently owned child.
+    pub fn for_value_projection(
+        source: OwnedTerm,
+        path: std::collections::VecDeque<usize>,
+    ) -> Self {
+        let mut workspace = Self::new(source.clone(), source, path, Default::default());
+        workspace.projection_mode = true;
+        workspace
+    }
+
+    /// Advance an exact value selection through the complete source schedule.
+    pub fn resume_value_projection(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedTermValueProjectionProgress, OwnedTermExactCompareFailure> {
+        if !self.projection_mode {
+            return Err(OwnedTermExactCompareFailure {
+                rejection: PersistentMapRejection::SemanticContract {
+                    message: "workspace is not a value projection",
+                },
+                work_charged: 0,
+            });
+        }
+        match self.resume_slice(work_budget)? {
+            OwnedTermExactCompareProgress::Pending { work_charged } => {
+                Ok(OwnedTermValueProjectionProgress::Pending { work_charged })
+            }
+            OwnedTermExactCompareProgress::Ready { work_charged, .. } => {
+                Ok(OwnedTermValueProjectionProgress::Ready { work_charged })
+            }
+        }
+    }
+
+    /// Transfer the exact selected value, retaining its source on refusal.
+    pub fn finish_value_projection(
+        &mut self,
+        lease: &SchedulerTermLease,
+    ) -> Result<OwnedTerm, OwnedTermMapLookupFinishFailure> {
+        if !self.projection_mode || !matches!(self.phase, Phase::Ready(_)) {
+            return Err(OwnedTermMapLookupFinishFailure { storage: false });
+        }
+        let source = self
+            .projected
+            .take()
+            .ok_or(OwnedTermMapLookupFinishFailure { storage: false })?;
+        match source.into_owned(lease) {
+            Ok(value) => Ok(value),
+            Err((source, error)) => {
+                self.projected = Some(source);
+                Err(map_projection_failure(error))
+            }
+        }
     }
 
     /// Retain a map path and canonical key for the existing exact lookup cursor.
@@ -405,7 +464,12 @@ impl OwnedTermExactCompareWorkspace {
                     OwnedSemanticOverrideProgress::Ready { .. } => self.phase = Phase::Left,
                 }
             }
-            Phase::Left | Phase::Right | Phase::Compare | Phase::Shape | Phase::Lookup => {
+            Phase::Left
+            | Phase::Right
+            | Phase::Compare
+            | Phase::Shape
+            | Phase::Lookup
+            | Phase::Projection => {
                 let schedule = self
                     .schedule
                     .as_ref()
@@ -430,7 +494,9 @@ impl OwnedTermExactCompareWorkspace {
                     Phase::Left => match self.left_path.resume(&left, 1)? {
                         OwnedSemanticRoleProgress::Pending { .. } => {}
                         OwnedSemanticRoleProgress::Ready { .. } => {
-                            self.phase = if self.shape_only {
+                            self.phase = if self.projection_mode {
+                                Phase::Projection
+                            } else if self.shape_only {
                                 Phase::Shape
                             } else {
                                 Phase::Right
@@ -451,6 +517,15 @@ impl OwnedTermExactCompareWorkspace {
                             }
                         }
                     },
+                    Phase::Projection => {
+                        self.projected = Some(retain_source_locus(
+                            &left,
+                            self.left_path.selected()?,
+                            &self.left,
+                        )?);
+                        self.phase = Phase::Ready(Ordering::Equal);
+                        return Ok(Some(Ordering::Equal));
+                    }
                     Phase::Shape => {
                         let value = OwnedSemanticPairCursor::<PreparedSemanticObject>::value_at(
                             &left,
@@ -555,7 +630,7 @@ impl OwnedTermExactCompareWorkspace {
         &mut self,
         work_budget: usize,
     ) -> Result<OwnedTermExactCompareProgress, OwnedTermExactCompareFailure> {
-        if self.shape_only || self.lookup_mode {
+        if self.shape_only || self.lookup_mode || self.projection_mode {
             return Err(OwnedTermExactCompareFailure {
                 rejection: PersistentMapRejection::SemanticContract {
                     message: "shape workspace is not an exact comparison",
@@ -613,4 +688,150 @@ impl OwnedTermMapLookupFinishFailure {
     pub fn is_storage_refusal(&self) -> bool {
         self.storage
     }
+}
+
+/// Progress of a bounded canonical source-value selection.
+#[doc(hidden)]
+pub enum OwnedTermValueProjectionProgress {
+    /// Selection retains its source and requires another slice.
+    Pending {
+        /// Source units completed in this slice.
+        work_charged: usize,
+    },
+    /// Selection is ready for its single canonical publication.
+    Ready {
+        /// Source units completed in this slice.
+        work_charged: usize,
+    },
+}
+
+fn map_projection_failure(
+    error: OwnedSemanticResultProjectionRejection,
+) -> OwnedTermMapLookupFinishFailure {
+    let storage = matches!(
+        error,
+        OwnedSemanticResultProjectionRejection::Detach(
+            RegionSetFragmentDetachRejection::AllocationFailure
+        ) | OwnedSemanticResultProjectionRejection::Detach(
+            RegionSetFragmentDetachRejection::Structural(
+                StructuralFragmentSealRejection::TemporaryAllocation
+            )
+        ) | OwnedSemanticResultProjectionRejection::Detach(
+            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::ManifestStorage)
+        ) | OwnedSemanticResultProjectionRejection::Publish(OwnedTermPublicationRejection::Roots(
+            SharedRootPublicationRejection::Storage | SharedRootPublicationRejection::FaultInjected
+        ))
+    );
+    OwnedTermMapLookupFinishFailure { storage }
+}
+
+fn retain_source_locus(
+    source: &PreparedSemanticSource<'_>,
+    locus: OwnedSemanticValueLocus<PreparedSemanticObject>,
+    root: &OwnedTerm,
+) -> Result<OwnedSemanticRetainedMapValue, PersistentMapRejection> {
+    let OwnedSemanticValueLocus::Child { object, index } = locus else {
+        return Ok(OwnedSemanticRetainedMapValue::Owned(root.clone()));
+    };
+    let (owner, word) = match object {
+        PreparedSemanticObject::Map(SemanticMapLocation::Store(store)) => {
+            let count = source.nested_order(store)?.len;
+            let (pair, side) = if index < count {
+                (index, NestedRootSide::Key)
+            } else {
+                (
+                    index
+                        .checked_sub(count)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    NestedRootSide::Value,
+                )
+            };
+            return match source
+                .nested_root(store, pair, side)?
+                .clone_for_map_pair_import()
+            {
+                PersistentMapPairRoot::Inline(value) => {
+                    Ok(OwnedSemanticRetainedMapValue::Owned(OwnedTerm {
+                        storage: OwnedTermStorage::Inline(value),
+                    }))
+                }
+                PersistentMapPairRoot::Fragment(value) => {
+                    Ok(OwnedSemanticRetainedMapValue::Owned(OwnedTerm {
+                        storage: OwnedTermStorage::FragmentRoot(value),
+                    }))
+                }
+                PersistentMapPairRoot::NestedMap(value) => {
+                    Ok(OwnedSemanticRetainedMapValue::Nested(value))
+                }
+            };
+        }
+        PreparedSemanticObject::Map(SemanticMapLocation::Fragment { owner, map }) => {
+            let plan = source.fragment_plan(owner)?;
+            let object = *plan
+                .maps
+                .get(map)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let order = plan
+                .order(map)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if index >= order.field_count {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            let pair = if index < order.pair_count {
+                index
+            } else {
+                index - order.pair_count
+            };
+            let (key, value) = plan.ordered_pair(source.fragment_edge(owner)?, object, pair)?;
+            (owner, if index < order.pair_count { key } else { value })
+        }
+        PreparedSemanticObject::Fragment { owner, object } => {
+            let backing = source.fragment_edge(owner)?.fragment_backing()?;
+            let word = if object.shape() == FragmentObjectShape::NativeRecord {
+                backing
+                    .native_record_projection(object)?
+                    .value(index)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            } else {
+                *backing
+                    .object_fields(object)?
+                    .get(index)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            };
+            (owner, word)
+        }
+    };
+    let owned = match word.decode()? {
+        DecodedFragmentStorageWord::Small(value) => OwnedTerm::portable_small(value)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
+        DecodedFragmentStorageWord::Atom(index) => OwnedTerm::portable_atom(
+            atom_registry::resolve(index)
+                .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?
+                .atom_index()
+                .atom()
+                .clone(),
+        ),
+        DecodedFragmentStorageWord::Nil => OwnedTerm::portable_nil(),
+        DecodedFragmentStorageWord::Local(reference) => {
+            let edge = source.fragment_edge(owner)?;
+            let object = edge.fragment_backing()?.resolve_reference(reference)?;
+            if let Some(store) = source
+                .fragment_map_store_overrides
+                .and_then(|overrides| overrides.get(&(owner, object)))
+                .copied()
+            {
+                return Ok(OwnedSemanticRetainedMapValue::Nested(
+                    source.nested_store_edge(store)?.clone_for_root(),
+                ));
+            }
+            OwnedTerm::from_persistent_map_pair_fragment(
+                edge.select_semantic_child(object)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+            )
+        }
+        DecodedFragmentStorageWord::Header(_) => {
+            return Err(PersistentMapRejection::InvalidFragmentWord);
+        }
+    };
+    Ok(OwnedSemanticRetainedMapValue::Owned(owned))
 }
