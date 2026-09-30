@@ -945,7 +945,21 @@ fn selected_range_io(
         ) {
             return reply(FileReply::error_named("einval"));
         }
-        #[cfg(unix)]
+        #[cfg(all(
+            unix,
+            not(any(
+                target_vendor = "apple",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+                target_os = "espidf",
+                target_os = "haiku",
+                target_os = "horizon",
+                target_os = "redox",
+                target_os = "solaris",
+                target_os = "vita"
+            ))
+        ))]
         {
             use rustix::fs::Advice;
             let advice = match name {
@@ -968,7 +982,42 @@ fn selected_range_io(
         }
         return reply(FileReply::ok());
     }
-    #[cfg(unix)]
+    #[cfg(target_vendor = "apple")]
+    {
+        return reply(selected_apple_allocate(file, offset, length, cancel));
+    }
+    #[cfg(target_os = "dragonfly")]
+    {
+        let result = loop {
+            if cancel.is_cancelled() {
+                return reply(FileReply::error_named("closed"));
+            }
+            let result = nix::fcntl::posix_fallocate(file, offset, length);
+            if result != Err(nix::errno::Errno::EINTR) {
+                break result;
+            }
+        };
+        return reply(match result {
+            Ok(()) => FileReply::ok(),
+            Err(error) => crate::reply::selected_error_posix(io_error_to_posix(
+                &std::io::Error::from_raw_os_error(error as i32),
+            )),
+        });
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_vendor = "apple",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly",
+            target_os = "espidf",
+            target_os = "horizon",
+            target_os = "nto",
+            target_os = "redox",
+            target_os = "vita"
+        ))
+    ))]
     {
         let result = loop {
             let result = rustix::fs::fallocate(
@@ -1010,9 +1059,79 @@ fn selected_range_io(
             )),
         });
     }
-    #[cfg(not(unix))]
+    #[cfg(any(
+        not(unix),
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "espidf",
+        target_os = "horizon",
+        target_os = "nto",
+        target_os = "redox",
+        target_os = "vita"
+    ))]
     {
         let _ = file;
         reply(FileReply::error_named("enotsup"))
+    }
+}
+
+// OTP unix_prim_file.c uses EOF-relative preallocation on Apple, followed by
+// truncation to the requested end. It never shrinks an already covered range.
+#[cfg(target_vendor = "apple")]
+fn selected_apple_allocate(
+    file: &File,
+    offset: i64,
+    length: i64,
+    cancel: &dreamvm_resources::CancelToken,
+) -> crate::trap::FileReply {
+    use crate::trap::FileReply;
+    use rustix::fs::{SeekFrom, seek};
+    let Some(end) = offset.checked_add(length) else {
+        return FileReply::error_named("einval");
+    };
+    let native_error = |error: rustix::io::Errno| {
+        crate::reply::selected_error_posix(io_error_to_posix(&std::io::Error::from_raw_os_error(
+            error.raw_os_error(),
+        )))
+    };
+    let original = match seek(file, SeekFrom::Current(0)) {
+        Ok(position) => position,
+        Err(error) => return native_error(error),
+    };
+    let eof = match seek(file, SeekFrom::End(0)) {
+        Ok(position) => position,
+        Err(error) => return native_error(error),
+    };
+    if let Err(error) = seek(file, SeekFrom::Start(original)) {
+        return native_error(error);
+    }
+    if end as u64 <= eof {
+        return FileReply::ok();
+    }
+    if cancel.is_cancelled() {
+        return FileReply::error_named("closed");
+    }
+    let mut store = nix::libc::fstore_t {
+        fst_flags: nix::libc::F_ALLOCATECONTIG,
+        fst_posmode: nix::libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: end - eof as i64,
+        fst_bytesalloc: 0,
+    };
+    if nix::fcntl::fcntl(file, nix::fcntl::FcntlArg::F_PREALLOCATE(&mut store)).is_err() {
+        if cancel.is_cancelled() {
+            return FileReply::error_named("closed");
+        }
+        store.fst_flags = nix::libc::F_ALLOCATEALL;
+        if let Err(error) = nix::fcntl::fcntl(file, nix::fcntl::FcntlArg::F_PREALLOCATE(&mut store))
+        {
+            return native_error(rustix::io::Errno::from_raw_os_error(error as i32));
+        }
+    }
+    // Finish a successful preallocation even if cancellation arrives now:
+    // truncation completes the sole native operation rather than repeating it.
+    match rustix::fs::ftruncate(file, end as u64) {
+        Ok(()) => FileReply::ok(),
+        Err(error) => native_error(error),
     }
 }

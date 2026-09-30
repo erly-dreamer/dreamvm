@@ -593,3 +593,12 @@ as in OTP's Unix file implementation. Windows allocation returns `enotsup`;
 advice is a successful recommendation there. On Unix the pinned OTP
 `efile_advise` treats positive POSIX advice errors as success, and the
 selected worker preserves that result.
+
+Apple allocation follows OTP's EOF-relative `F_PREALLOCATE` path through
+safe `nix` calls: it preserves the descriptor position, succeeds without
+truncation for an already covered range, tries contiguous then unrestricted
+allocation of only the missing extent, and truncates to the requested end.
+DragonFly uses the safe POSIX allocation call directly. Syscall references
+are gated to the safe libraries' target availability; targets without the
+allocation primitive return OTP's unsupported-operation result. Advice
+remains a successful recommendation when no native advice primitive exists.
