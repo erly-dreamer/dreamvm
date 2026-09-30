@@ -21391,6 +21391,12 @@ impl RegionSetOwner {
             });
         }
 
+        if let Some(commit) = self.try_install_prepared_single_tuple(
+            &existing_roots, &plan, binary_vheap_base,
+        )? {
+            return Ok(commit);
+        }
+
         // Ordinary result builders use the selected audited cons writer when
         // its complete plan fits vacant capacity. Capacity misses reuse the
         // existing complete-root growth transaction.
@@ -23083,6 +23089,102 @@ impl RegionSetOwner {
         commit.rewritten_existing_roots = Some(grown.roots);
         commit.retirement_incident = grown.retirement_incident.is_some();
         Ok(commit)
+    }
+
+    /// Append one sealed tuple into vacant capacity without moving roots.
+    fn try_install_prepared_single_tuple(
+        &mut self,
+        roots: &[ExecutionWord],
+        plan: &PreparedTermBuild,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
+        let [TermBuildNode::Tuple { fields }] = plan.nodes.as_slice() else {
+            return Ok(None);
+        };
+        if plan.cold_descriptors != 0 || plan.young_binary_words != 0
+            || plan.active_writable_alias.is_some()
+            || !matches!(plan.values.get(plan.root), Some(PreparedTermBuildValue::Node(0)))
+        {
+            return Ok(None);
+        }
+        let words = fields.len().checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if plan.direct_words != words
+            || !matches!(plan.node_placements.as_ref(),
+                [TermBuildNodePlacement::Direct { offset: 0, kind: DirectKind::Boxed }])
+            || plan.direct_starts.len() != words
+            || plan.direct_starts.first() != Some(&DirectStartShape::Boxed)
+            || plan.direct_starts[1..].iter().any(|shape| *shape != DirectStartShape::Interior)
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let mut resolved = Vec::new();
+        resolved.try_reserve_exact(fields.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for value in fields {
+            let word = match plan.values.get(*value) {
+                Some(PreparedTermBuildValue::Inline(word)) => *word,
+                Some(PreparedTermBuildValue::ExistingRoot(index)) => *roots.get(*index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+            };
+            resolved.push(word);
+        }
+        let header = ObjectStorageWord::header(ObjectKind::Tuple,
+            u64::try_from(fields.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        let descriptor = source.descriptor;
+        let end = descriptor.young_len.checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > descriptor.young_capacity { return Ok(None); }
+        for index in descriptor.young_len..end {
+            if source.start(DirectSpace::Young, index)
+                .map_err(map_term_build_relocation_rejection)? != DirectStartShape::Vacant
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+        }
+        let pointer = destination_direct_pointer(source.base, &source.direct,
+            DirectSpace::Young, descriptor.young_len)
+            .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
+        let result = ExecutionWord::direct(pointer, DirectKind::Boxed)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let base = source.base;
+        let direct = source.direct;
+        drop(source);
+        // SAFETY: the sole B5 owner is exclusively borrowed. Checked vacant
+        // word and packed-start extents belong to this allocation. Fields,
+        // header and result are resolved before writing; no fallible operation
+        // follows. Publishing length last makes the tuple reachable atomically
+        // while every existing root retains its exact coordinate.
+        unsafe {
+            let destination = base.as_ptr().add(direct.young_words_offset)
+                .cast::<ObjectStorageWord>();
+            destination.add(descriptor.young_len).write(header);
+            for (offset, word) in resolved.into_iter().enumerate() {
+                destination.add(descriptor.young_len + offset + 1)
+                    .write(ObjectStorageWord::execution(word));
+            }
+            for index in descriptor.young_len..end {
+                let shape = if index == descriptor.young_len {
+                    DirectStartShape::Boxed
+                } else { DirectStartShape::Interior };
+                let packed = base.as_ptr().add(direct.young_starts_offset + index / STARTS_PER_BYTE);
+                let shift = (index % STARTS_PER_BYTE) * 2;
+                packed.write(packed.read() | ((shape as u8) << shift));
+            }
+            base.as_ptr().add(direct.descriptor_offset).cast::<CanonicalDescriptor>()
+                .write(CanonicalDescriptor { young_len: end, ..descriptor });
+        }
+        Ok(Some(RegionSetTermBuildCommit {
+            rewritten_existing_roots: None, exported_root: result,
+            constructed_objects: 1, constructed_words: words,
+            replacement_young_binary_words: binary_base.young_binary_words,
+            replacement_old_binary_words: binary_base.old_binary_words,
+            retirement_incident: false,
+        }))
     }
 
     /// Append a bounded sealed cons plan without moving this exact owner.
@@ -68052,6 +68154,43 @@ mod tests {
                 assert_eq!(list.visit_list(32, |_| true).unwrap(), RegionSetListVisit::Proper { elements: 17 });
             })
             .unwrap();
+        // A one-tuple ordinary result uses spare capacity without moving an
+        // unselected nested list or changing binary heap accounting.
+        let tuple_plan = || PreparedTermBuildPlan::build(1, |builder, roots| {
+            let nested = builder.existing(roots.get(0).unwrap())?;
+            let scalar = builder.small(29)?;
+            let result = builder.tuple(&[nested, scalar])?;
+            builder.select_result(result)
+        }).unwrap().prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() }, 0, 1,
+        ).unwrap();
+        let before_tuple = owner.root_scan_identity(&domain.lease).unwrap();
+        let before_state = owner_projection_state(&owner);
+        let mut malformed = tuple_plan();
+        let field = match &malformed.nodes[0] {
+            TermBuildNode::Tuple { fields } => fields[0],
+            _ => unreachable!(),
+        };
+        malformed.values[field] = PreparedTermBuildValue::ExistingRoot(9);
+        assert!(owner.install_prepared_term_build(
+            &domain.lease, Box::new([first, preserved_old]), base, malformed,
+        ).is_err());
+        assert_eq!(owner_projection_state(&owner), before_state);
+        let tuple = owner.install_prepared_term_build(
+            &domain.lease, Box::new([first, preserved_old]), base, tuple_plan(),
+        ).unwrap();
+        assert!(tuple.rewritten_existing_roots.is_none());
+        assert!(before_tuple.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+        assert_eq!(tuple.replacement_young_binary_words, 71);
+        assert_eq!(tuple.replacement_old_binary_words, 83);
+        owner.shallow_validate_root_word(&before_tuple, preserved_old).unwrap();
+        owner.with_owner_term_ref(tuple.exported_root, |value| {
+            assert_eq!(value.tuple_arity().unwrap(), Some(2));
+            value.with_tuple_element(0, |nested| {
+                assert_eq!(nested.visit_list(32, |_| true).unwrap(),
+                    RegionSetListVisit::Proper { elements: 9 });
+            }).unwrap().unwrap();
+        }).unwrap();
         owner.close();
     }
 

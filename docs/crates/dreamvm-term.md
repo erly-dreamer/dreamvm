@@ -27,6 +27,11 @@ capacity miss, its complete-root growth transaction. The same admitted root
 cohort is rewritten, and growth leaves capacity for subsequent cons builds.
 The precharge includes the enlarged destination before owner withdrawal.
 
+A sealed single-tuple result can append into vacant young storage under the
+same complete source cohort. Fields resolve before the audited B5 writer
+publishes length last; existing roots and binary accounting remain unchanged.
+Capacity misses retain the existing stopped candidate path.
+
 Map selection validates the complete exported result cohort, including resident
 pins. Binary heap import accounting scans only newly imported result roots;
 resident selections retain their existing generation and base accounting.
