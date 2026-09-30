@@ -2209,6 +2209,9 @@ pub enum SelectedCallTraceEmissionFailure {
     /// The immutable program changed before its event was published.
     #[error("selected call-trace program generation changed")]
     ProgramGeneration,
+    /// Checked source storage exceeds the selected representation's capacity.
+    #[error("selected call-trace source exceeds storage capacity")]
+    SourceResource,
     /// The exact tracer route could not publish the prepared event.
     #[error("selected call-trace route publication failed")]
     Publication,
@@ -37151,15 +37154,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[doc(hidden)]
     pub fn selected_call_trace_source_request(&self) -> Option<SelectedCallTraceSourceRequest> {
         let holder = self.selected_call_trace.as_ref()?;
-        match holder.arguments_source.as_ref()? {
-            SelectedCallTraceSource::Ready(_) => None,
-            _ => Some(SelectedCallTraceSourceRequest {
-                generation: holder.generation,
-                resume_ip: holder.resume_ip,
-                tracee: self.pid.clone(),
-                _thread_bound: core::marker::PhantomData,
-            }),
+        if matches!(
+            holder.arguments_source.as_ref()?,
+            SelectedCallTraceSource::Ready(_)
+        ) && !holder
+            .exact_inputs
+            .as_ref()
+            .is_some_and(|request| request.literal_plan_pending())
+        {
+            return None;
         }
+        Some(SelectedCallTraceSourceRequest {
+            generation: holder.generation,
+            resume_ip: holder.resume_ip,
+            tracee: self.pid.clone(),
+            _thread_bound: core::marker::PhantomData,
+        })
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -37179,6 +37189,60 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
         Ok(())
+    }
+
+    /// Transfer the sealed literal plan only at its exact running call boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_call_trace_literal_plan(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<Option<dreamvm_term::PreparedTermBuildPlan>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        match self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.exact_inputs.as_mut())
+        {
+            Some(source) => source
+                .take_literal_plan()
+                .map_err(|_| SelectedCallTraceEmissionFailure::StaleRequest),
+            None => Ok(None),
+        }
+    }
+
+    /// Restore the same literal plan after a prepublication storage refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_selected_call_trace_literal_plan(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        self.selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.exact_inputs.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?
+            .restore_literal_plan(plan)
+            .map_err(|_| SelectedCallTraceEmissionFailure::StaleRequest)
+    }
+
+    /// Retain the committed immutable literal for the existing exact comparer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_selected_call_trace_literal_source(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        source: OwnedTerm,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        self.selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.exact_inputs.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?
+            .finish_literal_source(source)
+            .map_err(|_| SelectedCallTraceEmissionFailure::StaleRequest)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -55365,9 +55429,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             allocation_retry: false,
                         });
                     }
-                    Err(_) => {
+                    Err(failure) => {
                         self.process.selected_call_trace = None;
-                        return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
+                        return Err(match failure {
+                            selected_call_trace::Failure::Resource => {
+                                SelectedCallTraceEmissionFailure::SourceResource
+                            }
+                            _ => SelectedCallTraceEmissionFailure::ProgramGeneration,
+                        }
+                        .into());
                     }
                 }
             }
@@ -55470,6 +55540,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 request.operation(),
                                 SelectedTraceSemanticOperation::ExactInputs { .. }
                                     | SelectedTraceSemanticOperation::Describe { .. }
+                                    | SelectedTraceSemanticOperation::ExactInputLiteral { .. }
                             ) {
                                 let holder = self
                                     .process
@@ -55484,10 +55555,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     );
                                 };
                                 holder.exact_inputs = Some(
-                                    selected_call_trace::SourceRequest::new(request, source.clone())
-                                        .map_err(|_| {
-                                            SelectedCallTraceEmissionFailure::ProgramGeneration
-                                        })?,
+                                    selected_call_trace::SourceRequest::new(
+                                        request,
+                                        source.clone(),
+                                    )
+                                    .map_err(|_| {
+                                        SelectedCallTraceEmissionFailure::ProgramGeneration
+                                    })?,
                                 );
                                 self.process.charge_reductions(
                                     u32::try_from(work_charged).unwrap_or(u32::MAX),

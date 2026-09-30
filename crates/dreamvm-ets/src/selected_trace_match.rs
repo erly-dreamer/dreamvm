@@ -3156,6 +3156,15 @@ impl SelectedTraceMatchEvaluationWorkspace {
         self.program.program_node_shape(node)
     }
 
+    /// Open a qualified literal cursor from the evaluator's retained program.
+    /// The canonical program source remains owned by this workspace.
+    pub fn literal_cursor(
+        &self,
+        node: SelectedTraceProgramNode,
+    ) -> Result<SelectedTraceProgramLiteralCursor, SelectedTraceProgramLiteralRejection<()>> {
+        self.program.literal_cursor(node)
+    }
+
     /// Resolve one variable slot to its exact input path for the current
     /// clause. OTP accepts the canonical `$0` spelling as variable zero.
     #[must_use]

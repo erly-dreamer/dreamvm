@@ -2524,6 +2524,14 @@ and `m=rust_global`; sizes contain the empty instance information, without
 synthetic carrier counters or libc tuning fields. `alloc_util` itself reports
 DREAM's absent mechanism as `false`, differing from OTP's present global
 allocation-utility options. The atom query `alloc_util_allocators` retains the
-pinned ERTS allocation-utility catalogue. Valid three-element allocator and
-`memory_internal` request/reply forms still need their selected publication
-join before the complete family is accepted.
+pinned ERTS allocation-utility catalogue. The three-element `allocator`,
+`allocator_sizes`, and `memory_internal` forms require an exact VM-internal
+reference and a nonempty proper list of distinct known names. They admit all
+canonical reply sources, destination routes, and observation seats before
+sending requests to the actual normal scheduler homes. Each home publishes one
+`{Ref, SchedulerId, Rows}` message through the existing selected arrival path;
+the requesting home includes global capability rows, while the other homes
+have no thread-specific allocator rows. The caller traps until all publication
+receipts arrive. Scheduler shutdown fails closed rather than returning a
+partial success. `no_aux_work_threads/0` reads the same normal scheduler count
+plus the reserved auxiliary slot, excluding dirty schedulers.

@@ -177,6 +177,8 @@ pub use native_callback::{
     NativeCallbackProjectionError, SelectedApplyMfaSource, SelectedNativeApplyFunSource,
     SelectedNativeApplyFunTarget, SelectedNativeApplyOutcome, SelectedNativeApplyReply,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use query::AllocatorObservationFailure;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use query::LargestProcessMemoryAggregation;
 pub use query::{

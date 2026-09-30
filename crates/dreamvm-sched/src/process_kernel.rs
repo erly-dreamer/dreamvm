@@ -526,6 +526,27 @@ impl SelectedInetControlReply {
 
 /// Retain the checked reset outcome while all ordered owner fences settle.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct SelectedAllocatorResumeRecipe { published: bool, observed_work: u32 }
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_error::ResumeRecipe for SelectedAllocatorResumeRecipe {
+    fn resume(mut self: Box<Self>, context: &mut dreamvm_error::ResumeContext<'_>)
+        -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure>
+    {
+        context.charge_reductions(self.observed_work);
+        self.observed_work = 0;
+        if !self.published {
+            return Err(dreamvm_error::ResumeFailure::new(dreamvm_error::ResumeFailureKind::DestinationUnavailable, false));
+        }
+        context.return_term_or_retry(self, |builder, roots| {
+            if !roots.is_empty() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
+            let result = builder.atom(erly_symbols::Atom::known("true"))?;
+            builder.select_result(result)
+        })
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct SelectedSeqTraceResetResumeRecipe {
     activated: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -2098,6 +2119,9 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum PreparedSelectedProcessBifRelationship {
+    Allocator {
+        requests: Vec<(std::sync::mpsc::Sender<SubstrateQuery>, Arc<tokio::sync::Notify>, SubstrateQuery)>,
+    },
     NativeInfo {
         requests: Vec<dreamvm_process::PreparedResidentSignalDelivery>,
     },
@@ -13135,6 +13159,8 @@ impl<'scope> ActiveBeamKernelScope<'scope> {
 /// Callback-backed resident half of one exact BEAM production lease.
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    query_router: Option<&'scope SubstrateQueryRouter>,
     context: ResidentCallbackContext<'scope, 'scope>,
     store_roots: BeamResidentStoreRootAuthority<'scope>,
     services: &'scope ProcessServices,
@@ -18157,6 +18183,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningSelectedCallTraceSourceFailure as Failure,
             RunningSelectedTracePatternDetachOutcome as Outcome,
         };
+        if let Some(plan) = task.interp.take_selected_call_trace_literal_plan(request)? {
+            let atom_table = self.context.state.arc_atom_table();
+            let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.context.state.term_domain_lease(),
+                Vec::new(),
+                plan,
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            );
+            task.interp.charge_reductions(1);
+            return match result {
+                Ok((source, false)) => {
+                    task.interp
+                        .finish_selected_call_trace_literal_source(request, source)?;
+                    Ok(None)
+                }
+                Ok((_, true)) => Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication),
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    if !owned.is_empty() {
+                        return Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication);
+                    }
+                    task.interp
+                        .restore_selected_call_trace_literal_plan(request, plan)?;
+                    Ok(Some(true))
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                    Err(dreamvm_interp::SelectedCallTraceEmissionFailure::Publication)
+                }
+            };
+        }
         if !self.prepare_running_selected_call_trace_source(task, heap_scope, request)? {
             return Ok(Some(true));
         }
@@ -31131,6 +31186,123 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    /// Admit every canonical reply before any normal scheduler observes it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_allocator(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        request: dreamvm_process::process_bif::SelectedAllocatorRequest,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
+        let domain = self.context.state.identity_domain().clone();
+        if request.requester != self.process().pid || request.reference.local_parts(&domain).is_none()
+            || request.len == 0 || usize::from(request.len) > request.names.len()
+        { return Err(Failure::Dispatch); }
+        let mut seen = 0u16;
+        for index in &request.names[..usize::from(request.len)] {
+            if usize::from(*index) >= dreamvm_process::process_bif::SELECTED_ALLOCATOR_NAMES.len()
+                || seen & (1 << *index) != 0 { return Err(Failure::Dispatch); }
+            seen |= 1 << *index;
+        }
+        let router = self.query_router.ok_or(Failure::Dispatch)?;
+        let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
+        let count = vm.total_schedulers.load(std::sync::atomic::Ordering::Relaxed);
+        if count == 0 || router.senders.len() != count || router.notifies.len() != count
+            || router.home >= count { return Err(Failure::Dispatch); }
+        let mut requests = Vec::new();
+        let mut waits = Vec::new();
+        requests.try_reserve_exact(count).map_err(|_| Failure::HolderAllocation)?;
+        waits.try_reserve_exact(count).map_err(|_| Failure::HolderAllocation)?;
+        let requester = request.requester.clone();
+        for home in 0..count {
+            let global = home == router.home;
+            let request = request.clone();
+            let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                if !roots.is_empty() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
+                let mut rows = builder.nil()?;
+                if global {
+                    for index in request.names[..usize::from(request.len)].iter().rev() {
+                        let name = dreamvm_process::process_bif::SELECTED_ALLOCATOR_NAMES[usize::from(*index)];
+                        let name_term = builder.atom(erly_symbols::Atom::known(name))?;
+                        let row = if name == "sys_alloc" {
+                            let mut info = builder.nil()?;
+                            if !request.sizes {
+                                let key = builder.atom(erly_symbols::Atom::known("m"))?;
+                                let value = builder.atom(erly_symbols::Atom::known("rust_global"))?;
+                                let pair = builder.tuple(&[key, value])?;
+                                let nil = builder.nil()?;
+                                let options = builder.cons(pair, nil)?;
+                                let key = builder.atom(erly_symbols::Atom::known("e"))?;
+                                let value = builder.atom(erly_symbols::Atom::known("true"))?;
+                                let pair = builder.tuple(&[key, value])?;
+                                let options = builder.cons(pair, options)?;
+                                let key = builder.atom(erly_symbols::Atom::known("options"))?;
+                                let options = builder.tuple(&[key, options])?;
+                                info = builder.cons(options, info)?;
+                            }
+                            let zero = builder.unsigned_integer(0)?;
+                            builder.tuple(&[name_term, zero, info])?
+                        } else {
+                            let disabled = builder.atom(erly_symbols::Atom::known("false"))?;
+                            builder.tuple(&[name_term, disabled])?
+                        };
+                        rows = builder.cons(row, rows)?;
+                    }
+                }
+                // Internal mode observes the same absent allocator mechanisms.
+                let reference = builder.reference(request.reference)?;
+                let home = builder.unsigned_integer((home + 1) as u64)?;
+                let result = builder.tuple(&[reference, home, rows])?;
+                builder.select_result(result)
+            }).map_err(|error| match error {
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => Failure::HolderAllocation,
+                _ => Failure::TerminalInstall,
+            })?;
+            let (message, retirement_incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.context.state.term_domain_lease(), Vec::new(), plan,
+                |atom: erly_symbols::Atom| self.context.state.atom_table().intern(atom.as_str()),
+            ).map_err(|error| match error {
+                OffVmRecoverableOwnedTermBuildFailure::Retry { .. } => Failure::HolderAllocation,
+                OffVmRecoverableOwnedTermBuildFailure::Fatal { .. } => Failure::TerminalInstall,
+            })?;
+            if retirement_incident { return Err(Failure::TerminalInstall); }
+            let mut roles = Vec::new();
+            roles.try_reserve_exact(1).map_err(|_| Failure::HolderAllocation)?;
+            let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message)
+                .into_local_message_with_storage(false,
+                    dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")), roles);
+            let route = self.context.state.prepare_transferable_resident_delivery_route(&requester)
+                .map_err(|_| Failure::HolderAllocation)?.ok_or(Failure::Dispatch)?;
+            let delivery = route.prepare_user_message(message).map_err(|_| Failure::HolderAllocation)?;
+            let (reply, wait) = tokio::sync::oneshot::channel();
+            requests.push((router.senders[home].clone(), router.notifies[home].clone(),
+                SubstrateQuery::AllocatorObservation { domain: domain.clone(), home, delivery, reply: reply.into() }));
+            waits.push((home, wait));
+        }
+        let containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let mut recipe = Box::new(SelectedAllocatorResumeRecipe {
+            published: true,
+            observed_work: u32::try_from(count).unwrap_or(u32::MAX)
+                .saturating_add(u32::from(request.len)),
+        });
+        let future: dreamvm_error::TrapFuture = Box::pin(async move {
+            for (home, wait) in waits {
+                recipe.published &= matches!(wait.await, Ok(Ok(observed)) if observed == home);
+            }
+            dreamvm_error::TrapCompletion::Resume(recipe)
+        });
+        let effect = PreparedSelectedProcessBifEffect {
+            request: None, failure_reply: None, pg_request: None, trace_delivered: None,
+            relationship: Some(PreparedSelectedProcessBifRelationship::Allocator { requests }),
+        };
+        Ok(RunningSelectedProcessBifSettlement::Trap {
+            call, future, publication: Some(PreparedSelectedProcessBifPublication { effect, containment }),
+        })
+    }
+
     /// Admit the complete scalar owner fanout before trapping and publication.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_native_info(
@@ -32037,6 +32209,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
+            (ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
+            }, Some(dreamvm_process::SelectedProcessBifEffect::Allocator(request)))
+                if atom.as_str() == "true" && retained_pins.is_empty() => {
+                return self.settle_running_selected_allocator(task, heap_scope, call, request);
+            }
             (
                 ResidentStatelessBifInvocation::Synchronous {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
@@ -35545,6 +35723,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | dreamvm_process::SelectedProcessBifEffect::SystemFlag(_)
             | dreamvm_process::SelectedProcessBifEffect::SystemInfo(_)
             | dreamvm_process::SelectedProcessBifEffect::NativeInfo(_)
+            | dreamvm_process::SelectedProcessBifEffect::Allocator(_)
             | dreamvm_process::SelectedProcessBifEffect::SeqTrace(_)
             | dreamvm_process::SelectedProcessBifEffect::LinkAttempt { .. }
             | dreamvm_process::SelectedProcessBifEffect::UnlinkAttempt { .. } => {
@@ -36299,6 +36478,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } = effect;
         if let Some(relationship) = relationship {
             match relationship {
+                PreparedSelectedProcessBifRelationship::Allocator { requests } => {
+                    for (sender, notify, request) in requests {
+                        sender.send(request).map_err(|_| ())?;
+                        notify.notify_one();
+                    }
+                }
                 PreparedSelectedProcessBifRelationship::NativeInfo { requests } => {
                     for request in requests {
                         dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, request).map_err(|_| ())?;
@@ -41234,7 +41419,7 @@ impl ProcessKernel {
             query_tx: _,
             query_rx: _,
             #[cfg(feature = "beam")]
-                query_router: _,
+                query_router,
             spawn_child_tx: _,
             spawn_child_rx: _,
             host_attachments,
@@ -41278,6 +41463,8 @@ impl ProcessKernel {
                     #[cfg(feature = "term-heap-kernel-migration")]
                     heap_scope,
                     resident: ActiveBeamKernelResidentScope {
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        query_router: query_router.as_ref(),
                         context,
                         store_roots,
                         services,
@@ -51951,6 +52138,39 @@ impl ProcessKernel {
         None
     }
 
+    /// Commit one preadmitted allocator response on its actual normal home.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn service_selected_allocator_observation(
+        &mut self,
+        domain: dreamvm_term::VmIdentityDomain,
+        home: usize,
+        delivery: dreamvm_process::PreparedResidentSignalDelivery,
+    ) -> Result<usize, dreamvm_node_substrate::AllocatorObservationFailure> {
+        use dreamvm_node_substrate::AllocatorObservationFailure as Failure;
+        #[cfg(feature = "beam")]
+        {
+        let router = self.query_router.as_ref().ok_or(Failure::Domain)?;
+        if !self.context.state.identity_domain().same_vm(&domain)
+            || router.home != home || home >= router.senders.len()
+        {
+            return Err(Failure::Domain);
+        }
+        match dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery) {
+            Ok(true) => Ok(home),
+            Ok(false) => Err(Failure::DestinationGone),
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                Err(Failure::Publication)
+            }
+        }
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (domain, home, delivery);
+            Err(Failure::Domain)
+        }
+    }
+
     /// Fan a node-wide memory read out to every scheduler.
     ///
     /// Each destination computes its own resident totals on its scheduler thread.
@@ -57302,6 +57522,10 @@ impl ProcessKernel {
                     let summary =
                         self.with_resident_ops(|residents| residents.process_summary(&pid));
                     let _ = reply.send(summary);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                SubstrateQuery::AllocatorObservation { domain, home, delivery, reply } => {
+                    let _ = reply.send(self.service_selected_allocator_observation(domain, home, delivery));
                 }
                 SubstrateQuery::Memory { reply } => {
                     let _ = reply.send(self.resident_memory_stats());
@@ -63217,6 +63441,7 @@ impl ProcessKernel {
         let resource_owners = &self.resource_owner_registry;
         let vm_registries = self.vm_registries.as_deref();
         let persistent_term_table = self.persistent_term_table.as_deref();
+        let query_router = self.query_router.as_ref();
         let mut terminal = None;
         let driven = lease.with_active_beam(|scope| {
             let (task, mut heap_scope, store_roots, resident) = scope.into_parts();
@@ -63229,6 +63454,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                query_router,
                 context,
                 store_roots,
                 services,
@@ -63275,6 +63501,7 @@ impl ProcessKernel {
         let resource_owners = &self.resource_owner_registry;
         let vm_registries = self.vm_registries.as_deref();
         let persistent_term_table = self.persistent_term_table.as_deref();
+        let query_router = self.query_router.as_ref();
         let mut terminal = None;
         let driven = lease.with_active_beam(|scope| {
             let (task, mut heap_scope, store_roots, resident) = scope.into_parts();
@@ -63284,6 +63511,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                query_router,
                 context,
                 store_roots,
                 services,

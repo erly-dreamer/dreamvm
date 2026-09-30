@@ -24,25 +24,10 @@ const UTIL_NAMES: [&str; 10] = [
     "binary_alloc",
     "driver_alloc",
 ];
-const NAMES: [&str; 15] = [
-    "temp_alloc",
-    "sl_alloc",
-    "std_alloc",
-    "ll_alloc",
-    "eheap_alloc",
-    "ets_alloc",
-    "fix_alloc",
-    "literal_alloc",
-    "binary_alloc",
-    "driver_alloc",
-    "test_alloc",
-    "sys_alloc",
-    "mseg_alloc",
-    "erts_mmap",
-    "alloc_util",
-];
+const NAMES: [&str; 15] = dreamvm_process::process_bif::SELECTED_ALLOCATOR_NAMES;
 
 enum Request {
+    Async(dreamvm_process::process_bif::SelectedAllocatorRequest),
     Names,
     Single {
         name: usize,
@@ -66,6 +51,7 @@ fn projection<T>(value: Result<T, RegionSetTermProjectionRejection>) -> Result<T
 pub(crate) fn selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    process: &mut dreamvm_process::process_bif::ProcessBifContext<'_>,
 ) -> Option<NativeOutcome<'call>> {
     let parsed = args.with_term_ref(0, |value| -> Result<Option<Request>, ExceptionSpec> {
         if let Some(atom) = projection(value.as_atom())? {
@@ -82,11 +68,91 @@ pub(crate) fn selected<'call>(
         let Some(head) = projection(head)? else {
             return Ok(None);
         };
+        let internal = head.as_str() == "memory_internal";
         let sizes = match head.as_str() {
             "allocator" => false,
-            "allocator_sizes" => true,
+            "allocator_sizes" | "memory_internal" => true,
             _ => return Ok(None),
         };
+        if arity == 3 {
+            let reference = projection(value.with_tuple_element(1, |term| {
+                if let Some(reference) = projection(term.with_ordinary_ref(Clone::clone))? {
+                    return Ok(reference);
+                }
+                projection(term.with_magic_ref(|reference| reference.save_text_identity()))?
+                    .ok_or(ExceptionSpec::Badarg)?
+                    .map_err(|_| ExceptionSpec::RustPanic)
+            }))?
+            .ok_or(ExceptionSpec::RustPanic)??;
+            if reference
+                .local_parts(process.text_identity_domain())
+                .is_none()
+            {
+                return Err(ExceptionSpec::Badarg);
+            }
+            let mut names = [0u8; 15];
+            let mut len = 0usize;
+            let mut seen = 0u16;
+            let mut failure = None;
+            let walked = projection(value.with_tuple_element(2, |target| {
+                if !matches!(projection(target.class())?, LexicalTermClass::ListCell) {
+                    return Err(ExceptionSpec::Badarg);
+                }
+                let walk = projection(target.visit_list(NAMES.len() + 1, |item| {
+                    let result = match item {
+                        TermRefListItem::Element(term) => {
+                            projection(term.as_atom()).and_then(|atom| {
+                                let atom = atom.ok_or(ExceptionSpec::Badarg)?;
+                                let index = NAMES
+                                    .iter()
+                                    .position(|name| *name == atom.as_str())
+                                    .ok_or(ExceptionSpec::Badarg)?;
+                                if seen & (1 << index) != 0 {
+                                    return Err(ExceptionSpec::Badarg);
+                                }
+                                seen |= 1 << index;
+                                names[len] = index as u8;
+                                len += 1;
+                                Ok(())
+                            })
+                        }
+                        TermRefListItem::ImproperTail(_) => Err(ExceptionSpec::Badarg),
+                    };
+                    match result {
+                        Ok(()) => true,
+                        Err(error) => {
+                            failure = Some(error);
+                            false
+                        }
+                    }
+                }))?;
+                if let Some(error) = failure.take() {
+                    return Err(error);
+                }
+                if !matches!(walk, TermRefListVisit::Proper { .. }) {
+                    return Err(ExceptionSpec::Badarg);
+                }
+                Ok(())
+            }))?
+            .ok_or(ExceptionSpec::RustPanic)?;
+            walked?;
+            return Ok(Some(Request::Async(
+                dreamvm_process::process_bif::SelectedAllocatorRequest {
+                    requester: process
+                        .current_pid()
+                        .ok_or(ExceptionSpec::RustPanic)?
+                        .clone(),
+                    reference,
+                    names,
+                    len: len as u8,
+                    sizes,
+                    internal,
+                },
+            )));
+        }
+        if internal {
+            return Err(ExceptionSpec::Badarg);
+        }
         if arity != 2 {
             return Err(ExceptionSpec::Badarg);
         }
@@ -156,18 +222,43 @@ pub(crate) fn selected<'call>(
             return Some(
                 call.raise(error)
                     .expect("allocator query retains its exception terminal"),
-            )
+            );
         }
         Err(error) => {
             return Some(
                 call.raise(crate::arith::selected_access_exception(error))
                     .expect("allocator access retains its exception terminal"),
-            )
+            );
         }
     };
+    if let Request::Async(request) = request {
+        let outcome = match call.return_atom(args, Atom::known("true")) {
+            Ok(outcome) => outcome,
+            Err(rejection) => {
+                return Some(
+                    call.raise(match rejection {
+                        NativeCallInstallRejection::Allocation
+                        | NativeCallInstallRejection::Build(
+                            dreamvm_term::RegionSetTermBuildRejection::Allocation
+                            | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+                        ) => ExceptionSpec::SystemLimit,
+                        _ => ExceptionSpec::RustPanic,
+                    })
+                    .expect("allocator terminal refusal retains its exception seat"),
+                );
+            }
+        };
+        if matches!(&outcome, NativeOutcome::Return(_)) {
+            process
+                .select_allocator(request)
+                .expect("allocator call owns one effect");
+        }
+        return Some(outcome);
+    }
     let result = call.return_built(args, &[], move |builder| {
         // The unique accepted catalogue bounds this builder semantically.
         let names = match request {
+            Request::Async(_) => unreachable!("allocator batch settles on the scheduler"),
             Request::Names => {
                 let mut result = builder.nil()?;
                 for name in UTIL_NAMES.into_iter().rev() {

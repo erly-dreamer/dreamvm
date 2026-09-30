@@ -321,7 +321,7 @@ fn bif_system_info_selected<'call>(
     if process.current_pid() != Some(caller) {
         return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
     }
-    if let Some(outcome) = crate::allocator::selected(call, args) {
+    if let Some(outcome) = crate::allocator::selected(call, args, process) {
         return outcome;
     }
     let query = match args.with_term_ref(0, |value| value.as_atom()) {

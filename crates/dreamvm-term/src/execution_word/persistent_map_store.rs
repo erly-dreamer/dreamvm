@@ -20759,6 +20759,41 @@ mod tests {
         };
         let left = owned(left);
         let right = owned(right);
+        let mut retry = OwnedTermExactCompareWorkspace::new(
+            left.clone(),
+            right.clone(),
+            std::collections::VecDeque::from([1]),
+            std::collections::VecDeque::from([1]),
+        );
+        arm_semantic_reserve_fault(0);
+        loop {
+            match retry.resume(1) {
+                Ok(OwnedTermExactCompareProgress::Pending { work_charged }) => {
+                    assert_eq!(work_charged, 1)
+                }
+                Err(refusal) => {
+                    assert!(refusal.is_storage_refusal());
+                    assert!(refusal.work_charged <= 1);
+                    break;
+                }
+                Ok(OwnedTermExactCompareProgress::Ready { .. }) => {
+                    panic!("source reservation fault did not fire")
+                }
+            }
+        }
+        assert_eq!(clear_semantic_reserve_fault(), (false, 1));
+        loop {
+            match retry.resume(1) {
+                Ok(OwnedTermExactCompareProgress::Pending { work_charged }) => {
+                    assert_eq!(work_charged, 1)
+                }
+                Ok(OwnedTermExactCompareProgress::Ready { ordering, .. }) => {
+                    assert_eq!(ordering, Ordering::Less);
+                    break;
+                }
+                Err(_) => panic!("retained selected path did not recover after storage refusal"),
+            }
+        }
         for (path, expected) in [
             (
                 std::collections::VecDeque::new(),

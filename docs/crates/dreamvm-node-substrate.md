@@ -30,6 +30,16 @@ and native BIF implementations produce them.
 This crate does not own process state. It describes requests and translates
 erly's substrate operations into those requests.
 
+Allocator observations use the normal scheduler query ingress. A request binds
+an exact VM domain and normal home to an allocation-complete canonical message
+delivery, then acknowledges only that home's publication attempt. A foreign
+VM, wrong home, stopped scheduler, or retired caller cannot produce a synthetic
+successful response. The caller must admit every payload, source role, route,
+and reply seat before sending the batch. The source-bearing deliveries reuse
+the selected arrival owner; this protocol owns no allocator accounting store.
+The selected three-element allocator queries admit their complete batch before
+publication and await each home's receipt through the ordinary trap boundary.
+
 ## Ownership and data flow
 
 `ProcessState` and `ResidentStore` belong to the scheduler. A Tokio task driving

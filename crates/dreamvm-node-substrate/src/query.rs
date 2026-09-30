@@ -62,6 +62,19 @@ impl<T> From<tokio::sync::oneshot::Sender<T>> for QueryReply<T> {
     }
 }
 
+/// Failure of one scheduler-owned allocator reply publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum AllocatorObservationFailure {
+    /// The request belongs to another exact VM or scheduler home.
+    Domain,
+    /// The requesting process no longer accepts its prepared arrival.
+    DestinationGone,
+    /// The existing arrival publication contains a runtime incident.
+    Publication,
+}
+
 /// Shared completion state for one node-wide memory query.
 ///
 /// This is public only because it travels in the public [`SubstrateQuery`]
@@ -940,6 +953,23 @@ pub enum SubstrateQuery {
         reply: QueryReply<Option<dreamvm_bif_traits::ProcessSummary>>,
     },
 
+    /// Publish one allocation-complete allocator response from its exact home.
+    ///
+    /// The selected caller admits every source role and destination route before
+    /// sending any observation. The scheduler validates its VM and home before
+    /// committing this sole canonical message arrival.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    AllocatorObservation {
+        /// Exact VM authority retained by the requesting process.
+        domain: dreamvm_term::VmIdentityDomain,
+        /// Zero-based normal scheduler home whose ingress must service this.
+        home: usize,
+        /// Existing canonical mailbox publication with its retained source.
+        delivery: dreamvm_process::PreparedResidentSignalDelivery,
+        /// Completion after this home's sole publication attempt.
+        reply: QueryReply<Result<usize, AllocatorObservationFailure>>,
+    },
+
     /// Node-wide process-tier memory aggregates.
     Memory {
         /// The one-shot reply channel the scheduler fills with the aggregates.
@@ -988,6 +1018,8 @@ impl SubstrateQuery {
             | Self::ProcessSummary { pid, .. } => Some(pid),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::LargestProcessMemoryPart { pid, .. } => Some(pid),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::AllocatorObservation { .. } => None,
             Self::CanonicalLocalPid { .. }
             | Self::Whereis { .. }
             | Self::BreakInfo { .. }

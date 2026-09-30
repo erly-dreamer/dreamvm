@@ -16484,6 +16484,73 @@ impl SelectedTermBuildSession {
         }
     }
 
+    /// Adopt one exact-capacity signed magnitude without copying its limbs.
+    ///
+    /// Only the highest limb and a machine-size magnitude need normalization;
+    /// every lower limb already has its canonical unsigned representation.
+    /// Planning storage is admitted before the source changes ownership.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same magnitude on noncanonical input, a pending instruction,
+    /// excess vector capacity, or storage refusal. The same step can retry.
+    pub fn apply_owned_integer_magnitude(
+        &mut self,
+        negative: bool,
+        limbs: Vec<u64>,
+    ) -> Result<(), (Vec<u64>, RegionSetTermBuildRejection)> {
+        if self.pending.is_some() || self.seal.is_some() {
+            return Err((limbs, RegionSetTermBuildRejection::InvalidBuiltTerm));
+        }
+        if limbs.last().is_some_and(|limb| *limb == 0) {
+            return Err((limbs, RegionSetTermBuildRejection::Capacity));
+        }
+        for admission in [
+            self.stack.try_reserve(1),
+            self.builder.values.try_reserve(1),
+            self.builder.nodes.try_reserve(1),
+        ] {
+            if admission.is_err() {
+                return Err((limbs, RegionSetTermBuildRejection::Allocation));
+            }
+        }
+        if limbs.len() <= 1 {
+            let value = match self.builder.integer_from_magnitude(negative, &limbs) {
+                Ok(value) => value,
+                Err(failure) => return Err((limbs, failure)),
+            };
+            self.stack.push(value);
+            return Ok(());
+        }
+        let count = limbs.len();
+        if !has_exact_capacity(&limbs, count) {
+            return Err((limbs, RegionSetTermBuildRejection::Allocation));
+        }
+        let limbs = finish_exact_box(limbs, count)
+            .map_err(|limbs| (limbs, RegionSetTermBuildRejection::Allocation))?;
+        let node = self.builder.nodes.len();
+        self.builder.nodes.push(TermBuildNode::BigInt {
+            sign: if negative {
+                ResidentBigIntSign::Negative
+            } else {
+                ResidentBigIntSign::Positive
+            },
+            limbs,
+        });
+        match self.builder.push_value(TermBuildValue::Node(node)) {
+            Ok(value) => {
+                self.stack.push(value);
+                Ok(())
+            }
+            Err(failure) => {
+                let Some(TermBuildNode::BigInt { limbs, .. }) = self.builder.nodes.pop() else {
+                    unreachable!("new magnitude node retains its source");
+                };
+                Err((limbs.into_vec(), failure))
+            }
+        }
+    }
+
     /// Advance one postfix instruction, staging at most `budget` wide children.
     ///
     /// # Errors
@@ -47975,6 +48042,53 @@ impl Drop for B5RetirementGuard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selected_owned_magnitude_retry_retains_the_same_limb_allocation() {
+        let mut session = SelectedTermBuildSession::new();
+        let mut source = Vec::new();
+        source.try_reserve_exact(2).unwrap();
+        source.extend_from_slice(&[u64::MAX, 1]);
+        let pointer = source.as_ptr();
+        arm_exact_box_overcapacity_fault();
+        let (source, refusal) = session
+            .apply_owned_integer_magnitude(false, source)
+            .unwrap_err();
+        assert_eq!(refusal, RegionSetTermBuildRejection::Allocation);
+        assert_eq!(source.as_ptr(), pointer);
+        assert!(session.stack.is_empty());
+        assert!(session.builder.nodes.is_empty());
+        assert!(session.builder.values.is_empty());
+        session
+            .apply_owned_integer_magnitude(false, source)
+            .unwrap();
+        let TermBuildNode::BigInt { limbs, sign } = &session.builder.nodes[0] else {
+            panic!("canonical magnitude lost its existing bigint representation");
+        };
+        assert_eq!(limbs.as_ptr(), pointer);
+        assert_eq!(&**limbs, &[u64::MAX, 1]);
+        assert_eq!(*sign, ResidentBigIntSign::Positive);
+        assert_eq!(session.stack.len(), 1);
+    }
+
+    #[test]
+    fn selected_owned_magnitude_normalizes_small_and_rejects_trailing_zero() {
+        let mut session = SelectedTermBuildSession::new();
+        session
+            .apply_owned_integer_magnitude(true, vec![5])
+            .unwrap();
+        assert!(matches!(
+            session.builder.values[0],
+            TermBuildValue::Small(-5)
+        ));
+        let (source, failure) = session
+            .apply_owned_integer_magnitude(false, vec![1, 0])
+            .unwrap_err();
+        assert_eq!(source, [1, 0]);
+        assert_eq!(failure, RegionSetTermBuildRejection::Capacity);
+        assert_eq!(session.stack.len(), 1);
+        assert_eq!(session.builder.values.len(), 1);
+    }
+
     use core::cell::Cell;
     use core::marker::PhantomData;
     use core::mem::{align_of, align_of_val, size_of, size_of_val};

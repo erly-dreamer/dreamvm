@@ -40,7 +40,7 @@
 %% reply structurally (B's pid by position, the per-key pairs + their order).
 -module(process_info_cross_list).
 -export([run/0, worker_loop/1, allocator_capability/0,
-         allocator_capability_contract/0]).
+         allocator_capability_contract/0, allocator_async_contract/0]).
 
 worker_loop(Parent) ->
     R = deeper(Parent),
@@ -112,4 +112,37 @@ memory_result(Argument) ->
 allocator_result(Argument) ->
     try erlang:system_info(Argument) of Value -> {ok, Value}
     catch error:Reason -> {error, Reason}
+    end.
+
+%% One response comes from each normal scheduler, including offline homes.
+%% The disabled capability oracle uses +Mea min, as above.
+allocator_async_contract() ->
+    Count = erlang:system_info(schedulers),
+    Aux = erts_internal:no_aux_work_threads(),
+    Results = [allocator_async_reply(allocator_sizes, Count),
+               allocator_async_reply(memory_internal, Count)],
+    BadRef = allocator_result({allocator_sizes, 17, [eheap_alloc]}),
+    Ref = make_ref(),
+    Empty = allocator_result({allocator_sizes, Ref, []}),
+    Duplicate = allocator_result({allocator_sizes, Ref, [eheap_alloc, eheap_alloc]}),
+    Improper = allocator_result({allocator_sizes, Ref, [eheap_alloc | bad]}),
+    Unknown = allocator_result({allocator_sizes, Ref, [unknown_allocator]}),
+    Aux =:= Count + 1 andalso Results =:= [true, true] andalso
+        [BadRef, Empty, Duplicate, Improper, Unknown] =:=
+        lists:duplicate(5, {error, badarg}).
+
+allocator_async_reply(Kind, Count) ->
+    Ref = make_ref(),
+    true = erlang:system_info({Kind, Ref, [eheap_alloc, sys_alloc]}),
+    Replies = allocator_collect(Ref, Count, []),
+    Homes = lists:sort([Home || {Home, _} <- Replies]),
+    Rows = lists:sort(lists:append([Items || {_, Items} <- Replies])),
+    Homes =:= lists:seq(1, Count) andalso
+        Rows =:= lists:sort([{eheap_alloc, false}, {sys_alloc, 0, []}]).
+
+allocator_collect(_Ref, 0, Acc) -> Acc;
+allocator_collect(Ref, Count, Acc) ->
+    receive
+        {Ref, Home, Rows} -> allocator_collect(Ref, Count - 1, [{Home, Rows} | Acc])
+    after 5000 -> error(allocator_reply_timeout)
     end.

@@ -33,8 +33,13 @@ no live owner grows before a later fallible map append.
 - Exact comparisons over detached source paths use the existing bounded
   cross-backing census, Fragment and Store schedules, role cursor, and pair
   cursor. Storage refusal retains the canonical sources and unconsumed work.
-  The call-trace host uses this workspace to settle repeated match variables;
+  The call-trace host uses this workspace to settle repeated match variables
+  and project container metadata from the same complete source schedule;
   no resident word or borrowed semantic view crosses a scheduler slice.
+  The existing term build session also accepts an exact-capacity owned
+  magnitude from the qualified literal producer. It adopts the limb storage
+  into its existing bigint plan after constant-size normalization and returns
+  the same source allocation on a refused step.
 - A bounded map-pair projection visits Flat and Hybrid maps under one owner
   borrow. It returns only copied atom, integer, small-tuple, and short binary
   fields for lexical consumers; neither resident words nor Store roots escape.

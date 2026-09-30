@@ -6,6 +6,10 @@
 -module(selected_call_trace).
 -export([
     run/0,
+    source_match/0,
+    source_worker/1,
+    source_pair/4,
+    source_tracer/1,
     run_with/2,
     run_host/0,
     worker/1,
@@ -338,3 +342,76 @@ run_host() ->
         erlang:whereis(selected_call_trace_worker),
         go
     ).
+
+%% One source-boundary case combines container description, qualified literal
+%% equality, and repeated variables over independently built nested values.
+source_match() ->
+    Parent = self(),
+    Tracer = spawn(?MODULE, source_tracer, [[]]),
+    Worker = spawn(?MODULE, source_worker, [Tracer]),
+    Match = [{[
+        '_', '_',
+        {source_value, 16#100000000000000000000, '$1'},
+        {source_value, 16#100000000000000000000, '$1'}
+    ], [], []}],
+    1 = erlang:trace_pattern({?MODULE, source_pair, 4}, Match, [local]),
+    1 = erlang:trace(Worker, true, [call, {tracer, Tracer}]),
+    Worker ! {source_go, Parent},
+    receive {source_done, Worker} -> ok end,
+    Tracer ! {source_result, Parent, Worker},
+    receive Result -> Result end.
+
+source_worker(Tracer) ->
+    receive
+        {source_go, Parent} ->
+            Literal = 16#100000000000000000000,
+            Left = source_nested_value(),
+            Right = source_nested_value(),
+            source_pair(Tracer, equal_graph,
+                {source_value, Literal, Left},
+                {source_value, Literal, Right}),
+            source_pair(Tracer, numeric_mismatch,
+                {source_value, Literal, 5},
+                {source_value, Literal, 5.0}),
+            source_pair(Tracer, equal_float,
+                {source_value, Literal, 5.0},
+                {source_value, Literal, 5.0}),
+            source_pair(Tracer, literal_mismatch,
+                {source_value, 16#100000000000000000001, Left},
+                {source_value, Literal, Right}),
+            Parent ! {source_done, self()}
+    end.
+
+source_nested_value() ->
+    #{items => source_list(20), bits => <<42:6, 3:70>>}.
+
+source_list(0) -> [];
+source_list(N) -> [N | source_list(N - 1)].
+
+source_pair(Tracer, Tag, _Left, _Right) ->
+    Tracer ! {source_body, Tag},
+    ok.
+
+source_tracer(Messages) ->
+    receive
+        {source_result, Parent, Worker} ->
+            Parent ! classify_source(lists:reverse(Messages), Worker);
+        Message ->
+            source_tracer([Message | Messages])
+    end.
+
+classify_source([
+    {trace, Worker, call, {?MODULE, source_pair, [Tracer, equal_graph,
+        {source_value, 16#100000000000000000000, Left},
+        {source_value, 16#100000000000000000000, Right}]}},
+    {source_body, equal_graph},
+    {source_body, numeric_mismatch},
+    {trace, Worker, call, {?MODULE, source_pair, [Tracer, equal_float,
+        {source_value, 16#100000000000000000000, 5.0},
+        {source_value, 16#100000000000000000000, 5.0}]}},
+    {source_body, equal_float},
+    {source_body, literal_mismatch}
+], Worker) when Left =:= Right ->
+    selected_call_source_matches_before_body;
+classify_source(_, _) ->
+    wrong_selected_call_source.

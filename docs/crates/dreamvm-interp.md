@@ -75,8 +75,13 @@ inventory. Every route observes the same canonical immutable argument source,
 and publication retries retain its existing destination recipe before callee
 entry. Repeated match variables retain the ETS semantic request while the
 existing term comparison workspace resolves exact source paths in bounded
-slices. Literal, guard, and general body settlement still need to join this source
-boundary before ordinary match programs are complete.
+slices. Qualified literal cursors feed the existing bounded term build session; the
+scheduler publishes the retained plan as one canonical source for exact
+comparison. Magnitude limbs transfer into that same plan without a second
+copy, and storage refusal retains the exact pending step. These builder and
+immutable sources carry no resident words. Map lookup, guards, and general
+body settlement still need to join this boundary before ordinary match
+programs are complete.
 The ETS workspace remains the sole match evaluator.
 
 ## Process state

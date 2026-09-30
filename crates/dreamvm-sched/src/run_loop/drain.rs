@@ -4914,6 +4914,10 @@ impl Scheduler {
             SubstrateQuery::ProcessListPart { aggregation } => {
                 aggregation.contribute(self.render_break_process_entries());
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            SubstrateQuery::AllocatorObservation { domain, home, delivery, reply } => {
+                let _ = reply.send(self.kernel.service_selected_allocator_observation(domain, home, delivery));
+            }
             SubstrateQuery::SystemInfoPart { aggregation } => {
                 aggregation.contribute(self.break_system_info_process_stats());
             }

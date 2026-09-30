@@ -951,6 +951,19 @@ fn compiled_call_patterns_publish_before_every_accepted_callee_body() {
 }
 
 #[test]
+fn qualified_literal_and_repeated_nested_sources_publish_before_body() {
+    let expected = "selected_call_source_matches_before_body";
+    let dream = run_dream_function("source_match");
+    assert_eq!(dream, expected);
+    let Some(otp) = run_pinned_otp("source_match") else {
+        eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");
+        return;
+    };
+    assert_eq!(otp.trim(), expected);
+    assert_eq!(dream, otp.trim());
+}
+
+#[test]
 fn trace_pattern_source_survives_major_gc_before_publication() {
     let (mut scheduler, owner) = configured_source_detach_dream();
     let generation_before =

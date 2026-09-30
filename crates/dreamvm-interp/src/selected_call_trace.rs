@@ -2,14 +2,18 @@
 
 use std::collections::VecDeque;
 
+#[path = "selected_call_trace_literal.rs"]
+mod literal;
+
 use dreamvm_ets::{
     SelectedTraceInputPathId, SelectedTraceInputPathStep, SelectedTraceInputRole,
-    SelectedTraceMatchEvaluationWorkspace, SelectedTraceSemanticOperation,
-    SelectedTraceSemanticReply, SelectedTraceSemanticRequest, SelectedTraceValueShape,
+    SelectedTraceMatchEvaluationWorkspace, SelectedTraceProgramNode,
+    SelectedTraceSemanticOperation, SelectedTraceSemanticReply, SelectedTraceSemanticRequest,
+    SelectedTraceValueShape,
 };
 use dreamvm_term::{
     OwnedTerm, OwnedTermContainerShape, OwnedTermContainerShapeProgress,
-    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
+    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace, PreparedTermBuildPlan,
 };
 
 struct SourcePath {
@@ -51,6 +55,7 @@ impl SourcePath {
 pub(super) enum Failure {
     Storage,
     Semantic,
+    Resource,
 }
 
 pub(super) enum Progress {
@@ -68,6 +73,12 @@ pub(super) enum Progress {
     },
 }
 
+enum LiteralSource {
+    Building(Option<literal::LiteralBuild>),
+    Prepared(Option<PreparedTermBuildPlan>),
+    Ready(OwnedTerm),
+}
+
 /// The match evaluator owns the request and all pattern decisions. This host
 /// continuation resolves only its exact source paths and existing term pair.
 pub(super) struct SourceRequest {
@@ -76,6 +87,8 @@ pub(super) struct SourceRequest {
     left: SourcePath,
     right: SourcePath,
     pair: Option<OwnedTermExactCompareWorkspace>,
+    literal_node: Option<SelectedTraceProgramNode>,
+    literal_source: Option<LiteralSource>,
 }
 
 impl SourceRequest {
@@ -83,9 +96,14 @@ impl SourceRequest {
         request: SelectedTraceSemanticRequest,
         source: OwnedTerm,
     ) -> Result<Self, Failure> {
-        let (left, right, describe) = match request.operation() {
-            SelectedTraceSemanticOperation::ExactInputs { left, right } => (left, right, false),
-            SelectedTraceSemanticOperation::Describe { input } => (input, input, true),
+        let (left, right, describe, literal_node) = match request.operation() {
+            SelectedTraceSemanticOperation::ExactInputs { left, right } => {
+                (left, right, false, None)
+            }
+            SelectedTraceSemanticOperation::Describe { input } => (input, input, true, None),
+            SelectedTraceSemanticOperation::ExactInputLiteral { input, literal } => {
+                (input, input, false, Some(literal))
+            }
             _ => return Err(Failure::Semantic),
         };
         Ok(Self {
@@ -94,14 +112,48 @@ impl SourceRequest {
             left: SourcePath::new(left),
             right: {
                 let mut path = SourcePath::new(right);
-                if describe {
+                if describe || literal_node.is_some() {
                     path.complete = true;
                     path.matched = true;
                 }
                 path
             },
             pair: None,
+            literal_node,
+            literal_source: literal_node.map(|_| LiteralSource::Building(None)),
         })
+    }
+
+    pub(super) fn literal_plan_pending(&self) -> bool {
+        matches!(self.literal_source, Some(LiteralSource::Prepared(Some(_))))
+    }
+
+    pub(super) fn take_literal_plan(&mut self) -> Result<Option<PreparedTermBuildPlan>, Failure> {
+        match self.literal_source.as_mut() {
+            Some(LiteralSource::Prepared(plan)) => Ok(plan.take()),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn restore_literal_plan(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), Failure> {
+        match self.literal_source.as_mut() {
+            Some(LiteralSource::Prepared(slot)) if slot.is_none() => {
+                *slot = Some(plan);
+                Ok(())
+            }
+            _ => Err(Failure::Semantic),
+        }
+    }
+
+    pub(super) fn finish_literal_source(&mut self, source: OwnedTerm) -> Result<(), Failure> {
+        if !matches!(self.literal_source, Some(LiteralSource::Prepared(None))) {
+            return Err(Failure::Semantic);
+        }
+        self.literal_source = Some(LiteralSource::Ready(source));
+        Ok(())
     }
 
     pub(super) fn resume(
@@ -111,6 +163,51 @@ impl SourceRequest {
     ) -> Result<Progress, Failure> {
         if budget == 0 {
             return Err(Failure::Semantic);
+        }
+        if let Some(LiteralSource::Building(build)) = self.literal_source.as_mut() {
+            if build.is_none() {
+                *build = Some(literal::LiteralBuild::new(
+                    workspace
+                        .literal_cursor(self.literal_node.ok_or(Failure::Semantic)?)
+                        .map_err(|_| Failure::Semantic)?,
+                ));
+            }
+            match build.as_mut().ok_or(Failure::Semantic)?.resume(budget) {
+                Ok(literal::Progress::Pending { work_charged }) => {
+                    return Ok(Progress::Pending {
+                        work_charged,
+                        allocation_retry: false,
+                    });
+                }
+                Ok(literal::Progress::Ready { work_charged, plan }) => {
+                    self.literal_source = Some(LiteralSource::Prepared(Some(plan)));
+                    return Ok(Progress::Pending {
+                        work_charged,
+                        allocation_retry: false,
+                    });
+                }
+                Err((literal::Failure::RetainedStorage, work_charged)) => {
+                    return Ok(Progress::Pending {
+                        work_charged,
+                        allocation_retry: true,
+                    });
+                }
+                Err((literal::Failure::Storage, work_charged)) => {
+                    *build = None;
+                    return Ok(Progress::Pending {
+                        work_charged,
+                        allocation_retry: true,
+                    });
+                }
+                Err((literal::Failure::Resource, _)) => return Err(Failure::Resource),
+                Err(_) => return Err(Failure::Semantic),
+            }
+        }
+        if matches!(self.literal_source, Some(LiteralSource::Prepared(_))) {
+            return Ok(Progress::Pending {
+                work_charged: 0,
+                allocation_retry: false,
+            });
         }
         let mut charged = 0;
         while charged < budget && self.pair.is_none() {
@@ -136,9 +233,14 @@ impl SourceRequest {
                             std::mem::take(&mut self.left.steps),
                         )
                     } else {
+                        let right = match self.literal_source.as_ref() {
+                            Some(LiteralSource::Ready(literal)) => literal.clone(),
+                            None => source.clone(),
+                            _ => return Err(Failure::Semantic),
+                        };
                         OwnedTermExactCompareWorkspace::new(
-                            source.clone(),
                             source,
+                            right,
                             std::mem::take(&mut self.left.steps),
                             std::mem::take(&mut self.right.steps),
                         )

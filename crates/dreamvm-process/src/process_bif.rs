@@ -425,6 +425,32 @@ pub enum SelectedSystemInfoVmQuery {
     MaxHeapSize,
 }
 
+/// Validated finite allocator request, with no resident term coordinates.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct SelectedAllocatorRequest {
+    /// Exact requesting process identity.
+    pub requester: Pid,
+    /// VM-internal correlation reference.
+    pub reference: dreamvm_term::Ref,
+    /// Catalogue indices, valid only through `len`.
+    pub names: [u8; 15],
+    /// Number of distinct validated catalogue names.
+    pub len: u8,
+    /// Request sizes rather than options.
+    pub sizes: bool,
+    /// Request internal allocator accounting detail.
+    pub internal: bool,
+}
+
+/// Allocator names accepted by the pinned ERTS request validator.
+#[doc(hidden)]
+pub const SELECTED_ALLOCATOR_NAMES: [&str; 15] = [
+    "temp_alloc", "sl_alloc", "std_alloc", "ll_alloc", "eheap_alloc",
+    "ets_alloc", "fix_alloc", "literal_alloc", "binary_alloc", "driver_alloc",
+    "test_alloc", "sys_alloc", "mseg_alloc", "erts_mmap", "alloc_util",
+];
+
 /// A system-information observation settled by the running owner.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
@@ -552,6 +578,8 @@ pub enum SelectedNativeInfoQuery {
 /// inventory. Rootless scalar effects require no carrier preparation.
 #[doc(hidden)]
 pub enum SelectedProcessBifEffect {
+    /// Observe every actual normal home before completing an allocator request.
+    Allocator(SelectedAllocatorRequest),
     /// End the caller's current scheduler slot after publishing `true`.
     Yield,
     /// Collect the exact caller before its next BEAM instruction executes.
@@ -1752,6 +1780,14 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Stage one validated allocator batch after the return terminal prepares.
+    #[doc(hidden)]
+    pub fn select_allocator(&mut self, request: SelectedAllocatorRequest) -> Result<(), ()> {
+        if self.effect.is_some() { return Err(()); }
+        self.effect = Some(SelectedProcessBifEffect::Allocator(request));
+        Ok(())
+    }
+
     /// Stage one static build capability observation.
     #[doc(hidden)]
     pub fn select_system_info(&mut self, query: SelectedSystemInfoQuery) -> Result<(), ()> {
@@ -2208,6 +2244,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SystemFlag(_)
                     | SelectedProcessBifEffect::SystemInfo(_)
                     | SelectedProcessBifEffect::NativeInfo(_)
+                    | SelectedProcessBifEffect::Allocator(_)
                     | SelectedProcessBifEffect::SeqTrace(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)
