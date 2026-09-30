@@ -87,6 +87,7 @@ enum PathCollection {
 #[derive(Clone, Copy)]
 enum PathPolicy {
     Existing,
+    Open(crate::NativeNameEncoding),
     SetCwd(crate::NativeNameEncoding),
     Mutation(crate::NativeNameEncoding),
     LoaderGetFile(crate::NativeNameEncoding),
@@ -105,6 +106,7 @@ struct PathCollector {
     phase: PathPhase,
     policy: PathPolicy,
     binary: bool,
+    parents: Vec<YieldingRootId>,
 }
 
 impl PathCollector {
@@ -115,6 +117,7 @@ impl PathCollector {
             phase: PathPhase::Classify,
             policy: PathPolicy::Existing,
             binary: false,
+            parents: Vec::new(),
         }
     }
 
@@ -125,6 +128,7 @@ impl PathCollector {
             phase: PathPhase::Classify,
             policy: PathPolicy::SetCwd(encoding),
             binary: false,
+            parents: Vec::new(),
         }
     }
 
@@ -135,6 +139,7 @@ impl PathCollector {
             phase: PathPhase::Classify,
             policy: PathPolicy::Mutation(encoding),
             binary: false,
+            parents: Vec::new(),
         }
     }
 
@@ -145,6 +150,7 @@ impl PathCollector {
             phase: PathPhase::Classify,
             policy: PathPolicy::LoaderGetFile(encoding),
             binary: false,
+            parents: Vec::new(),
         }
     }
 
@@ -196,7 +202,7 @@ impl PathCollector {
                         continue;
                     }
                     if let Some(atom) = context.atom_identity(self.root)? {
-                        if matches!(self.policy, PathPolicy::SetCwd(_) | PathPolicy::Mutation(_)) {
+                        if matches!(self.policy, PathPolicy::Open(_) | PathPolicy::SetCwd(_) | PathPolicy::Mutation(_)) {
                             context.release_root(self.root)?;
                             self.phase = PathPhase::Done;
                             return Ok(PathCollection::Invalid);
@@ -255,6 +261,10 @@ impl PathCollector {
                         match context.pop_list_root(self.root)? {
                             YieldingListCell::Nil => {
                                 context.release_root(self.root)?;
+                                if let Some(parent) = self.parents.pop() {
+                                    self.root = parent;
+                                    continue;
+                                }
                                 return Ok(self.finish());
                             }
                             YieldingListCell::Improper => {
@@ -264,6 +274,12 @@ impl PathCollector {
                             }
                             YieldingListCell::Cons { head } => {
                                 let codepoint = context.small_integer(head)?;
+                                if codepoint.is_none() && matches!(self.policy, PathPolicy::Open(_)) {
+                                    self.parents.try_reserve(1).map_err(|_| YieldingResumeFailure::Allocation)?;
+                                    self.parents.push(self.root);
+                                    self.root = head;
+                                    continue;
+                                }
                                 context.release_root(head)?;
                                 let Some(character) = codepoint
                                     .and_then(|value| u32::try_from(value).ok())
@@ -276,7 +292,8 @@ impl PathCollector {
                                 };
                                 if matches!(
                                     self.policy,
-                                    PathPolicy::SetCwd(crate::NativeNameEncoding::Latin1)
+                                    PathPolicy::Open(crate::NativeNameEncoding::Latin1)
+                                        | PathPolicy::SetCwd(crate::NativeNameEncoding::Latin1)
                                         | PathPolicy::Mutation(crate::NativeNameEncoding::Latin1)
                                         | PathPolicy::LoaderGetFile(
                                             crate::NativeNameEncoding::Latin1
@@ -2341,4 +2358,112 @@ pub fn pwrite2_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     NativeOutcome::YieldingBifStart(PositionedSeed::start(Operation::PwriteMany))
+}
+
+struct OpenSeed {
+    owner: dreamvm_resources::ResourceOwner,
+    encoding: crate::NativeNameEncoding,
+}
+
+impl YieldingBifSeed for OpenSeed {
+    fn root_seed_count(&self) -> usize { 2 }
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < 2).then_some(YieldingRootSeed::Argument(index))
+    }
+    fn bind(self: Box<Self>, roots: &[YieldingRootId], snapshots: &[dreamvm_error::YieldingMapSnapshotId])
+        -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [path, modes] = roots else { return Err(YieldingResumeFailure::InvalidRoot); };
+        if !snapshots.is_empty() { return Err(YieldingResumeFailure::InvalidRoot); }
+        Ok(Box::new(OpenContinuation {
+            owner: Some(self.owner), path: {
+                let mut collector = PathCollector::for_mutation(*path, self.encoding);
+                collector.policy = PathPolicy::Open(self.encoding);
+                collector
+            },
+            collected_path: None, modes: *modes, flags: Default::default(), seen_mode: false,
+        }))
+    }
+}
+
+struct OpenContinuation {
+    owner: Option<dreamvm_resources::ResourceOwner>,
+    path: PathCollector,
+    collected_path: Option<PathBuf>,
+    modes: YieldingRootId,
+    flags: crate::handles::SelectedOpenModes,
+    seen_mode: bool,
+}
+
+impl YieldingBifContinuation for OpenContinuation {
+    fn resume(&mut self, context: &mut YieldingResumeContext<'_>)
+        -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.collected_path.is_none() {
+            match self.path.resume(context)? {
+                PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                PathCollection::Invalid => return finish_reply(context, FileReply::error_named("badarg")),
+                PathCollection::Untranslatable => return finish_reply(context, FileReply::error_named("no_translation")),
+                PathCollection::Complete(path) => self.collected_path = Some(path),
+            }
+        }
+        let mut proper = None;
+        for _ in 0..LIST_SLICE {
+            match context.pop_list_root(self.modes)? {
+                YieldingListCell::Nil => { proper = Some(true); break; }
+                YieldingListCell::Improper => {
+                    if !self.seen_mode { return finish_reply(context, FileReply::error_named("badarg")); }
+                    proper = Some(false); break;
+                }
+                YieldingListCell::Cons { head } => {
+                    self.seen_mode = true;
+                    if let Some(atom) = context.atom_identity(head)? {
+                        match atom.as_str() {
+                            "read" => self.flags.read = true,
+                            "write" => self.flags.write = true,
+                            "append" => self.flags.append = true,
+                            "exclusive" => self.flags.exclusive = true,
+                            "sync" => self.flags.sync = true,
+                            "directory" => self.flags.directory = true,
+                            "skip_type_check" => self.flags.skip_type_check = true,
+                            _ => {},
+                        }
+                    }
+                    context.release_root(head)?;
+                }
+            }
+        }
+        let Some(proper) = proper else { return Ok(YieldingBifStep::Yielded { reductions: 1 }); };
+        context.release_root(self.modes)?;
+        let path = self.collected_path.take().ok_or(YieldingResumeFailure::InvalidRoot)?;
+        let owner = self.owner.take().ok_or(YieldingResumeFailure::InvalidRoot)?;
+        let flags = std::mem::take(&mut self.flags);
+        match trap_blocking_resume_future_with(
+            move |token| crate::handles::selected_open(&path, flags, proper, owner, &token),
+            file_resume_recipe,
+            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap { future, reductions: 1 }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_system_limit()?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
+
+/// Open a raw file owned by the calling process on the dirty-I/O pool.
+/// The descriptor retains the controlling identity and closes on owner death.
+#[dreamvm_bif_macro::bif(module = "prim_file", name = "open", arity = 2,
+    cost = 5, charge_owner = "continuation", wants_process = true)]
+pub fn prim_file_open_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>,
+    _: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call.raise(ExceptionSpec::RustPanic).expect("open caller terminal");
+    }
+    let owner = match dreamvm_resources::ResourceOwner::current() {
+        Ok(owner) if owner.pid().exact_local_identity_key() == caller.exact_local_identity_key() => owner,
+        _ => return call.raise(ExceptionSpec::RustPanic).expect("open owner terminal"),
+    };
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(OpenSeed {
+        owner, encoding: crate::encoding::resolve_native_name_encoding(),
+    }))
 }

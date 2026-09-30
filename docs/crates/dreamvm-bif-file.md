@@ -530,3 +530,12 @@ compiled `.beam` consumer over a fabricated interpreter result.
 
 Positioned-I/O and reply helpers retain typed host requests and semantic replies.
 Their inverse owning-term callbacks and representation-specific tests are absent.
+
+`prim_file:open/2` projects rooted filenames and mode lists in bounded slices,
+then admits a dirty-I/O worker with the exact controlling process capability.
+Nested filename lists use a fallible explicit stack; binaries retain native raw
+bytes. The worker publishes a semantic resource descriptor whose existing owner
+hook closes the file on process death. Cancellation discards the unpublished
+file or descriptor, and worker refusal precedes filesystem effects. Mode-prefix
+translation preserves native filesystem-error precedence before the wrapper's
+improper-list failure. Other handle-operation producer gaps remain separate.

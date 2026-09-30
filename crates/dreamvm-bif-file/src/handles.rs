@@ -50,9 +50,12 @@
 //! is coarse-grained (whole file). A trapped write holds it on the dirty-I/O
 //! worker while the calling process is parked, never on the scheduler thread.
 
+use erly_file::PosixError;
+use erly_file_host_core::posix::io_error_to_posix;
 use std::any::Any;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::ops::{Deref, DerefMut};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 
@@ -298,4 +301,92 @@ pub(crate) fn selected_handle_from_resource(
         }
         (Some(_), _) => Err(SelectedHandleFailure::NotController),
     }
+}
+
+/// Flags translated from the rooted open-mode list.
+#[derive(Default)]
+pub(crate) struct SelectedOpenModes {
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+    pub(crate) append: bool,
+    pub(crate) exclusive: bool,
+    pub(crate) sync: bool,
+    pub(crate) directory: bool,
+    pub(crate) skip_type_check: bool,
+}
+
+/// Open on the dirty worker with the exact captured controlling process.
+pub(crate) fn selected_open(
+    path: &Path,
+    modes: SelectedOpenModes,
+    proper_modes: bool,
+    owner: ResourceOwner,
+    cancel: &dreamvm_resources::CancelToken,
+) -> crate::trap::FileTrapTerminal {
+    use crate::trap::{FileReply, FileTrapTerminal};
+    let sequential_readable = modes.read || !modes.write;
+    let write = modes.write || modes.append || modes.exclusive;
+    let read = modes.read || !write;
+    let mut options = OpenOptions::new();
+    options.read(read).write(write).append(modes.append);
+    if modes.exclusive {
+        options.create_new(true);
+    } else {
+        options
+            .create(write)
+            .truncate(write && !read && !modes.append);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = rustix::fs::OFlags::empty();
+        if modes.sync {
+            flags |= rustix::fs::OFlags::SYNC;
+        }
+        if modes.directory {
+            flags |= rustix::fs::OFlags::DIRECTORY;
+        }
+        options.custom_flags(flags.bits() as i32);
+    }
+    #[cfg(not(unix))]
+    if modes.sync || modes.directory {
+        return FileTrapTerminal::Return(FileReply::error_named("enotsup"));
+    }
+    let closed = || FileTrapTerminal::Return(FileReply::error_named("closed"));
+    if cancel.is_cancelled() {
+        return closed();
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            return FileTrapTerminal::Return(crate::reply::selected_error_posix(io_error_to_posix(
+                &error,
+            )));
+        }
+    };
+    if cancel.is_cancelled() {
+        return closed();
+    }
+    if !modes.skip_type_check
+        && !modes.directory
+        && !write
+        && file.metadata().is_ok_and(|metadata| metadata.is_dir())
+    {
+        return FileTrapTerminal::Return(crate::reply::selected_error_posix(PosixError::Eisdir));
+    }
+    // The wrapper traverses the original list only after native open succeeds.
+    if !proper_modes {
+        return FileTrapTerminal::RaiseFunctionClause;
+    }
+    let Some(handle) = PrimFileHandle::new(file, sequential_readable, Some(owner)) else {
+        return FileTrapTerminal::Return(crate::reply::selected_error_posix(PosixError::Einval));
+    };
+    if cancel.is_cancelled() {
+        return closed();
+    }
+    FileTrapTerminal::Return(FileReply::ok_value(FileReply::tuple([
+        FileReply::atom("file_descriptor"),
+        FileReply::atom("prim_file"),
+        FileReply::resource(handle.into_resource_ref()),
+    ])))
 }
