@@ -93,6 +93,12 @@ The ETS workspace remains the sole match evaluator.
 
 ## Process state
 
+Runtime-state calls use registered selected providers and purpose-bound
+intercepts. The inverse generic dispatcher, its owning value/exception outcome,
+and its raw argument-vector call path are deleted. Remaining selected runtime
+families still need full valid-input closure; no generic owning fallback supplies
+their missing observations.
+
 `ProcessImpl<P>` contains the execution state that belongs to one BEAM process:
 
 - a grow-on-demand X-register bank with a logical limit of `X_REG_COUNT`;
