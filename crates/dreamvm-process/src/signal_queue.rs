@@ -390,6 +390,15 @@ pub enum Signal {
         /// The new group leader pid.
         new_leader: Pid,
     },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    /// Change the leader under the target owner and publish its prepared reply.
+    GroupLeaderRequest {
+        /// Canonical leader identity retained through ordered signal delivery.
+        new_leader: Pid,
+        /// Preadmitted reference-correlated result, initially `badarg`.
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+
 
     /// A cross-process system task request from `erts_internal:request_system_task/3,4`.
     ///
@@ -694,7 +703,7 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } | Self::NativeInfoRequest { reply } => {
+            Self::GroupLeaderRequest { reply, .. } | Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } | Self::NativeInfoRequest { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
             Self::ProcessSuspensionRequest {
@@ -807,6 +816,7 @@ impl Signal {
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
+            | Self::GroupLeaderRequest { .. }
             | Self::ProcessBooleanQuery { .. }
             | Self::ResetSeqTrace { .. }
             | Self::NativeInfoRequest { .. }
@@ -876,6 +886,7 @@ impl Signal {
             | Self::UnlinkAck { .. }
             | Self::SetGroupLeader { .. }
             | Self::InternalSystemTask { .. }
+            | Self::GroupLeaderRequest { .. }
             | Self::ProcessBooleanQuery { .. }
             | Self::ResetSeqTrace { .. }
             | Self::NativeInfoRequest { .. }

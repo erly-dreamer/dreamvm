@@ -81056,6 +81056,14 @@ fn drain_signals_inner(
                 DrainOutcome::Discard
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::GroupLeaderRequest { new_leader, reply } => {
+                let changed = ctx.resident_ops.set_group_leader(caller_erl_pid, new_leader);
+                if let Err(incident) = ctx.resident_ops.publish_group_leader_reply(reply, changed) {
+                    std::panic::resume_unwind(incident);
+                }
+                DrainOutcome::Discard
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             Signal::ProcessBooleanQuery { query, reply } => {
                 let value = match query {
                     dreamvm_process::ProcessBooleanQuery::Alive => true,

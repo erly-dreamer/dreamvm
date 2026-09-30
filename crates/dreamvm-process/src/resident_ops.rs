@@ -291,6 +291,11 @@ declare_resident_semantic_callbacks! {
             alive: bool
         ) -> std::thread::Result<bool>;
         #[cfg(feature = "term-heap-kernel-migration")]
+        fn publish_group_leader_reply(
+            reply: crate::PreparedResidentSignalDelivery,
+            changed: bool
+        ) -> std::thread::Result<bool>;
+        #[cfg(feature = "term-heap-kernel-migration")]
         fn publish_native_info_reply(
             reply: crate::PreparedResidentSignalDelivery,
             snapshot: Option<NativeResidentSnapshot>
@@ -1050,6 +1055,12 @@ impl ResidentSemanticBackend for ProcessTable {
         if alive {
             reply.mark_process_liveness_alive();
         }
+        crate::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_group_leader_reply(&mut self, mut reply: crate::PreparedResidentSignalDelivery, changed: bool) -> std::thread::Result<bool> {
+        if changed { reply.select_suspension_tag_status(erly_symbols::Atom::known("true")); }
         crate::commit_prepared_resident_signal_delivery(self, reply)
     }
 
@@ -7126,6 +7137,13 @@ impl<'a> ResidentOps<'a> {
         alive: bool,
     ) -> std::thread::Result<bool> {
         self.backend.publish_process_liveness_reply(reply, alive)
+    }
+
+    /// Publish the exact preadmitted group-leader status reply.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_group_leader_reply(&mut self, reply: crate::PreparedResidentSignalDelivery, changed: bool) -> std::thread::Result<bool> {
+        self.backend.publish_group_leader_reply(reply, changed)
     }
 
     /// Publish one canonical internal code check and retain its caller wait.

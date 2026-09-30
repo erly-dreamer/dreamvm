@@ -4696,88 +4696,6 @@ fn bif_group_leader_0_selected<'call>(
 }
 
 // ---------------------------------------------------------------------------
-// erlang:group_leader/2
-// ---------------------------------------------------------------------------
-
-/// `erlang:group_leader/2` -- set the group leader for a process.
-///
-/// `(Leader::pid(), Pid::pid())` -- sets `Pid`'s GL to `Leader`.
-/// Returns `true` on success.
-///
-/// Raises `error:badarg` if:
-/// - Either arg is not a pid.
-/// - `Pid` names a process that is not alive.
-///
-/// `Leader` may be a local or external pid. OTP validates that it is a pid but
-/// deliberately stores a non-local pid unchanged; `rpc` relies on this when it
-/// makes the caller's remote group leader the leader of a local worker process.
-///
-/// OTP source: `erlang:group_leader/2` is Erlang-level
-/// (`erts/preloaded/src/erlang.erl:3328`) over two BIFs, and it is SYNCHRONOUS
-/// either way it goes. `erts_internal:group_leader/2`
-/// (`erts/emulator/beam/bif.c:4904`) takes the target's main lock with
-/// `erts_try_lock_sig_free_proc` (`erl_process.c:14831`) and runs
-/// `erts_set_group_leader` in the CALLER's context, answering `true`, the atom
-/// `badarg` when the target is gone, or `false` when the lock or the target's
-/// signal queue is busy. On `false` the wrapper falls back to
-/// `erts_internal:group_leader/3` (`bif.c:4888`), which queues a signal
-/// carrying the caller's pid and a reply ref
-/// (`erl_proc_sig_queue.c:2970`), and then blocks in `receive {Ref, Res}`;
-/// the target's handler applies the change and replies `{Ref, true}` or
-/// `{Ref, badarg}` (`handle_group_leader`, `group_leader_reply`). So when the
-/// call returns `true` the change is already in effect, and a target that is
-/// not alive is a `badarg` exception rather than a queued no-op.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "group_leader",
-    arity = 2,
-    cost = 1,
-    wants_process = true
-)]
-pub fn bif_group_leader_2(
-    _caller: &Pid,
-    leader: Term,
-    pid_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let leader = match leader.view() {
-        ReprView::Pid(p) => p.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let target = match pid_term.view() {
-        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => p.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let target_erl = target.clone();
-    // A target owned by a *sibling* scheduler is absent from THIS scheduler's
-    // table, so the bare `set_group_leader` below would MISS and raise a
-    // spurious `badarg` for a live process homed elsewhere. Route it through the
-    // same `try_route_cross_sched` seam the other cross-scheduler signals use:
-    // the owning scheduler stages a `Signal::SetGroupLeader` into the target's
-    // queue, and the target applies it the next time it drains. At N=1 no outbox
-    // is installed, so the routing attempt declines and this takes the local
-    // path.
-    //
-    // A dead sibling-owned target also declines: the pid directory is the
-    // liveness oracle, `deliver_cross_sched_via_producer` refuses a `NotLive`
-    // route, and the call falls through to the local miss and the `badarg` OTP
-    // raises. That half matches.
-    //
-    // The routed path is NOT synchronous, and OTP's is (see above): the change
-    // lands when the target next runs rather than before this returns. Closing
-    // that needs a reply ref on the cross-scheduler signal and a trap here, and
-    // the reply half is owned by the scheduler rather than by this BIF.
-    if table.route_sibling_group_leader(target.clone(), leader.clone()) {
-        return Ok(cached_atom!("true"));
-    }
-    if !table.set_group_leader(&target_erl, leader) {
-        return Err(Exception::badarg_no_interner());
-    }
-    Ok(cached_atom!("true"))
-}
-
-// ---------------------------------------------------------------------------
 // erts_internal:garbage_collect/1
 // ---------------------------------------------------------------------------
 
@@ -4867,62 +4785,47 @@ fn bif_erts_internal_garbage_collect_1_selected<'call>(
     outcome
 }
 
-// ---------------------------------------------------------------------------
-// erts_internal:group_leader/2
-// ---------------------------------------------------------------------------
+/// Try changing a process's group leader without waiting for its owner.
+/// A busy local owner returns `false`; the Erlang wrapper uses the reference
+/// correlated signal form and waits for its exact completion in that case.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erts_internal", name = "group_leader", arity = 2, cost = 1, wants_process = true)]
+fn bif_internal_group_leader_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_group_leader_request(caller, call, args, process, false)
+}
 
-/// `erts_internal:group_leader(GroupLeader, Pid) -> true | false | badarg`.
-///
-/// Called from `erlang.erl:group_leader/2` as the fast synchronous path.
-/// Sets the group leader of `Pid` to `GroupLeader`.
-///
-/// Return semantics (from OTP `bif.c::group_leader_2` and `erlang.erl`):
-/// - `true`   -- local Pid found and GL updated.
-/// - `false`  -- Pid is on a remote node (async via `/3` needed). DREAM is
-///              single-node so this branch never fires; included for
-///              completeness.
-/// - `badarg` -- Pid or GL is not a pid, or Pid names a dead process.
-///
-/// The caller (`erlang.erl:group_leader/2`) converts a `badarg` return value
-/// into `error(badarg)`. It is not raised as an exception by this BIF itself;
-/// the Erlang wrapper handles the escalation. DREAM raises `error:badarg`
-/// directly (since the preloaded `erlang.erl` path is bypassed by the native
-/// `erlang:group_leader/2` BIF in `PROCESS_BIF_REGISTRY`), but this native
-/// `erts_internal` form matches OTP's contract of returning the atom `badarg`
-/// rather than raising.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:787`
-///             (`-spec group_leader(GL, Pid) -> true | false | badarg`);
-///             `erts/preloaded/src/erlang.erl:3328` (caller).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erts_internal",
-    name = "group_leader",
-    arity = 2,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_erts_internal_group_leader_2(
-    _caller: &Pid,
-    gl: Term,
-    pid_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Both args must be pids.
-    let leader = match gl.view() {
-        ReprView::Pid(p) => p.clone(),
-        _ => return Ok(cached_atom!("badarg")),
+/// Request a local group-leader change and receive `{Reference, Status}`.
+/// The signal carries a prepared reply; successful acknowledgement follows
+/// mutation by the target's resident owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erts_internal", name = "group_leader", arity = 3, cost = 1, wants_process = true)]
+fn bif_internal_group_leader_signal_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_group_leader_request(caller, call, args, process, true)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_group_leader_request<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>, signal: bool) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_process::process_bif::SelectedGroupLeaderOperation as Operation;
+    if process.current_pid() != Some(caller) { return selected_process_observation_raise(call, ExceptionSpec::RustPanic); }
+    let leader = args.with_term_ref(0, |value| value.with_pid(Clone::clone));
+    let target = args.with_term_ref(1, |value| value.with_pid(Clone::clone));
+    let (leader, target) = match (leader, target) {
+        (Ok(Ok(Some(leader))), Ok(Ok(Some(target)))) => (leader, target),
+        (Ok(Ok(_)), Ok(Ok(_))) if !signal => return call.return_atom(args, Atom::known("badarg")).unwrap_or_else(|error| selected_process_observation_install_failure(call, error)),
+        (Ok(Ok(_)), Ok(Ok(_))) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
-    let target = match pid_term.view() {
-        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => p.clone(),
-        _ => return Ok(cached_atom!("badarg")),
-    };
-    let target_erl = target.clone();
-    // Look up the target; dead pid -> return badarg atom (not an exception).
-    if !table.set_group_leader(&target_erl, leader) {
-        return Ok(cached_atom!("badarg"));
+    if signal {
+        let reference = args.with_term_ref(2, |value| value.with_ordinary_ref(Clone::clone));
+        if !process.is_local_pid(&target) || !matches!(reference, Ok(Ok(Some(ref reference))) if process.accepts_group_leader_reference(reference)) {
+            return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+        }
     }
-    Ok(cached_atom!("true"))
+    let operation = if signal { Operation::Request { leader, target } } else { Operation::Fast { leader, target } };
+    match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => { process.select_group_leader(operation).expect("one terminal owns one group-leader effect"); outcome }
+        Err(error) => selected_process_observation_install_failure(call, error),
+    }
 }
 
 // ---------------------------------------------------------------------------

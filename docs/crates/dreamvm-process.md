@@ -2106,3 +2106,18 @@ siblings borrow it. A prepared policy retains exact owner provenance; another
 VM cannot activate it even when numeric generations match. Stale notifications
 do not invoke the OS syscall. A failed syscall preserves the prior realized
 binding. The owner carries scalar CPU identities and no resident term roots.
+
+### Group-leader completion
+
+The internal group-leader fast operation retains canonical leader and target
+identities. Local mutation and its scalar return share the target resident
+lease. A busy or sibling owner returns `false`, allowing the loaded Erlang
+wrapper to publish the reference-correlated signal form and wait. That signal
+retains a preadmitted reply receipt, initially `badarg`. The target changes its
+leader before selecting `true`; queued target-exit retirement publishes the
+same receipt without a second result owner. Reference detachment uses the
+issuing call's complete root inventory before request publication.
+
+Outbound remote group-leader control publication remains the next required
+consumer join; a typed dispatch refusal currently exposes that incomplete
+boundary instead of reporting a successful mutation.

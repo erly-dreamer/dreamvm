@@ -3799,6 +3799,19 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Bind a group-leader mutation to its preadmitted ordered caller reply.
+    #[doc(hidden)]
+    pub fn prepare_group_leader_request(
+        self,
+        new_leader: Pid,
+        reply: PreparedResidentSignalDelivery,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::GroupLeaderRequest { new_leader, reply },
+        ).map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
+    }
+
     /// Bind a scalar owner query to its stable ordered reply route.
     #[doc(hidden)]
     pub fn prepare_process_boolean_query(

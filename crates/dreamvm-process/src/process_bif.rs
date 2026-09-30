@@ -653,6 +653,8 @@ pub enum SelectedProcessBifEffect {
     Statistics(SelectedStatisticsQuery),
     /// Read or replace the caller's canonical sequential-trace token.
     SeqTrace(SelectedSeqTraceOperation),
+    /// Settle the pinned fast or signal/reply group-leader operation.
+    GroupLeader(SelectedGroupLeaderOperation),
     /// Publish or deactivate one process alias after its exact return installs.
     Alias(SelectedProcessAliasOperation),
     /// Observe an authored link before validating or publishing its relationship.
@@ -939,6 +941,25 @@ pub enum SelectedProcessFlag {
         options: crate::MonitorNodesOpts,
     },
     SaveCalls(usize),
+}
+
+/// Canonical group-leader request serviced by the target resident owner.
+#[doc(hidden)]
+pub enum SelectedGroupLeaderOperation {
+    /// Try synchronous mutation under an available local owner lease.
+    Fast {
+        /// Canonical new leader.
+        leader: Pid,
+        /// Exact process whose owner adjudicates the mutation.
+        target: Pid,
+    },
+    /// Publish the local request and its exact ordinary-reference reply.
+    Request {
+        /// Canonical new leader.
+        leader: Pid,
+        /// Local process whose ordered signal queue owns completion.
+        target: Pid,
+    },
 }
 
 /// Validated process-alias mutation under the calling VM's registry.
@@ -1581,6 +1602,12 @@ impl<'resident> ProcessBifContext<'resident> {
         self.residents.monitor_active(reference)
     }
 
+    /// Accept only an ordinary reference from this exact VM for a group-leader reply.
+    #[doc(hidden)]
+    pub fn accepts_group_leader_reference(&self, reference: &dreamvm_term::Ref) -> bool {
+        reference.local_parts(self.residents.identity_domain()).is_some()
+    }
+
     /// Whether one ordinary reference is accepted by OTP's demonitor BIF.
     ///
     /// An internal reference must belong to this exact VM. A source-erased
@@ -1821,6 +1848,14 @@ impl<'resident> ProcessBifContext<'resident> {
             return Err(());
         }
         self.effect = Some(SelectedProcessBifEffect::SelfGc { mode });
+        Ok(())
+    }
+
+    /// Retain a validated group-leader operation until terminal settlement.
+    #[doc(hidden)]
+    pub fn select_group_leader(&mut self, operation: SelectedGroupLeaderOperation) -> Result<(), ()> {
+        if self.effect.is_some() { return Err(()); }
+        self.effect = Some(SelectedProcessBifEffect::GroupLeader(operation));
         Ok(())
     }
 
@@ -2376,6 +2411,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SeqTrace(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)
+                    | SelectedProcessBifEffect::GroupLeader(_)
                     | SelectedProcessBifEffect::Alias(_)
                     | SelectedProcessBifEffect::LinkAttempt { .. }
                     | SelectedProcessBifEffect::UnlinkAttempt { .. }

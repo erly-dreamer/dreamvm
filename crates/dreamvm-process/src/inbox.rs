@@ -7436,7 +7436,7 @@ impl StagedEntry {
             StagedEntry::Signal(signal)
                 if matches!(
                     &signal.0,
-                    StagedSignalKind::ProcessBooleanQuery { .. } | StagedSignalKind::ResetSeqTrace { .. } | StagedSignalKind::NativeInfoRequest { .. }
+                    StagedSignalKind::GroupLeaderRequest { .. } | StagedSignalKind::ProcessBooleanQuery { .. } | StagedSignalKind::ResetSeqTrace { .. } | StagedSignalKind::NativeInfoRequest { .. }
                         | StagedSignalKind::InternalSystemTask { .. }
                 )
         ) {
@@ -7446,7 +7446,8 @@ impl StagedEntry {
             unreachable!("liveness retirement preclassified one signal entry")
         };
         let reply = match signal.0 {
-            StagedSignalKind::ProcessBooleanQuery { reply, .. }
+            StagedSignalKind::GroupLeaderRequest { reply, .. }
+            | StagedSignalKind::ProcessBooleanQuery { reply, .. }
             | StagedSignalKind::ResetSeqTrace { reply }
             | StagedSignalKind::NativeInfoRequest { reply }
             | StagedSignalKind::InternalSystemTask { reply, .. } => reply,
@@ -7589,6 +7590,12 @@ enum StagedSignalKind {
     SetGroupLeader {
         new_leader: dreamvm_term::Pid,
     },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    GroupLeaderRequest {
+        new_leader: dreamvm_term::Pid,
+        reply: crate::PreparedResidentSignalDelivery,
+    },
+
 
     #[cfg(feature = "term-heap-kernel-migration")]
     Resident(ResidentSignalPublicationRecipe),
@@ -7680,7 +7687,7 @@ impl StagedSignalKind {
                 let _: &ResidentSignalPublicationRecipe = recipe;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } | Self::NativeInfoRequest { reply } => {
+            Self::GroupLeaderRequest { reply, .. } | Self::ProcessBooleanQuery { reply, query: _ } | Self::ResetSeqTrace { reply } | Self::NativeInfoRequest { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -7780,6 +7787,9 @@ impl StagedSignal {
             StagedSignalKind::Resident(recipe) => ResidentStagedSignal::Recipe(recipe),
             StagedSignalKind::ResetSeqTrace { reply } => {
                 ResidentStagedSignal::Identity(Signal::ResetSeqTrace { reply })
+            }
+            StagedSignalKind::GroupLeaderRequest { new_leader, reply } => {
+                ResidentStagedSignal::Identity(Signal::GroupLeaderRequest { new_leader, reply })
             }
             StagedSignalKind::ProcessBooleanQuery { query, reply } => {
                 ResidentStagedSignal::Identity(Signal::ProcessBooleanQuery { query, reply })
@@ -7889,6 +7899,9 @@ impl StagedSignal {
                 StagedSignalKind::SetGroupLeader { new_leader }
             }
             Signal::ResetSeqTrace { reply } => StagedSignalKind::ResetSeqTrace { reply },
+            Signal::GroupLeaderRequest { new_leader, reply } => {
+                StagedSignalKind::GroupLeaderRequest { new_leader, reply }
+            }
             Signal::ProcessBooleanQuery { query, reply } => {
                 StagedSignalKind::ProcessBooleanQuery { query, reply }
             }
@@ -12137,7 +12150,7 @@ impl Inbox {
             let scalar = Some(SelectedQueuedExitReplyOrder::ProcessLiveness);
             match signal {
                 Signal::SystemTask { .. } => [Some(SelectedQueuedExitReplyOrder::SystemTask), None],
-                Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. }
+                Signal::GroupLeaderRequest { .. } | Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. }
                 | Signal::InternalSystemTask { .. } => [scalar, None],
                 Signal::ProcessSuspensionRequest { tag_reply, .. } => [scalar, tag_reply.as_ref().map(|_| SelectedQueuedExitReplyOrder::ProcessLiveness)],
                 _ => [None, None],
@@ -12150,7 +12163,7 @@ impl Inbox {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn prepare_selected_exit_process_liveness_count(&self) -> usize {
         self.signal_iter().map(|signal| match signal {
-            Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. }
+            Signal::GroupLeaderRequest { .. } | Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. }
             | Signal::InternalSystemTask { .. } => 1,
             Signal::ProcessSuspensionRequest { tag_reply, .. } => 1 + usize::from(tag_reply.is_some()),
             _ => 0,
@@ -12273,7 +12286,7 @@ impl Inbox {
                 InboxEntry::Signal(signal)
                     if matches!(
                         &**signal,
-                        Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. } | Signal::InternalSystemTask { .. } | Signal::ProcessSuspensionRequest { .. }
+                        Signal::GroupLeaderRequest { .. } | Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. } | Signal::InternalSystemTask { .. } | Signal::ProcessSuspensionRequest { .. }
                     )
             );
             if !is_request {
@@ -13917,7 +13930,7 @@ impl Inbox {
             && self.signal_iter().any(|signal| {
                 matches!(
                     signal,
-                    Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. }
+                    Signal::GroupLeaderRequest { .. } | Signal::ProcessBooleanQuery { .. } | Signal::ResetSeqTrace { .. } | Signal::NativeInfoRequest { .. }
                 ) || matches!(signal, Signal::ProcessLivenessReply { .. } | Signal::NativeInfoReply { .. } | Signal::ProcessSuspensionReply { .. })
             })
     }

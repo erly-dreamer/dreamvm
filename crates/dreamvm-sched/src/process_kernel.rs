@@ -3644,6 +3644,7 @@ impl ResidentCallbackContext<'_, '_> {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 publish_process_liveness_reply: Self::publish_process_liveness_reply,
                 #[cfg(feature = "term-heap-kernel-migration")]
+                publish_group_leader_reply: Self::publish_group_leader_reply,                #[cfg(feature = "term-heap-kernel-migration")]
                 publish_native_info_reply: Self::publish_native_info_reply,
                 #[cfg(feature = "term-heap-kernel-migration")]
                 request_internal_system_code_check: Self::request_internal_system_code_check,
@@ -4432,6 +4433,12 @@ impl ResidentCallbackContext<'_, '_> {
         if alive {
             reply.mark_process_liveness_alive();
         }
+        dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_group_leader_reply(&mut self, mut reply: dreamvm_process::PreparedResidentSignalDelivery, changed: bool) -> std::thread::Result<bool> {
+        if changed { reply.select_suspension_tag_status(erly_symbols::Atom::known("true")); }
         dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
     }
 
@@ -33853,6 +33860,43 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
     }
+    /// Commit the scalar fast-path result while the target owner lease is held.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_group_leader(
+        &mut self, task: &mut crate::Task<crate::LatencyPolicy>, heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall, leader: DreamPid, target: DreamPid,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let yes = self.context.state.atom_table().intern("true").map_err(|_| Failure::TerminalInstall)?;
+        let no = self.context.state.atom_table().intern("false").map_err(|_| Failure::TerminalInstall)?;
+        let badarg = self.context.state.atom_table().intern("badarg").map_err(|_| Failure::TerminalInstall)?;
+        if target.local_parts(self.context.state.identity_domain()).is_none() {
+            // Remote control publication is a separate distribution transaction.
+            return Err(Failure::Dispatch);
+        }
+        if target == self.process().pid {
+            task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &yes)?;
+            self.process_mut().group_leader = Some(leader);
+        } else {
+            let mut call = Some(call);
+            let result = self.context.with_resident_mut(&target, |process| {
+                let active = !matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited);
+                let change = active && !process.has_pending_signals();
+                task.interp.finish_direct_process_bif_return_atom(heap_scope, call.take().expect("one target lease owns the terminal"), if change { &yes } else if active { &no } else { &badarg })?;
+                if change { process.group_leader = Some(leader); }
+                Ok::<(), Failure>(())
+            });
+            match result {
+                Some(result) => result?,
+                None => {
+                    let live = self.context.state.prepare_resident_delivery_route(&target).map_err(|_| Failure::Dispatch)?.is_some();
+                    task.interp.finish_direct_process_bif_return_atom(heap_scope, call.take().expect("a missing target has not consumed the terminal"), if live { &no } else { &badarg })?;
+                }
+            }
+        }
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     /// Prepare the exact alias return before publishing or withdrawing its seat.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_alias(
@@ -33970,6 +34014,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
+            (ResidentStatelessBifInvocation::Synchronous { terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins },
+                Some(dreamvm_process::SelectedProcessBifEffect::GroupLeader(dreamvm_process::process_bif::SelectedGroupLeaderOperation::Fast { leader, target })))
+                if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_group_leader(task, heap_scope, call, leader, target);
+            }
+
             (ResidentStatelessBifInvocation::Synchronous {
                 terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
             }, Some(dreamvm_process::SelectedProcessBifEffect::RustlerCall(_)))
@@ -38153,6 +38203,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     })
                 }
             }
+            dreamvm_process::SelectedProcessBifEffect::GroupLeader(dreamvm_process::process_bif::SelectedGroupLeaderOperation::Request { leader, target }) => {
+                let route = self.context.state.prepare_resident_delivery_route(&target).map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                let requester = self.process().pid.clone();
+                let reply_route = if route.is_some() {
+                    self.context.state.prepare_transferable_resident_delivery_route(&requester)
+                } else { self.context.state.prepare_resident_delivery_route(&requester) }
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?.ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let tag = self.with_running_root_inventory(task, x_extent, y_extent, root_plan,
+                    |lease, inventory| inventory.detach_direct_process_bif_argument(heap_scope, lease, call, 2))
+                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                let reply = reply_route.prepare_suspension_tag_reply(tag, erly_symbols::Atom::known("badarg"))
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let (request, failure_reply) = match route {
+                    Some(route) => (Some(route.prepare_group_leader_request(leader, reply).map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?), None),
+                    None => (None, Some(reply)),
+                };
+                Ok(PreparedSelectedProcessBifEffect { request, failure_reply, pg_request: None, trace_delivered: None, relationship: None })
+            }
+            dreamvm_process::SelectedProcessBifEffect::GroupLeader(_) => Err(ResidentStatelessBifFailure::Dispatch),
             dreamvm_process::SelectedProcessBifEffect::ProcessLiveness {
                 query,
                 target,
@@ -62190,6 +62261,18 @@ impl ProcessKernel {
                 Signal::NativeInfoRequest { mut reply } => {
                     let snapshot = self.with_resident(&resident_pid, dreamvm_process::NativeResidentSnapshot::capture).flatten();
                     reply.select_native_info_snapshot(snapshot);
+                    if let Err(incident) = self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                    }) { std::panic::resume_unwind(incident); }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::GroupLeaderRequest { new_leader, mut reply } => {
+                    let changed = self.with_rescheduled_resident_mut(pid, |process| {
+                        if matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited) { return false; }
+                        process.group_leader = Some(new_leader);
+                        true
+                    }).unwrap_or(false);
+                    if changed { reply.select_suspension_tag_status(erly_symbols::Atom::known("true")); }
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
                     }) { std::panic::resume_unwind(incident); }
