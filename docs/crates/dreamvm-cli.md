@@ -44,15 +44,12 @@ The command parser in `src/lib.rs` is authoritative. Keep the user-facing
 [command-line guide](../reference/dreamvm-cli.md) in step when commands or exit
 behavior change.
 
-In the default composition, the parser also owns the hidden
-`__native-cost-subject` maintainer seam. It is not a public command: the
-fail-closed measurement script binds it to an exact census row and canonical
-ETF sample. The script also requires a reviewed repeatable, side-effect-free
-execution contract. Observation eligibility is separate from scheduler policy:
-a source-explicit constant may be observed without becoming eligible for an
-overlay. Selected lexical callbacks require call-owned process context, so the
-selected composition reports their declarations but rejects this standalone
-measurement entry. The boundary is described in the
+The parser retains the hidden `__native-cost-subject` maintainer seam, but
+it refuses standalone measurement because lexical BIF callbacks require the
+caller's real process context. `inspect native-costs` reports declarations
+from the canonical stateless and process inventories without executing their
+bodies. The old raw callback measurement engine and its owning-value inputs
+are absent. Historical measurement evidence remains in the
 [native-cost measurement runbook](../perf/native-cost-calibration.md).
 
 The `erl` compatibility path preserves the group-leader device's formatter
@@ -85,6 +82,13 @@ expression bytes.
 | `new --native`, `--erlang`, `--elixir`, `--gleam` | Create a copyable Rust-only or mixed-language project. |
 | `build` | Assemble selected Rust and BEAM projects into an application-specific executable. |
 | `lint` | Scan native Rust source for DREAM-specific mistakes. |
+
+`run` parses its integer, atom, proper-list, and tuple arguments into portable
+ETF semantic values using an explicit parser work stack. The existing selected
+scheduled entry validates and builds those sources under the destination VM's
+identity domain before process publication. The CLI owns no temporary VM term
+or atom-index space, and result formatting consumes the returned canonical
+`OwnedTerm` through the existing ETF conversion boundary.
 
 `inspect ir` lowers directly to DREAM's portable module image. It resolves
 function names through that image's canonical atom coordinates and creates no

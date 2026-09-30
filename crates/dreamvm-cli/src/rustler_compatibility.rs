@@ -128,9 +128,7 @@ fn collect_report() -> Result<Report, String> {
     // only production submitters. Constructed rows elsewhere in the workspace
     // are test fixtures. Keep declarations without a matching init! row
     // visible as a coverage gap instead of guessing their ownership.
-    let modules = dreamvm_error::inventory::iter::<
-        dreamvm_code_server::nif_interception::ModuleNifInterception,
-    >
+    let modules = inventory::iter::<dreamvm_code_server::nif_interception::ModuleNifInterception>
         .into_iter()
         .map(|entry| LinkedModule {
             module: entry.module,
@@ -141,7 +139,7 @@ fn collect_report() -> Result<Report, String> {
             owner_version_max: entry.verified_against.max,
         })
         .collect();
-    let resources = dreamvm_error::inventory::iter::<dreamvm_resources::NativeResourceDeclaration>
+    let resources = inventory::iter::<dreamvm_resources::NativeResourceDeclaration>
         .into_iter()
         .map(|entry| LinkedResource {
             module: entry.module,

@@ -1,5 +1,11 @@
 # Advisory native-cost measurement
 
+The current runtime refuses the standalone measurement subject: lexical BIF
+callbacks need an actual process call context. The replaced raw shim engine
+has been deleted. `inspect native-costs --json` still reports declarations.
+The procedure and results below preserve historical measurement evidence;
+they do not authorize recreating a raw callback engine.
+
 `scripts/native_cost_calibration.py` measures whether one observable native
 function's work is flat or grows over a maintainer-chosen input axis. It emits
 reproducible evidence. It does not derive BEAM reductions, recommend a

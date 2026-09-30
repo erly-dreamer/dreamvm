@@ -19,6 +19,7 @@ name = "dreamvm"
 path = "src/main.rs"
 
 [dependencies]
+inventory = { workspace = true }
 dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
@@ -317,7 +318,6 @@ criterion = { workspace = true }
 dreamvm-boot-image = { path = "../dreamvm-boot-image" }
 dreamvm-native = { path = "../dreamvm-native" }
 dreamvm-nif = { path = "../dreamvm-nif" }
-inventory = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 object = { workspace = true }
