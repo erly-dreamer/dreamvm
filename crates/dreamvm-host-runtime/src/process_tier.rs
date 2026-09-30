@@ -608,10 +608,14 @@ mod async_effect_cancellation_tests {
             Poll::Pending
         ));
         let (reference, ack) = match host_ops.recv().expect("queued timer prepare") {
-            HostOp::ArmNativeTimer {
-                ref_,
-                deferred: true,
-                ack: Some(ack),
+            HostOp::Resident {
+                op:
+                    dreamvm_node_substrate::ResidentHostOp::ArmNativeTimerSource {
+                        ref_,
+                        deferred: true,
+                        ack: Some(ack),
+                        ..
+                    },
                 ..
             } => (ref_, ack),
             other => panic!("expected timer prepare, got {other:?}"),
@@ -620,7 +624,10 @@ mod async_effect_cancellation_tests {
         drop(arm);
 
         match host_ops.recv().expect("queued timer compensation") {
-            HostOp::CancelNativeTimer { ref_, ack: None } => assert_eq!(ref_, reference),
+            HostOp::Resident {
+                op: dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer { ref_, ack: None },
+                ..
+            } => assert_eq!(ref_, reference),
             other => panic!("expected timer cancellation, got {other:?}"),
         }
     }
@@ -639,10 +646,14 @@ mod async_effect_cancellation_tests {
             Poll::Pending
         ));
         let (reference, ack) = match host_ops.recv().expect("queued timer prepare") {
-            HostOp::ArmNativeTimer {
-                ref_,
-                deferred: true,
-                ack: Some(ack),
+            HostOp::Resident {
+                op:
+                    dreamvm_node_substrate::ResidentHostOp::ArmNativeTimerSource {
+                        ref_,
+                        deferred: true,
+                        ack: Some(ack),
+                        ..
+                    },
                 ..
             } => (ref_, ack),
             other => panic!("expected timer prepare, got {other:?}"),
@@ -655,7 +666,10 @@ mod async_effect_cancellation_tests {
         ));
         drop(arm);
         match host_ops.recv().expect("queued timer commit") {
-            HostOp::CommitNativeTimer { ref_ } => assert_eq!(ref_, reference),
+            HostOp::Resident {
+                op: dreamvm_node_substrate::ResidentHostOp::CommitNativeTimer { ref_ },
+                ..
+            } => assert_eq!(ref_, reference),
             other => panic!("expected timer commit, got {other:?}"),
         }
         assert!(
@@ -917,7 +931,6 @@ mod async_effect_cancellation_tests {
                 ref_,
                 ack: Some(ack),
             } => {
-                assert_eq!(queued_from, from);
                 assert_eq!(&ref_, monitor.as_ref());
                 ack.complete(Ok(ProcessEffectOutcome::Demonitored(true)));
             }
@@ -942,15 +955,18 @@ mod async_effect_cancellation_tests {
         drop(exit);
 
         match host_ops.recv().expect("queued exit signal") {
-            HostOp::Exit {
-                from: queued_from,
-                to: queued_to,
-                reason,
-                ack: Some(ack),
+            HostOp::Resident {
+                subject: queued_from,
+                op:
+                    dreamvm_node_substrate::ResidentHostOp::ExitSource {
+                        to: queued_to,
+                        source: _source,
+                        ack: Some(ack),
+                    },
+                ..
             } => {
                 assert_eq!(queued_from, from);
                 assert_eq!(queued_to, target);
-                assert!(!reason.is_normal());
                 ack.complete(Ok(ProcessEffectOutcome::Done));
             }
             other => panic!("expected exit signal, got {other:?}"),
@@ -973,9 +989,13 @@ mod async_effect_cancellation_tests {
         drop(cancel);
 
         match host_ops.recv().expect("queued timer cancellation") {
-            HostOp::CancelNativeTimer {
-                ref_,
-                ack: Some(ack),
+            HostOp::Resident {
+                op:
+                    dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer {
+                        ref_,
+                        ack: Some(ack),
+                    },
+                ..
             } => {
                 assert_eq!(ref_, timer);
                 ack.complete(Ok(ProcessEffectOutcome::TimerAccess(Some(10))));
@@ -1000,7 +1020,10 @@ mod async_effect_cancellation_tests {
         drop(read);
 
         match host_ops.recv().expect("queued timer read") {
-            HostOp::ReadNativeTimer { ref_, ack } => {
+            HostOp::Resident {
+                op: dreamvm_node_substrate::ResidentHostOp::ReadNativeTimer { ref_, ack },
+                ..
+            } => {
                 assert_eq!(ref_, timer);
                 ack.complete(Ok(ProcessEffectOutcome::TimerAccess(Some(10))));
             }

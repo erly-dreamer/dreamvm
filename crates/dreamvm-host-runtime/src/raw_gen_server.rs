@@ -1104,7 +1104,13 @@ mod context_tests {
             .expect("timer queues");
         context.cancel_timer(&timer).expect("cancel queues");
 
-        assert!(matches!(rx.recv().expect("send"), HostOp::Send { .. }));
+        assert!(matches!(
+            rx.recv().expect("send"),
+            HostOp::Resident {
+                op: dreamvm_node_substrate::ResidentHostOp::SendSource { .. },
+                ..
+            }
+        ));
         assert!(matches!(
             rx.recv().expect("monitor"),
             HostOp::Monitor {
@@ -1120,17 +1126,17 @@ mod context_tests {
         ));
         assert!(matches!(
             rx.recv().expect("arm"),
-            HostOp::ArmNativeTimer {
+            HostOp::Resident { op: dreamvm_node_substrate::ResidentHostOp::ArmNativeTimerSource {
                 ref_,
                 wrapped: false,
                 deferred: false,
                 ack: None,
                 ..
-            } if ref_ == timer
+            }, .. } if ref_ == timer
         ));
         assert!(matches!(
             rx.recv().expect("cancel"),
-            HostOp::CancelNativeTimer { ref_, ack: None } if ref_ == timer
+            HostOp::Resident { op: dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer { ref_, ack: None }, .. } if ref_ == timer
         ));
     }
 

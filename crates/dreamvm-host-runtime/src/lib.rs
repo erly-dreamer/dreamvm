@@ -720,7 +720,7 @@ mod root_host_start_tests {
     use dreamvm_process::SpawnOpts;
     use dreamvm_rust_process::{ExitDisposition, RustProcess};
     use dreamvm_sched::{RootRustHostConfig, Scheduler};
-    use dreamvm_term::Term;
+    use dreamvm_term::OwnedTerm;
 
     struct PanicExitProbe {
         exits: Arc<AtomicUsize>,
@@ -736,11 +736,11 @@ mod root_host_start_tests {
     }
 
     impl RustProcess for PanicExitProbe {
-        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
             Vec::new()
         }
 
-        fn handle_exit(&mut self, _reason: Term) -> ExitDisposition {
+        fn handle_exit_owned(&mut self, _reason: OwnedTerm) -> ExitDisposition {
             self.exits.fetch_add(1, Ordering::SeqCst);
             panic!("an unstarted root host must not receive an exit callback")
         }
