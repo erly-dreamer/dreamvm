@@ -21238,23 +21238,6 @@ fn dispatch_erlang_runtime_bif(
     bif_resolver: &impl dreamvm_ir::BifResolver,
     caller: RuntimeBifCaller<'_>,
 ) -> Option<RuntimeBifResult> {
-    // Fan-out: try each sub-dispatcher in turn.
-    // Code-loading mutation arms and process-code checks.
-    if let Some(r) = dispatch::runtime_code_loading::dispatch_code_loading_bif(
-        func_name,
-        arity,
-        args,
-        ctx,
-        bif_resolver,
-        dispatch::runtime_code_loading::CodeLoadingCaller {
-            pid: caller.pid,
-            direct_module: caller.direct_module,
-            timeslice: caller.timeslice,
-        },
-    ) {
-        return Some(r);
-    }
-
     dispatch_erlang_runtime_bif_complete(func_name, arity, args, ctx)
         .map(RuntimeBifResult::complete)
 }
