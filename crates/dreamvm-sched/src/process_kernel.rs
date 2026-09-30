@@ -37445,9 +37445,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             });
         }
         if !task.interp.resident_rustler_call_needs_detach(&call)? {
-            // Terminal preparation consumes the retained actual outcome next;
-            // the internal admission marker never becomes a user result.
-            return Err(ResidentStatelessBifFailure::Dispatch);
+            task.interp.prepare_resident_rustler_return(&call)?;
+            let (sources, recipe) = task.interp.take_resident_rustler_return_plan(&call)?;
+            let mut owned = Some(sources);
+            let mut plan = Some(recipe);
+            let build = match self.build_running_retained_owned_plan(task, heap_scope, &mut owned, &mut plan) {
+                Ok(build) => build,
+                Err(failure) => {
+                    task.interp.restore_resident_rustler_return_plan(&call,
+                        owned.take().ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
+                        plan.take().ok_or(ResidentStatelessBifFailure::TerminalInstall)?)?;
+                    return Err(failure);
+                }
+            };
+            let terminal = task.interp.finish_direct_process_bif_return_build(call, build.built);
+            report_running_resident_stateless_build_retirement(build.retirement_incident, "rustler-call");
+            terminal?;
+            task.interp.retire_installed_resident_rustler_return();
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
