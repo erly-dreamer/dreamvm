@@ -334,7 +334,7 @@ pub enum SelectedTracePortBatchError {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedTracePortBatch {
     /// Commit one route in the frozen session order. `false` means its local
-    /// Port closed before publication or the IP driver dropped the frame.
+    /// Port closed, belongs to another VM, or the IP driver dropped the frame.
     pub fn commit_next(&mut self, table: &mut PortTable) -> Option<bool> {
         self.commit_next_in(&mut SelectedTracePortCommit { table })
     }
@@ -342,7 +342,18 @@ impl PreparedSelectedTracePortBatch {
     /// Publish one admitted route through the command's restricted capability.
     pub fn commit_next_in(&mut self, authority: &mut SelectedTracePortCommit<'_>) -> Option<bool> {
         let table = &mut *authority.table;
-        match self.entries.pop()? {
+        let entry = self.entries.pop()?;
+        let port = match &entry {
+            PreparedSelectedTracePortBatchEntry::Skipped(port, _)
+            | PreparedSelectedTracePortBatchEntry::InetUnconnected(port, _, _)
+            | PreparedSelectedTracePortBatchEntry::Ip(port, _, _, _)
+            | PreparedSelectedTracePortBatchEntry::Ram(port, _, _, _)
+            | PreparedSelectedTracePortBatchEntry::Os(port, _, _) => port,
+        };
+        if table.require_local_port(port).is_err() {
+            return Some(false);
+        }
+        match entry {
             PreparedSelectedTracePortBatchEntry::Skipped(_, _) => Some(false),
             PreparedSelectedTracePortBatchEntry::InetUnconnected(_, id, _) => {
                 if let Some((driver, _, _)) = table.inet_drivers.get(&id) {
@@ -400,12 +411,15 @@ enum PreparedSelectedIpTraceBatchEntry {
 impl PreparedSelectedIpTraceBatch {
     /// Commit the next port route in the frozen fanout order.
     pub fn commit_next(&mut self, table: &mut PortTable) -> Option<bool> {
-        let (_port, id, frame, activity) = match self.entries.pop()? {
+        let (port, id, frame, activity) = match self.entries.pop()? {
             PreparedSelectedIpTraceBatchEntry::Skipped(_port, _payload) => return Some(false),
             PreparedSelectedIpTraceBatchEntry::Ready(port, id, frame, activity) => {
                 (port, id, frame, activity)
             }
         };
+        if table.require_local_port(&port).is_err() {
+            return Some(false);
+        }
         let Some((tracer, _, _, _)) = table.ip_tracers.get_mut(&id) else {
             return Some(false);
         };
@@ -5822,6 +5836,32 @@ fn subtract_pending_messages(pending_messages: &AtomicUsize, count: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_trace_batch_rejects_another_vm_command_authority() {
+        let mut first = PortTable::new(VmIdentityDomain::new());
+        let mut second = PortTable::new(VmIdentityDomain::new());
+        first.io_accounting = Arc::new(IoAccounting::new());
+        second.io_accounting = Arc::new(IoAccounting::new());
+        let first_owner = make_pid(&first, 1);
+        let second_owner = make_pid(&second, 1);
+        let first_port = first.register_ram_file(true, first_owner).unwrap();
+        let second_port = second.register_ram_file(true, second_owner).unwrap();
+        assert_eq!(first.require_local_port(&first_port).unwrap(), second.require_local_port(&second_port).unwrap());
+        let mut batch = first.prepare_selected_trace_port_batch(vec![(first_port, vec![131, 97, 1])]).unwrap();
+        let first_io = Arc::clone(&first.io_accounting);
+        let second_io = Arc::clone(&second.io_accounting);
+        let command = [1, 0, 0, 0, 3];
+        let mut prepared = second.prepare_ram_file_command(&second_port, &command).unwrap().unwrap();
+        assert_eq!(batch.commit_next_in(&mut prepared.trace_commit_authority()), Some(false));
+        assert_eq!(first_io.totals(), (0, 0));
+        assert_eq!(second_io.totals(), (0, 0));
+        prepared.commit();
+        assert_eq!(first_io.totals(), (0, 0));
+        assert_eq!(second_io.totals(), (0, command.len() as u64));
+        assert_eq!(second.pending_messages.load(Ordering::Relaxed), 1);
+    }
 
     #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
