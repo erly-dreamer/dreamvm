@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwner};
-use dreamvm_term::{ErasedResource, Pid, ResourceRef};
+use dreamvm_term::{ErasedResource, Pid, ResourceRef, RegionSetNumber};
 
 // ---------------------------------------------------------------------------
 // PrimFileHandle
@@ -80,6 +80,7 @@ pub(crate) struct PrimFileHandle {
     /// OTP sends them directly through `get_fd_data/1` and lets the syscall
     /// report an incompatible host access mode.
     sequential_readable: bool,
+    read_state: Mutex<SelectedReadState>,
     /// VM-provenance-bearing pid of the process which opened the descriptor.
     /// `None` exists only for detached native tests without a BEAM slot.
     controller: Option<Pid>,
@@ -92,6 +93,7 @@ impl PrimFileHandle {
     fn new(
         file: File,
         sequential_readable: bool,
+        read_ahead: Option<RegionSetNumber>,
         owner: Option<ResourceOwner>,
     ) -> Option<Arc<Self>> {
         let state = Arc::new(PrimFileState::new(file));
@@ -108,6 +110,7 @@ impl PrimFileHandle {
         Some(Arc::new(Self {
             state,
             sequential_readable,
+            read_state: Mutex::new(SelectedReadState { ahead: read_ahead, buffer: Vec::new() }),
             controller,
             _owner_hook: owner_hook,
         }))
@@ -304,8 +307,8 @@ pub(crate) fn selected_handle_from_resource(
 }
 
 /// Flags translated from the rooted open-mode list.
-#[derive(Default)]
 pub(crate) struct SelectedOpenModes {
+    pub(crate) read_ahead: Option<RegionSetNumber>,
     pub(crate) read: bool,
     pub(crate) write: bool,
     pub(crate) append: bool,
@@ -313,6 +316,18 @@ pub(crate) struct SelectedOpenModes {
     pub(crate) sync: bool,
     pub(crate) directory: bool,
     pub(crate) skip_type_check: bool,
+}
+
+impl Default for SelectedOpenModes {
+    fn default() -> Self {
+        Self { read_ahead: Some(RegionSetNumber::Small(0)), read: false, write: false,
+            append: false, exclusive: false, sync: false, directory: false, skip_type_check: false }
+    }
+}
+
+struct SelectedReadState {
+    ahead: Option<RegionSetNumber>,
+    buffer: Vec<u8>,
 }
 
 /// Open on the dirty worker with the exact captured controlling process.
@@ -378,7 +393,7 @@ pub(crate) fn selected_open(
     if !proper_modes {
         return FileTrapTerminal::RaiseBuildFdDataFunctionClause;
     }
-    let Some(handle) = PrimFileHandle::new(file, sequential_readable, Some(owner)) else {
+    let Some(handle) = PrimFileHandle::new(file, sequential_readable, modes.read_ahead, Some(owner)) else {
         return FileTrapTerminal::Return(crate::reply::selected_error_posix(PosixError::Einval));
     };
     if cancel.is_cancelled() {
@@ -394,6 +409,8 @@ pub(crate) fn selected_open(
 pub(crate) enum SelectedHandleRequest {
     Close(Arc<PrimFileHandle>),
     Write(Arc<PrimFileHandle>, Vec<u8>),
+    Read(Arc<PrimFileHandle>, Option<RegionSetNumber>),
+    ReadLine(Arc<PrimFileHandle>),
 }
 
 /// Serialize native descriptor effects with close and the owner-down hook.
@@ -404,6 +421,8 @@ pub(crate) fn selected_handle_io(
     use crate::trap::{FileReply, FileTrapTerminal};
     use std::io::{ErrorKind, Write};
     let reply = match request {
+        SelectedHandleRequest::Read(handle, size) => return selected_read(&handle, Some(size), &token),
+        SelectedHandleRequest::ReadLine(handle) => return selected_read(&handle, None, &token),
         SelectedHandleRequest::Close(handle) => {
             if token.is_cancelled() {
                 FileReply::error_named("closed")
@@ -420,6 +439,15 @@ pub(crate) fn selected_handle_io(
                     PosixError::Einval,
                 ));
             };
+            let mut state = handle.read_state.lock().expect("file read state lock poisoned");
+            if !state.buffer.is_empty() {
+                use std::io::{Seek, SeekFrom};
+                let offset = i64::try_from(state.buffer.len()).expect("read buffer fits host offset");
+                state.buffer.clear();
+                if let Err(error) = file.seek(SeekFrom::Current(-offset)) {
+                    return FileTrapTerminal::Return(crate::reply::selected_error_posix(io_error_to_posix(&error)));
+                }
+            }
             let mut remainder = bytes.as_slice();
             while !remainder.is_empty() {
                 if token.is_cancelled() {

@@ -2423,6 +2423,7 @@ impl YieldingBifContinuation for OpenContinuation {
                     self.seen_mode = true;
                     if let Some(atom) = context.atom_identity(head)? {
                         match atom.as_str() {
+                            "read_ahead" => self.flags.read_ahead = Some(RegionSetNumber::Small(64 * 1024)),
                             "read" => self.flags.read = true,
                             "write" => self.flags.write = true,
                             "append" => self.flags.append = true,
@@ -2432,6 +2433,15 @@ impl YieldingBifContinuation for OpenContinuation {
                             "skip_type_check" => self.flags.skip_type_check = true,
                             _ => {},
                         }
+                    }
+                    if context.tuple_arity(head)? == Some(2) {
+                        let tag = context.retain_tuple_element(head, 0)?;
+                        let value = context.retain_tuple_element(head, 1)?;
+                        if context.atom_identity(tag)?.is_some_and(|atom| atom.as_str() == "read_ahead") {
+                            self.flags.read_ahead = context.number(value)?;
+                        }
+                        context.release_root(tag)?;
+                        context.release_root(value)?;
                     }
                     context.release_root(head)?;
                 }
