@@ -359,9 +359,9 @@ pub(crate) fn selected_open(
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) => {
-            return FileTrapTerminal::Return(crate::reply::selected_error_posix(io_error_to_posix(
-                &error,
-            )));
+            return FileTrapTerminal::Return(crate::reply::selected_error_posix(
+                io_error_to_posix(&error),
+            ));
         }
     };
     if cancel.is_cancelled() {
@@ -376,7 +376,7 @@ pub(crate) fn selected_open(
     }
     // The wrapper traverses the original list only after native open succeeds.
     if !proper_modes {
-        return FileTrapTerminal::RaiseFunctionClause;
+        return FileTrapTerminal::RaiseBuildFdDataFunctionClause;
     }
     let Some(handle) = PrimFileHandle::new(file, sequential_readable, Some(owner)) else {
         return FileTrapTerminal::Return(crate::reply::selected_error_posix(PosixError::Einval));
@@ -389,4 +389,59 @@ pub(crate) fn selected_open(
         FileReply::atom("prim_file"),
         FileReply::resource(handle.into_resource_ref()),
     ])))
+}
+
+pub(crate) enum SelectedHandleRequest {
+    Close(Arc<PrimFileHandle>),
+    Write(Arc<PrimFileHandle>, Vec<u8>),
+}
+
+/// Serialize native descriptor effects with close and the owner-down hook.
+pub(crate) fn selected_handle_io(
+    request: SelectedHandleRequest,
+    token: dreamvm_resources::CancelToken,
+) -> crate::trap::FileTrapTerminal {
+    use crate::trap::{FileReply, FileTrapTerminal};
+    use std::io::{ErrorKind, Write};
+    let reply = match request {
+        SelectedHandleRequest::Close(handle) => {
+            if token.is_cancelled() {
+                FileReply::error_named("closed")
+            } else if handle.force_close() {
+                FileReply::ok()
+            } else {
+                crate::reply::selected_error_posix(PosixError::Einval)
+            }
+        }
+        SelectedHandleRequest::Write(handle, bytes) => {
+            let mut guard = handle.file_ref().lock().expect("file write lock poisoned");
+            let Some(file) = guard.as_mut() else {
+                return FileTrapTerminal::Return(crate::reply::selected_error_posix(
+                    PosixError::Einval,
+                ));
+            };
+            let mut remainder = bytes.as_slice();
+            while !remainder.is_empty() {
+                if token.is_cancelled() {
+                    return FileTrapTerminal::Return(FileReply::error_named("closed"));
+                }
+                match file.write(remainder) {
+                    Ok(0) => {
+                        return FileTrapTerminal::Return(crate::reply::selected_error_posix(
+                            io_error_to_posix(&std::io::Error::from(ErrorKind::WriteZero)),
+                        ));
+                    }
+                    Ok(written) => remainder = &remainder[written..],
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        return FileTrapTerminal::Return(crate::reply::selected_error_posix(
+                            io_error_to_posix(&error),
+                        ));
+                    }
+                }
+            }
+            FileReply::ok()
+        }
+    };
+    FileTrapTerminal::Return(reply)
 }

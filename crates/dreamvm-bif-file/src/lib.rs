@@ -100,6 +100,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         ops::bif_file_native_name_encoding_0_selected_shim as *const (),
         selected::pread3_selected_shim as *const (),
         selected::prim_file_open_selected_shim as *const (),
+        selected::prim_file_close_selected_shim as *const (),
+        selected::prim_file_write_selected_shim as *const (),
         selected::prim_file_set_cwd_selected_shim as *const (),
         selected::prim_file_delete_selected_shim as *const (),
         selected::prim_file_make_dir_selected_shim as *const (),

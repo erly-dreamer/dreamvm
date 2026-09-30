@@ -539,3 +539,11 @@ hook closes the file on process death. Cancellation discards the unpublished
 file or descriptor, and worker refusal precedes filesystem effects. Mode-prefix
 translation preserves native filesystem-error precedence before the wrapper's
 improper-list failure. Other handle-operation producer gaps remain separate.
+
+Selected `close/1` and `write/2` project the same descriptor resource and
+controlling identity before admitting dirty work. Writes retain bounded-rooted
+iodata collection, including rejection of integer top-level values and improper
+integer tails. Close, write, and owner-down cleanup serialize on the descriptor's
+existing pending-close mutex. The improper open-mode terminal carries the
+`prim_file:build_fd_data/5` synthetic frame through the existing owned-exception
+cohort boundary. Sequential read and read-ahead buffer closure remains pending.
