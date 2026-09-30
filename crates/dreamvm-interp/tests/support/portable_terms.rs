@@ -15,16 +15,12 @@ pub fn integer(value: i64) -> Term {
     }
 }
 
-pub fn cons(head: Term, tail: Term) -> Term {
-    match tail {
-        Term::List { mut elements, tail } => {
-            elements.insert(0, head);
-            Term::List { elements, tail }
-        }
-        tail => Term::List {
-            elements: vec![head],
-            tail: Box::new(tail),
-        },
+pub fn cons(head: Term, mut tail: Term) -> Term {
+    if let Term::List { elements, .. } = &mut tail {
+        elements.insert(0, head);
+        tail
+    } else {
+        Term::List { elements: vec![head], tail: Box::new(tail) }
     }
 }
 

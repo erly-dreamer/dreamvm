@@ -11,6 +11,7 @@
          deopt_call_add/2, send_msg/2, recv_one/0, spawn_child/0,
          do_gc/0, do_nothing_exit/0]).
 -export([enable_receive_trace/2, enable_send_trace/2]).
+-export([open_ip_tracer/1, ip_tracer_owner/0, send_via_ip_tracer/3]).
 -export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
 
 %% Used for return_to and call tracing.
@@ -100,3 +101,17 @@ do_nothing_exit() ->
 do_gc() ->
     erlang:garbage_collect(),
     ok.
+
+%% Keep the driver owned by a live process after the setup caller returns.
+open_ip_tracer(Owner) ->
+    Port = open_port({spawn, "trace_ip_drv 0 200 2"}, [eof]),
+    true = erlang:port_connect(Port, Owner),
+    true = unlink(Port),
+    Port.
+
+ip_tracer_owner() ->
+    receive stop -> ok end.
+
+send_via_ip_tracer(To, Msg, Port) ->
+    1 = erlang:trace(self(), true, [send, {tracer, Port}]),
+    send_msg(To, Msg).

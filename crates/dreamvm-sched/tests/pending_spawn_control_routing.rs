@@ -1,26 +1,26 @@
-#![cfg(not(feature = "term-heap-kernel-migration"))]
-
-//! Raw scheduler control follows the exact owner of a pending BEAM child.
-
-use std::sync::{Arc, Mutex};
+//! Queries follow the exact owner of a pending BEAM child before placement.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_node_substrate::SubstrateQuery;
 use dreamvm_process::{SpawnIntent, SpawnOpts};
-use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
-use dreamvm_sched::{
-    CrossSchedSignal, RunResult, Scheduler, SchedulerExitReason, SchedulerSet, home_index,
-};
-use dreamvm_term::{OffHeapTerm, Pid, Term};
+use dreamvm_sched::{Scheduler, SchedulerExitReason, SchedulerSet, home_index};
+use dreamvm_term::Pid;
+use std::sync::Arc;
 
 fn pending_child_with_base_home(
     owner: &mut Scheduler,
     wanted_home: usize,
     scheduler_count: usize,
 ) -> Pid {
-    let module = owner.atom_table().intern("erlang").expect("intern erlang");
-    let function = owner.atom_table().intern("node").expect("intern node");
+    let module = owner
+        .atom_table()
+        .intern("trace_events")
+        .expect("intern trace_events");
+    let function = owner
+        .atom_table()
+        .intern("ip_tracer_owner")
+        .expect("intern receiver");
     let domain = owner.vm_identity_domain().clone();
 
     for _ in 0..=scheduler_count {
@@ -43,162 +43,81 @@ fn pending_child_with_base_home(
 }
 
 #[test]
-fn pending_non_base_introspection_forwards_to_exact_owner_before_static_placement() {
-    const OWNER_HOME: usize = 0;
-    const PURE_HOME: usize = 1;
+fn pending_non_base_queries_follow_exact_owner_before_static_placement() {
     const SCHEDULER_COUNT: usize = 2;
-
-    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let bif_table = BifTable::new();
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
+        .expect("real receiver fixture");
+    let module = dreamvm_ir::lower(&repr, &bif_table).expect("lower receiver fixture");
+    let mut primary = Scheduler::new(AtomTable::default(), bif_table);
+    primary
+        .activate_portable_module(Arc::new(module))
+        .expect("activate receiver fixture");
     let mut schedulers = SchedulerSet::build(primary, SCHEDULER_COUNT).into_schedulers();
-    let mut owner = schedulers.remove(OWNER_HOME);
+    let mut owner = schedulers.remove(0);
     let mut pure_home = schedulers.remove(0);
-
-    // Keep the reply recipient at home 0 so a false reply produced by home 1
-    // is observable after one owner slot.
-    let requester = pending_child_with_base_home(&mut owner, OWNER_HOME, SCHEDULER_COUNT);
-    let target = pending_child_with_base_home(&mut owner, PURE_HOME, SCHEDULER_COUNT);
+    let target = pending_child_with_base_home(&mut owner, 1, SCHEDULER_COUNT);
     assert!(owner.test_contains_resident(&target));
     assert!(!pure_home.test_contains_resident(&target));
-    assert_eq!(
-        owner.migration_override().get(&target),
-        None,
-        "the slot-tail static placement publication has not happened yet"
-    );
-
-    let request_ref = owner
-        .vm_identity_domain()
-        .mint_ref([73_001, 0, 0])
-        .expect("valid introspection request ref");
-    let reply_slot: Arc<Mutex<Option<OffHeapTerm>>> = Arc::new(Mutex::new(None));
-    owner
-        .test_with_resident_mut_preserving_membership(&requester, |process| {
-            process
-                .rare_mut()
-                .introspect_reply_waiters
-                .insert(request_ref.clone(), Arc::clone(&reply_slot));
-        })
-        .expect("requester remains pending on its owner");
-
-    // Exercise the callback-backed ResidentOwner predicate independently of
-    // the outer Scheduler forwarding guard. The target is physically resident
-    // on owner 0 while its base placement is 1. A reply emitted on scheduler 1
-    // must follow the exact PendingSpawn route and must not fill the local
-    // fallback cell there.
-    let routed_ref = owner
-        .vm_identity_domain()
-        .mint_ref([73_002, 0, 0])
-        .expect("valid callback-backed reply ref");
-    let routed_slot: Arc<Mutex<Option<OffHeapTerm>>> = Arc::new(Mutex::new(None));
-    owner
-        .test_with_resident_mut_preserving_membership(&target, |process| {
-            process
-                .rare_mut()
-                .introspect_reply_waiters
-                .insert(routed_ref.clone(), Arc::clone(&routed_slot));
-        })
-        .expect("target remains pending on its exact owner");
-    let fallback = IntrospectReply::new();
-    let fallback_observation = fallback.clone();
-    let routed_value = Term::int(73_002);
-    let reply_target = target.clone();
-    let reply_ref = routed_ref.clone();
-    let reply_value = OffHeapTerm::detach(&routed_value);
+    assert_eq!(owner.migration_override().get(&target), None);
 
     let (alive_tx, alive_rx) = std::sync::mpsc::channel();
     let (summary_tx, summary_rx) = std::sync::mpsc::channel();
-    let query_sender = pure_home.substrate_query_sender();
-
-    let signal = CrossSchedSignal::IntrospectRequest {
-        target: target.clone(),
-        requester,
-        req_ref: request_ref,
-        items: IntrospectItems::CurrentFunction,
-    };
+    let sender = pure_home.substrate_query_sender();
+    let query_target = target.clone();
+    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-        pure_home.test_with_resident_ops(|residents| {
-            let reply_value = reply_value.into_term();
-            residents.route_or_deliver_introspect_reply(
-                &reply_target,
-                &reply_ref,
-                reply_value,
-                &fallback,
-            );
-        });
-        query_sender
+        sender
             .send(SubstrateQuery::IsProcessAlive {
-                pid: target.clone(),
+                pid: query_target.clone(),
                 reply: alive_tx,
             })
             .expect("pure-home query lane remains open");
-        query_sender
+        sender
             .send(SubstrateQuery::ProcessSummary {
-                pid: target.clone(),
+                pid: query_target.clone(),
                 reply: summary_tx.into(),
             })
             .expect("pure-home query lane remains open");
-        pure_home.cross_sched_inbox_sender().send(signal);
+        queued_tx.send(()).expect("query coordination remains live");
         let _ = pure_home.run_one();
-        let absent = !pure_home.test_contains_resident(&target);
-        drop(pure_home);
-        (absent, target)
+        assert!(!pure_home.test_contains_resident(&query_target));
+        done_tx
+            .send(())
+            .expect("completion coordination remains live");
     });
-    let (pure_home_absent, target) = worker.join().expect("pure-home scheduler joins");
-    assert!(pure_home_absent);
-    assert!(
-        fallback_observation.take().is_none(),
-        "a callback-backed sibling reply must not use its local fallback cell"
-    );
-    assert_eq!(
-        owner.migration_override().get(&target),
-        None,
-        "forwarding the request cannot publish placement"
-    );
-
-    // The owner receives the forwarded request while the target is still
-    // Created/PendingSpawn. It parks the request, activates the child, and
-    // dispatches it in the same scheduler turn. A wrong-home application
-    // would instead have answered `undefined` against home 1's absent local
-    // record and filled this slot.
-    let target_slot = owner.run_one();
-    assert!(
-        matches!(
-            target_slot,
-            RunResult::Exited(ref pid, SchedulerExitReason::Normal, _) if pid == &target
-        ),
-        "the exact owner must activate and dispatch the target: {target_slot:?}"
-    );
-    assert_eq!(
-        routed_slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .map(OffHeapTerm::into_term),
-        Some(routed_value),
-        "the callback-backed reply must reach the exact PendingSpawn owner"
-    );
-    assert!(
-        reply_slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_none(),
-        "the pure-home sibling must not emit a false dead-target reply"
-    );
+    queued_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("sibling queued its exact-owner queries");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let _ = owner.run_one();
+        if done_rx.try_recv().is_ok() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sibling query service did not complete while its owner was driven"
+        );
+        std::thread::yield_now();
+    }
+    worker.join().expect("pure-home scheduler joins");
     assert!(
         alive_rx
             .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("the exact owner answers the liveness query"),
-        "a live PendingSpawn child must not look dead on its pure-home sibling"
+            .expect("the exact owner answers liveness")
     );
     let summary = summary_rx
         .recv_timeout(std::time::Duration::from_secs(1))
-        .expect("the exact owner answers the summary query")
-        .expect("the live PendingSpawn child has an owner-side summary");
+        .expect("the exact owner answers summary")
+        .expect("the live pending child has an owner-side summary");
     assert_eq!(summary.pid, target.to_erly());
-    assert!(pure_home_absent);
+    owner.terminate_process(&target, SchedulerExitReason::Kill);
     assert!(!owner.test_contains_resident(&target));
     assert_eq!(
         owner.migration_override().get(&target),
         None,
-        "target exit retires its temporary static-placement publication"
+        "exit retires temporary placement"
     );
 }

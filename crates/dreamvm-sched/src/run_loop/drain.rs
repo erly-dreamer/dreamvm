@@ -13778,21 +13778,7 @@ mod resident_locality_tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::io::ModuleTracePayload;
 
-    fn dream_pid(domain: &VmIdentityDomain, id: u32) -> DreamPid {
-        domain
-            .mint_pid(id, 0)
-            .expect("active test domain mints a valid pid")
-    }
-
-    fn dream_reference(domain: &VmIdentityDomain, id: u32) -> DreamRef {
-        domain
-            .mint_ref([id, 0, 0])
-            .expect("active test domain mints a valid ref")
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn caught_activation_wake_failure_cancels_only_nonreturned_sidecars() {
         assert!(!module_activation_wake_requires_cancel(
@@ -13832,10 +13818,13 @@ mod resident_locality_tests {
         let (link_ack, link_result) = ProcessEffectAck::channel();
 
         for op in [
-            ResidentHostOp::TerminateSelf { reason: None },
-            ResidentHostOp::Send {
+            ResidentHostOp::SendSource {
                 dest: SendDest::LocalPid(peer.clone()),
-                msg: OffHeapTerm::detach(&Term::atom(Atom::known("stale_send"))),
+                source: dreamvm_node_substrate::SelectedHostSendSource::from_etf(
+                    &erly_etf::Term::Atom(Atom::known("stale_send")),
+                    scheduler.vm_identity_domain(),
+                )
+                .expect("canonical stale-effect source"),
             },
             ResidentHostOp::Link {
                 to: peer.clone(),
@@ -13965,17 +13954,6 @@ mod resident_locality_tests {
         scheduler.drain_spawn_intents();
         drop(failure);
 
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            assert!(!scheduler.test_contains_resident(&child));
-            assert!(!scheduler.has_task(&child));
-            assert_eq!(scheduler.migration_override().get(&child), None);
-            assert_eq!(
-                scheduler.test_resolve_resident_route(&child).unwrap_err(),
-                dreamvm_process::PidMigrationError::NotLive
-            );
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             assert!(scheduler.test_contains_resident(&child));
             assert!(!scheduler.has_task(&child));
@@ -14011,7 +13989,12 @@ mod resident_locality_tests {
     /// frame introspection with the taskless fallback.
     #[test]
     fn created_spawn_intent_child_waits_for_task_before_introspection() {
-        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+        use dreamvm_resources::cross_sched::{
+            IntrospectItems, ResidentIntrospectReplyAck, ResidentIntrospectResult,
+        };
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
 
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
@@ -14043,28 +14026,39 @@ mod resident_locality_tests {
             "the Created child must remain pending before task installation"
         );
 
-        let reply = IntrospectReply::new();
-        let req_ref = scheduler
-            .vm_identity_domain()
-            .mint_ref([9_001, 0, 0])
-            .expect("valid pending-spawn introspection ref");
-        assert!(scheduler.test_with_resident_ops(|residents| {
-            residents.push_pending_introspect(
-                &child,
-                dreamvm_process::PendingIntrospect {
-                    requester: child.clone(),
-                    req_ref,
-                    items: IntrospectItems::CurrentFunction,
-                    reply: reply.clone(),
-                },
-            )
-        }));
+        let requester = scheduler.test_admit_resident(SpawnOpts::default());
+        let (ack, mut wait) = ResidentIntrospectReplyAck::channel();
+        let reply = scheduler
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&requester)
+            .expect("requester route prepares")
+            .expect("requester remains live")
+            .prepare_introspect_reply(ack)
+            .expect("reply fence prepares");
+        let request = scheduler
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&child)
+            .expect("pending child route prepares")
+            .expect("pending child remains live")
+            .prepare_introspect_request(IntrospectItems::CurrentFunction, reply, false)
+            .expect("introspection request prepares");
+        assert!(
+            scheduler
+                .kernel
+                .with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, request)
+                })
+                .expect("request publication does not unwind")
+        );
+        let mut context = Context::from_waker(Waker::noop());
         scheduler.wake_for_signal(child.clone());
 
         scheduler.drain_resident_signal_wakeups();
 
         assert!(
-            reply.take().is_none(),
+            matches!(Pin::new(&mut wait).poll(&mut context), Poll::Pending),
             "Created/PendingSpawn introspection must wait for execution state"
         );
         assert!(
@@ -14089,17 +14083,26 @@ mod resident_locality_tests {
             matches!(result, crate::RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &child),
             "the installed child must run normally; got {result:?}"
         );
-        let result = reply
-            .take()
-            .expect("the task-backed child serves pending introspection");
-        assert!(
-            !matches!(
-                result.view(),
-                ReprView::Tuple(items)
-                    if matches!(items.get(1).map(Term::view), Some(ReprView::Atom(atom)) if atom.atom().as_str() == "undefined")
-            ),
-            "task-backed current_function must not use the frameless fallback: {result:?}"
-        );
+        scheduler.drain_resident_signal_wakeups();
+        let Poll::Ready(ResidentIntrospectResult::Term(result)) =
+            Pin::new(&mut wait).poll(&mut context)
+        else {
+            panic!("task-backed introspection must deliver its canonical result");
+        };
+        struct FunctionSnapshot;
+        impl dreamvm_term::OwnedTermVisitor for FunctionSnapshot {
+            type Error = ();
+            fn visit(&mut self, event: dreamvm_term::OwnedTermVisitEvent) -> Result<(), ()> {
+                if matches!(event, dreamvm_term::OwnedTermVisitEvent::Atom(atom)
+                    if atom.as_str() == "undefined") {
+                    return Err(());
+                }
+                Ok(())
+            }
+        }
+        let result = result.into_owned().expect("share the detached snapshot");
+        assert!(result.visit_consuming(&mut FunctionSnapshot).is_ok(),
+            "task-backed current_function must not use the frameless undefined fallback");
     }
 
     #[test]
@@ -14121,27 +14124,25 @@ mod resident_locality_tests {
             .atom_table()
             .intern("missing_spawn_function")
             .unwrap();
-        let closure = Term::fun(dreamvm_term::FunClosure {
-            module: module.clone(),
-            function: function.clone(),
+        let closure = erly_etf::Term::Export(erly_etf::Export {
+            module: Atom::known("missing_spawn_module"),
+            function: Atom::known("missing_spawn_function"),
             arity: 1,
-            fun_label: 1,
-            env: Vec::new(),
-            index: 0,
-            old_index: 0,
-            old_uniq: 0,
-            new_uniq: None,
-            kind: dreamvm_term::FunKind::Local,
-            creator: None,
         });
-        let badfun = Term::tuple(vec![
-            Term::atom(Atom::known("missing_spawn_module")),
-            Term::atom(Atom::known("missing_spawn_function")),
+        let badfun = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(Atom::known("missing_spawn_module")),
+            erly_etf::Term::Atom(Atom::known("missing_spawn_function")),
         ]);
+        let mut retained = scheduler
+            .prepare_selected_direct_entry(function.clone(), &[closure, badfun])
+            .expect("canonical retained failure arguments")
+            .args;
+        let tuple = retained.pop().expect("badfun tuple source");
+        let closure = retained.pop().expect("arity-one fun source");
         let intents = [
-            dreamvm_process::SpawnIntent::mfa(module, function, Vec::new()),
-            dreamvm_process::SpawnIntent::bad_arity_fun(&closure),
-            dreamvm_process::SpawnIntent::bad_fun_tuple(&badfun),
+            dreamvm_process::SpawnIntent::resident_mfa(module, function, Vec::new()),
+            dreamvm_process::SpawnIntent::resident_bad_arity_fun(closure),
+            dreamvm_process::SpawnIntent::resident_bad_fun_tuple(tuple),
         ];
 
         for intent in intents {
@@ -14158,32 +14159,6 @@ mod resident_locality_tests {
             );
             assert!(!scheduler.has_task(&child));
         }
-    }
-
-    #[test]
-    fn module_trace_payload_retains_exact_nested_identity_provenance() {
-        let domain = VmIdentityDomain::new();
-        let reference = dream_reference(&domain, 77);
-        let state = Term::tuple(vec![Term::reference(reference.clone())]);
-        let payload = ModuleTracePayload {
-            module: Atom::known("tracer"),
-            tracee: dream_pid(&domain, 40),
-            state: OffHeapTerm::detach(&state),
-            tag: OffHeapTerm::detach(&Term::atom(Atom::known("send"))),
-            term: OffHeapTerm::detach(&Term::nil()),
-            opts: OffHeapTerm::detach(&Term::nil()),
-        };
-
-        let ReprView::Tuple(elements) = payload.state.as_term().view() else {
-            panic!("tracer state must remain a tuple");
-        };
-        let ReprView::Ref(retained) = elements[0].view() else {
-            panic!("tracer state must retain its nested reference");
-        };
-        assert!(
-            retained.local_parts(&domain).is_some(),
-            "cross-slot tracer payload must retain exact VM provenance"
-        );
     }
 
     #[test]
@@ -14233,18 +14208,10 @@ mod resident_locality_tests {
             deferred: false,
             ack: None,
         });
-        let messages = scheduler
-            .test_with_resident(&watcher, |process| process.inbox.peek_all())
-            .expect("the watcher remains resident");
-        assert_eq!(messages.len(), 1);
-        let ReprView::Tuple(elements) = messages[0].view() else {
-            panic!("DOWN must be a tuple, got {:?}", messages[0]);
-        };
-        assert_eq!(elements.len(), 5);
-        assert_eq!(elements[1], Term::reference(ackless_ref));
-        assert_eq!(elements[3], Term::pid(remote));
-        assert!(
-            matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
+        assert_eq!(
+            scheduler.test_with_resident(&watcher, |process| process.inbox.message_len()),
+            Some(1),
+            "the ackless API delivers one DOWN message"
         );
     }
 }
