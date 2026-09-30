@@ -297,11 +297,13 @@ fn bif_self_selected<'call>(
     }
 }
 
-/// Report the running interpreter's compiled build capabilities.
+/// Read runtime capabilities, supported versions, and CPU topology.
 ///
 /// For example, `erlang:system_info(debug_compiled)` reports whether runtime
 /// invariant assertions are compiled into the interpreter, including custom
 /// Cargo profiles that configure assertions independently of optimization.
+/// `system_info({cpu_topology, defined})` reads the configured hierarchy;
+/// `system_flag(cpu_topology, undefined)` resets it to host detection.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erlang", name = "system_info", arity = 1, cost = 1, wants_process = true)]
 fn bif_system_info_selected<'call>(
@@ -311,18 +313,29 @@ fn bif_system_info_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     use dreamvm_process::process_bif::{SelectedSystemInfoQuery as Query, SelectedCpuTopologyQuery as Cpu};
+    use dreamvm_process::process_bif::SelectedSystemInfoIdentityQuery as Identity;
     if process.current_pid() != Some(caller) {
         return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
     }
     let query = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(Some(key))) => match key.as_str() {
+            "otp_release" => Query::Identity(Identity::OtpRelease),
+            "system_version" => Query::Identity(Identity::SystemVersion),
+            "version" => Query::Identity(Identity::ErtsVersion),
+            "driver_version" => Query::Identity(Identity::DriverVersion),
+            "nif_version" => Query::Identity(Identity::NifVersion),
+            "machine" => Query::Identity(Identity::Machine),
+            "wordsize" => Query::Identity(Identity::InternalWordSize),
+            "wordsize_internal" | "wordsize_external" => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
             "build_type" => Query::BuildType,
             "emu_type" => Query::EmulatorType,
             "emu_flavor" => Query::EmulatorFlavor,
             "debug_compiled" => Query::DebugCompiled,
             "lock_checking" => Query::LockChecking,
             "cpu_topology" => Query::CpuTopology(Cpu::Used),
-            "defined_cpu_topology" => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+            "defined_cpu_topology" | "cpu_topology_used" | "cpu_topology_detected" | "cpu_topology_defined" => {
+                return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+            }
             // The generic and VM-owned reader is unfinished. This producer is
             // extended in place when that authority is closed; no raw fallback.
             _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
@@ -332,6 +345,15 @@ fn bif_system_info_selected<'call>(
                 let Some(arity) = value.tuple_arity()? else { return Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(Err(ExceptionSpec::Badarg)); };
                 if arity == 0 { return Ok(Err(ExceptionSpec::Badarg)); }
                 let head = value.with_tuple_element(0, |head| head.as_atom())?;
+                if matches!(head, Some(Ok(Some(ref atom))) if atom.as_str() == "wordsize") {
+                    if arity != 2 { return Ok(Err(ExceptionSpec::Badarg)); }
+                    return Ok(match value.with_tuple_element(1, |selector| selector.as_atom())? {
+                        Some(Ok(Some(atom))) if atom.as_str() == "internal" => Ok(Query::Identity(Identity::InternalWordSize)),
+                        Some(Ok(Some(atom))) if atom.as_str() == "external" => Ok(Query::Identity(Identity::ExternalWordSize)),
+                        Some(Ok(_)) => Err(ExceptionSpec::Badarg),
+                        _ => Err(ExceptionSpec::RustPanic),
+                    });
+                }
                 if !matches!(head, Some(Ok(Some(ref atom))) if atom.as_str() == "cpu_topology") {
                     return Ok(Err(ExceptionSpec::RustPanic));
                 }

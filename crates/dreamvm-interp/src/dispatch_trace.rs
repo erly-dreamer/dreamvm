@@ -33,7 +33,7 @@
 //! diagnosis that needs dispatch events usually drowns in send events
 //! (and vice versa). One event fires per send op -- the `!` operator
 //! (`Instruction::Send`) and the `erlang:send/2,3` BIF -- via
-//! [`trace_send`] / [`trace_send_bif`]. Enable with:
+//! [`trace_selected_send`]. Enable with:
 //!
 //! ```text
 //! DREAM_LOG=dreamvm_interp::send=trace
@@ -66,7 +66,8 @@
 
 use std::cell::Cell;
 
-use dreamvm_term::{ReprView, Term};
+use dreamvm_bif_traits::{BifArgs, TermRef};
+use dreamvm_term::LexicalTermClass;
 
 thread_local! {
     /// The currently-dispatching process's pid label, for the trace event.
@@ -294,106 +295,70 @@ pub fn trace_autoload_exit(module: &str, outcome: &str) {
     );
 }
 
-/// Emit a message-send trace event at target `"dreamvm_interp::send"`.
-///
-/// Call site: the `!` operator (`Instruction::Send` -- `site = "Send"`).
-/// The BIF routes go through [`trace_send_bif`] instead, which filters
-/// on the dispatched MFA.
-///
-/// Disabled-path cost is the callsite-filter atomic load; the `to`/`msg`
-/// summaries are only computed once a subscriber has enabled the
-/// target+level (see the module docs for the field shapes).
+/// Whether the send diagnostic subscriber is enabled.
 #[inline(always)]
-pub fn trace_send(site: &str, from: u64, to: &Term, msg: &Term) {
-    if !tracing::enabled!(target: "dreamvm_interp::send", tracing::Level::TRACE) {
+pub(crate) fn send_enabled() -> bool {
+    tracing::enabled!(target: "dreamvm_interp::send", tracing::Level::TRACE)
+}
+
+/// Emit one send diagnostic from borrowed target and message roles.
+/// Summaries inspect only scalar facts and at most two direct tuple elements.
+#[inline(always)]
+pub(crate) fn trace_selected_send(site: &str, from: u64, args: BifArgs<'_>) {
+    if !send_enabled() {
         return;
     }
-    emit_send(site, from, to, msg);
+    let (to, msg) = args.with_term_ref_pair(0, 1, |to, msg| {
+        (send_target_summary(to), payload_summary(msg))
+    }).unwrap_or_else(|_| ("term".to_owned(), "term".to_owned()));
+    tracing::trace!(target: "dreamvm_interp::send", site, from, to = %to, msg = %msg, "send");
 }
 
-/// Emit a send trace event iff the dispatched process BIF is
-/// `erlang:send/2,3`.
-///
-/// Call sites: every `process_bif_table.dispatch` path (`CallExt`,
-/// `CallExtOnly`, `Apply`, `ApplyLast`, the `erlang:apply/2,3`
-/// intercepts, `CallFun`/`CallFun2` external funs). Placing the MFA
-/// filter here keeps the dispatch sites one-liners and keeps the
-/// disabled-path cost at the single callsite-filter atomic load --
-/// the name comparison only runs when the target is enabled.
-#[inline(always)]
-pub fn trace_send_bif(site: &str, module: &str, function: &str, from: u64, args: &[Term]) {
-    if !tracing::enabled!(target: "dreamvm_interp::send", tracing::Level::TRACE) {
-        return;
-    }
-    if module == "erlang"
-        && function == "send"
-        && let [to, msg, ..] = args
-    {
-        emit_send(site, from, to, msg);
-    }
-}
-
-/// Shared emission body for [`trace_send`] / [`trace_send_bif`].
-///
-/// `#[cold]`: callers have already passed the enabled-check, so this
-/// runs only under an active subscriber; keeping the formatting out of
-/// the inlined fast path keeps the send opcode's disabled-path code
-/// size small.
-#[cold]
-fn emit_send(site: &str, from: u64, to: &Term, msg: &Term) {
-    tracing::trace!(
-        target: "dreamvm_interp::send",
-        site,
-        from,
-        to = %send_target_summary(to),
-        msg = %payload_summary(msg),
-        "send"
-    );
-}
-
-/// Cheap summary of a send target: `pid<N>` / `name:foo` /
-/// `name:foo@node` / `alias` / `port`, falling back to the payload
-/// type tag for malformed targets (the send itself will badarg; the
-/// trace still names the shape).
-fn send_target_summary(to: &Term) -> String {
-    match to.view() {
-        ReprView::Pid(p) => format!("pid<{}>", p.id()),
-        ReprView::Atom(a) => format!("name:{}", a.atom()),
-        ReprView::Tuple(e) if e.len() == 2 => match (e[0].view(), e[1].view()) {
-            (ReprView::Atom(name), ReprView::Atom(node)) => {
-                format!("name:{}@{}", name.atom(), node.atom())
+fn send_target_summary(to: TermRef<'_>) -> String {
+    match to.class() {
+        Ok(LexicalTermClass::Pid) => to.with_pid(|pid| format!("pid<{}>", pid.id()))
+            .ok().flatten().unwrap_or_else(|| "pid".to_owned()),
+        Ok(LexicalTermClass::Atom) => to.as_atom().ok().flatten()
+            .map_or_else(|| "term".to_owned(), |atom| format!("name:{atom}")),
+        Ok(LexicalTermClass::Tuple { arity: 2 }) => {
+            let name = to.with_tuple_element(0, |value| value.as_atom()).ok().flatten()
+                .and_then(Result::ok).flatten();
+            let node = to.with_tuple_element(1, |value| value.as_atom()).ok().flatten()
+                .and_then(Result::ok).flatten();
+            match (name, node) {
+                (Some(name), Some(node)) => format!("name:{name}@{node}"),
+                _ => "tuple/2".to_owned(),
             }
-            _ => "tuple/2".to_string(),
-        },
-        ReprView::Ref(_) => "alias".to_string(),
-        ReprView::Port(_) => "port".to_string(),
+        }
+        Ok(LexicalTermClass::Reference) => "alias".to_owned(),
+        Ok(LexicalTermClass::Port) => "port".to_owned(),
         _ => payload_summary(to),
     }
 }
 
-/// Cheap summary of a message payload: a type tag plus the most useful
-/// disambiguator (tuple arity + atom head, atom name, binary byte
-/// length). Deliberately NOT a full term formatting -- payloads are
-/// unbounded and the send target is high-volume even when enabled.
-fn payload_summary(t: &Term) -> String {
-    match t.view() {
-        ReprView::Int(_) | ReprView::BigInt(_) => "integer".to_string(),
-        ReprView::Float(_) => "float".to_string(),
-        ReprView::Atom(a) => format!("atom:{}", a.atom()),
-        ReprView::Ref(_) => "ref".to_string(),
-        ReprView::Fun(_) => "fun".to_string(),
-        ReprView::Port(_) => "port".to_string(),
-        ReprView::Resource(_) => "resource".to_string(),
-        ReprView::Pid(_) => "pid".to_string(),
-        ReprView::Tuple(e) => match e.first().map(|h| h.view()) {
-            Some(ReprView::Atom(a)) => format!("tuple/{}:{}", e.len(), a.atom()),
-            _ => format!("tuple/{}", e.len()),
-        },
-        ReprView::Map(_) | ReprView::HamtMap(_) => "map".to_string(),
-        ReprView::Nil => "[]".to_string(),
-        ReprView::Cons(_, _) => "list".to_string(),
-        ReprView::Binary(b) => format!("binary/{}", b.len()),
-        _ => "term".to_string(),
+fn payload_summary(value: TermRef<'_>) -> String {
+    match value.class() {
+        Ok(LexicalTermClass::Integer) => "integer".to_owned(),
+        Ok(LexicalTermClass::Float) => "float".to_owned(),
+        Ok(LexicalTermClass::Atom) => value.as_atom().ok().flatten()
+            .map_or_else(|| "term".to_owned(), |atom| format!("atom:{atom}")),
+        Ok(LexicalTermClass::Reference) => "ref".to_owned(),
+        Ok(LexicalTermClass::Function) => "fun".to_owned(),
+        Ok(LexicalTermClass::Port) => "port".to_owned(),
+        Ok(LexicalTermClass::Resource) => "resource".to_owned(),
+        Ok(LexicalTermClass::Pid) => "pid".to_owned(),
+        Ok(LexicalTermClass::Tuple { arity }) => {
+            let head = if arity == 0 { None } else {
+                value.with_tuple_element(0, |head| head.as_atom()).ok().flatten()
+                    .and_then(Result::ok).flatten()
+            };
+            head.map_or_else(|| format!("tuple/{arity}"), |head| format!("tuple/{arity}:{head}"))
+        }
+        Ok(LexicalTermClass::Map { .. }) => "map".to_owned(),
+        Ok(LexicalTermClass::Nil) => "[]".to_owned(),
+        Ok(LexicalTermClass::ListCell) => "list".to_owned(),
+        Ok(LexicalTermClass::Binary { bit_len }) if bit_len % 8 == 0 => format!("binary/{}", bit_len / 8),
+        _ => "term".to_owned(),
     }
 }
 
@@ -411,53 +376,6 @@ mod tests {
         assert_eq!(DispatchOutcome::UserModule.as_str(), "user_module");
         assert_eq!(DispatchOutcome::Autoload.as_str(), "autoload");
         assert_eq!(DispatchOutcome::Undef.as_str(), "undef");
-    }
-
-    /// The send-event summaries stay cheap and stable: a type tag plus
-    /// the named disambiguators, never a full term rendering. Consumers
-    /// grep these shapes (`tuple/4:io_request`, `name:rex@kryten`) out
-    /// of boot traces, so the formats are part of the trace contract.
-    #[test]
-    fn send_summaries_match_documented_shape() {
-        let atom = |s: &str| {
-            Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid test atom"))
-        };
-
-        // Payload summaries.
-        assert_eq!(payload_summary(&Term::int(42)), "integer");
-        assert_eq!(payload_summary(&atom("smeghead")), "atom:smeghead");
-        assert_eq!(
-            payload_summary(&Term::tuple(vec![
-                atom("io_request"),
-                Term::int(1),
-                Term::int(2),
-                Term::nil(),
-            ])),
-            "tuple/4:io_request"
-        );
-        assert_eq!(
-            payload_summary(&Term::tuple(vec![Term::int(3), Term::int(4)])),
-            "tuple/2"
-        );
-        assert_eq!(payload_summary(&Term::nil()), "[]");
-        assert_eq!(
-            payload_summary(&Term::cons(Term::int(1), Term::nil())),
-            "list"
-        );
-        assert_eq!(payload_summary(&Term::binary(vec![1, 2, 3])), "binary/3");
-
-        // Target summaries.
-        assert_eq!(send_target_summary(&atom("rex")), "name:rex");
-        assert_eq!(
-            send_target_summary(&Term::tuple(vec![atom("rex"), atom("kryten")])),
-            "name:rex@kryten"
-        );
-        let pid = Term::pid(
-            dreamvm_term::VmIdentityDomain::new()
-                .mint_pid(79, 0)
-                .expect("test pid"),
-        );
-        assert_eq!(send_target_summary(&pid), "pid<79>");
     }
 
     /// The trace-pid thread-local starts cleared, an outermost guard

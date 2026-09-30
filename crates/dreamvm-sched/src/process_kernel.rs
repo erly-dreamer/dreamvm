@@ -30992,6 +30992,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Query::CpuTopology(query) = query {
             return self.settle_running_selected_cpu_topology(task, heap_scope, call, query);
         }
+        if let Query::Identity(query) = query {
+            let plan = dreamvm_interp::prepare_system_info_identity(query).map_err(|error| {
+                use dreamvm_term::RegionSetTermBuildRejection as Rejection;
+                match error {
+                    Rejection::Allocation | Rejection::Capacity => dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation,
+                    _ => dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
+                }
+            })?;
+            let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            report_running_resident_stateless_build_retirement(built.retirement_incident, "system-info-identity");
+            task.interp.finish_direct_process_bif_return_build(call, built.built)?;
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
+        }
         // Resolve in the interpreter crate, whose assertions may differ from
         // this crate's assertions under a custom Cargo profile.
         let capability = match query {
@@ -31000,11 +31013,41 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Query::DebugCompiled => if dreamvm_interp::compiled_emulator_type() == "debug" { "true" } else { "false" },
             Query::LockChecking => "false",
             Query::CpuTopology(_) => unreachable!("CPU topology settles through its owner"),
+            Query::Identity(_) => unreachable!("version metadata settles through its prepared plan"),
         };
         let atom = erly_symbols::Atom::known(capability);
         task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
         task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
+    /// Normalize one exact retained topology through the sole CPU renderer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_cpu_topology_plan(
+        value: dreamvm_term::OwnedTerm,
+        use_detected_when_undefined: bool,
+    ) -> Result<PreparedTermBuildPlan, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let normalized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dreamvm_interp::cpu_topology::validate_cpu_topology(value)
+        }));
+        let normalized = match normalized {
+            Ok(Ok(topology)) => topology,
+            Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation)) => return Err(Failure::TerminalInstall),
+            Ok(Err(_)) => return Err(Failure::Dispatch),
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(Failure::Dispatch);
+            }
+        };
+        match normalized {
+            Some(topology) => topology.prepare_term_plan().map_err(|_| Failure::TerminalInstall),
+            None if use_detected_when_undefined => dreamvm_interp::prepare_detected_cpu_topology().map_err(|_| Failure::TerminalInstall),
+            None => PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let value = builder.atom(erly_symbols::Atom::known("undefined"))?;
+                builder.select_result(value)
+            }).map_err(|_| Failure::TerminalInstall),
+        }
     }
 
     /// Read one topology snapshot and install it before advancing the caller.
@@ -31019,22 +31062,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::process_bif::SelectedCpuTopologyQuery as Query;
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
-        let defined = vm.system_flags.read_cpu_topology(|value| {
-            if matches!(query, Query::Detected)
-                || (matches!(query, Query::Used) && value.as_atom().is_some_and(|atom| atom.as_str() == "undefined"))
-            {
-                None
-            } else {
-                Some(value.clone())
-            }
-        });
-        let built = match defined {
-            Some(value) => self.build_running_owned_value(task, heap_scope, value)?,
-            None => {
-                let plan = dreamvm_interp::prepare_detected_cpu_topology().map_err(|_| Failure::TerminalInstall)?;
-                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?
-            }
+        let plan = match query {
+            Query::Detected => dreamvm_interp::prepare_detected_cpu_topology().map_err(|_| Failure::TerminalInstall)?,
+            Query::Used | Query::Defined => vm.system_flags.read_cpu_topology(|value| {
+                Self::prepare_selected_cpu_topology_plan(value.clone(), matches!(query, Query::Used))
+            })?,
         };
+        let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
         report_running_resident_stateless_build_retirement(built.retirement_incident, "cpu-topology-read");
         task.interp.finish_direct_process_bif_return_build(call, built.built)?;
         Ok(RunningSelectedProcessBifSettlement::Continue)
@@ -31109,9 +31143,37 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )
                 })
                 .map_err(|_| Failure::RootInventory)??;
+            // Validate every authored hierarchy and entity before the prior
+            // result or the canonical override can become visible.
+            let validation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dreamvm_interp::cpu_topology::validate_cpu_topology(next.clone())
+            }));
+            let rejection = match validation {
+                Ok(Ok(_)) => None,
+                Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Badarg)) => Some(dreamvm_bif_traits::ExceptionSpec::Badarg),
+                Ok(Err(dreamvm_interp::cpu_topology::CpuTopologyValidationFailure::Allocation)) => Some(dreamvm_bif_traits::ExceptionSpec::SystemLimit),
+                Ok(Err(_)) => Some(dreamvm_bif_traits::ExceptionSpec::RustPanic),
+                Err(payload) => {
+                    crate::host_attachment::retire_panic_contained(payload);
+                    Some(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+                }
+            };
+            if let Some(spec) = rejection {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(next))) {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return self.settle_running_direct_process_bif(
+                    task, heap_scope, process_table, port_table, call,
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::Exception { spec, value: None },
+                        retained_pins: Vec::new(),
+                    }, None,
+                );
+            }
             let mut incident = false;
             let result = vm.system_flags.commit_cpu_topology_after(next, |prior| {
-                let built = self.build_running_owned_value(task, heap_scope, prior.clone())?;
+                let plan = Self::prepare_selected_cpu_topology_plan(prior.clone(), true)?;
+                let built = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
                 incident = built.retirement_incident;
                 task.interp
                     .finish_direct_process_bif_return_build(call, built.built)

@@ -198,6 +198,8 @@ mod time_units_selected;
 pub mod trace;
 mod type_tests;
 mod unicode;
+#[cfg(feature = "term-heap-kernel-migration")]
+pub mod visibility;
 pub mod vm_registries;
 mod wcwidth_ffi;
 mod zlib_deflate_ffi;
@@ -216,6 +218,9 @@ mod zlib_mod;
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
+        visibility::bif_module_loaded_1_selected_shim as *const (),
+        visibility::bif_loaded_0_selected_shim as *const (),
+        visibility::bif_check_old_code_1_selected_shim as *const (),
         seq_trace::bif_seq_trace_2_selected_shim as *const (),
         seq_trace::bif_seq_trace_info_1_selected_shim as *const (),
         seq_trace::bif_seq_trace_print_1_selected_shim as *const (),

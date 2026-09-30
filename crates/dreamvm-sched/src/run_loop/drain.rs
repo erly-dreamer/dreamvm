@@ -2758,39 +2758,11 @@ impl Scheduler {
     ///   target can serve at its own slot, but answering here avoids a wakeup
     ///   round trip because the frame scan is status-independent.
     ///
-    /// - **`process_info` snapshot or list keys for an off-slot target.** A
-    ///   `process_info(Pid, current_function | current_stacktrace | status |
-    ///   message_queue_len | ...)` (and the list form) on a target parked in
-    ///   `TrapWaiting` / `Hibernated` / `Suspended` would strand the caller: the
-    ///   request is parked onto the target and the target woken, but none of
-    ///   those statuses reaches a dispatch slot. The scheduler builds the
-    ///   snapshot from saved task state via
-    ///   [`serve_parked_introspect_from_saved_state`] and serves it here.
-    ///
-    ///   A plain `Waiting` / `Runnable` / `Running` target is left for the
-    ///   normal slot path, where it serves its live state.
-    ///
-    /// [`serve_parked_introspect_from_saved_state`]:
-    ///     dreamvm_interp::serve_parked_introspect_from_saved_state
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn serve_parked_check_process_code_requests(&mut self) {
         use dreamvm_resources::cross_sched::IntrospectItems;
 
         for pid in self.kernel.pids_with_pending_introspect() {
-            // Read the target's status to decide which non-CPC introspect
-            // requests are served off-slot here vs. left for its own slot. Only
-            // the off-slot statuses (which never reach a dispatch slot) are
-            // served from saved state; `Waiting` / `Runnable` / `Running` keep
-            // the normal target-slot path.
-            let off_slot = matches!(
-                self.kernel.with_resident(&pid, |p| p.status.clone()),
-                Some(
-                    ProcessStatus::TrapWaiting
-                        | ProcessStatus::Hibernated
-                        | ProcessStatus::Suspended
-                )
-            );
-
             let parked = self.kernel.with_resident_mut(&pid, |proc| {
                 if proc.pending_introspect_is_empty() {
                     return Vec::new();
@@ -2800,7 +2772,7 @@ impl Scheduler {
                 let mut retained = Vec::new();
                 for req in proc.drain_pending_introspect() {
                     let serve_here =
-                        matches!(req.items, IntrospectItems::CheckProcessCode(_)) || off_slot;
+                        matches!(req.items, IntrospectItems::CheckProcessCode(_));
                     if serve_here {
                         parked.push(req);
                     } else {
@@ -2818,14 +2790,11 @@ impl Scheduler {
                 continue;
             };
             for req in parked {
-                let (result, reductions) = match &req.items {
-                    IntrospectItems::CheckProcessCode(module) => {
-                        self.check_process_code_from_task(&resident_pid, module)
-                    }
-                    // Off-slot snapshot / list form: build the reply from the
-                    // saved task state without running the target.
-                    items => (self.serve_introspect_from_task(&resident_pid, items), 0),
+                let IntrospectItems::CheckProcessCode(module) = &req.items else {
+                    unreachable!("only code checks are selected for this serve point");
                 };
+                let (result, reductions) =
+                    self.check_process_code_from_task(&resident_pid, module);
                 if reductions != 0 {
                     // This serve point runs before a target slot (and also serves
                     // hibernated/suspended targets that have no slot to debit),
@@ -2857,71 +2826,6 @@ impl Scheduler {
                 });
             }
         }
-    }
-
-    /// Build a `process_info` snapshot / list reply for an OFF-SLOT parked
-    /// target (`TrapWaiting` / `Hibernated` / `Suspended`) from its saved task
-    /// state, via the shared interp builder.
-    ///
-    /// The GC counters and live reductions come from the layer-6 `Process`
-    /// (the same source the in-slot serve point uses). The `hibernated` flag
-    /// routes `current_function` / `current_location` / `current_stacktrace`
-    /// to OTP's `{erlang, hibernate, 3}` / `[]` contract for a hibernated
-    /// target (its saved frame is the resume MFA, not the BIF). A target with
-    /// no live task (a `Suspended` Rust-side process, say) degrades to the
-    /// frame-less fallback -- the same value the layer-6 BIF returns for a
-    /// non-frame-bearing process.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn serve_introspect_from_task(
-        &self,
-        pid: &DreamPid,
-        items: &dreamvm_resources::cross_sched::IntrospectItems,
-    ) -> Term {
-        // DREAM parks `erlang:hibernate/3` as `Waiting`, not as a distinct
-        // status, so a hibernated target is woken and serves at its OWN slot --
-        // it does NOT reach this off-slot drain. The marker lives on the saved
-        // interpreter state (`interp.hibernating`); read it here too so the
-        // contract holds for any future path that routes a hibernated target
-        // through this serve (a `Suspended`-while-hibernated edge, say).
-        let hibernated = self
-            .kernel
-            .with_beam_task(pid, |task| task.interp.hibernating)
-            .unwrap_or(false);
-        // Live reductions: cumulative folded counter + in-flight spend
-        // of the current slot (`SLOT_BUDGET - fcalls`, clamped), the
-        // OTP-faithful `erts_current_reductions`. The fcalls come from
-        // the saved task; a task-less target has no in-flight spend.
-        let in_flight = self
-            .kernel
-            .with_beam_task(pid, |t| {
-                (<LatencyPolicy as SchedulingPolicy>::SLOT_BUDGET as i64 - t.interp.fcalls as i64)
-                    .max(0) as u64
-            })
-            .unwrap_or(0);
-        let (gc_info, live_reductions, sensitive) = match self.kernel.with_resident(pid, |p| {
-            (
-                p.gc_info_snapshot(),
-                p.reductions.saturating_add(in_flight),
-                p.flags.sensitive,
-            )
-        }) {
-            Some((gc, reductions, sensitive)) => (Some(gc), Some(reductions), sensitive),
-            None => (None, None, false),
-        };
-
-        self.kernel
-            .with_beam_task(pid, |task| {
-                dreamvm_interp::serve_parked_introspect_from_saved_state(
-                    &task.interp,
-                    &task.module,
-                    items,
-                    gc_info.as_ref(),
-                    live_reductions,
-                    hibernated,
-                    sensitive,
-                )
-            })
-            .unwrap_or_else(|| Self::frameless_introspect_reply(items))
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]

@@ -345,6 +345,28 @@ pub enum SelectedCpuTopologyQuery {
     Defined,
 }
 
+/// Interpreter-owned version and word ABI metadata.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedSystemInfoIdentityQuery {
+    /// Major supported OTP release as a charlist.
+    OtpRelease,
+    /// Full runtime identification banner as a charlist.
+    SystemVersion,
+    /// Compatible ERTS version as a charlist.
+    ErtsVersion,
+    /// Driver ABI version as a charlist.
+    DriverVersion,
+    /// NIF ABI version as a charlist.
+    NifVersion,
+    /// BEAM emulator name as a charlist.
+    Machine,
+    /// Internal selected term word size in bytes.
+    InternalWordSize,
+    /// External host word size in bytes.
+    ExternalWordSize,
+}
+
 /// A system-information observation settled by the running owner.
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
@@ -361,6 +383,8 @@ pub enum SelectedSystemInfoQuery {
     LockChecking,
     /// Read the selected CPU topology from its canonical owner.
     CpuTopology(SelectedCpuTopologyQuery),
+    /// Read the interpreter's supported versions and term word ABI.
+    Identity(SelectedSystemInfoIdentityQuery),
 }
 
 /// One purpose-bound post-call effect selected by a lexical process BIF.
@@ -1069,6 +1093,28 @@ impl SelectedLoaderFileSource {
     }
 }
 
+/// Read-only query against the executing VM's callable code and registry.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum SelectedCodeVisibilityQuery {
+    /// Whether a module has callable current code.
+    ModuleLoaded(erly_symbols::Atom),
+    /// Enumerate visible current or old module names.
+    Loaded,
+    /// Whether the canonical registry exposes logical old code.
+    CheckOldCode(erly_symbols::Atom),
+}
+
+/// Rootless code visibility captured once for a destination-owned return build.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedCodeVisibilitySnapshot {
+    /// One validated module predicate.
+    Boolean(bool),
+    /// Sorted, unique canonical module identities.
+    Modules(Vec<erly_symbols::Atom>),
+}
+
 /// Heapless semantic process capability for one selected BIF body.
 ///
 /// Lexical arguments and the underlying [`ResidentOps`] share the slot's one
@@ -1082,6 +1128,8 @@ pub struct ProcessBifContext<'resident> {
         &'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>,
     >,
     coverage_module_loaded: Option<&'resident dyn Fn(&erly_symbols::Atom) -> Option<bool>>,
+    code_visibility: Option<&'resident dyn Fn(SelectedCodeVisibilityQuery)
+        -> Result<SelectedCodeVisibilitySnapshot, dreamvm_bif_traits::ExceptionSpec>>,
     trace_info_port_liveness: Option<&'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>>,
     trace_info_state: Option<&'resident std::sync::RwLock<dreamvm_trace::registry::SessionMap>>,
     text_ref_scheduler_count: Option<u16>,
@@ -1119,6 +1167,7 @@ impl<'resident> ProcessBifContext<'resident> {
             residents,
             local_fun_name_lookup: None,
             coverage_module_loaded: None,
+            code_visibility: None,
             text_ref_scheduler_count: None,
             trace_info_state: None,
             trace_info_port_liveness: None,
@@ -1151,6 +1200,21 @@ impl<'resident> ProcessBifContext<'resident> {
     ) -> Self {
         self.coverage_module_loaded = Some(observe);
         self
+    }
+
+    /// Borrow the exact interpreter code visibility observer for this lexical call.
+    #[doc(hidden)]
+    pub fn with_code_visibility(mut self, observe: &'resident dyn Fn(SelectedCodeVisibilityQuery)
+        -> Result<SelectedCodeVisibilitySnapshot, dreamvm_bif_traits::ExceptionSpec>) -> Self {
+        self.code_visibility = Some(observe);
+        self
+    }
+
+    /// Snapshot visibility without loading code or lending a module generation.
+    #[doc(hidden)]
+    pub fn code_visibility(&self, query: SelectedCodeVisibilityQuery)
+        -> Result<SelectedCodeVisibilitySnapshot, dreamvm_bif_traits::ExceptionSpec> {
+        self.code_visibility.ok_or(dreamvm_bif_traits::ExceptionSpec::SystemLimit)?(query)
     }
 
     /// Observe current code without loading a module or exposing its owner.
@@ -2221,6 +2285,7 @@ mod selected_atom_intern_tests {
             residents: &mut residents,
             local_fun_name_lookup: None,
             coverage_module_loaded: None,
+            code_visibility: None,
             text_ref_scheduler_count: None,
             trace_info_state: None,
             trace_info_port_liveness: None,

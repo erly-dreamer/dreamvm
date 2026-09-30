@@ -14,6 +14,13 @@ The crate owns BIF behavior and registration. It does not own bytecode
 dispatch, process scheduling, distribution driving, or the higher-level OTP
 services that call these BIFs.
 
+The selected module visibility providers live in `visibility`: `module_loaded/1`
+and `check_old_code/1` validate atom arguments, while `loaded/0` returns the
+published current and logically visible old module names. A borrowed exact
+interpreter callback supplies canonical identities; the existing native call
+builder constructs the result on the caller heap. Snapshot allocation failure
+is `system_limit`, and neither query changes code-server state.
+
 The selected `erlang:'++'/2` provider retains its lexical input roots and
 copies bounded cons chunks into the destination heap. Empty-right validation
 returns the exact retained left root; other appends preserve the right tail.
@@ -45,7 +52,27 @@ profiles. The replaced owning-Term match arms and direct tests are absent;
 the existing canonical emulator CLI probe exercises all these keys through
 real BEAM execution. OTP `erl_bif_info.c::system_info_1` defines their meaning.
 
-The generic and VM-owned `system_info/1` reader remains unfinished in the
+Version and ABI keys use the same producer and a prepared caller-heap plan:
+`otp_release`, `version`, `system_version`, `driver_version`, `nif_version`,
+`machine`, `wordsize`, and exact `{wordsize, internal | external}` tuples.
+The interpreter's pinned constants remain the single version authority.
+Internal size describes the selected execution word; external size describes
+the host word. Flattened underscore key aliases are rejected as `badarg`.
+The existing embedded version-discovery differential also reads ABI metadata.
+
+The same selected producer also admits `cpu_topology` and exact two-element
+`{cpu_topology, used | detected | defined}` queries. Used topology selects the
+canonical VM override when defined and otherwise the existing host detection
+cache. Defined reads never fabricate a detected override; detected reads ignore
+VM overrides. The topology setter validates OTP's external hierarchy grammar,
+automatic IDs, unique logical and physical entities, and NUMA consistency
+before publishing its prior-used result and replacing the retained owner.
+Readers normalize that validated owner through the same prepared-plan renderer
+used by detection. Resetting to `undefined` restores detection. The existing
+emulator CLI probe covers grammar refusal, normalization, read consistency,
+prior-used return, and reset with real BEAM execution.
+
+The remaining generic and VM-owned `system_info/1` reader is unfinished in the
 selected composition. Its valid atom and tuple query forms fail explicitly
 until the same producer is extended to close that reader. This bounded static
 family is not evidence of complete `system_info/1` compatibility, and has no

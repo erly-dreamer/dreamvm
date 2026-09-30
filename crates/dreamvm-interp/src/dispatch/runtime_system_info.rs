@@ -37,6 +37,52 @@ pub const fn compiled_emulator_type() -> &'static str {
     }
 }
 
+/// Prepare one interpreter-owned version or term word ABI answer.
+///
+/// # Errors
+/// Returns a typed planning allocation or capacity refusal before publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn prepare_system_info_identity(
+    query: dreamvm_process::process_bif::SelectedSystemInfoIdentityQuery,
+) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection> {
+    use dreamvm_process::process_bif::SelectedSystemInfoIdentityQuery as Query;
+    use dreamvm_term::PreparedTermBuildPlan;
+    let banner_parts = [
+        "DREAM ", env!("CARGO_PKG_VERSION"),
+        " -- BEAM-compatible VM (OTP-", PINNED_OTP_VERSION,
+        " compatible)\n",
+    ];
+    let text: &[&str] = match query {
+        Query::OtpRelease => &[PINNED_OTP_MAJOR],
+        Query::SystemVersion => &banner_parts,
+        Query::ErtsVersion => &[PINNED_ERTS_VERSION],
+        Query::DriverVersion => &[DRIVER_VERSION],
+        Query::NifVersion => &[NIF_VERSION],
+        Query::Machine => &["BEAM"],
+        Query::InternalWordSize | Query::ExternalWordSize => &[],
+    };
+    PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let result = if matches!(query, Query::InternalWordSize | Query::ExternalWordSize) {
+            let bytes = if matches!(query, Query::InternalWordSize) {
+                core::mem::size_of::<dreamvm_term::ExecutionWord>()
+            } else {
+                core::mem::size_of::<usize>()
+            };
+            builder.small(i64::try_from(bytes).expect("word width fits a BEAM small"))?
+        } else {
+            let mut result = builder.nil()?;
+            for part in text.iter().rev() {
+                for codepoint in part.chars().rev() {
+                    let codepoint = builder.small(i64::from(u32::from(codepoint)))?;
+                    result = builder.cons(codepoint, result)?;
+                }
+            }
+            result
+        };
+        builder.select_result(result)
+    })
+}
+
 /// The ERTS version shipped by the pinned OTP (OTP 29.0.5 -> erts-17.0.5;
 /// authority: the mise install's `releases/*/start_erl.data`, the same
 /// mapping `xtask/src/install.rs::erts_vsn_for_otp` reads when it creates
@@ -622,16 +668,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
     let tuple = |elems: Vec<Term>| Term::tuple(elems);
 
     match key {
-        "otp_release" => Some(charlist_from_str(PINNED_OTP_MAJOR)),
-        "system_version" => Some(charlist_from_str(&format!(
-            "DREAM {} -- BEAM-compatible VM (OTP-{} compatible)\n",
-            env!("CARGO_PKG_VERSION"),
-            PINNED_OTP_VERSION,
-        ))),
-        "version" => Some(charlist_from_str(PINNED_ERTS_VERSION)),
-        "wordsize" | "wordsize_external" | "wordsize_internal" => {
-            Some(Term::from((usize::BITS / 8) as i64))
-        }
         // OTP returns CONTEXT_REDS, the reductions available to one process
         // before scheduler preemption. LatencyPolicy is DREAM's sole
         // production BEAM scheduling policy, so its slot budget remains the
@@ -752,7 +788,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // BEAM-compatible VM; identity is established elsewhere
         // (system_version + the CLI banners; `version` is likewise
         // ERTS-shaped, see PINNED_ERTS_VERSION).
-        "machine" => Some(charlist_from_str("BEAM")),
         "os_type" => {
             let family = if cfg!(target_os = "linux") {
                 atom("linux")
@@ -843,11 +878,9 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // `driver_version` -- the driver ABI version as a charlist
         // `"MAJOR.MINOR"`. OTP source: `erl_bif_info.c:3235-3241`.
-        "driver_version" => Some(charlist_from_str(DRIVER_VERSION)),
 
         // `nif_version` -- the NIF ABI version as a charlist `"MAJOR.MINOR"`.
         // OTP source: `erl_bif_info.c:3242-3248`.
-        "nif_version" => Some(charlist_from_str(NIF_VERSION)),
 
         // `snifs` -- every entry of this VM's BIF table as `{M, F, A}`.
         //
@@ -2935,32 +2968,6 @@ mod tests {
     }
 
     #[test]
-    fn driver_version_is_charlist_3_3() {
-        // OTP erl_bif_info.c:3235-3241 returns "MAJOR.MINOR" as a charlist;
-        // ERL_DRV_EXTENDED_{MAJOR,MINOR}_VERSION = 3.3 in OTP 29
-        // (erts/emulator/beam/erl_driver.h:71-72).
-        let t = si("driver_version").expect("system_info(driver_version) must be Some");
-        assert_eq!(
-            charlist_to_string(&t).as_deref(),
-            Some(super::DRIVER_VERSION),
-            "system_info(driver_version) must be the charlist \"3.3\""
-        );
-    }
-
-    #[test]
-    fn nif_version_is_charlist() {
-        // OTP erl_bif_info.c:3242-3248 returns "MAJOR.MINOR" as a charlist;
-        // ERL_NIF_{MAJOR,MINOR}_VERSION = 2.18 in OTP 29
-        // (erts/emulator/beam/erl_nif.h:67-68).
-        let t = si("nif_version").expect("system_info(nif_version) must be Some");
-        assert_eq!(
-            charlist_to_string(&t).as_deref(),
-            Some(super::NIF_VERSION),
-            "system_info(nif_version) must be the charlist \"2.18\""
-        );
-    }
-
-    #[test]
     fn snifs_lists_the_canonical_otp_bif_table_as_mfa_tuples() {
         // OTP's `build_snifs_term` (erl_bif_info.c:2763) walks the whole
         // `bif_table` and emits `{M, F, A}` per entry -- the same `bif.tab`
@@ -3404,11 +3411,10 @@ mod tests {
         assert_eq!(key, bif, "os:version/0 must match system_info(os_version)");
     }
 
-    /// Charlist-shaped string keys must be proper lists of code points, not
-    /// atoms or binaries. OTP returns these as `string()` (charlists).
+    /// The architecture string is a proper charlist, not an atom or binary.
     #[test]
-    fn version_keys_are_charlists() {
-        for key in ["version", "otp_release", "system_architecture", "machine"] {
+    fn system_architecture_is_charlist() {
+        for key in ["system_architecture"] {
             let t = si(key).unwrap_or_else(|| panic!("{key} must be Some"));
             assert!(is_charlist(&t), "{key} must be a charlist, got {t:?}");
         }

@@ -1,8 +1,8 @@
 //! Code-loading and module-introspection BIF handlers.
 //!
-//! Covers the `erlang:*` BIFs that interact with the code server and module
-//! metadata: `module_loaded`, `check_process_code`,
-//! `finish_loading`, `finish_after_on_load`, `load_nif`, and `check_old_code`.
+//! Provides readonly module visibility snapshots and code-loading handlers.
+//! Visibility observes published callable modules and current or old registry
+//! generations. Loading handlers retain the canonical code-server authority.
 
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Exception;
@@ -11,6 +11,79 @@ use dreamvm_term::Ref;
 use dreamvm_term::{Pid, ReprView, Term};
 
 use crate::{ModuleActivationRetryOperation, ProcessBifCtx, RuntimeBifResult};
+
+/// Read the exact callable map and canonical registry without loading a module.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_code_visibility(
+    modules: Option<
+        &std::collections::HashMap<
+            dreamvm_term::AtomIndex,
+            std::sync::Arc<ActivatedExecutionModule>,
+        >,
+    >,
+    code_server: Option<&std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+    query: dreamvm_process::process_bif::SelectedCodeVisibilityQuery,
+) -> Result<
+    dreamvm_process::process_bif::SelectedCodeVisibilitySnapshot,
+    dreamvm_bif_traits::ExceptionSpec,
+> {
+    use dreamvm_bif_traits::ExceptionSpec;
+    use dreamvm_process::process_bif::{
+        SelectedCodeVisibilityQuery as Query, SelectedCodeVisibilitySnapshot as Snapshot,
+    };
+    let server = code_server.map(|server| {
+        server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    Ok(match query {
+        Query::ModuleLoaded(module) => {
+            let registered = server
+                .as_ref()
+                .is_some_and(|server| server.iter().any(|(name, _)| name == &module));
+            Snapshot::Boolean(if registered {
+                server
+                    .as_ref()
+                    .is_some_and(|server| server.is_curr_loaded(&module))
+            } else {
+                modules.is_some_and(|modules| modules.keys().any(|name| name.atom() == &module))
+            })
+        }
+        Query::CheckOldCode(module) => Snapshot::Boolean(
+            server
+                .as_ref()
+                .is_some_and(|server| server.has_old_code(&module)),
+        ),
+        Query::Loaded => {
+            let capacity = modules
+                .map_or(0, |modules| modules.len())
+                .checked_add(server.as_ref().map_or(0, |server| server.iter().count()))
+                .ok_or(ExceptionSpec::SystemLimit)?;
+            let mut names = Vec::new();
+            names
+                .try_reserve_exact(capacity)
+                .map_err(|_| ExceptionSpec::SystemLimit)?;
+            if let Some(modules) = modules {
+                names.extend(modules.keys().filter_map(|name| {
+                    let registered = server.as_ref().is_some_and(|server| {
+                        server
+                            .iter()
+                            .any(|(registered, _)| registered == name.atom())
+                    });
+                    (!registered).then(|| name.atom().clone())
+                }));
+            }
+            if let Some(server) = server.as_ref() {
+                names.extend(server.iter().filter_map(|(name, _)| {
+                    (server.is_curr_loaded(name) || server.has_old_code(name)).then(|| name.clone())
+                }));
+            }
+            names.sort_unstable();
+            names.dedup();
+            Snapshot::Modules(names)
+        }
+    })
+}
 
 /// The real `load_nif/2` caller projected to Rustler's narrow load-callback
 /// process capability.
@@ -130,8 +203,7 @@ pub(crate) struct CodeLoadingCaller<'a> {
 
 /// Dispatch the code-loading and module-introspection arms of `erlang:*`.
 ///
-/// Handles: `check_process_code`, `module_loaded`,
-/// `finish_loading`, `finish_after_on_load`, `load_nif`, `check_old_code`.
+/// Handles code loading and process-code checks through the code server.
 ///
 /// Returns `Some(result)` when the call is handled, `None` to fall through
 /// to the next dispatcher (statistics, system_info, or bif_table).
@@ -192,99 +264,6 @@ fn dispatch_code_loading_bif_complete(
         // returned `false` unconditionally before old-code tracking existed;
         // with the two-version model in place that would be a silent
         // BEAM-compat divergence.
-
-        // erlang:module_loaded(Module) -> boolean()
-        //
-        // OTP: `lib/kernel/src/code.erl::module_loaded/1` -> `erlang:module_loaded/1`
-        // -> `erts_module_loaded/2` (C: erts/emulator/beam/erl_bif_info.c). True
-        // when the module has a *current* generation in the code index; false
-        // otherwise. The init primLoad loop reads this after every batch to
-        // decide whether to skip already-loaded modules.
-        //
-        // DREAM mirrors via `CodeServer::is_loaded(atom)` -- the same registry
-        // the auto-load hook uses, so a module reachable via auto-load is
-        // visible here too. Without an OTP-style "what's been preloaded vs.
-        // freshly loaded" distinction, we collapse both to `true`.
-        ("module_loaded", 1) => {
-            // A module is "loaded" iff it is callable. DREAM's authoritative
-            // callable-set is the interpreter's `module_table` (the flat
-            // dispatch view), which is a strict superset of the code-server
-            // registry's current generation: a module registered directly
-            // (e.g. preloaded `erlang.beam`) lands only in `module_table`,
-            // while a module reached via the auto-load hook lands in both.
-            // Check `module_table` if present, else fall back to the code
-            // server.
-            let m_atom = match args[0].view() {
-                ReprView::Atom(a) => a.atom().clone(),
-                _ => return Some(Err(Exception::badarg_no_interner())),
-            };
-            let in_module_table = ctx.module_table.as_ref().is_some_and(|mt| {
-                ctx.atom_table
-                    .intern(m_atom.as_str())
-                    .is_ok_and(|idx| mt.contains_key(&idx))
-            });
-            let in_code_server = ctx
-                .code_server
-                .as_deref()
-                .map(|mu| mu.lock().unwrap())
-                .as_deref()
-                .is_some_and(|server| server.is_loaded(&m_atom));
-            Some(Ok(if in_module_table || in_code_server {
-                atom("true")
-            } else {
-                atom("false")
-            }))
-        }
-
-        // erlang:loaded() -> [module()]
-        //
-        // The list of every currently-loaded module. OTP:
-        // `erts/emulator/beam/beam_bif_load.c::erts_bif_loaded` walks the code
-        // index and returns one atom per module with a current generation.
-        // `code:all_loaded/0` is the kernel-side `[{Module, Loaded}]` wrapper;
-        // `erlang:loaded/0` is the bare atom list.
-        //
-        // Consumers: `IEx.Autocomplete.match_modules/2` calls `:erlang.loaded()`
-        // to enumerate Erlang modules for TAB completion. Without it the BIF
-        // raised `nif_error(undefined)`, crashing the iex group's expand_fun.
-        //
-        // DREAM mirrors `module_loaded/1`'s union: the dispatch `module_table`
-        // (the callable set, a strict superset of the code-server registry --
-        // it carries preloaded modules that never reach the code server) plus
-        // the code server's current generation (modules reachable via the
-        // auto-load hook). Ordering is unspecified in OTP (code-index hash
-        // order); we de-duplicate and emit a stable list.
-        ("loaded", 0) => {
-            use std::collections::BTreeSet;
-            // Atom equality is content-based across the indexed dispatch table
-            // and code-server registry, so the union can retain the existing
-            // cheap Arc-backed identities directly.
-            let mut names: BTreeSet<erly_symbols::Atom> = BTreeSet::new();
-            // Preloaded modules are dispatched natively via the BIF surface and
-            // never land in `module_table` / the code server, yet OTP reports
-            // them in `erlang:loaded/0`. Mirror `erlang:pre_loaded/0`.
-            for pre in ["erl_prim_loader", "init", "erts_internal", "erlang"] {
-                names.insert(erly_symbols::Atom::known(pre));
-            }
-            if let Some(mt) = ctx.module_table.as_ref() {
-                for key in mt.keys() {
-                    names.insert(key.atom().clone());
-                }
-            }
-            if let Some(server) = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap()) {
-                for (name, _) in server.iter() {
-                    if server.current_module(name).is_some() {
-                        names.insert(name.clone());
-                    }
-                }
-            }
-            let mut acc = Term::nil();
-            // BTreeSet iterates ascending; reverse-cons yields ascending order.
-            for name in names.into_iter().rev() {
-                acc = Term::cons(Term::atom(name), acc);
-            }
-            Some(Ok(acc))
-        }
 
         // Raw finish_loading and successful finish_after_on_load are trapped
         // through the scheduler-owned CodeService by the CallExt/apply funnel.
@@ -493,35 +472,6 @@ fn dispatch_code_loading_bif_complete(
                 }
             };
             Some(Ok(response))
-        }
-
-        // erlang:check_old_code(Module) -> boolean()
-        //
-        // OTP: returns `true` if `Module` has an old-generation code entry
-        // awaiting purge; `false` otherwise.
-        //
-        // Called by `release_handler_1` during release upgrade pre-flight:
-        // it scans the module list and refuses to proceed if any module still
-        // has old code hanging around.
-        //
-        // OTP source: `erts/emulator/beam/beam_bif_load.c:check_old_code_1`.
-        // The C implementation reads `modp->old.code_hdr` from the code index.
-        // DREAM queries the code server's logical old-generation projection.
-        // An abandoned claimed hard purge is terminal even when its physical
-        // slot awaits mutable reconciliation.
-        //
-        // Raises `badarg` if `Module` is not an atom (matching OTP's
-        // `BIF_ERROR(BIF_P, BADARG)` on a non-atom input).
-        ("check_old_code", 1) => {
-            let m_atom = match args[0].view() {
-                ReprView::Atom(a) => a.atom().clone(),
-                _ => return Some(Err(Exception::badarg_no_interner())),
-            };
-            let has_old = ctx
-                .code_server
-                .as_deref()
-                .is_some_and(|mu| mu.lock().unwrap().has_old_code(&m_atom));
-            Some(Ok(if has_old { atom("true") } else { atom("false") }))
         }
 
         // erlang:delete_module(Module) -> true | undefined

@@ -237,7 +237,6 @@ impl CpuTopology {
             builder.select_result(result)
         })
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +458,10 @@ enum I2e<'build> {
 }
 
 impl<'build> I2e<'build> {
-    fn into_value(self, builder: &mut TermBuilder<'build>) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    fn into_value(
+        self,
+        builder: &mut TermBuilder<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match self {
             Self::Leaf(value) => Ok(value),
             Self::List(values) => {
@@ -500,7 +502,10 @@ fn level_tag(lvl: usize) -> &'static str {
 /// contiguous slice in canonical order; `frst` marks the first group at this
 /// level within its parent.
 fn i2e<'build>(
-    recs: &[CpuCoord], frst: bool, lvl: usize, builder: &mut TermBuilder<'build>,
+    mut recs: &[CpuCoord],
+    mut frst: bool,
+    lvl: usize,
+    builder: &mut TermBuilder<'build>,
 ) -> Result<I2e<'build>, RegionSetTermBuildRejection> {
     if recs.is_empty() {
         return Ok(I2e::List(Vec::new()));
@@ -510,42 +515,41 @@ fn i2e<'build>(
         let id = builder.small(recs[0].logical as i64)?;
         return Ok(I2e::Leaf(builder.tuple(&[tag, id])?));
     }
-    let v = level_field(&recs[0], lvl);
-    let k = recs.partition_point(|c| level_field(c, lvl) == v);
-    let same_v = &recs[..k];
-    let rest = &recs[k..];
-    if (v == -1 && frst && rest.is_empty())
-        || (frst && rest.is_empty() && lvl != LVL_PROCESSOR && lvl != LVL_PROCESSOR_NODE)
-    {
-        i2e(same_v, true, lvl + 1, builder)
-    } else if v == -1 && lvl == LVL_NODE {
-        let mut out = match i2e(same_v, true, LVL_PROCESSOR, builder)? {
-            I2e::List(values) => values,
-            I2e::Leaf(value) => {
-                let mut values = Vec::new();
-                values.try_reserve_exact(1).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-                values.push(value);
-                values
+    let mut out = Vec::new();
+    while !recs.is_empty() {
+        let v = level_field(&recs[0], lvl);
+        let k = recs.partition_point(|c| level_field(c, lvl) == v);
+        let (same_v, rest) = recs.split_at(k);
+        if (v == -1 && frst && rest.is_empty())
+            || (frst && rest.is_empty() && lvl != LVL_PROCESSOR && lvl != LVL_PROCESSOR_NODE)
+        {
+            return i2e(same_v, true, lvl + 1, builder);
+        }
+        if v == -1 && lvl == LVL_NODE {
+            match i2e(same_v, true, LVL_PROCESSOR, builder)? {
+                I2e::List(mut values) => {
+                    out.try_reserve(values.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    out.append(&mut values);
+                }
+                I2e::Leaf(value) => {
+                    out.try_reserve(1)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    out.push(value);
+                }
             }
-        };
-        if let I2e::List(mut more) = i2e(rest, false, LVL_NODE, builder)? {
-            out.try_reserve(more.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-            out.append(&mut more);
+        } else {
+            let child = i2e(same_v, true, lvl + 1, builder)?.into_value(builder)?;
+            let tag = builder.atom(erly_symbols::Atom::known(level_tag(lvl)))?;
+            let head = builder.tuple(&[tag, child])?;
+            out.try_reserve(1)
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+            out.push(head);
         }
-        Ok(I2e::List(out))
-    } else {
-        let child = i2e(same_v, true, lvl + 1, builder)?.into_value(builder)?;
-        let tag = builder.atom(erly_symbols::Atom::known(level_tag(lvl)))?;
-        let head = builder.tuple(&[tag, child])?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(1).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        out.push(head);
-        if let I2e::List(mut more) = i2e(rest, false, lvl, builder)? {
-            out.try_reserve(more.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-            out.append(&mut more);
-        }
-        Ok(I2e::List(out))
+        recs = rest;
+        frst = false;
     }
+    Ok(I2e::List(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -874,4 +878,380 @@ mod tests {
         };
         assert_eq!(unique, logicals.len(), "logical ids must be unique");
     }
+}
+
+/// Why an authored CPU hierarchy cannot become a canonical VM override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuTopologyValidationFailure {
+    /// The hierarchy violates OTP's external grammar or entity constraints.
+    Badarg,
+    /// Scalar parser workspace could not be reserved.
+    Allocation,
+    /// The retained source violates its sealed projection contract.
+    Projection,
+}
+
+#[derive(Clone, Copy)]
+enum CpuTag {
+    Node,
+    Processor,
+    Core,
+    Thread,
+    Logical,
+    Undefined,
+}
+
+// Purpose-specific syntax coordinates, never retained terms or term owners.
+// Containers use an exclusive end coordinate so list tails are walked without
+// recursion. Only the finite OTP hierarchy levels recurse during validation.
+#[derive(Clone, Copy)]
+enum CpuSyntax {
+    Tag(CpuTag),
+    Small(i64),
+    Nil,
+    Tuple { arity: usize, end: usize },
+    Cons { end: usize },
+}
+
+#[derive(Default)]
+struct CpuSyntaxWorkspace {
+    syntax: Vec<CpuSyntax>,
+    open: Vec<usize>,
+}
+
+impl dreamvm_term::OwnedTermVisitor for CpuSyntaxWorkspace {
+    type Error = CpuTopologyValidationFailure;
+    fn visit(&mut self, event: dreamvm_term::OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        use dreamvm_term::OwnedTermVisitEvent as Event;
+        use CpuTopologyValidationFailure as Failure;
+        let syntax = match event {
+            Event::Small(value) => CpuSyntax::Small(value),
+            Event::Atom(atom) => CpuSyntax::Tag(match atom.as_str() {
+                "node" => CpuTag::Node,
+                "processor" => CpuTag::Processor,
+                "core" => CpuTag::Core,
+                "thread" => CpuTag::Thread,
+                "logical" => CpuTag::Logical,
+                "undefined" => CpuTag::Undefined,
+                _ => return Err(Failure::Badarg),
+            }),
+            Event::Nil => CpuSyntax::Nil,
+            Event::BeginTuple { arity } if arity == 2 || arity == 3 => {
+                self.open.try_reserve(1).map_err(|_| Failure::Allocation)?;
+                self.open.push(self.syntax.len());
+                CpuSyntax::Tuple { arity, end: 0 }
+            }
+            Event::BeginCons => {
+                self.open.try_reserve(1).map_err(|_| Failure::Allocation)?;
+                self.open.push(self.syntax.len());
+                CpuSyntax::Cons { end: 0 }
+            }
+            Event::End => {
+                let at = self.open.pop().ok_or(Failure::Projection)?;
+                let end = self.syntax.len();
+                match &mut self.syntax[at] {
+                    CpuSyntax::Tuple { end: slot, .. } | CpuSyntax::Cons { end: slot } => {
+                        *slot = end
+                    }
+                    _ => return Err(Failure::Projection),
+                }
+                return Ok(());
+            }
+            _ => return Err(Failure::Badarg),
+        };
+        self.syntax
+            .try_reserve(1)
+            .map_err(|_| Failure::Allocation)?;
+        self.syntax.push(syntax);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CpuGrammarContext {
+    node_id: i32,
+    processor_id: i32,
+    cpu: CpuCoord,
+    parent: i32,
+    level: usize,
+}
+
+impl CpuSyntaxWorkspace {
+    fn at(&self, at: usize) -> Result<CpuSyntax, CpuTopologyValidationFailure> {
+        self.syntax
+            .get(at)
+            .copied()
+            .ok_or(CpuTopologyValidationFailure::Badarg)
+    }
+    fn next(&self, at: usize) -> Result<usize, CpuTopologyValidationFailure> {
+        Ok(match self.at(at)? {
+            CpuSyntax::Tuple { end, .. } | CpuSyntax::Cons { end } => end,
+            _ => at + 1,
+        })
+    }
+    fn entry(&self, at: usize) -> Result<(CpuTag, usize), CpuTopologyValidationFailure> {
+        use CpuTopologyValidationFailure::Badarg;
+        let CpuSyntax::Tuple { arity, end } = self.at(at)? else {
+            return Err(Badarg);
+        };
+        let CpuSyntax::Tag(tag) = self.at(at + 1)? else {
+            return Err(Badarg);
+        };
+        let body = if arity == 3 {
+            if !matches!(self.at(at + 2)?, CpuSyntax::Nil) {
+                return Err(Badarg);
+            }
+            at + 3
+        } else {
+            at + 2
+        };
+        if self.next(body)? != end {
+            return Err(Badarg);
+        }
+        Ok((tag, body))
+    }
+    fn child_level(&self, at: usize, parent: i32) -> Result<usize, CpuTopologyValidationFailure> {
+        use CpuTopologyValidationFailure::Badarg;
+        let first = match self.at(at)? {
+            CpuSyntax::Tuple { arity: 2, .. } => {
+                // cput_e2i_clvl accepts a bare tuple only for this exact leaf.
+                return if matches!(self.entry(at)?.0, CpuTag::Logical) {
+                    Ok(LVL_LOGICAL)
+                } else {
+                    Err(Badarg)
+                };
+            }
+            CpuSyntax::Cons { .. } => at + 1,
+            _ => return Err(Badarg),
+        };
+        Ok(match self.entry(first)?.0 {
+            CpuTag::Node if parent == -1 => LVL_NODE,
+            CpuTag::Node if parent == LVL_PROCESSOR as i32 => LVL_PROCESSOR_NODE,
+            CpuTag::Processor if parent == -1 => LVL_NODE,
+            CpuTag::Processor if parent == LVL_NODE as i32 => LVL_PROCESSOR,
+            CpuTag::Core => LVL_CORE,
+            CpuTag::Thread => LVL_THREAD,
+            _ => return Err(Badarg),
+        })
+    }
+
+    fn content(
+        &self,
+        mut at: usize,
+        mut context: CpuGrammarContext,
+        out: &mut Vec<CpuCoord>,
+    ) -> Result<(), CpuTopologyValidationFailure> {
+        use CpuTopologyValidationFailure::Badarg;
+        if !matches!(self.at(at)?, CpuSyntax::Cons { .. } | CpuSyntax::Nil) {
+            return self.parse_entry(at, context, out);
+        }
+        loop {
+            match self.at(at)? {
+                CpuSyntax::Nil => return Ok(()),
+                CpuSyntax::Cons { end } => {
+                    let before = out.len();
+                    self.parse_entry(at + 1, context, out)?;
+                    if out.len() != before {
+                        let last = *out.last().ok_or(Badarg)?;
+                        context.node_id = last.node.max(last.processor_node);
+                        context.processor_id = last.processor;
+                        context.cpu = last;
+                    }
+                    let tail = self.next(at + 1)?;
+                    if self.next(tail)? != end {
+                        return Err(Badarg);
+                    }
+                    at = tail;
+                }
+                _ => return Err(Badarg),
+            }
+        }
+    }
+    fn parse_entry(
+        &self,
+        at: usize,
+        mut context: CpuGrammarContext,
+        out: &mut Vec<CpuCoord>,
+    ) -> Result<(), CpuTopologyValidationFailure> {
+        use CpuTopologyValidationFailure::{Allocation, Badarg};
+        let (tag, body) = self.entry(at)?;
+        let parent = context.parent;
+        let level = context.level;
+        match tag {
+            CpuTag::Logical if parent < LVL_LOGICAL as i32 && level == LVL_LOGICAL => {
+                let CpuSyntax::Small(id) = self.at(body)? else {
+                    return Err(Badarg);
+                };
+                if !(0..65536).contains(&id) {
+                    return Err(Badarg);
+                }
+                context.cpu.logical = id as i32;
+                if context.cpu.processor == -1 {
+                    context.cpu.processor = context.processor_id + 1;
+                }
+                if context.cpu.core == -1 {
+                    context.cpu.core = 0;
+                }
+                if context.cpu.thread == -1 {
+                    context.cpu.thread = 0;
+                }
+                out.try_reserve(1).map_err(|_| Allocation)?;
+                out.push(context.cpu);
+                return Ok(());
+            }
+            CpuTag::Node if parent == -1 && level == LVL_NODE => {
+                context.node_id += 1;
+                context.cpu = empty_cpu();
+                context.cpu.node = context.node_id;
+                context.parent = LVL_NODE as i32;
+            }
+            CpuTag::Processor if parent == -1 && level == LVL_NODE => {
+                context.processor_id += 1;
+                context.cpu = empty_cpu();
+                context.cpu.processor = context.processor_id;
+                context.parent = LVL_PROCESSOR as i32;
+            }
+            CpuTag::Processor if parent < LVL_PROCESSOR as i32 && level <= LVL_PROCESSOR => {
+                context.processor_id += 1;
+                context.cpu.processor = context.processor_id;
+                context.cpu.processor_node = -1;
+                context.cpu.core = -1;
+                context.cpu.thread = -1;
+                context.parent = LVL_PROCESSOR as i32;
+            }
+            CpuTag::Node if parent == LVL_PROCESSOR as i32 && level == LVL_PROCESSOR_NODE => {
+                context.node_id += 1;
+                context.cpu.processor_node = context.node_id;
+                context.parent = LVL_PROCESSOR_NODE as i32;
+            }
+            CpuTag::Core if parent < LVL_CORE as i32 && level == LVL_CORE => {
+                context.cpu.core += 1;
+                context.cpu.thread = -1;
+                context.parent = LVL_CORE as i32;
+            }
+            CpuTag::Thread if parent < LVL_THREAD as i32 && level == LVL_THREAD => {
+                context.cpu.thread += 1;
+                context.parent = LVL_THREAD as i32;
+            }
+            _ => return Err(Badarg),
+        }
+        context.level = self.child_level(body, context.parent)?;
+        // Every recursive descent increases the parent hierarchy level.
+        self.content(body, context, out)
+    }
+}
+
+fn empty_cpu() -> CpuCoord {
+    CpuCoord {
+        node: -1,
+        processor: -1,
+        processor_node: -1,
+        core: -1,
+        thread: -1,
+        logical: -1,
+    }
+}
+
+/// Validate an owned external hierarchy into OTP's scalar CPU records.
+///
+/// The source is consumed. The caller retains its canonical store owner and
+/// invokes this operation on a snapshot or a prepublication validation clone.
+/// `undefined` denotes resetting the override; empty external lists are invalid.
+///
+/// # Errors
+/// Returns exact grammar/entity refusal, workspace refusal, or invalid storage.
+pub fn validate_cpu_topology(
+    source: dreamvm_term::OwnedTerm,
+) -> Result<Option<CpuTopology>, CpuTopologyValidationFailure> {
+    use CpuTopologyValidationFailure as Failure;
+    let mut workspace = CpuSyntaxWorkspace::default();
+    source
+        .visit_consuming(&mut workspace)
+        .map_err(|failure| match failure {
+            dreamvm_term::OwnedTermVisitFailure::Visitor(error) => error,
+            dreamvm_term::OwnedTermVisitFailure::Storage => Failure::Allocation,
+            _ => Failure::Projection,
+        })?;
+    if !workspace.open.is_empty() {
+        return Err(Failure::Projection);
+    }
+    if matches!(workspace.at(0)?, CpuSyntax::Tag(CpuTag::Undefined)) {
+        return Ok(None);
+    }
+    let level = workspace.child_level(0, -1)?;
+    let mut coords = Vec::new();
+    workspace.content(
+        0,
+        CpuGrammarContext {
+            node_id: -1,
+            processor_id: -1,
+            cpu: empty_cpu(),
+            parent: -1,
+            level,
+        },
+        &mut coords,
+    )?;
+    // erl_cpu_topology.c::verify_topology sorts by processor order before
+    // validating physical entities and NUMA mode. Preserve that render order.
+    for cpu in &coords {
+        if [
+            cpu.node,
+            cpu.processor,
+            cpu.processor_node,
+            cpu.core,
+            cpu.thread,
+            cpu.logical,
+        ]
+        .iter()
+        .any(|id| !(-1..=65535).contains(id))
+        {
+            return Err(Failure::Badarg);
+        }
+    }
+    let mut logical = Vec::new();
+    logical
+        .try_reserve_exact(coords.len())
+        .map_err(|_| Failure::Allocation)?;
+    logical.extend(coords.iter().map(|cpu| cpu.logical));
+    logical.sort_unstable();
+    if logical.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Failure::Badarg);
+    }
+    coords.sort_unstable_by(|a, b| {
+        a.processor
+            .cmp(&b.processor)
+            .then(a.node.cmp(&b.node))
+            .then(a.processor_node.cmp(&b.processor_node))
+            .then(a.core.cmp(&b.core))
+            .then(a.thread.cmp(&b.thread))
+    });
+    if coords.windows(2).any(|pair| {
+        let (a, b) = (pair[0], pair[1]);
+        (a.processor, a.node, a.processor_node, a.core, a.thread)
+            == (b.processor, b.node, b.processor_node, b.core, b.thread)
+    }) {
+        return Err(Failure::Badarg);
+    }
+    if let Some(first) = coords.first() {
+        let no_nodes = first.node < 0 && first.processor_node < 0;
+        let mut node = first.node;
+        let mut processor = first.processor;
+        for cpu in coords.iter().skip(1) {
+            if no_nodes {
+                if cpu.node >= 0 || cpu.processor_node >= 0 {
+                    return Err(Failure::Badarg);
+                }
+            } else {
+                if cpu.processor == processor && cpu.node != node {
+                    return Err(Failure::Badarg);
+                }
+                node = cpu.node;
+                processor = cpu.processor;
+                if (node >= 0 && cpu.processor_node >= 0) || (node < 0 && cpu.processor_node < 0) {
+                    return Err(Failure::Badarg);
+                }
+            }
+        }
+    }
+    Ok(Some(CpuTopology { coords }))
 }

@@ -47,8 +47,8 @@ fn dream_bin() -> std::path::PathBuf {
     bin
 }
 
-/// The probe emitted on both runtimes. Reads the three documented version
-/// facts and prints one `RELVER:` line each. The `OTP_VERSION` read is rendered
+/// The probe emitted on both runtimes. Reads documented version
+/// facts and ABI metadata, printing one `RELVER:` line for each. The `OTP_VERSION` read is rendered
 /// as `ok:<trimmed>` or `error:<reason>` so a missing file is a value mismatch
 /// (loud), not a crash.
 const PROBE: &str = "\
@@ -61,6 +61,8 @@ OtpVer = case file:read_file(F) of \
 end, \
 io:format(\"RELVER:otp_release=~s~n\", [Rel]), \
 io:format(\"RELVER:erts_version=~s~n\", [Erts]), \
+BadAbi = fun(Q) -> try erlang:system_info(Q), false catch error:badarg -> true end end, \
+io:format(\"RELVER:abi=~0p~n\", [{erlang:system_info(machine), erlang:system_info(driver_version), erlang:system_info(nif_version), erlang:system_info(wordsize), erlang:system_info({wordsize,internal}), erlang:system_info({wordsize,external}), lists:all(BadAbi,[{wordsize},{wordsize,internal,extra},{wordsize,bogus},{wordsize,42},wordsize_external,wordsize_internal])}]), \
 io:format(\"RELVER:otp_version=~s~n\", [OtpVer]).";
 
 /// Run `cmd` with a wall-clock bound and return combined stdout+stderr. The
@@ -141,12 +143,12 @@ fn otp_version_discovery_matches_otp() {
     let dream_out = run_bounded(dream_cmd, "dreamvm erl");
     let dream = relver_lines(&dream_out);
 
-    // The oracle must actually have produced the three facts; an empty oracle
+    // The oracle must actually have produced every fact; an empty oracle
     // means the reference erl/env is broken, not that DREAM is right.
     assert_eq!(
         otp.len(),
-        3,
-        "OTP oracle did not emit all three RELVER: facts -- reference erl/env broken:\n{otp_out}"
+        4,
+        "OTP oracle did not emit all RELVER: facts -- reference erl/env broken:\n{otp_out}"
     );
     // The full-version fact must be the patch-level version, not an error: this
     // is the row that was RED before the OTP_VERSION file was packed.
@@ -157,8 +159,8 @@ fn otp_version_discovery_matches_otp() {
 
     assert_eq!(
         dream, otp,
-        "DREAM embedded-OTP version discovery must match OTP-29 on all three \
-         documented facts (otp_release, erts version, releases/<rel>/OTP_VERSION).\n\
+        "DREAM embedded-OTP version and ABI discovery must match OTP-29 on \
+         the reported version facts and word/driver/NIF metadata.\n\
          DREAM: {dream:#?}\nOTP:   {otp:#?}\n\n\
          --- DREAM output ---\n{dream_out}\n--- OTP output ---\n{otp_out}"
     );

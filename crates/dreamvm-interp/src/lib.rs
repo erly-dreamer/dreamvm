@@ -260,6 +260,10 @@ pub use dispatch::runtime_system_info::compiled_emulator_type;
 /// Prepare the cached detected CPU topology for a rooted destination build.
 #[doc(hidden)]
 pub use dispatch::runtime_system_info::prepare_detected_cpu_topology;
+/// Prepare interpreter-owned version and term word ABI metadata.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use dispatch::runtime_system_info::prepare_system_info_identity;
 
 #[doc(hidden)]
 pub use code_service::{
@@ -274,8 +278,7 @@ pub use code_service::{
 };
 
 use dispatch_trace::{
-    DispatchOutcome, TracePidGuard, trace as trace_dispatch, trace_call_ext_intercept, trace_send,
-    trace_send_bif,
+    DispatchOutcome, TracePidGuard, trace as trace_dispatch, trace_call_ext_intercept,
 };
 
 pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autoload_exit};
@@ -1952,7 +1955,6 @@ pub fn process_jit_send(
             reg: Register::X(1),
         })?;
 
-    trace_send("Send", u64::from(caller.id()), &to_term, &msg_term);
 
     let ReprView::Pid(target_pid) = to_term.view() else {
         return Err(process_jit_unsupported("process-jit-send-non-pid"));
@@ -6243,6 +6245,38 @@ struct ResidentStacktraceFrame {
     line: u32,
 }
 
+/// Normalize the boot driver's captured frame tail to OTP's init chain.
+/// The caller reserves the complete depth before capture. Supplied traces do
+/// not pass through this operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn normalize_captured_boot_tail<T>(
+    frames: &mut Vec<T>,
+    cap: usize,
+    is_frame: impl Fn(&T, &str, &str, i64) -> bool,
+    init_frame: impl Fn(&str, i64) -> T,
+) {
+    let n = frames.len();
+    if n < 2
+        || !is_frame(&frames[n - 1], "dreamvm_boot_driver", "eval_script", 1)
+        || !is_frame(&frames[n - 2], "dreamvm_boot_driver", "handle_apply", 3)
+    {
+        return;
+    }
+    frames.truncate(n - 2);
+    if frames.last().is_some_and(|frame| is_frame(frame, "dreamvm_boot_driver", "eval", 1)) {
+        frames.pop();
+    }
+    if frames.last().is_some_and(|frame| is_frame(frame, "erl_eval", "do_eval_str", 1)) {
+        frames.pop();
+    }
+    for (function, arity) in [("start_it", 1), ("start_em", 1), ("do_boot", 3)] {
+        if frames.len() == cap {
+            break;
+        }
+        frames.push(init_frame(function, arity));
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 pub struct ResidentExceptionFromMark {
     frame_index: usize,
@@ -6658,6 +6692,7 @@ enum SelectedSendSite {
     /// A send or callable bang intercept preserves the authored external call.
     External {
         function: &'static str,
+        diagnostic_site: &'static str,
         tail: bool,
         return_role: SelectedSendReturnRole,
         arity: u8,
@@ -14323,9 +14358,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// actually resumes and runs (`bif.c::hibernate_3`); this flag is DREAM's
     /// equivalent marker.
     ///
-    /// Set by `do_hibernate3`; consulted by the introspection serve points
-    /// (`serve_pending_introspect`, and the off-slot
-    /// `serve_parked_introspect_from_saved_state`) to report the OTP hibernate
+    /// Set by `do_hibernate3`; consulted by the selected introspection snapshot
+    /// to report the OTP hibernate
     /// MFA / empty stacktrace. Cleared at slot entry right after the introspect
     /// serve, the instant before the resumed MFA executes -- so the very slot
     /// that resumes the process still serves a same-slot introspect with the
@@ -20419,6 +20453,9 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
             ) {
                 return cfg!(not(feature = "term-heap-kernel-migration"));
             }
+            if matches!((func_name, arity), ("module_loaded", 1) | ("loaded", 0) | ("check_old_code", 1)) {
+                return cfg!(not(feature = "term-heap-kernel-migration"));
+            }
             if (func_name, arity) == ("system_flag", 2) {
                 return cfg!(feature = "term-heap-kernel-migration");
             }
@@ -21668,8 +21705,7 @@ fn dispatch_erlang_runtime_bif(
     caller: RuntimeBifCaller<'_>,
 ) -> Option<RuntimeBifResult> {
     // Fan-out: try each sub-dispatcher in turn.
-    // code-loading arms (module_loaded, check_process_code, get_module_info,
-    // finish_loading, finish_after_on_load, load_nif, check_old_code)
+    // Code-loading mutation arms and process-code checks.
     if let Some(r) = dispatch::runtime_code_loading::dispatch_code_loading_bif(
         func_name,
         arity,
@@ -42093,6 +42129,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return_frame.return_ip.saturating_sub(1),
             );
         }
+        normalize_captured_boot_tail(
+            &mut frames,
+            cap,
+            |frame, module, function, arity| {
+                frame.module.as_str() == module
+                    && frame.function.as_str() == function
+                    && frame.arity == arity
+            },
+            |function, arity| ResidentStacktraceFrame {
+                module: Atom::known("init"),
+                function: Atom::known(function),
+                arity,
+                file: None,
+                line: 0,
+            },
+        );
         Ok(frames)
     }
 
@@ -42218,7 +42270,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let frames = if provided_role.is_some() || captured_role.is_some() {
             Vec::new()
         } else {
-            self.resident_stacktrace_frames(current, exception.omit_raise_site_frame(), cap)?
+            self.resident_stacktrace_frames(
+                current,
+                exception.omit_raise_site_frame(),
+                cap.saturating_sub(usize::from(
+                    prebuilt_role.is_some()
+                        || (synthetic_module_role.is_some()
+                            && synthetic_function_role.is_some()
+                            && synthetic_args_role.is_some()),
+                )),
+            )?
         };
         let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
             macro_rules! existing {
@@ -42959,6 +43020,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             )
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         }
+
+        normalize_captured_boot_tail(
+            &mut frames,
+            cap,
+            |(module, function, arity), expected_module, expected_function, expected_arity| {
+                module.as_str() == expected_module
+                    && function.as_str() == expected_function
+                    && i64::from(*arity) == expected_arity
+            },
+            |function, arity| (Atom::known("init"), Atom::known(function), arity as u32),
+        );
 
         let wants_dictionary = parsed.keys.iter().any(|key| {
             matches!(key, SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "dictionary")
@@ -49630,18 +49702,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.materialize_native_recursion(cont);
         }
 
-        // Serve parked cross-process introspection requests
-        // before running the slot body. This is the yield-safe serve point: the
-        // target's live `call_stack` / `pdict` / `ip` are in hand here (the
-        // self-intercept reads the same fields), and the snapshot reflects the
-        // target's resume position, matching OTP's "serve the process-info
-        // signal at the next reduction with a consistent stack". The reply is
-        // delivered to the requester's trap cell; the requester resumes at its
-        // next slot.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if pending_introspect {
-            self.serve_pending_introspect();
-        }
+        // Serve pending system code checks before running the slot body.
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         if pending_system_code_checks {
             self.serve_pending_system_code_checks();
@@ -64071,6 +64132,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
         _entry: &mut Option<InterceptCallEntry>,
+        dispatch_site: DispatchSite,
     ) -> Option<Result<DispatchStep, InterpError>> {
         if module_name != "erlang" || !matches!((func_name, arity), ("send", 2 | 3) | ("!", 2)) {
             return None;
@@ -64078,6 +64140,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let function = if func_name == "!" { "!" } else { "send" };
         let site = SelectedSendSite::External {
             function,
+            diagnostic_site: dispatch_site.trace_label(),
             tail: is_tail,
             return_role: if arity == 3 {
                 SelectedSendReturnRole::Ok
@@ -64105,6 +64168,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         cursor,
                         policy: SelectedSendPolicy::default(),
                     }));
+                if function == "send" {
+                    self.trace_selected_send_roles(dispatch_site.trace_label());
+                }
             }
             match self.advance_selected_send_options(site) {
                 Ok(SelectedSendOptionsStep::Pending) => {
@@ -64174,10 +64240,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 SelectedSendDesignator::Process(target) => {
                     self.selected_process_send_opcode(Some(target), site, Some(policy))
                 }
-                SelectedSendDesignator::MalformedTuple => Err(self
-                    .process
-                    .request_bif_badarg_materialization("erlang", function, arity as usize)
-                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
+                SelectedSendDesignator::MalformedTuple => {
+                    if function == "send" && arity == 2 {
+                        self.trace_selected_send_roles(dispatch_site.trace_label());
+                    }
+                    Err(self.process.request_bif_badarg_materialization("erlang", function, arity as usize)
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
+                },
                 SelectedSendDesignator::InvalidTraceable => self.selected_process_send_opcode(
                     Some(SelectedSendTarget::InvalidTraceable {
                         role: SelectedSendAuthoredTargetRole::TargetArgument,
@@ -67782,150 +67851,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Serve parked cross-process introspection requests against this process's
-    /// live execution state.
-    ///
-    /// Runs at the top of every slot (`Dispatcher::run`), the yield-safe serve
-    /// point: this process's `call_stack` / `pdict` / `ip` are in hand here.
-    /// For each parked [`PendingIntrospect`] on the layer-6 `Process` (reached
-    /// via `ctx.resident_ops`), it builds the reply via the SHARED
-    /// `serve_introspect_items` builder (the same one the self-intercept uses)
-    /// and delivers it to the requester's trap cell. The requester's trapped
-    /// `process_info` BIF resolves on its next slot.
-    ///
-    /// Common case (no parked requests): a single `Vec::is_empty` check on the
-    /// `Process`, no allocation, no work -- so this is byte-identical for every
-    /// process that is not being introspected.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn serve_pending_introspect(&mut self) {
-        // Owned copy: the `self` destructure below moves out `self.process`,
-        // which would conflict with an immutable `self.process.pid` borrow.
-        let self_erl = self.process.pid.clone();
-        // Clone the code-server handle up front: the `CheckProcessCode` op
-        // resolves the old activated generation from it, and retaining the
-        // `Arc` releases the `ctx` borrow before the per-request loop reborrows
-        // `ctx.resident_ops`. Cheap refcount bump; `None` when no code server is wired
-        // (constructed-unit dispatch -- the scan then degrades to `false`).
-        let code_server = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.code_server.clone());
-        // Destructure `self` into disjoint field borrows: the `KeyList` arm
-        // needs `&mut ctx.resident_ops` (for the layer-6 `process_info` BIF)
-        // ALONGSIDE a shared snapshot of `process` / `cur_module` (for the
-        // exec-state builder). Reborrowing both off `self` via method calls
-        // would alias the whole struct; the explicit destructure keeps the
-        // `process`/`cur_module`/`proc_ctx` field borrows provably disjoint.
-        let Self {
-            process,
-            cur_module,
-            proc_ctx,
-            ..
-        } = self;
-        let Some(ctx) = proc_ctx.as_deref_mut() else {
-            return;
-        };
-        // Drain the parked requests and, in the same borrow, snapshot the layer-6
-        // GC counters (`garbage_collection_info` needs the heap; the rest of the
-        // exec-state keys ignore it). The interp threads `y_top` for the one
-        // layer-7 element (`stack_size`).
-        let (parked, gc_info, proc_reductions, sensitive): (
-            Vec<dreamvm_process::PendingIntrospect>,
-            _,
-            u64,
-            bool,
-        ) = match ctx.resident_ops.take_pending_introspect(&self_erl) {
-            Some(batch) => batch,
-            None => return,
-        };
-        let live_reductions = {
-            let in_flight = (P::SLOT_BUDGET as i64 - process.fcalls as i64).max(0) as u64;
-            Some(proc_reductions.saturating_add(in_flight))
-        };
-        let state = ExecStateSnapshot {
-            cur_module: cur_module.owner().dispatch_borrow(),
-            cur_ip: process.ip,
-            call_stack: &process.call_stack,
-            pdict: &process.pdict,
-            y_top: process.y_top,
-            catch_depth: process.catch_stack.len(),
-            gc_info: Some(&gc_info),
-            live_reductions,
-            sensitive,
-        };
-        let mut scan_reductions = 0u32;
-        for req in parked {
-            // The `check_process_code` live-frame scan is a boolean op, not
-            // a `process_info` key-term build, and needs the OLD-instance Arc
-            // (resolved from the code server) plus this process's running module
-            // -- so it is served here rather than in the term-only
-            // `serve_introspect_items` builder.
-            let result = match &req.items {
-                dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(module) => {
-                    let (result, reductions) = Self::serve_check_process_code(
-                        process,
-                        cur_module,
-                        module,
-                        code_server.as_ref(),
-                    );
-                    scan_reductions = scan_reductions.saturating_add(reductions);
-                    result
-                }
-                // For hibernated processes, serve the snapshot or list form via the
-                // shared hibernate-aware builder. DREAM parks `erlang:hibernate/3`
-                // as `Waiting` at the resume MFA entry, so a hibernated process
-                // is woken to serve at its OWN slot here (not the off-slot
-                // drain); `process.hibernating` makes that serve report OTP's
-                // `{erlang, hibernate, 3}` / `[]` rather than the resume MFA the
-                // collapsed frame points at. For a non-hibernating process this
-                // is exactly the prior `serve_introspect_key_list` /
-                // `serve_introspect_items` behaviour.
-                _ => {
-                    serve_introspect_items_hibernate_aware(&req.items, &state, process.hibernating)
-                }
-            };
-            // Flip-ON arena: the reply term was built from THIS (target)
-            // process's young arena cells (pdict / call-stack / layer-6 BIF
-            // reads) and now crosses the serve-point -> requester boundary via
-            // the `IntrospectReply` cell. The target may GC at its slot boundary
-            // BEFORE the requester takes the cell, reclaiming those cells out
-            // from under the shared word-copy. Detach off-heap HERE, ahead of
-            // the target's GC, so the reply is heap-independent before it leaves
-            // this process (the same cross-boundary discipline the design review
-            // flagged for ETS read copy-out / dist-send payloads). Flip-OFF this
-            // is a no-op-shaped deep copy, so the default-OFF reference build is
-            // byte-identical.
-            #[cfg(feature = "unsafe-arena")]
-            let result = result.copy_into(&mut dreamvm_term::Arena::off_heap());
-            // Deliver to the requester. For a same-scheduler requester (every
-            // N=1 case, and a same-scheduler N>1 pair) this fills the request's
-            // in-process `IntrospectReply` poll-cell -- byte-identical to the
-            // pre-5f path. No explicit wakeup needed there: `resume_completed_traps`
-            // polls EVERY TrapWaiting process with a pending_trap at every slot
-            // boundary (it scans `iter_pids`, independent of the wakeup list), so
-            // the requester's trap resolves on the next slot; pushing it onto
-            // `wakeups` would risk waking a `TrapWaiting` process out of band, which
-            // the trap contract forbids.
-            //
-            // For a SIBLING-OWNED requester (N>1 cross-scheduler introspect) the
-            // local poll-cell is unobservable across threads, so the helper routes
-            // a `CrossSchedSignal::IntrospectReply` to the requester's home, whose
-            // drain fills its `introspect_reply_waiters` slot and wakes it. The
-            // off-heap-detached `result` survives the inbox hop.
-            ctx.resident_ops.route_or_deliver_introspect_reply(
-                &req.requester,
-                &req.req_ref,
-                result,
-                &req.reply,
-            );
-        }
-        // OTP executes a cross-process CPC request as a system task on the
-        // target and deducts `cpc_reds` from that target's live budget
-        // (`erl_process.c::execute_sys_tasks`). Do the same after the immutable
-        // snapshots above have gone out of scope.
-        process.charge_raw_reductions(scan_reductions);
-    }
-
     /// Serve `request_system_task` code checks against this target's live
     /// execution state. This uses the same old-generation resolver and frame
     /// scanner as `erlang:check_process_code/{2,3}` and code purge.
@@ -69828,7 +69753,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(Handled(res));
         }
         if let Some(res) =
-            self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail, entry)
+            self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail, entry, site)
         {
             return Some(Handled(res));
         }
@@ -70215,13 +70140,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         func_name,
                         arity,
                         DispatchOutcome::ProcessBif,
-                    );
-                    trace_send_bif(
-                        trace_label,
-                        module_name,
-                        func_name,
-                        u64::from(self.process.pid.id()),
-                        &self.process.x_regs[..arg_count],
                     );
                     // Chain B (f): OTP's single callee-entry breakpoint,
                     // reached here through the PROCESS-BIF table. `ctx` is
@@ -70639,6 +70557,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .map(|server| server.is_curr_loaded(module))
                 })
             };
+            let callable_modules = ctx.module_table.as_deref();
+            let code_visibility = |query| {
+                dispatch::runtime_code_loading::selected_code_visibility(
+                    callable_modules, code_server, query,
+                )
+            };
             let vm_registries = ctx.vm_registries;
             let text_ref_scheduler_count = vm_registries.and_then(|vm| {
                 u16::try_from(
@@ -70654,6 +70578,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops)
                     .with_local_fun_name_lookup(&local_fun_name_lookup)
                     .with_coverage_module_loaded(&coverage_module_loaded)
+                    .with_code_visibility(&code_visibility)
                     .with_text_ref_scheduler_count(text_ref_scheduler_count)
                     .with_trace_info_state(vm_registries.map(|vm| &vm.trace))
                     .with_trace_info_port_liveness(&trace_info_port_liveness);
@@ -75676,6 +75601,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     /// Start or replay one exact selected process send without moving either
     /// register before the scheduler has published every trace phase.
+    /// Inspect the existing lexical argument roles only when diagnostics are enabled.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn trace_selected_send_roles(&self, site: &'static str) {
+        if !dispatch_trace::send_enabled() { return; }
+        let Some(context) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context) else { return };
+        let Some(arguments) = self.process.x_regs.get(..2) else { return };
+        let backend = DirectProcessBifTermBackend { arguments, context };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+        dispatch_trace::trace_selected_send(site, u64::from(self.process.pid.id()), args);
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_process_send_opcode(
         &mut self,
@@ -75747,6 +75684,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             badarg_prepared: false,
             policy,
         }));
+        match site {
+            SelectedSendSite::Opcode => self.trace_selected_send_roles("Send"),
+            SelectedSendSite::External { function: "send", arity: 2, diagnostic_site, .. } => {
+                self.trace_selected_send_roles(diagnostic_site);
+            }
+            _ => {}
+        }
         Err(InterpError::SelectedSendRequested {
             request: SelectedSendRequest {
                 generation,
@@ -75817,10 +75761,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Some(SelectedSendPolicy::default()),
                 )
             }
-            SelectedSendDesignator::MalformedTuple => Err(self
-                .process
-                .request_bif_badarg_materialization("erlang", "send", 2)
-                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
+            SelectedSendDesignator::MalformedTuple => {
+                self.trace_selected_send_roles("Send");
+                Err(self.process.request_bif_badarg_materialization("erlang", "send", 2)
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
+            },
             SelectedSendDesignator::InvalidTraceable => self.selected_process_send_opcode(
                 Some(SelectedSendTarget::InvalidTraceable {
                     role: SelectedSendAuthoredTargetRole::TargetArgument,
@@ -75849,12 +75794,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // separately from the dispatch stream -- see dispatch_trace docs).
         // Distinct from the Chain-B BEAM `trace/3` machinery below, which
         // implements erlang:trace semantics for BEAM-side tracers.
-        trace_send(
-            "Send",
-            u64::from(self.process.pid.id()),
-            &to_term,
-            &msg_term,
-        );
 
         // Resolve a port target BEFORE the trace emit, because the two answers
         // are traced differently. OTP's `do_send` reports a registered PROCESS
@@ -83693,347 +83632,6 @@ fn rewrite_boot_driver_tail(frames: &mut Vec<Term>, cap: usize) {
 /// record (layer 6). The interpreter intercepts the self case here, where the stack
 /// is in hand, and lets the generic BIF handle the cross-process case.
 ///
-/// `cur_module` / `cur_ip` is the running position: the function that *called*
-/// `process_info`. OTP's `current_function`/`current_stacktrace` deliberately
-/// report the caller, not `process_info` itself, because process_info is a
-/// "heavy" BIF reached only through its export entry, so the continuation
-/// pointer at the top of the stack is the calling function.
-/// OTP source: `erl_bif_info.c` `current_function` (uses
-/// `erts_printable_return_address(rp, STACK_TOP(rp))` when `c_p == rp`) and
-/// `current_stacktrace` (`include_i = 0` for self -- skips the current pc
-/// since it would point at process_info/1,2).
-///
-/// Returns `None` when `key` is not one of the three execution-state keys, so
-/// the caller falls through to ordinary process-BIF dispatch.
-///
-/// The target's live execution-state fields the `process_info` snapshot builder
-/// reads -- a cohesive bundle that always travels together (the
-/// self-intercept's `&self.process` reads and the cross-process serve point's
-/// drained-target reads), so they ride one borrow rather than seven positional
-/// arguments. This also keeps both entry points and the builder under Clippy's
-/// argument-count limit.
-struct ExecStateSnapshot<'a> {
-    /// The running module (the function that *called* `process_info`).
-    cur_module: ExecutionModuleDispatchBorrow,
-    /// The running instruction pointer within `cur_module`.
-    cur_ip: usize,
-    /// The target's return-frame call stack (most-recent last).
-    call_stack: &'a [ReturnFrame],
-    /// The target's live process dictionary (`[(Key, Value)]`).
-    pdict: &'a [(Term, Term)],
-    /// The Y-stack word watermark (OTP's used-stack-word `STACK_START - stop`
-    /// analogue; the `stack_size` element + key).
-    y_top: usize,
-    /// The active catch/try frame depth (`catchlevel`).
-    catch_depth: usize,
-    /// The layer-6 GC counters for `garbage_collection_info`, gathered from the
-    /// target `Process` at the entry point. `None` when no GC reach is available
-    /// (constructed-unit dispatch); the GC key degrades to `undefined` then.
-    gc_info: Option<&'a dreamvm_process::GcInfoSnapshot>,
-    /// Live cumulative reduction count for the `reductions` key, computed at the
-    /// entry point as `proc.reductions + (SLOT_BUDGET - fcalls).max(0)` -- the
-    /// cumulative slot-folded counter plus the in-flight spend of the current
-    /// slot. This mirrors OTP's `rp->reds + erts_current_reductions(c_p, rp)`
-    /// (`erl_bif_info.c` ERTS_PI_IX_REDUCTIONS): a `self()` read must reflect
-    /// work charged within the current slot, not just the last boundary fold.
-    /// Without it, a `process_info(self(), reductions)` read inside a tight loop
-    /// returns the stale previous-boundary value (K3 Gap B made this observable:
-    /// a size-proportional BIF charges hundreds of reductions mid-slot that an
-    /// unbracketed self-read would miss). `None` for constructed-unit dispatch.
-    live_reductions: Option<u64>,
-    /// Whether the target carries the `sensitive` process flag. When set, the
-    /// `dictionary` and `{dictionary, Key}` reads are scrubbed to `[]` /
-    /// `undefined`, matching OTP's `ERTS_IS_PROC_SENSITIVE(rp)` guard in
-    /// `erl_bif_info.c` (`ERTS_PI_IX_DICTIONARY` / `ERTS_PI_IX_DICTIONARY_LOOKUP`).
-    sensitive: bool,
-}
-
-fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Option<Term> {
-    let cur_module = &state.cur_module;
-    let cur_ip = state.cur_ip;
-    let call_stack = state.call_stack;
-    let pdict = state.pdict;
-    let y_top = state.y_top;
-    let catch_depth = state.catch_depth;
-    let gc_info = state.gc_info;
-    let live_reductions = state.live_reductions;
-    let sensitive = state.sensitive;
-    // Handle the `{dictionary, LookupKey}` tuple-key form (OTP
-    // ERTS_PI_IX_DICTIONARY_LOOKUP) before the atom-key dispatch.
-    // OTP source: `erl_bif_info.c:852` pi_args entry for `{dictionary, _}` --
-    // `ERTS_PI_FLAG_KEY_TUPLE2`; `process_info_aux:ERTS_PI_IX_DICTIONARY_LOOKUP`
-    // calls `erts_pd_hash_get(rp, extra)` and returns `am_undefined` when the
-    // key is absent.  The result is then wrapped as `{{dictionary, Key}, Value}`
-    // by the caller (pi_ix2arg + the result cons-cell in the list-form loop).
-    //
-    // For `self()`, pdict is live and readable here; return the real value so
-    // `:dbg`'s `process_info(DbgPid, [{dictionary, node()}])` probe works.
-    if let ReprView::Tuple(elems) = key.view() {
-        if elems.len() == 2 {
-            use erly_symbols::Atom as EAtom;
-            let is_dict_key = matches!(elems[0].view(), ReprView::Atom(idx)
-                if idx.atom().as_str() == "dictionary");
-            if is_dict_key {
-                let lookup_key = &elems[1];
-                // Linear scan -- same algorithm as `ProcessImpl::pdict_get`.
-                // OTP `erts_pd_hash_get` uses a hash table; DREAM uses a Vec.
-                // The semantics are identical: `undefined` when absent.
-                //
-                // The `sensitive` flag scrubs the lookup to `undefined`
-                // regardless of the key's presence, matching OTP's
-                // `ERTS_PI_IX_DICTIONARY_LOOKUP` guard
-                // (`(ERTS_IS_PROC_SENSITIVE(rp)) ? am_undefined : ...`).
-                let val = if sensitive {
-                    Term::atom(
-                        EAtom::from_utf8(b"undefined").expect("undefined is a valid ASCII atom"),
-                    )
-                } else {
-                    pdict
-                        .iter()
-                        .find(|(k, _)| k.cmp_equiv_eq(lookup_key))
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_else(|| {
-                            Term::atom(
-                                EAtom::from_utf8(b"undefined")
-                                    .expect("undefined is a valid ASCII atom"),
-                            )
-                        })
-                };
-                // Result is `{{dictionary, LookupKey}, Value}` -- the outer
-                // 2-tuple wraps the 2-tuple key per the ALWAYS_WRAP contract
-                // used by list-form process introspection.
-                return Some(Term::tuple(vec![key.clone(), val]));
-            }
-        }
-        // Non-dictionary tuple key -- not handled by this intercept.
-        return None;
-    }
-
-    let key_name = match key.view() {
-        ReprView::Atom(idx) => idx.atom(),
-        _ => return None,
-    };
-    let key_str = key_name.as_str();
-
-    match key_str {
-        "current_stacktrace" => {
-            // {current_stacktrace, [{M,F,A,[]}, ...]}. The running ip is the
-            // caller of process_info, which is exactly where OTP starts the
-            // trace for the self case (it skips the process_info pc).
-            // process_info reads the live trace as a BEAM term -- callers
-            // pattern-match `[{M, F, A, []} | _]` per OTP -- so the location
-            // slot stays empty (no `with_ip_diagnostic`).
-            let trace =
-                build_stacktrace_term(cur_module, cur_ip, call_stack, None, None, None, false);
-            Some(Term::tuple(vec![key.clone(), trace]))
-        }
-        "current_function" | "current_location" => {
-            // Derive the top frame's MFA from the running position.
-            //
-            // current_function: {current_function, {M, F, A}}.
-            // current_location: OTP returns the MFA item with location info
-            //   (`full_info`), i.e. {M, F, A, Loc}. DREAM has no source
-            //   location at v0.4, so Loc = [] (matching build_stacktrace_term).
-            let value = match cur_module.function_at_ip(cur_ip) {
-                Some(func) => {
-                    let m_term = Term::atom_indexed(cur_module.atom(cur_module.name).clone());
-                    let f_term = Term::atom_indexed(cur_module.atom(func.name).clone());
-                    let a_term = Term::int(func.arity as i64);
-                    if key_str == "current_function" {
-                        Term::tuple(vec![m_term, f_term, a_term])
-                    } else {
-                        // current_location: {M, F, A, []}.
-                        Term::tuple(vec![m_term, f_term, a_term, Term::nil()])
-                    }
-                }
-                // No identifiable frame: OTP returns `undefined`.
-                None => {
-                    use std::sync::OnceLock;
-                    static UNDEFINED_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-                    let undef = UNDEFINED_ATOM
-                        .get_or_init(|| {
-                            erly_symbols::Atom::from_utf8(b"undefined")
-                                .expect("undefined is a valid ASCII atom")
-                        })
-                        .clone();
-                    dreamvm_term::Term::atom(undef)
-                }
-            };
-            Some(Term::tuple(vec![key.clone(), value]))
-        }
-        "dictionary" => {
-            // `process_info(self(), dictionary)` reads the LIVE process dictionary
-            // from `ProcessImpl::pdict`.  The pdict lives at layer 7 (interp) and
-            // is not mirrored on `dreamvm-process::Process` (layer 6), so this
-            // intercept is the only path that returns a real answer for the self case.
-            //
-            // Cross-process targets fall through to the layer-6 BIF, which returns
-            // `[]` (the safe default; cross-process pdict reads are deferred to a
-            // future v0.6 chunk once a safe snapshot mechanism is in place).
-            //
-            // OTP source: `erl_bif_info.c` `ERTS_PI_IX_DICTIONARY` reads
-            // `rp->dictionary` and returns the elements as a list of `{K, V}` tuples.
-            //
-            // The `sensitive` flag scrubs the whole dictionary to `[]`, matching
-            // OTP's `if (!rp->dictionary || (ERTS_IS_PROC_SENSITIVE(rp)))` guard.
-            let mut list = Term::nil();
-            if !sensitive {
-                for (k, v) in pdict.iter().rev() {
-                    let pair = Term::tuple(vec![k.clone(), v.clone()]);
-                    list = Term::cons(pair, list);
-                }
-            }
-            Some(Term::tuple(vec![key.clone(), list]))
-        }
-        "backtrace" => {
-            // `{backtrace, BinaryText}` -- human-readable text backtrace as a
-            // binary.  OTP produces a crash-dump-style block (newline-delimited
-            // `M:F/A` lines) via `erts_print_stack`.  DREAM formats the same
-            // shape from the live call stack: one `M:F/A\n` line per frame,
-            // most-recent first.  No source locations (DREAM has none); each
-            // line is `Mod:Fun/Arity\n`.
-            //
-            // This is the self-process intercept only.  Cross-process targets
-            // return an empty binary (the layer-6 BIF path) because their call
-            // stack lives at layer 7 and is not accessible from there.
-            //
-            // OTP source: `erts/emulator/beam/erl_bif_info.c`
-            // `process_info_aux` `ERTS_PI_IX_BACKTRACE` calls
-            // `erts_print_stack` which iterates `rp->stop` upward.
-            //
-            // The text-building logic lives in `build_backtrace_text` so the
-            // `{process_dump}` trace action reuses the same builder
-            // -- one backtrace builder, two callers (this self-intercept and the
-            // trace dispatch site), mirroring OTP's shared `erts_stack_dump`.
-            let bin = build_backtrace_text(cur_module, cur_ip, call_stack);
-            Some(Term::tuple(vec![key.clone(), bin]))
-        }
-        "stack_size" => {
-            // `{stack_size, N}` -- the process stack size in WORDS. OTP computes
-            // `STACK_START(rp) - rp->stop`: the count of stack words currently
-            // in use (call frames + live Y-slots). In DREAM the Y-stack lives in
-            // `ProcessImpl` (`y_top` is the logical word watermark; data above it
-            // is latent, preserved for outer-catch restoration -- not "in use"),
-            // so `y_top` is the DREAM analogue of OTP's used-stack-word count.
-            // The returned `{stack_size, N}` shape is identical to OTP; only the
-            // route (snapshot vs OTP's lock-read) differs -- the oracle pins the
-            // term. OTP source: `erl_bif_info.c` `ERTS_PI_IX_STACK_SIZE`.
-            Some(Term::tuple(vec![key.clone(), Term::int(y_top as i64)]))
-        }
-        "catchlevel" => {
-            // `{catchlevel, N}` -- the count of active `catch`/`try` frames. OTP:
-            // `make_small(catchlevel(rp))` where `catchlevel` returns `p->catches`
-            // (`beam_common.c:2347`). DREAM tracks each active catch/try frame in
-            // `ProcessImpl::catch_stack`, so its depth is the DREAM `p->catches`.
-            // The `{catchlevel, N}` term is identical to OTP; DREAM serves it via
-            // the snapshot because the catch stack lives at layer 7. OTP source:
-            // `erl_bif_info.c:2168` `ERTS_PI_IX_CATCHLEVEL`.
-            Some(Term::tuple(vec![
-                key.clone(),
-                Term::int(catch_depth as i64),
-            ]))
-        }
-        "reductions" => {
-            // `{reductions, N}` -- total reductions since spawn. For a `self()`
-            // read, OTP returns `rp->reds + erts_current_reductions(c_p, rp)`
-            // (`erl_bif_info.c` ERTS_PI_IX_REDUCTIONS): the cumulative counter
-            // PLUS the in-flight spend of the current slot. DREAM's cross-process
-            // path (process.rs) reads only the slot-folded `proc.reductions`,
-            // which omits the current slot -- so a `self()` read inside a tight
-            // loop would return the stale previous-boundary value. The snapshot
-            // carries `live_reductions = proc.reductions + (SLOT_BUDGET -
-            // fcalls)`, making the self-read reflect work charged this slot. K3
-            // Gap B made this observable: a size-proportional BIF charges
-            // hundreds of reductions mid-slot. `None` only for constructed-unit
-            // dispatch (no proc-ctx); fall through to `undefined` then.
-            live_reductions.map(|reds| Term::tuple(vec![key.clone(), Term::int(reds as i64)]))
-        }
-        "label" => {
-            // `{label, Term | undefined}` -- the process label set by
-            // `proc_lib:set_label/1`, stored under the `'$process_label'` key in
-            // the process dictionary. OTP: `erts_pd_hash_get(rp, am_DollarProcessLabel)`
-            // returns the value or `am_undefined` when unset
-            // (`erl_bif_info.c:2304`). DREAM reads the live pdict here (the same
-            // `cmp_equiv_eq` linear scan `dictionary`/`{dictionary, Key}` use).
-            let label_key = Term::atom(
-                erly_symbols::Atom::from_utf8(b"$process_label")
-                    .expect("$process_label is a valid atom"),
-            );
-            let val = pdict
-                .iter()
-                .find(|(k, _)| k.cmp_equiv_eq(&label_key))
-                .map(|(_, v)| v.clone())
-                .unwrap_or_else(|| {
-                    Term::atom(
-                        erly_symbols::Atom::from_utf8(b"undefined")
-                            .expect("undefined is a valid ASCII atom"),
-                    )
-                });
-            Some(Term::tuple(vec![key.clone(), val]))
-        }
-        "garbage_collection_info" => {
-            // `{garbage_collection_info, [{K, V} x 11]}` -- the detailed GC-counter
-            // proplist in OTP's EXACT fixed order (`erl_gc.c:3627-3695`,
-            // `erts_process_gc_info`). OTP computes the whole proplist in one pass;
-            // DREAM does too, here, so the point-in-time view is consistent (no
-            // split across an ownership boundary).
-            //
-            // One element (`stack_size`) is the layer-7 Y-stack watermark `y_top`
-            // (OTP `STACK_START - stop`); the rest come from the layer-6
-            // `GcInfoSnapshot` the serve point / self-intercept gathered from the
-            // `Process` heap. When no snapshot was threaded (only possible if a
-            // caller invokes the builder without GC reach), degrade to `undefined`
-            // rather than fabricate counts (resilience.md: never silently wrong).
-            //
-            // The 11 keys, in OTP's order: old_heap_block_size, heap_block_size,
-            // mbuf_size, recent_size, stack_size, old_heap_size, heap_size,
-            // bin_vheap_size, bin_vheap_block_size, bin_old_vheap_size,
-            // bin_old_vheap_block_size. The bin-vheap quartet comes straight from
-            // the process heap's two binary virtual-heap generations and their
-            // limits; the remaining DREAM-specific approximations (mbuf_size,
-            // recent_size) are documented on `GcInfoSnapshot`. The oracle pins
-            // KEYS + ORDER + integer types, not the allocator-dependent byte
-            // counts (section-8 rule).
-            let Some(gc) = gc_info else {
-                return Some(Term::tuple(vec![
-                    key.clone(),
-                    Term::atom(
-                        erly_symbols::Atom::from_utf8(b"undefined")
-                            .expect("undefined is a valid ASCII atom"),
-                    ),
-                ]));
-            };
-            let entry = |name: &[u8], v: usize| {
-                Term::tuple(vec![
-                    Term::atom(
-                        erly_symbols::Atom::from_utf8(name).expect("gc_info key is a valid atom"),
-                    ),
-                    Term::int(v as i64),
-                ])
-            };
-            let items = [
-                entry(b"old_heap_block_size", gc.old_heap_block_size),
-                entry(b"heap_block_size", gc.heap_block_size),
-                entry(b"mbuf_size", 0),
-                entry(b"recent_size", gc.recent_size),
-                entry(b"stack_size", y_top),
-                entry(b"old_heap_size", gc.old_heap_size),
-                entry(b"heap_size", gc.heap_size),
-                entry(b"bin_vheap_size", gc.bin_vheap_size),
-                entry(b"bin_vheap_block_size", gc.bin_vheap_block_size),
-                entry(b"bin_old_vheap_size", gc.bin_old_vheap_size),
-                entry(b"bin_old_vheap_block_size", gc.bin_old_vheap_block_size),
-            ];
-            let mut list = Term::nil();
-            for item in items.into_iter().rev() {
-                list = Term::cons(item, list);
-            }
-            Some(Term::tuple(vec![key.clone(), list]))
-        }
-        _ => None,
-    }
-}
-
 /// Scan a process's live frames for a continuation pointer into the old
 /// instance of a module for `soft_purge` and `check_process_code`.
 ///
@@ -84141,116 +83739,6 @@ pub const fn process_code_lookup_reductions() -> u32 {
     1
 }
 
-/// Serve one [`IntrospectItems`] request against the target's own live
-/// execution state.
-///
-/// This is the cross-process responder's per-item builder. It runs inside the
-/// target process's dispatch slot (the only place its `call_stack` / `pdict` /
-/// `ip` are in hand), reusing the EXACT same [`process_info_self_exec_state`]
-/// builder the self-intercept uses -- one builder, two entry points, OTP's
-/// invariant (`erts_process_info` is one function, called on `c_p` whether the
-/// request is self or arrived as a signal). Returns the `{Key, Value}` reply
-/// tuple, identical in shape to `process_info/2`'s single-key form so the
-/// trapped requester BIF returns it directly.
-///
-/// Every supported execution-state key is mapped here alongside
-/// `IntrospectItems` and `process_info_self_exec_state`, keeping one builder for
-/// the self and cross-process entry points.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn serve_introspect_items(
-    items: &dreamvm_resources::cross_sched::IntrospectItems,
-    state: &ExecStateSnapshot<'_>,
-) -> Term {
-    use dreamvm_resources::cross_sched::IntrospectItems;
-    // Each item maps to the atom (or `{dictionary, Key}` tuple) key the shared
-    // `process_info_self_exec_state` builder dispatches on. The builder yields
-    // the same `{Key, Value}` shape OTP delivers for the cross-process request
-    // (one builder, two entry points -- OTP's `erts_process_info` invariant).
-    // `None` is unreachable for any mapped key (the builder always handles it),
-    // but degrade to `{Key, []}` rather than panic on user-facing infrastructure
-    // (resilience.md).
-    let key = match items {
-        IntrospectItems::CurrentStacktrace => Term::atom(
-            erly_symbols::Atom::from_utf8(b"current_stacktrace")
-                .expect("current_stacktrace is a valid ASCII atom"),
-        ),
-        IntrospectItems::Dictionary => Term::atom(
-            erly_symbols::Atom::from_utf8(b"dictionary").expect("dictionary is a valid ASCII atom"),
-        ),
-        IntrospectItems::DictionaryKey(lookup_key) => {
-            // The builder dispatches the `{dictionary, LookupKey}` tuple-key form
-            // (OTP `ERTS_PI_IX_DICTIONARY_LOOKUP`) and wraps the result as
-            // `{{dictionary, LookupKey}, Value}`.
-            Term::tuple(vec![
-                Term::atom(
-                    erly_symbols::Atom::from_utf8(b"dictionary")
-                        .expect("dictionary is a valid ASCII atom"),
-                ),
-                lookup_key.as_term().clone(),
-            ])
-        }
-        IntrospectItems::StackSize => Term::atom(
-            erly_symbols::Atom::from_utf8(b"stack_size").expect("stack_size is a valid ASCII atom"),
-        ),
-        IntrospectItems::CatchLevel => Term::atom(
-            erly_symbols::Atom::from_utf8(b"catchlevel").expect("catchlevel is a valid ASCII atom"),
-        ),
-        IntrospectItems::Label => Term::atom(
-            erly_symbols::Atom::from_utf8(b"label").expect("label is a valid ASCII atom"),
-        ),
-        IntrospectItems::Backtrace => Term::atom(
-            erly_symbols::Atom::from_utf8(b"backtrace").expect("backtrace is a valid ASCII atom"),
-        ),
-        IntrospectItems::CurrentFunction => Term::atom(
-            erly_symbols::Atom::from_utf8(b"current_function")
-                .expect("current_function is a valid ASCII atom"),
-        ),
-        IntrospectItems::CurrentLocation => Term::atom(
-            erly_symbols::Atom::from_utf8(b"current_location")
-                .expect("current_location is a valid ASCII atom"),
-        ),
-        IntrospectItems::GcInfo => Term::atom(
-            erly_symbols::Atom::from_utf8(b"garbage_collection_info")
-                .expect("garbage_collection_info is a valid ASCII atom"),
-        ),
-        // `check_process_code` is a boolean frame scan, not a `process_info`
-        // key-term build: it is served by `serve_check_process_code` BEFORE this
-        // term-builder is reached (see `serve_pending_introspect`), so it never
-        // arrives here. Degrade to `false` rather than panic on user-facing
-        // infrastructure (resilience.md) if a future path ever routes it here.
-        IntrospectItems::CheckProcessCode(_) => {
-            return Term::atom(
-                erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom"),
-            );
-        }
-        // The list form is served by `serve_introspect_key_list` (it
-        // needs the layer-6 `process_info` BIF for the non-snapshot keys, which
-        // this term-only builder cannot reach), so it never arrives here.
-        // Degrade to `[]` rather than panic on user-facing infrastructure
-        // (resilience.md) if a future path ever routes it here.
-        IntrospectItems::KeyList(_) => return Term::nil(),
-        // A single layer-6 key routed to a sibling owner is resolved at
-        // the owner's `IntrospectRequest` drain arm (against the parked Process
-        // record) and replied IMMEDIATELY -- it is never parked, so it never
-        // reaches this layer-7-only term builder. Degrade to `[]` rather than
-        // panic if a future path ever routes it here (resilience.md).
-        IntrospectItems::OwnerLayer6(layer6_key) => {
-            return Term::tuple(vec![layer6_key.as_term().clone(), Term::nil()]);
-        }
-    };
-    process_info_self_exec_state(&key, state).unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
-}
-
-/// Map a `process_info/2` key term to the [`IntrospectItems`] snapshot variant
-/// served cross-process, or `None` when the key is a layer-6
-/// key (`messages`, `registered_name`, `status`, `links`, `reductions`,
-/// `heap_size`, ...) whose value the layer-6 `process_info` BIF reads directly
-/// from the target's `Process`.
-///
-/// The single source of truth for "which keys live in the layer-7 `ProcessImpl`
-/// and so must route through the introspection signal": shared by the
-/// single-key cross-process intercept and the [`serve_introspect_key_list`]
-/// list-form serve point, so the two paths classify keys identically.
 /// Queue one old-code frame scan on the target's current owning scheduler.
 ///
 /// A co-resident target gets the existing in-table poll-cell request. A sibling
@@ -84324,263 +83812,6 @@ fn queue_check_process_code_request(
         return true;
     }
     false
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn key_term_to_snapshot_item(
-    key: &Term,
-) -> Option<dreamvm_resources::cross_sched::IntrospectItems> {
-    use dreamvm_resources::cross_sched::IntrospectItems;
-    match key.view() {
-        ReprView::Atom(idx) => match idx.atom().as_str() {
-            "current_stacktrace" => Some(IntrospectItems::CurrentStacktrace),
-            "dictionary" => Some(IntrospectItems::Dictionary),
-            "stack_size" => Some(IntrospectItems::StackSize),
-            "catchlevel" => Some(IntrospectItems::CatchLevel),
-            "label" => Some(IntrospectItems::Label),
-            "backtrace" => Some(IntrospectItems::Backtrace),
-            "current_function" => Some(IntrospectItems::CurrentFunction),
-            "current_location" => Some(IntrospectItems::CurrentLocation),
-            "garbage_collection_info" => Some(IntrospectItems::GcInfo),
-            _ => None,
-        },
-        ReprView::Tuple(elems)
-            if elems.len() == 2
-                && matches!(elems[0].view(), ReprView::Atom(a)
-                    if a.atom().as_str() == "dictionary") =>
-        {
-            Some(IntrospectItems::DictionaryKey(
-                dreamvm_term::OffHeapTerm::detach(&elems[1]),
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// Serve the cross-process `process_info(B, [Key, ...])` list form
-/// at B's own serve point, assembling the OTP-ordered `[{Key, Value}, ...]`
-/// list.
-///
-/// Each [`KeyListItem`] is emitted in request order:
-/// - [`Snapshot`](KeyListItem::Snapshot): served against B's live exec state
-///   via the shared exec-state builder ([`serve_introspect_items`], which
-///   yields the `{Key, Value}` / `{{dictionary, K}, V}` tuple already).
-/// - [`Resolved`](KeyListItem::Resolved): a layer-6 entry the REQUESTER already
-///   computed (while B was parked), emitted verbatim. Resolving layer-6 keys on
-///   the requester side -- NOT here -- is deliberate: at this serve point B is
-///   transiently `running` (it is being scheduled to service the request), so a
-///   layer-6 `status` read here would wrongly report `running` instead of the
-///   parked `waiting`. OTP makes the identical correction in
-///   `erl_bif_info.c` (request-for-other `running` -> `waiting`).
-///
-/// `ERTS_PI_FLAG_ALWAYS_WRAP` is enforced upstream (both the snapshot builder
-/// and the requester's layer-6 resolution wrap every entry), so e.g.
-/// `{registered_name, []}` appears even where the single-key form returns a
-/// bare `[]`.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_info.c::process_info_bif` -- the
-/// list arm runs the SAME per-item dispatch as the single form, then assembles
-/// the result by descending `item_ix` (request order).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn serve_introspect_key_list(
-    items: &[dreamvm_resources::cross_sched::KeyListItem],
-    state: &ExecStateSnapshot<'_>,
-) -> Term {
-    use dreamvm_resources::cross_sched::KeyListItem;
-    let mut entries: Vec<Term> = Vec::with_capacity(items.len());
-    for item in items {
-        let entry = match item {
-            KeyListItem::Snapshot(snap) => serve_introspect_items(snap, state),
-            KeyListItem::Resolved(term) => term.as_term().clone(),
-            // `OwnerResolve` layer-6 entries are pre-resolved to
-            // `Resolved` by the owner's `IntrospectRequest` drain arm before the
-            // request is parked, so the serve point never sees one. Emit the raw
-            // key wrapped as `{Key, []}` defensively rather than panic.
-            KeyListItem::OwnerResolve(key) => Term::tuple(vec![key.as_term().clone(), Term::nil()]),
-        };
-        entries.push(entry);
-    }
-    let mut list = Term::nil();
-    for entry in entries.into_iter().rev() {
-        list = Term::cons(entry, list);
-    }
-    list
-}
-
-/// Serve a parked cross-process introspection request from a target's SAVED
-/// task state, rather than at the target's own dispatch slot.
-///
-/// # Why this exists
-///
-/// The normal cross-process serve point (`Dispatcher::serve_pending_introspect`)
-/// runs INSIDE the target's dispatch slot, where its live `call_stack` / `pdict`
-/// / `ip` are in hand. That is correct for a target that still reaches its slot
-/// (a plain `Waiting` process is woken to serve). But a target parked in
-/// `TrapWaiting` (blocked in an async-I/O BIF -- `gen_tcp:accept`,
-/// `gen_tcp:recv`, ...) NEVER reaches its slot: the K1 contract forbids waking a
-/// trap-parked process except via `resume_completed_traps`, whose future may
-/// never resolve. A `Hibernated` / `Suspended` target likewise sits off the run
-/// queue with no slot to serve from. So the requester would trap forever.
-///
-/// The scheduler owns the parked `Task`'s saved `ProcessImpl` at the slot
-/// boundary and can build the same `ExecStateSnapshot` from it without running
-/// the target. This helper is the interp-side builder the scheduler's drain loop
-/// calls for exactly those off-slot statuses; ordinary `Waiting` / `Runnable`
-/// targets keep serving on the normal slot path (this is NOT called for them).
-///
-/// # Hibernate
-///
-/// `erlang:hibernate/3` DISCARDS the call stack and points the saved `ip` at the
-/// RESUME function's entry (`do_hibernate3`). Serving `current_function` from
-/// that frame would report the resume MFA (e.g. `{Mod, worker, 0}`), but OTP
-/// reports the BIF's own MFA: a hibernated process is "at" `{erlang, hibernate,
-/// 3}` with an EMPTY `current_stacktrace` (`bif.c::hibernate_3` sets
-/// `c_p->current = BIF_TRAP_EXPORT(3)`; `erl_bif_info.c` reads it). When
-/// `hibernated` is set, the function / location / stacktrace keys are overridden
-/// to that OTP contract; the remaining keys read from the (already-collapsed)
-/// snapshot -- `stack_size` / `catchlevel` are `0`, `dictionary` is preserved
-/// across hibernation (OTP keeps the process dictionary), exactly matching OTP.
-///
-/// `cur_module` is resolved NON-destructively (`dispatch_module` then `module`
-/// then the task module); the saved state is read, never mutated, so the target
-/// resumes cleanly when its trap completes or its message arrives.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn serve_parked_introspect_from_saved_state<P: SchedulingPolicy>(
-    interp: &ProcessImpl<P>,
-    task_module: &Arc<ActivatedExecutionModule>,
-    items: &dreamvm_resources::cross_sched::IntrospectItems,
-    gc_info: Option<&dreamvm_process::GcInfoSnapshot>,
-    live_reductions: Option<u64>,
-    hibernated: bool,
-    sensitive: bool,
-) -> Term {
-    // Non-destructive resolution of the running module: prefer the persisted
-    // cross-module dispatch module (the module the process was actually
-    // executing in when it parked), then its home module, then the task's
-    // entry module. NEVER `.take()` -- that corrupts the saved resume state.
-    let cur_module = interp
-        .dispatch_module
-        .as_ref()
-        .map(ExecutionModuleOwner::dispatch_borrow)
-        .or_else(|| {
-            interp
-                .module
-                .as_ref()
-                .map(|module| ExecutionModuleOwner::activated(Arc::clone(module)).dispatch_borrow())
-        })
-        .unwrap_or_else(|| {
-            ExecutionModuleOwner::activated(Arc::clone(task_module)).dispatch_borrow()
-        });
-    let state = ExecStateSnapshot {
-        cur_module,
-        cur_ip: interp.ip,
-        call_stack: &interp.call_stack,
-        pdict: &interp.pdict,
-        y_top: interp.y_top,
-        catch_depth: interp.catch_stack.len(),
-        gc_info,
-        live_reductions,
-        sensitive,
-    };
-
-    serve_introspect_items_hibernate_aware(items, &state, hibernated)
-}
-
-/// Serve one introspect request against `state`, applying the OTP hibernate
-/// override when `hibernated` is set.
-///
-/// The shared serve core for BOTH the in-slot serve point
-/// ([`Dispatcher::serve_pending_introspect`], for a hibernated process woken to
-/// serve at its own slot -- DREAM parks hibernate as `Waiting`) AND the off-slot
-/// drain ([`serve_parked_introspect_from_saved_state`], for a `TrapWaiting` /
-/// `Suspended` target). When `hibernated` is false this is exactly the
-/// non-hibernate serve (`serve_introspect_key_list` / `serve_introspect_items`),
-/// so the common path is unchanged.
-///
-/// Hibernate overrides only the function/location/stacktrace keys (to
-/// `{erlang, hibernate, 3}` / `[]`); every other key reads from the collapsed
-/// snapshot, which already matches OTP (`stack_size` / `catchlevel` are `0`,
-/// the dictionary is preserved across hibernation).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn serve_introspect_items_hibernate_aware(
-    items: &dreamvm_resources::cross_sched::IntrospectItems,
-    state: &ExecStateSnapshot<'_>,
-    hibernated: bool,
-) -> Term {
-    use dreamvm_resources::cross_sched::{IntrospectItems, KeyListItem};
-    if hibernated {
-        if let Some(reply) = hibernated_introspect_override(items) {
-            return reply;
-        }
-        if let IntrospectItems::KeyList(list_items) = items {
-            let entries: Vec<Term> = list_items
-                .iter()
-                .map(|item| match item {
-                    KeyListItem::Resolved(term) => term.as_term().clone(),
-                    KeyListItem::Snapshot(snap) => hibernated_introspect_override(snap)
-                        .unwrap_or_else(|| serve_introspect_items(snap, state)),
-                    // Pre-resolved at the owner drain before parking;
-                    // unreachable here. Emit `{Key, []}` defensively.
-                    KeyListItem::OwnerResolve(key) => {
-                        Term::tuple(vec![key.as_term().clone(), Term::nil()])
-                    }
-                })
-                .collect();
-            let mut list = Term::nil();
-            for entry in entries.into_iter().rev() {
-                list = Term::cons(entry, list);
-            }
-            return list;
-        }
-    }
-
-    match items {
-        IntrospectItems::KeyList(list_items) => serve_introspect_key_list(list_items, state),
-        other => serve_introspect_items(other, state),
-    }
-}
-
-/// The OTP hibernate override for the function/location/stacktrace keys, or
-/// `None` for any other key (which reads from the collapsed snapshot unchanged).
-///
-/// OTP contract (verified live against OTP 29.0.5): a truly-hibernated process
-/// reports `current_function = {erlang, hibernate, 3}`, `current_location =
-/// {erlang, hibernate, 3, []}`, and `current_stacktrace = []`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn hibernated_introspect_override(
-    items: &dreamvm_resources::cross_sched::IntrospectItems,
-) -> Option<Term> {
-    use dreamvm_resources::cross_sched::IntrospectItems;
-    let atom = |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("ASCII atom"));
-    let hibernate_mfa = || Term::tuple(vec![atom(b"erlang"), atom(b"hibernate"), Term::int(3)]);
-    match items {
-        IntrospectItems::CurrentFunction => Some(Term::tuple(vec![
-            atom(b"current_function"),
-            hibernate_mfa(),
-        ])),
-        IntrospectItems::CurrentLocation => Some(Term::tuple(vec![
-            atom(b"current_location"),
-            Term::tuple(vec![
-                atom(b"erlang"),
-                atom(b"hibernate"),
-                Term::int(3),
-                Term::nil(),
-            ]),
-        ])),
-        IntrospectItems::CurrentStacktrace => {
-            Some(Term::tuple(vec![atom(b"current_stacktrace"), Term::nil()]))
-        }
-        _ => None,
-    }
-}
-
-/// Whether `pid_term` refers to the running process `self_pid` -- the gate for
-/// serving the execution-state `process_info` keys from the interpreter.
-fn process_info_targets_self(pid_term: &Term, self_pid: &Pid) -> bool {
-    match pid_term.view() {
-        ReprView::Pid(p) => p == self_pid,
-        _ => false,
-    }
 }
 
 /// Map an exception class (`error` / `exit` / `throw`) to its OTP atom term,

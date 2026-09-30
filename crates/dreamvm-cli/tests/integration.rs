@@ -1185,7 +1185,27 @@ fn namespaced_erl_accepts_its_canonical_emulator_selection() {
             "smp",
             "-noshell",
             "-eval",
-            "io:format(\"emu=~p~n\", [{erlang:system_info(emu_type), erlang:system_info(emu_flavor)}]), io:format(\"build=~p~n\", [{erlang:system_info(build_type), erlang:system_info(debug_compiled), erlang:system_info(lock_checking)}]), halt().",
+            concat!(
+                "io:format(\"emu=~p~n\", [{erlang:system_info(emu_type), erlang:system_info(emu_flavor)}]), ",
+                "io:format(\"build=~p~n\", [{erlang:system_info(build_type), erlang:system_info(debug_compiled), erlang:system_info(lock_checking)}]), ",
+                "CpuDetected = erlang:system_info({cpu_topology,detected}), CpuBefore = erlang:system_info(cpu_topology), ",
+                "CpuAuthored = [{processor,[],[{core,[{thread,{logical,9}},{thread,{logical,2}}]}]}], ",
+                "CpuNormalized = [{processor,[{thread,{logical,9}},{thread,{logical,2}}]}], ",
+                "CpuPrior = erlang:system_flag(cpu_topology,CpuAuthored), ",
+                "CpuRead = {CpuPrior =:= CpuBefore, erlang:system_info(cpu_topology) =:= CpuNormalized, ",
+                "erlang:system_info({cpu_topology,used}) =:= CpuNormalized, erlang:system_info({cpu_topology,defined}) =:= CpuNormalized, ",
+                "erlang:system_info({cpu_topology,detected}) =:= CpuDetected}, ",
+                "CpuBadQuery = fun(Q) -> try erlang:system_info(Q), false catch error:badarg -> true end end, ",
+                "CpuQueries = lists:all(CpuBadQuery,[{cpu_topology},{cpu_topology,used,extra},{cpu_topology,bogus},{cpu_topology,42},defined_cpu_topology,cpu_topology_used,cpu_topology_detected,cpu_topology_defined]), ",
+                "CpuBadFlag = fun(V) -> try erlang:system_flag(cpu_topology,V), false catch error:badarg -> erlang:system_info({cpu_topology,defined}) =:= CpuNormalized end end, ",
+                "CpuInvalid = lists:all(CpuBadFlag,[[],[{processor,{logical,-1}}],[{processor,{logical,65536}}], ",
+                "[{processor,[{thread,{logical,7}},{thread,{logical,7}}]}],[{processor,[{logical,7},{logical,8}]}], ",
+                "[{processor,[info],{logical,1}}],[{processor,{core,{processor,{logical,1}}}}],[{processor,{logical,1}}|bad_tail], ",
+                "[{logical,0}],[{core,[{logical,0}]}],{core,{logical,0}},{core,{logical,[],0}}]), ",
+                "CpuResetPrior = erlang:system_flag(cpu_topology,undefined), ",
+                "CpuReset = {CpuResetPrior =:= CpuNormalized, erlang:system_info({cpu_topology,defined}) =:= undefined, erlang:system_info(cpu_topology) =:= CpuDetected}, ",
+                "io:format(\"cpu=~0p~n\", [{CpuRead,CpuQueries,CpuInvalid,CpuReset}]), halt().",
+            ),
         ])
         .timeout(std::time::Duration::from_secs(60))
         .assert()
@@ -1197,6 +1217,9 @@ fn namespaced_erl_accepts_its_canonical_emulator_selection() {
             "build={{{emu_type},{},false}}",
             if emu_type == "debug" { "true" } else { "false" },
         )))
+        .stdout(predicate::str::contains(
+            "cpu={{true,true,true,true,true},true,true,{true,true,true}}",
+        ))
         .stderr(predicate::str::is_empty());
 }
 

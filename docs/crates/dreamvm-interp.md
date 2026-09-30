@@ -271,9 +271,12 @@ optimization. The selected ProcessBIF producer forwards these scalar queries
 through one rootless build-query effect. The running owner installs the atom
 under the exact call terminal; the old owning-Term build-capability arms are
 removed. `emu_flavor` reports `emu` for the running interpreter, and the
-canonical emulator CLI probe covers the complete static family. Generic and
-VM-owned system-info queries remain an explicit integration gap until their
-reader joins this same producer.
+canonical emulator CLI probe covers the complete static family. The CPU topology family uses
+one scalar hierarchy renderer to prepare caller build plans from either the
+existing detection cache or a validated canonical VM override. The setter
+retains one authored owner, and reads normalize it under the OTP hierarchy and
+entity rules. Other generic and VM-owned system-info queries remain an explicit
+integration gap until their reader joins this same producer.
 
 VM-specific state must arrive through this context or an explicit `Arc`.
 Independent VMs must not discover one another through a process-global cache.
@@ -808,6 +811,15 @@ process state before the operation returns. A trappable exit aimed at a soft or
 hard purging caller stays queued until the barrier completes, then takes effect
 before the caller's next BEAM instruction. A fatal caller exit may retire the
 caller-owned scan through ordinary owner exit.
+
+The selected `module_loaded/1`, `loaded/0`, and `check_old_code/1`
+providers borrow one visibility callback from the exact interpreter context.
+It observes the published callable map and canonical code-server generations.
+Pending-only code and reporting-only preload classifications do not imply
+callability. `loaded/0` includes logically visible old-only generations.
+Its fallible canonical atom snapshot is built on the caller heap through the
+existing native return builder; these queries create no registry or module
+owner and perform no code mutation.
 
 Direct code-index metadata BIFs remain baseline-only. OTP 29's
 `erlang:module_loaded/1`, `loaded/0`, `get_module_info/{1,2}`, and

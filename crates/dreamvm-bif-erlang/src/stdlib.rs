@@ -2724,6 +2724,8 @@ fn selected_system_flag_plan(
                 Flag::OutstandingSystemRequestsLimit(n)
             }
             "schedulers_online" => Flag::SchedulersOnline(nonnegative()?),
+            // The exact owner validates cput_e2i grammar and physical entities
+            // after detaching this argument and before prior-result admission.
             "cpu_topology" => Flag::CpuTopology { value_argument: 1 },
             "scheduler_bind_type" => {
                 let name = atom()?;

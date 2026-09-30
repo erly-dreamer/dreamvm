@@ -145,6 +145,17 @@ B.p("purger.has_old", :erlang.check_old_code(Pg))
 B.p("purger.tuple", :erts_code_purger.purge(Pg))
 B.p("purger.after", :erlang.check_old_code(Pg))
 
+# Module visibility includes old-only generations but excludes them from the
+# callable-current predicate. Purging removes the remaining loaded identity.
+defmodule VisibilityOnly do
+  def v, do: :visible
+end
+B.p("visibility.current", {:erlang.module_loaded(VisibilityOnly), VisibilityOnly in :erlang.loaded(), :erlang.check_old_code(VisibilityOnly)})
+true = :erlang.delete_module(VisibilityOnly)
+B.p("visibility.old_only", {:erlang.module_loaded(VisibilityOnly), VisibilityOnly in :erlang.loaded(), :erlang.check_old_code(VisibilityOnly)})
+:erts_code_purger.purge(VisibilityOnly)
+B.p("visibility.purged", {:erlang.module_loaded(VisibilityOnly), VisibilityOnly in :erlang.loaded(), :erlang.check_old_code(VisibilityOnly)})
+
 # code:purge/1 keeps its bare-boolean shape (true iff a process was killed).
 defmodule Cp do
   def v, do: 1

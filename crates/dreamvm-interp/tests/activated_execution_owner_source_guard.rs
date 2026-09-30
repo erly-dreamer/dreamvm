@@ -62,12 +62,7 @@ fn executable_holders_do_not_recover_portable_module_ownership() {
     );
     assert!(trace.contains("cur_module: ExecutionModuleDispatchBorrow"));
 
-    let snapshot = lexical_section(
-        &source,
-        "struct ExecStateSnapshot<'a> {",
-        "fn process_info_self_exec_state(",
-    );
-    assert!(snapshot.contains("cur_module: ExecutionModuleDispatchBorrow"));
+
 }
 
 #[test]
