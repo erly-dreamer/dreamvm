@@ -2561,6 +2561,7 @@ enum HandleOperation {
     Datasync,
     ReadHandleInfo,
     ReadHandleInfoOptions,
+    GetHandle,
 }
 
 struct HandleSeed {
@@ -2576,7 +2577,8 @@ impl YieldingBifSeed for HandleSeed {
             | HandleOperation::Truncate
             | HandleOperation::Sync
             | HandleOperation::Datasync
-            | HandleOperation::ReadHandleInfo => 1,
+            | HandleOperation::ReadHandleInfo
+            | HandleOperation::GetHandle => 1,
             HandleOperation::Write
             | HandleOperation::Read
             | HandleOperation::Position
@@ -2707,6 +2709,7 @@ impl YieldingBifContinuation for HandleContinuation {
             None
         };
         let request = match self.operation {
+            HandleOperation::GetHandle => crate::handles::SelectedHandleRequest::GetHandle(handle),
             HandleOperation::ReadHandleInfo | HandleOperation::ReadHandleInfoOptions => {
                 let time = self
                     .metadata
@@ -2948,4 +2951,22 @@ pub fn prim_file_read_handle_info2_selected<'call>(
         call,
         process,
     )
+}
+
+/// Return opaque native handle bytes under the descriptor's controlling identity.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "get_handle",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_get_handle_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::GetHandle, caller, call, process)
 }

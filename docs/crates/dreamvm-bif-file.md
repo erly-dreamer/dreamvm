@@ -575,3 +575,8 @@ same bounded `time` proplist parser as path metadata before descriptor
 admission. The wrapper catches descriptor and controller errors as the value
 `{error, badarg}`, while malformed options outside that catch still raise
 `function_clause`. Invalid time formats reach native metadata before refusal.
+
+Selected `get_handle/1` returns the native descriptor bytes under that same
+owner and lock. Unix uses the native C `int` representation; Windows uses its
+native handle representation, as in OTP's `efile_get_handle`. The returned
+bytes remain opaque and do not duplicate the descriptor or its ownership.

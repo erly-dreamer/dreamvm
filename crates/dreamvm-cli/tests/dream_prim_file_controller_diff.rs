@@ -30,6 +30,10 @@ main([Dir]) ->
     %% Owner success before and after scheduler-visible work proves that the
     %% identity is process provenance, not a scheduler/thread-local slot key.
     emit(owner_pread, call(fun() -> prim_file:pread(SFd, 0, 1) end)),
+    emit(owner_get_handle, call(fun() ->
+        Handle = prim_file:get_handle(SFd),
+        {is_binary(Handle), byte_size(Handle)}
+    end)),
     lists:foreach(fun(_) -> erlang:yield() end, lists:seq(1, 20)),
     emit(owner_pwrite, call(fun() -> prim_file:pwrite(DFd, 0, <<"z">>) end)),
 
@@ -97,7 +101,7 @@ fn prim_file_controller_matches_otp() {
 
     assert_eq!(
         expected.len(),
-        22,
+        23,
         "OTP controller oracle was incomplete:\n{otp}"
     );
     assert_result_lines_match(&actual, &expected, &dream, "prim_file controller");

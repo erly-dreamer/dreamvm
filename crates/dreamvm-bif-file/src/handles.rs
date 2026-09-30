@@ -451,6 +451,7 @@ pub(crate) enum SelectedHandleRequest {
     Read(Arc<PrimFileHandle>, Option<RegionSetNumber>),
     ReadLine(Arc<PrimFileHandle>),
     ReadHandleInfo(Arc<PrimFileHandle>, erly_file::FileTimeFormat, bool),
+    GetHandle(Arc<PrimFileHandle>),
 }
 
 /// Serialize native descriptor effects with close and the owner-down hook.
@@ -464,6 +465,33 @@ pub(crate) fn selected_handle_io(
         return FileTrapTerminal::Return(FileReply::error_named("closed"));
     }
     let reply = match request {
+        SelectedHandleRequest::GetHandle(handle) => {
+            let guard = handle
+                .file_ref()
+                .lock()
+                .expect("native handle lock poisoned");
+            if token.is_cancelled() {
+                return FileTrapTerminal::Return(FileReply::error_named("closed"));
+            }
+            let Some(file) = guard.as_ref() else {
+                return FileTrapTerminal::Return(FileReply::error_named("einval"));
+            };
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                FileReply::binary(file.as_raw_fd().to_ne_bytes().to_vec())
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                FileReply::binary((file.as_raw_handle() as usize).to_ne_bytes().to_vec())
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = file;
+                FileReply::error_named("enotsup")
+            }
+        }
         SelectedHandleRequest::ReadHandleInfo(handle, time, badarg_on_success) => {
             let guard = handle
                 .file_ref()
