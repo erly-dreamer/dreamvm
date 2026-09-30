@@ -926,6 +926,9 @@ and helper descendants are stopped with it.
 
 ## Invariants and failure behavior
 
+- Final distribution teardown must admit every peer's link and monitor
+  effects before resetting the network incarnation. A rejected teardown
+  fails closed through the same terminal shutdown as a rejected final drain.
 - The package is named `dreamvm-cli`; the shipped executable is named
   `dreamvm`.
 - The stock executable links no application-specific native crate and carries

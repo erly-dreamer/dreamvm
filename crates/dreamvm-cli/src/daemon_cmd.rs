@@ -12295,12 +12295,18 @@ fn stop_on_demand_dist(
     let peer_inbox = scheduler.dist_inbox_sender();
     let peers = distribution.runtime.node().nodes_connected();
     for peer in peers {
-        handle.block_on(
+        if let Err(error) = handle.block_on(
             distribution
                 .runtime
                 .node_mut()
                 .disconnect_and_fanout(&peer, &peer_inbox),
-        );
+        ) {
+            fail_closed_on_demand_dist(
+                distribution,
+                handle,
+                format!("final peer distribution teardown failed: {error}"),
+            );
+        }
     }
     scheduler.reset_distribution_incarnation();
     // The lifecycle fence above guarantees that every cancellation reply is
