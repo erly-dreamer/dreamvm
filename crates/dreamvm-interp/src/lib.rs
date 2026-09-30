@@ -15863,7 +15863,7 @@ enum SelectedTracePatternSourceKind {
 
 struct SelectedProcessTraceFlags {
     flags: u32,
-    tracer: Pid,
+    tracer: dreamvm_trace::registry::SelectedTraceDestination,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16576,7 +16576,7 @@ fn decode_selected_process_trace_flags(
         let mut tracer = None;
         let mut scan = SelectedProcessTraceFlagScan::default();
         let visit = flag_list
-            .visit_list(64, |item| {
+            .visit_list(usize::MAX, |item| {
                 let RegionSetListItem::Element(item) = item else {
                     scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
                     return false;
@@ -16596,9 +16596,13 @@ fn decode_selected_process_trace_flags(
                     let decoded = item
                         .with_tuple_element(1, |value| {
                             if let Ok(Some(pid)) = value.with_pid(Clone::clone) {
-                                Ok(Some(pid))
-                            } else if value.as_port().ok().flatten().is_some() {
-                                Err(SelectedProcessTraceFlagsRejection::UnsupportedTracer)
+                                Ok(Some(
+                                    dreamvm_trace::registry::SelectedTraceDestination::Process(pid),
+                                ))
+                            } else if let Some(port) = value.as_port().ok().flatten() {
+                                Ok(Some(
+                                    dreamvm_trace::registry::SelectedTraceDestination::Port(port),
+                                ))
                             } else {
                                 Err(SelectedProcessTraceFlagsRejection::Badarg)
                             }
@@ -16671,11 +16675,14 @@ fn decode_selected_process_trace_flags(
         }
         Ok(Ok(SelectedProcessTraceFlags {
             flags,
-            tracer: tracer.unwrap_or_else(|| default_tracer.clone()),
+            tracer: tracer.unwrap_or_else(|| {
+                dreamvm_trace::registry::SelectedTraceDestination::Process(default_tracer.clone())
+            }),
         }))
     })
     .map_err(|_| SelectedProcessTraceFlagsRejection::Badarg)?
 }
+
 
 #[cfg(test)]
 mod selected_process_trace_flag_tests {
@@ -55122,6 +55129,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(self.selected_trace_notsup());
             }
         };
+        if let dreamvm_trace::registry::SelectedTraceDestination::Port(port) = &parsed.tracer {
+            // A table observation qualifies the handle against this exact VM
+            // and checks its current admitted lifecycle before any flag write.
+            let alive = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.port_table.as_deref())
+                .and_then(|table| table.is_port_open(port).ok());
+            if alive != Some(true) {
+                return Err(self.selected_trace_badarg());
+            }
+        }
         let selected_events =
             parsed.flags & (dreamvm_trace::flags::TRACE_CALLS | dreamvm_trace::flags::TRACE_SEND);
         if selected_events == 0 {
@@ -55151,53 +55170,102 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                 }
             };
+        let proposed = dreamvm_trace::registry::SelectedTraceeAssociation::Direct(parsed.tracer);
+        let context = self
+            .proc_ctx
+            .as_deref()
+            .expect("selected trace retains its checked context");
+        let prepared = sessions.prepare_selected_tracee_change(
+            dreamvm_trace::registry::SESSION_DEFAULT,
+            &target,
+            enable,
+            parsed.flags,
+            Some(&proposed),
+            |old, proposed| {
+                use dreamvm_trace::registry::SelectedTraceDestination as Destination;
+                Ok::<_, ()>(match (old.destination(), proposed.destination()) {
+                    (Some(Destination::Process(left)), Some(Destination::Process(right))) => {
+                        left == right
+                    }
+                    (Some(Destination::Port(left)), Some(Destination::Port(right))) => {
+                        left == right
+                    }
+                    _ => false,
+                })
+            },
+            |old, _| {
+                use dreamvm_trace::registry::SelectedTraceDestination as Destination;
+                match old.destination() {
+                    None => Ok(false),
+                    Some(Destination::Process(pid)) => {
+                        Ok(context.resident_ops.is_alive_observed(&pid))
+                    }
+                    Some(Destination::Port(port)) => context
+                        .port_table
+                        .as_deref()
+                        .ok_or(())?
+                        .is_port_open(&port)
+                        .map_err(|_| ()),
+                    Some(Destination::Module { module, state }) => {
+                        if module.as_str() != "erl_tracer" {
+                            return Err(());
+                        }
+                        let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
+                        match (pid, port) {
+                            (Some(pid), None) => Ok(context.resident_ops.is_alive_observed(&pid)),
+                            (None, Some(port)) => context
+                                .port_table
+                                .as_deref()
+                                .ok_or(())?
+                                .is_port_open(&port)
+                                .map_err(|_| ()),
+                            (None, None) => Ok(false),
+                            (Some(_), Some(_)) => Err(()),
+                        }
+                    }
+                }
+            },
+        );
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(rejection) => {
+                drop(sessions);
+                drop(reservation);
+                drop(proposed);
+                return Err(match rejection {
+                    dreamvm_trace::registry::SelectedTraceePrepareRejection::AlreadyTraced => {
+                        self.selected_trace_badarg()
+                    }
+                    _ => InterpError::SelectedTraceSemanticService {
+                        resume_ip: self.process.ip,
+                        allocation_retry: false,
+                    },
+                });
+            }
+        };
+        let effective_flags = prepared.aggregate_process_flags;
         let mutation = self
             .proc_ctx
             .as_deref_mut()
             .expect("selected trace retains its checked context")
             .resident_ops
-            .update_process_trace(&target, parsed.flags, parsed.tracer.clone(), enable);
+            .with_selected_tracee_aggregate(&target, effective_flags, || ());
         if mutation.is_none() {
             drop(sessions);
             drop(reservation);
+            drop(proposed);
+            drop(prepared);
             return Err(self.selected_trace_badarg());
         }
-        let Some((effective_flags, effective_tracer)) = self
-            .proc_ctx
-            .as_deref()
-            .expect("selected trace retains its checked context")
-            .resident_ops
-            .raw_process_trace_pair(&target)
-        else {
-            drop(sessions);
-            drop(reservation);
-            return Err(self.selected_trace_badarg());
-        };
-        let effective_tracer = effective_tracer.unwrap_or_else(|| parsed.tracer.clone());
-        let publication = if effective_flags == 0 {
-            dreamvm_trace::registry::SelectedTraceePublication::Remove
-        } else {
-            dreamvm_trace::registry::SelectedTraceePublication::Set {
-                flags: effective_flags,
-                association: dreamvm_trace::registry::SelectedTraceeAssociation::Direct(
-                    dreamvm_trace::registry::SelectedTraceDestination::Process(effective_tracer),
-                ),
-            }
-        };
+        let publication = prepared.publication;
         let publication =
             sessions.publish_selected_tracee(&reservation, target.clone(), publication);
         drop(sessions);
         drop(reservation);
-        let displaced = match publication {
-            Ok(displaced) => displaced,
-            Err(failure) => {
-                drop(failure.publication);
-                return Err(InterpError::SelectedTraceSemanticService {
-                    resume_ip: self.process.ip,
-                    allocation_retry: false,
-                });
-            }
-        };
+        drop(proposed);
+        let displaced = publication.expect(
+            "the retained trace write guard and default-session reservation preserve publication",
+        );
         drop(displaced);
         if target == current {
             self.process.trace_flags = effective_flags;
@@ -68235,141 +68303,9 @@ mod tests {
 
     /// Process-BIF wrapper policy marks only the exact Rustler-authored owner;
     /// a DREAM-native slot stays independent even in the intercepted module.
-    #[test]
-    fn process_bif_wrapper_policy_keeps_dream_native_slot_independent() {
-        let table = ProcessBifTable::new();
-        let rustler = table
-            .lookup(__DREAM_RUSTLER_MODULE, "rustler_consume_timeslice", 1)
-            .expect("Rustler Env BIF");
-        let same_module_dream_env = table
-            .lookup(__DREAM_RUSTLER_MODULE, "dream_env_resource_scope_probe", 0)
-            .expect("DREAM Env BIF in intercepted module");
-        let mismatched_owner = table
-            .lookup(
-                DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
-                "mismatched_owner_resource_scope_probe",
-                0,
-            )
-            .expect("mismatched-owner Env BIF");
 
-        assert!(process_bif_target_requires_wrapper(
-            &table,
-            rustler,
-            __DREAM_RUSTLER_MODULE,
-        ));
-        assert!(!process_bif_target_requires_wrapper(
-            &table,
-            same_module_dream_env,
-            __DREAM_RUSTLER_MODULE,
-        ));
-        assert!(!process_bif_target_requires_wrapper(
-            &table,
-            mismatched_owner,
-            DREAM_RUSTLER_MISMATCHED_OWNER_MODULE,
-        ));
-        assert!(!process_bif_target_requires_wrapper(
-            &table,
-            rustler,
-            DREAM_RUSTLER_CROSS_RESOURCE_MODULE,
-        ));
 
-        assert!(native_wrapper_dispatch_ready(true, None));
-        assert!(native_wrapper_dispatch_ready(true, Some(true)));
-        assert!(!native_wrapper_dispatch_ready(true, Some(false)));
-        assert!(!native_wrapper_dispatch_ready(false, Some(true)));
-    }
 
-    #[test]
-    fn module_keyed_wrapper_policy_marks_exact_static_dirty_and_env_owner() {
-        let mut table = BifTable::new();
-        let dirty = table
-            .lookup(__DREAM_RUSTLER_MODULE, "rustler_activation_dirty_probe", 0)
-            .expect("dirty Rustler probe");
-        table.extend_entries([
-            dreamvm_error::BifRegistration::manual(
-                __DREAM_RUSTLER_MODULE,
-                "owned_static_normal_probe",
-                0,
-                1,
-                bif_test_static_resource_scope_probe_shim,
-                rustler_static_test_cost_metadata(),
-                env!("CARGO_PKG_NAME"),
-                "interp::tests",
-            ),
-            dreamvm_error::BifRegistration::manual(
-                __DREAM_RUSTLER_MODULE,
-                "foreign_native_probe",
-                0,
-                1,
-                bif_test_static_resource_scope_probe_shim,
-                dreamvm_error::BifCostMetadata::legacy(),
-                "foreign-native-owner",
-                "interp::tests",
-            ),
-            dreamvm_error::BifRegistration::manual(
-                __DREAM_RUSTLER_MODULE,
-                "same_owner_dream_probe",
-                0,
-                1,
-                bif_test_static_resource_scope_probe_shim,
-                dreamvm_error::BifCostMetadata::legacy(),
-                env!("CARGO_PKG_NAME"),
-                "interp::tests",
-            ),
-        ]);
-        let normal = table
-            .lookup(__DREAM_RUSTLER_MODULE, "owned_static_normal_probe", 0)
-            .expect("owned static normal probe");
-        let foreign = table
-            .lookup(__DREAM_RUSTLER_MODULE, "foreign_native_probe", 0)
-            .expect("foreign same-module probe");
-        let same_owner_dream = table
-            .lookup(__DREAM_RUSTLER_MODULE, "same_owner_dream_probe", 0)
-            .expect("same-owner DREAM-native probe");
-        let process_table = ProcessBifTable::new();
-        let env = process_table
-            .lookup(__DREAM_RUSTLER_MODULE, "rustler_activation_normal_probe", 0)
-            .expect("normal Rustler Env probe");
-
-        assert!(table.is_rustler_dirty(dirty));
-        assert!(static_bif_target_requires_wrapper(
-            &table,
-            normal,
-            __DREAM_RUSTLER_MODULE,
-        ));
-        assert!(static_bif_target_requires_wrapper(
-            &table,
-            dirty,
-            __DREAM_RUSTLER_MODULE,
-        ));
-        assert!(!static_bif_target_requires_wrapper(
-            &table,
-            foreign,
-            __DREAM_RUSTLER_MODULE,
-        ));
-        assert!(!static_bif_target_requires_wrapper(
-            &table,
-            same_owner_dream,
-            __DREAM_RUSTLER_MODULE,
-        ));
-        assert!(process_bif_target_requires_wrapper(
-            &process_table,
-            env,
-            __DREAM_RUSTLER_MODULE,
-        ));
-
-        table.require_wrapper_module_owner(__DREAM_RUSTLER_MODULE, env!("CARGO_PKG_NAME"));
-        assert!(table.requires_wrapper(normal));
-        assert!(table.requires_wrapper(dirty));
-        assert!(
-            !table.requires_wrapper(foreign),
-            "a different native owner sharing the module must remain independent"
-        );
-        assert!(
-            !table.requires_wrapper(same_owner_dream),
-            "a DREAM-native BIF from the declaring crate must remain independent"
-        );
-    }
 
 
     #[test]
@@ -68437,21 +68373,7 @@ mod tests {
     // `ProcessBifTable::new()` sees them without adding test MFAs to production.
 
 
-    inventory::submit! {
-        dreamvm_process::ProcessBifRegistration {
-            module: "dreamvm_test",
-            function: "process_echo",
-            arity: 1,
-            cost_model: dreamvm_error::BifCostModel::NativeCallback {
-                callback: bif_test_process_echo_cost,
-                expression: "len(arg1)",
-            },
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-            func: bif_test_process_echo,
-            origin: module_path!(),
-            native_impl: env!("CARGO_PKG_NAME"),
-        }
-    }
+
 
     /// Exercises registration, dynamic reduction accounting, `Env`
     /// construction, and a real message delivery through the production

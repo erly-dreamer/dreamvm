@@ -10423,25 +10423,12 @@ impl Scheduler {
         self.drive_selected_trace_delivered();
 
 
-        // --- IP-tracer ports (observability O9) ---
-        //
-        // The trace-emit sites (`dreamvm-bif-erlang`) route a trace term to an
-        // IP-tracer *port* by queueing `(port_id, term)` in a thread-local
-        // (`drain_pending_ip_traces`) rather than delivering to a process
-        // mailbox, because the live `IpTracerPort` -- its framing engine and
-        // socket -- lives here in the scheduler's `PortTable`. Drain those
-        // queued terms into the port table (`route_trace_to_ip_tracer` frames +
-        // enqueues each) and flush every IP tracer's queue to its socket so the
-        // remote `dbg:trace_client(ip, ...)` receives the stream this slot.
-        //
-        // OTP: the emulator hands a port-kind tracer's term straight to the
-        // driver's `outputv`; DREAM defers the driver write to the slot boundary
-        // because the driver state is scheduler-owned.
-        //
-        // Gate the thread-local checks on `has_ip_tracers`: when no IP tracer
-        // port exists, the pending queue can never be non-empty, so the
-        // thread-local access is pure waste (~1% of ring's cycles).
-
+        // Selected trace publication enqueues complete frames in the sole
+        // port-owned driver queue. Service its nonblocking accept/write step
+        // every slot so admitted frames reach the live client.
+        if self.port_table_mut().has_ip_tracers() {
+            self.port_table_mut().flush_ip_tracers();
+        }
 
         // --- Custom `erl_tracer` module tracers ---
         //

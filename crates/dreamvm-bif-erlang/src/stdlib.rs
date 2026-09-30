@@ -10540,12 +10540,15 @@ pub fn bif_binary_to_atom_2_selected<'call>(
 }
 
 /// Create an atom from a UTF-8 resident binary.
+///
+/// Admission includes the allocate and nested call performed by OTP
+/// `erlang:binary_to_atom/1` before its two-argument conversion.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_atom",
     arity = 1,
-    cost = 1,
+    cost = 3,
     wants_process = true
 )]
 pub fn bif_binary_to_atom_1_selected<'call>(
@@ -10578,12 +10581,15 @@ pub fn bif_binary_to_existing_atom_2_selected<'call>(
 
 /// Resolve a UTF-8 binary against the process's canonical atom table without
 /// inserting a new name.
+///
+/// Admission includes the allocate and nested call performed by OTP
+/// `erlang:binary_to_existing_atom/1` before its two-argument conversion.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "binary_to_existing_atom",
     arity = 1,
-    cost = 1,
+    cost = 3,
     wants_process = true
 )]
 pub fn bif_binary_to_existing_atom_1_selected<'call>(

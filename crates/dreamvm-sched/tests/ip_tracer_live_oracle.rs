@@ -124,8 +124,8 @@ fn send_trace_streams_to_ip_tracer_client() {
                 let detail = match &error {
                     dreamvm_interp::InterpError::OwnedUncaughtException(exception) => format!(
                         "reason={} stack={}",
-                        owned_shape(&exception.reason),
-                        owned_shape(&exception.stacktrace)
+                        owned_shape(exception.reason()),
+                        owned_shape(exception.stacktrace())
                     ),
                     _ => format!("{error:?}"),
                 };

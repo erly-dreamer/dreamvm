@@ -113,5 +113,6 @@ ip_tracer_owner() ->
     receive stop -> ok end.
 
 send_via_ip_tracer(To, Msg, Port) ->
-    1 = erlang:trace(self(), true, [send, {tracer, Port}]),
+    1 = erlang:trace(self(), true, [send, call, {tracer, Port}]),
+    1 = erlang:trace(self(), false, [call]),
     send_msg(To, Msg).

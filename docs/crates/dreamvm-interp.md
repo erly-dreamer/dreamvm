@@ -15,13 +15,11 @@ is no migration selector or owning-term opcode backend. The retired extracted
 guard, data, map, and atom opcode modules are absent; current opcode execution
 and registered process providers own those boundaries.
 
-The crate is the canonical semantic path even when the optional JIT is active.
-The JIT handles supported regions and returns to the interpreter for unsupported
-instructions, deoptimization, tracing, breakpoints, and other observable work.
-`fconv` delegates bignum coercion to `dreamvm-term`'s shared OTP-compatible
-machine-word limb conversion. The current JIT does not compile the float-opcode
-family, so those functions stay on this canonical interpreter path instead of
-maintaining a second conversion implementation.
+The interpreter is the sole executable semantic path. Offline JIT artifact
+inspection and compiler lowering remain available, but generated code does
+not enter the runtime. `fconv` delegates bignum coercion to `dreamvm-term`'s
+shared OTP-compatible machine-word limb conversion.
+
 
 ## Runtime boundary
 
@@ -51,6 +49,13 @@ before the scheduler installs its owner-minted failure.
 
 This split is load-bearing. An opcode handler must never block a scheduler
 thread while waiting for I/O, another process, or module loading.
+
+Legacy-session `erlang:trace/3` accepts process and local live port tracer
+identities. Its lexical decoder retains the canonical destination, and the
+exact caller context validates port liveness against its existing table.
+SessionMap prepares conflicting-tracer validation, partial-disable association
+preservation, and aggregate process flags before either authority changes.
+Port events use the existing scheduler trace publication and driver framing.
 
 The selected hidden fiber bootstrap has one purpose constructor in
 `ProcessImpl`. It initializes the nil register bank and scalar deposit token
@@ -537,8 +542,8 @@ table, where the lexical process capability reads or admits a canonical atom.
 External, dynamic, and fixed BIF calls use that selected route. The fixed
 `GcBif1` form records its compiler-supplied live bound before materializing
 the argument in the rooted inline holder with its destination and fail label.
-The selected runtime atom intercepts are closed; their raw implementation is
-compiled only in the legacy composition pending the default switch.
+Registered canonical process providers own atom conversion; the retired
+runtime atom intercept implementation is absent.
 
 `file:copy/2,3` illustrates that boundary. The interpreter decides whether both
 arguments are bare filenames; if they are, `dreamvm-bif-file` owns path
@@ -1032,10 +1037,10 @@ Runtime-state intercepts follow the implementation they replace, not the
 apparent size of their result. OTP 29's C-backed atom-conversion bodies,
 `system_info/1` direct arms, and `match_spec_test/3` neither bump reductions
 nor yield, so DREAM intentionally leaves them at the ordinary call baseline.
-In the legacy composition, direct interception of the Erlang
-`binary_to_atom/1` and `binary_to_existing_atom/1` wrappers skips their
-`allocate` and nested `/2` call, so DREAM restores those two fixed reductions.
-The selected process-BIF route has no runtime atom intercept. The
+The canonical `binary_to_atom/1` and `binary_to_existing_atom/1` provider
+rows include two fixed reductions for the allocation and nested `/2` call
+performed by OTP's Erlang wrappers. Admission charges that work once,
+including validation failure. There is no runtime atom intercept. The
 synchronous `statistics/1` counter and run-queue arms remain baseline-only.
 
 `memory/0,1` capture one VM-local snapshot per call. The snapshot visits each
@@ -1434,26 +1439,12 @@ with the interpreter because those checks need the active module context.
 The displaced raw record assembly helpers and callback process interface are
 deleted; higher-order calls use the selected dynamic-apply boundary.
 
-## Optional JIT seam
+## Offline JIT artifacts
 
-The owning-term process-JIT mailbox and send helpers are retired. The selected
-interpreter and ordered resident service own those operations. CLI startup
-does not register the legacy executable hook; its remaining hook and binding
-definitions await deletion with the executable product. Offline artifact
-inspection grants no generated entry into the selected runtime.
-
-The `unsafe-jit` feature exposes the `LeafJitHook` inversion point without
-making this crate depend on `dreamvm-jit-cranelift`. The top-level runtime
-registers a factory, and the interpreter asks the hook only at eligible call
-sites.
-
-The feature also forwards `dreamvm-term/legacy-owning-term-abi`. This names
-the current generated-code term contract rather than an interpreter policy.
-Cargo therefore rejects every live or retained native entry when the temporary
-`term-heap-kernel-migration` feature is selected, without adding per-opcode
-checks. Safe interpretation and compiler lowering remain available. The
-[build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md)
-records the checked composition matrix.
+The executable JIT hook, native-entry binding, and owning-term process-JIT
+helpers are absent. The interpreter and ordered resident services own
+execution, mailbox operations, and send publication. Offline compilation
+and object inspection do not grant generated code a runtime entry.
 
 Selected stateless BIF routes withdraw one exact resident request before
 calling native code. The request preserves its generation, instruction

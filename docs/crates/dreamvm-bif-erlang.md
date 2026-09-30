@@ -527,8 +527,12 @@ Selected `erlang:binary_to_atom/{1,2}` and
 They copy at most the 255-character UTF-8 byte bound from a resident binary
 and decode `utf8`/`unicode` or `latin1`. An invalid encoding or absent name on
 the existing path raises `badarg`. An overlong name raises `system_limit` on
-the create path and `badarg` on the existing path, as in OTP's C BIF. The raw
-misroute stubs are removed. The real BEAM atom differentials cover creation,
+the create path and `badarg` on the existing path, as in OTP's C BIF. The
+one-argument rows charge the ordinary call baseline plus two fixed
+reductions for the allocation and nested call in OTP's Erlang wrappers. This
+admission cost is charged once before validation, including failing
+conversions; source retries do not repeat it. The raw misroute stubs are
+removed. The real BEAM atom differentials cover creation,
 both encodings, and the canonical name shared by their byte representations.
 
 Selected `erlang:is_number/1` classifies one borrowed lexical term without
