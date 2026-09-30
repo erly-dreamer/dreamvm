@@ -258,18 +258,16 @@ enum PgResumeTerminal {
 struct PgResumeRecipe {
     terminal: PgResumeTerminal,
     recipe: Option<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+    identity_domain: Option<VmIdentityDomain>,
 }
 
 impl PgResumeRecipe {
     fn new(terminal: PgResumeTerminal, identity_domain: &VmIdentityDomain) -> Self {
-        let recipe = match &terminal {
-            PgResumeTerminal::Term(term) => selected_recipe(term, identity_domain).ok(),
-            PgResumeTerminal::Demonitor(_) => {
-                selected_recipe(&etf_atom("ok"), identity_domain).ok()
-            }
-            PgResumeTerminal::Badarg | PgResumeTerminal::Host(_) => None,
-        };
-        Self { terminal, recipe }
+        Self {
+            terminal,
+            recipe: None,
+            identity_domain: Some(identity_domain.clone()),
+        }
     }
 
     fn term(term: EtfTerm, identity_domain: &VmIdentityDomain) -> Self {
@@ -280,6 +278,7 @@ impl PgResumeRecipe {
         Self {
             terminal: PgResumeTerminal::Badarg,
             recipe: None,
+            identity_domain: None,
         }
     }
 }
@@ -289,16 +288,49 @@ impl ResumeRecipe for PgResumeRecipe {
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        match self.terminal {
-            PgResumeTerminal::Term(_) => return_prepared_pg_result(context, self.recipe),
-            PgResumeTerminal::Demonitor(reference) => {
-                let plan = self
-                    .recipe
-                    .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::Build, false))?
-                    .prepare_plan()
-                    .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
-                context.return_pg_demonitor(reference, plan)
+        let mut this = self;
+        if matches!(
+            this.terminal,
+            PgResumeTerminal::Term(_) | PgResumeTerminal::Demonitor(_)
+        ) {
+            if this.recipe.is_none() {
+                let domain = this
+                    .identity_domain
+                    .as_ref()
+                    .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+                let ok = etf_atom("ok");
+                let source = match &this.terminal {
+                    PgResumeTerminal::Term(term) => term,
+                    PgResumeTerminal::Demonitor(_) => &ok,
+                    _ => unreachable!(),
+                };
+                match selected_recipe(source, domain) {
+                    Ok(recipe) => this.recipe = Some(recipe),
+                    Err(dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Capacity) => {
+                        return context.return_prepared_term_or_retry(
+                            this,
+                            Err(dreamvm_term::RegionSetTermBuildRejection::Capacity),
+                        );
+                    }
+                    Err(_) => return Err(ResumeFailure::new(ResumeFailureKind::Build, false)),
+                }
             }
+            let plan = this
+                .recipe
+                .as_ref()
+                .expect("compiled PG result")
+                .prepare_plan();
+            let reference = match &this.terminal {
+                PgResumeTerminal::Demonitor(reference) => Some(reference.clone()),
+                _ => None,
+            };
+            return match reference {
+                Some(reference) => context.return_pg_demonitor_or_retry(this, reference, plan),
+                None => context.return_prepared_term_or_retry(this, plan),
+            };
+        }
+        match this.terminal {
+            PgResumeTerminal::Term(_) | PgResumeTerminal::Demonitor(_) => unreachable!(),
             PgResumeTerminal::Badarg => context.raise_term(Class::Error, |builder, roots| {
                 debug_assert!(roots.is_empty());
                 let reason = builder.atom(Atom::known("badarg"))?;
@@ -315,27 +347,16 @@ impl ResumeRecipe for PgResumeRecipe {
     }
 }
 
-fn return_prepared_pg_result(
-    context: &mut ResumeContext<'_>,
-    recipe: Option<dreamvm_etf::SelectedEtfTermBuildRecipe>,
-) -> Result<ResumeDisposition, ResumeFailure> {
-    let plan = recipe
-        .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::Build, false))?
-        .prepare_plan()
-        .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
-    context.return_prepared_term(plan)
-}
-
 fn selected_recipe(
     term: &EtfTerm,
     identity_domain: &VmIdentityDomain,
-) -> Result<dreamvm_etf::SelectedEtfTermBuildRecipe, ()> {
+) -> Result<dreamvm_etf::SelectedEtfTermBuildRecipe, dreamvm_etf::SelectedEtfTermBuildRecipeFailure>
+{
     dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
         term,
         identity_domain,
         dreamvm_etf::SelectedEtfTermBuildLimits::new(RESULT_TERM_LIMIT, RESULT_SCALAR_LIMIT),
     )
-    .map_err(drop)
 }
 
 fn selected_notification_reference(

@@ -1277,6 +1277,87 @@ impl<'resume> ResumeContext<'resume> {
         Ok(ResumeDisposition::committed_return())
     }
 
+    /// Install a completed rootless result, retaining its recipe on resource refusal.
+    ///
+    /// The recipe must reconstruct only the completed result, never its host
+    /// operation. Nonresource plan rejections and destination disappearance
+    /// remain failure terminals.
+    #[doc(hidden)]
+    pub fn return_prepared_term_or_retry(
+        &mut self,
+        recipe: Box<dyn ResumeRecipe + Send>,
+        plan: Result<
+            dreamvm_term::PreparedTermBuildPlan,
+            dreamvm_term::RegionSetTermBuildRejection,
+        >,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.prepared_term_or_retry(recipe, None, plan)
+    }
+
+    /// Publish the completed PG unsubscribe result with its mailbox flush.
+    /// Resource refusal retains the completed recipe without unsubscribing again.
+    #[doc(hidden)]
+    pub fn return_pg_demonitor_or_retry(
+        &mut self,
+        recipe: Box<dyn ResumeRecipe + Send>,
+        reference: dreamvm_term::Ref,
+        plan: Result<
+            dreamvm_term::PreparedTermBuildPlan,
+            dreamvm_term::RegionSetTermBuildRejection,
+        >,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.prepared_term_or_retry(recipe, Some(reference), plan)
+    }
+
+    fn prepared_term_or_retry(
+        &mut self,
+        recipe: Box<dyn ResumeRecipe + Send>,
+        reference: Option<dreamvm_term::Ref>,
+        plan: Result<
+            dreamvm_term::PreparedTermBuildPlan,
+            dreamvm_term::RegionSetTermBuildRejection,
+        >,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(
+                dreamvm_term::RegionSetTermBuildRejection::Allocation
+                | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+            ) => {
+                self.terminal = ResumeContextTerminal::Unattempted;
+                return Ok(ResumeDisposition::retry(recipe));
+            }
+            Err(_) => return Err(ResumeFailure::new(ResumeFailureKind::Build, false)),
+        };
+        let result = match reference {
+            Some(reference) => self
+                .destination
+                .install_pg_demonitor_return(reference, plan),
+            None => self.destination.install_return_term(plan),
+        };
+        match result {
+            Ok(()) => {
+                self.terminal = ResumeContextTerminal::Returned;
+                Ok(ResumeDisposition::committed_return())
+            }
+            Err(failure)
+                if !failure.retirement_incident()
+                    && matches!(
+                        failure.kind(),
+                        ResumeFailureKind::RootInventory
+                            | ResumeFailureKind::AtomResolution
+                            | ResumeFailureKind::Build
+                            | ResumeFailureKind::Install
+                    ) =>
+            {
+                self.terminal = ResumeContextTerminal::Unattempted;
+                Ok(ResumeDisposition::retry(recipe))
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+
     /// Settle one selected `prim_file:list_dir/1` return and its ordered
     /// best-effort logger warnings as one destination transaction.
     ///
