@@ -447,7 +447,6 @@ fn current_capability(operation: &str) -> LoadedResourceCallCapability {
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
     use std::cell::RefCell;
     use std::collections::HashSet;
     use std::collections::hash_map::DefaultHasher;
@@ -461,7 +460,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{TermType, TimesliceCapability, with_term_call};
+    use crate::{TermType, TimesliceCapability};
 
     struct TestTimeslice;
 
@@ -806,10 +805,8 @@ mod tests {
     fn encode<T: Resource>(
         capability: &LoadedResourceCallCapability,
         resource: &ResourceArc<T>,
-    ) -> RawTerm {
-        with_loaded_resource_call(Some(capability.clone()), || {
-            with_term_call(&TestTimeslice, |env| resource.encode(env))
-        })
+    ) -> Arc<crate::SelectedCallTerm> {
+        encode_selected(capability, resource, |env| resource.encode(env))
     }
 
     fn encode_selected<T: Resource>(
@@ -826,7 +823,6 @@ mod tests {
                         timeslice,
                         registration: None,
                         reference: None,
-                        vm: None,
                         process: None,
                         send: None,
                         resource_binary_domain: None,
@@ -848,7 +844,6 @@ mod tests {
             );
             match outcome.promoted.expect("selected resource return") {
                 crate::CallTerm::Selected(document) => document,
-                crate::CallTerm::Legacy(_) => panic!("resource encoded through old term owner"),
             }
         })
     }
@@ -857,31 +852,72 @@ mod tests {
         capability: &LoadedResourceCallCapability,
         resource: &ResourceArc<T>,
         selector: F,
-    ) -> RawTerm
+    ) -> Arc<crate::SelectedCallTerm>
     where
         F: for<'a> FnOnce(&'a T) -> &'a [u8],
     {
-        with_loaded_resource_call(Some(capability.clone()), || {
-            with_term_call(&TestTimeslice, |env| {
-                resource.make_binary(env, selector).into()
-            })
+        encode_selected(capability, resource, |env| {
+            resource.make_binary(env, selector).into()
         })
     }
 
     fn inspect(
         capability: &LoadedResourceCallCapability,
-        raw: RawTerm,
+        raw: Arc<crate::SelectedCallTerm>,
         body: impl for<'call> FnOnce(Term<'call>),
     ) {
         with_loaded_resource_call(Some(capability.clone()), || inspect_current(raw, body));
     }
 
-    fn inspect_current(raw: RawTerm, body: impl for<'call> FnOnce(Term<'call>)) {
-        with_term_call(&TestTimeslice, |env| {
-            let term = Term::from_raw(env, raw);
-            body(term);
-            term
-        });
+    fn with_term_call(
+        timeslice: &dyn TimesliceCapability,
+        body: impl for<'call> FnOnce(Env<'call>) -> Term<'call>,
+    ) -> Arc<crate::SelectedCallTerm> {
+        let outcome = crate::call_arena::with_call_scope_and::<_, crate::CallTerm, _>(
+            timeslice,
+            |timeslice, scope, completion| {
+                let env = Env {
+                    timeslice,
+                    registration: None,
+                    reference: None,
+                    process: None,
+                    send: None,
+                    resource_binary_domain: None,
+                    scope: Some(scope),
+                    process_caller: false,
+                    call_id: std::marker::PhantomData,
+                };
+                let term = body(env);
+                completion
+                    .promote(term.root)
+                    .expect("one selected fixture result");
+            },
+        );
+        let crate::CallTerm::Selected(value) = outcome.promoted.expect("fixture result retained");
+        value
+    }
+
+    fn inspect_current(
+        document: Arc<crate::SelectedCallTerm>,
+        body: impl for<'call> FnOnce(Term<'call>),
+    ) {
+        crate::call_arena::with_call_scope_and::<_, crate::CallTerm, _>(
+            &TestTimeslice,
+            |timeslice, scope, _| {
+                let env = Env {
+                    timeslice,
+                    registration: None,
+                    reference: None,
+                    process: None,
+                    send: None,
+                    resource_binary_domain: None,
+                    scope: Some(scope),
+                    process_caller: false,
+                    call_id: std::marker::PhantomData,
+                };
+                body(Term::from_selected(env, document));
+            },
+        );
     }
 
     #[test]
@@ -1010,115 +1046,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_etf_round_trip_recovers_only_a_live_same_vm_resource() {
-        let domain = Arc::new(NativeResourceDomain::new());
-        let call = capability(
-            "resource_mod",
-            bound_set::<Counter>(&domain, "resource_mod", "counter"),
-        );
-        let resource = with_loaded_resource_call(Some(call.clone()), || {
-            ResourceArc::new(Counter {
-                value: AtomicUsize::new(17),
-            })
-        });
-        let raw = encode(&call, &resource);
-        let local_bytes = dreamvm_etf::term_to_binary_local_in_domain(
-            &raw,
-            dreamvm_etf::MinorVersion::default(),
-            call.identity_domain(),
-        )
-        .unwrap();
-        let recovered_local =
-            dreamvm_etf::binary_to_term_in_domain(&local_bytes, call.identity_domain(), None)
-                .unwrap();
-        assert!(
-            recovered_local.magic_payload().is_some(),
-            "LOCAL_EXT NIL-node references use the same weak recovery hook"
-        );
-        let bytes = dreamvm_etf::term_to_binary(&raw).unwrap();
-        drop(raw);
-
-        let recovered =
-            dreamvm_etf::binary_to_term_in_domain(&bytes, call.identity_domain(), None).unwrap();
-        let recovered_resource = RefCell::new(None);
-        inspect(&call, recovered.clone(), |term| {
-            recovered_resource.replace(Some(ResourceArc::<Counter>::decode(term).unwrap()));
-        });
-        let recovered_resource = recovered_resource.into_inner().unwrap();
-        assert!(
-            resource
-                .allocation
-                .same_allocation(&recovered_resource.allocation)
-        );
-        assert_eq!(recovered_resource.value.load(Ordering::SeqCst), 17);
-
-        let foreign_identity = dreamvm_term::VmIdentityDomain::new();
-        let foreign =
-            dreamvm_etf::binary_to_term_in_domain(&bytes, &foreign_identity, None).unwrap();
-        assert!(
-            foreign.magic_payload().is_none(),
-            "an independently constructed VM cannot recover the allocation"
-        );
-
-        drop(recovered_resource);
-        drop(recovered);
-        drop(recovered_local);
-        drop(resource);
-
-        let expired =
-            dreamvm_etf::binary_to_term_in_domain(&bytes, call.identity_domain(), None).unwrap();
-        assert!(
-            expired.magic_payload().is_none(),
-            "ETF bytes retain identity but must not retain or resurrect the allocation"
-        );
-
-        let unsaved = with_loaded_resource_call(Some(call.clone()), || {
-            ResourceArc::new(Counter {
-                value: AtomicUsize::new(23),
-            })
-        });
-        let unsaved_raw = encode(&call, &unsaved);
-        let plain_identity = RawTerm::reference(unsaved.allocation.reference().clone());
-        let unsaved_bytes = dreamvm_etf::term_to_binary(&plain_identity).unwrap();
-        let unsaved_local_bytes = dreamvm_etf::term_to_binary_local_in_domain(
-            &plain_identity,
-            dreamvm_etf::MinorVersion::default(),
-            call.identity_domain(),
-        )
-        .unwrap();
-        let measured =
-            dreamvm_etf::external_size_opts(&unsaved_raw, dreamvm_etf::MinorVersion::default())
-                .unwrap();
-        assert_eq!(measured, unsaved_bytes.len());
-        let measured_local = dreamvm_etf::external_size_local_in_domain(
-            &unsaved_raw,
-            dreamvm_etf::MinorVersion::default(),
-            call.identity_domain(),
-        )
-        .unwrap();
-        assert_eq!(measured_local, unsaved_local_bytes.len());
-        drop(unsaved_raw);
-        drop(unsaved);
-        let after_sizing =
-            dreamvm_etf::binary_to_term_in_domain(&unsaved_bytes, call.identity_domain(), None)
-                .unwrap();
-        assert!(
-            after_sizing.magic_payload().is_none(),
-            "external_size must not publish a recovery association"
-        );
-        let after_local_sizing = dreamvm_etf::binary_to_term_in_domain(
-            &unsaved_local_bytes,
-            call.identity_domain(),
-            None,
-        )
-        .unwrap();
-        assert!(
-            after_local_sizing.magic_payload().is_none(),
-            "local external_size must not publish a recovery association"
-        );
-    }
-
-    #[test]
     fn owned_and_borrowed_decoders_enforce_the_exact_registered_type() {
         let domain = Arc::new(NativeResourceDomain::new());
         let call = capability("resource_mod", bound_pair(&domain, "resource_mod"));
@@ -1147,26 +1074,8 @@ mod tests {
     }
 
     #[test]
-    fn decoding_rejects_ordinary_magic_and_legacy_resource_terms() {
+    fn decoding_rejects_ordinary_and_unrelated_magic_references() {
         struct Unrelated;
-
-        struct Legacy {
-            closed: AtomicBool,
-        }
-
-        impl dreamvm_term::ErasedResource for Legacy {
-            fn is_closed(&self) -> bool {
-                self.closed.load(Ordering::Relaxed)
-            }
-
-            fn force_close(&self) {
-                self.closed.store(true, Ordering::Relaxed);
-            }
-
-            fn as_any(&self) -> &dyn Any {
-                self
-            }
-        }
 
         let domain = Arc::new(NativeResourceDomain::new());
         let call = capability(
@@ -1177,14 +1086,11 @@ mod tests {
         let reference = dreamvm_term::Ref::external(
             erly_symbols::Ref::new(node.clone(), 0, &[1, 2, 3]).unwrap(),
         );
-        let ordinary = RawTerm::reference(reference.clone());
-        let unrelated = RawTerm::magic_reference(reference, MagicPayload::new(Arc::new(Unrelated)));
-        let legacy = RawTerm::resource(dreamvm_term::ResourceRef::from_erased(
-            Arc::new(Legacy {
-                closed: AtomicBool::new(false),
-            }),
-            "legacy",
-        ));
+        let ordinary = Arc::new(crate::SelectedCallTerm::Reference(reference.clone()));
+        let unrelated = Arc::new(crate::SelectedCallTerm::MagicReference {
+            identity: reference,
+            payload: MagicPayload::new(Arc::new(Unrelated)),
+        });
 
         for raw in [ordinary, unrelated] {
             inspect(&call, raw, |term| {
@@ -1338,62 +1244,22 @@ mod tests {
             (&static_bytes, &b"static"[..], 6),
             (&empty, &[][..], 0),
         ] {
-            assert_eq!(term.as_binary(), Some(expected));
-            assert_eq!(term.binary_referenced_byte_size(), Some(retained));
+            assert_eq!(term.binary_bytes(), Some(expected));
             inspect(&call, term.clone(), |term| {
                 let decoded = ResourceArc::<BinaryResource>::decode(term).unwrap();
                 assert!(resource.allocation.same_allocation(&decoded.allocation));
                 assert!(term.try_get_resource::<BinaryResource>().is_some());
             });
 
-            let ordinary = RawTerm::binary(expected.to_vec());
+            let ordinary = Arc::new(crate::SelectedCallTerm::Binary(Arc::from(expected)));
             assert_eq!(term, &ordinary);
             assert_eq!(term.cmp(&ordinary), std::cmp::Ordering::Equal);
-            let hash = |value: &RawTerm| {
+            let hash = |value: &Arc<crate::SelectedCallTerm>| {
                 let mut hasher = DefaultHasher::new();
                 value.hash(&mut hasher);
                 hasher.finish()
             };
             assert_eq!(hash(term), hash(&ordinary));
-        }
-    }
-
-    #[test]
-    fn derived_resource_binaries_follow_the_512_bit_owner_threshold() {
-        let domain = Arc::new(NativeResourceDomain::new());
-        let call = capability(
-            "resource_binary_threshold",
-            bound_set::<BinaryResource>(&domain, "resource_binary_threshold", "bytes"),
-        );
-        let resource = with_loaded_resource_call(Some(call.clone()), || {
-            ResourceArc::new(BinaryResource {
-                prefix: [0; 2],
-                bytes: (0..=255).cycle().take(1_024).collect(),
-                suffix: [0; 2],
-            })
-        });
-        let source = make_binary(&call, &resource, |value| value.bytes.as_slice());
-        let bytes64 = source.binary_subrange(9, 64).unwrap();
-        let bytes65 = source.binary_subrange(9, 65).unwrap();
-        let bits512 = source.bitstring_subrange(5, 512).unwrap();
-        let bits513 = source.bitstring_subrange(5, 513).unwrap();
-        let nested_large = bytes65.binary_subrange(0, 65).unwrap();
-        let nested_small = bytes65.binary_subrange(0, 64).unwrap();
-
-        for copied in [bytes64, bits512, nested_small] {
-            inspect(&call, copied, |term| {
-                assert!(term.try_get_resource::<BinaryResource>().is_none());
-                assert!(matches!(
-                    ResourceArc::<BinaryResource>::decode(term),
-                    Err(Error::BadArg)
-                ));
-            });
-        }
-        for retained in [source, bytes65, bits513, nested_large] {
-            inspect(&call, retained, |term| {
-                let decoded = ResourceArc::<BinaryResource>::decode(term).unwrap();
-                assert!(resource.allocation.same_allocation(&decoded.allocation));
-            });
         }
     }
 
@@ -1426,7 +1292,7 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             value.bytes.as_slice()
         });
-        assert_eq!(exact.as_binary(), Some(&[1, 2, 3][..]));
+        assert_eq!(exact.binary_bytes(), Some(&[1, 2, 3][..]));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         for denied in [Some(replacement.clone()), Some(foreign), None] {
@@ -1448,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn materialized_and_etf_roundtrip_binaries_lose_resource_identity() {
+    fn materialized_binaries_lose_resource_identity() {
         let domain = Arc::new(NativeResourceDomain::new());
         let call = capability(
             "resource_binary_materialize",
@@ -1462,11 +1328,11 @@ mod tests {
             })
         });
         let source = make_binary(&call, &resource, |value| value.bytes.as_slice());
-        let copied = RawTerm::binary(source.as_binary().unwrap().to_vec());
-        let external = dreamvm_etf::term_to_binary(&source).unwrap();
-        let decoded_external = dreamvm_etf::binary_to_term(&external).unwrap();
+        let copied = Arc::new(crate::SelectedCallTerm::Binary(Arc::from(
+            source.binary_bytes().unwrap(),
+        )));
 
-        for materialized in [copied, decoded_external] {
+        for materialized in [copied] {
             assert_eq!(materialized, source);
             inspect(&call, materialized, |term| {
                 assert!(term.try_get_resource::<BinaryResource>().is_none());

@@ -788,12 +788,12 @@ pub mod tuple {
     pub fn make_tuple<'a>(env: Env<'a>, terms: &[Term<'_>]) -> Term<'a> {
         Term::from_selected(
             env,
-            dreamvm_term::Term::tuple(
+            std::sync::Arc::new(crate::SelectedCallTerm::Tuple(
                 terms
                     .iter()
                     .map(|term| term.selected().expect("lexical Rustler term").clone())
                     .collect(),
-            ),
+            )),
         )
     }
 }
