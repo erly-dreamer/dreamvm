@@ -55125,7 +55125,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if routes.is_empty() {
                 return Ok(None);
             }
-            if routes.len() != 1 || routes[0].flags & dreamvm_trace::flags::TRACE_ARITY_ONLY == 0 {
+            if routes.iter().any(|route| {
+                route.flags & dreamvm_trace::flags::TRACE_ARITY_ONLY == 0
+            }) {
                 return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
             }
             let provider_generation = routes[0].generation;
