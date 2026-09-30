@@ -27,7 +27,7 @@ use erly_symbols::{AtomError, Mfa};
 /// via `SchedulerRuntime`, the same off-VM embedding shape used by the facade.
 fn scheduler() -> Scheduler {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    for name in ["node_eval_probe", "native_spawn_contract"] {
+    for name in ["node_eval_probe", "native_spawn_contract", "purge_live_frame"] {
         let bytes = dreamvm_test_fixtures::fixture_bytes(name);
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse .beam");
         let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower");
@@ -482,4 +482,24 @@ fn native_info_joins_real_owner_and_metadata_through_beam_eval() {
         Duration::from_secs(5),
     ).expect("dead native lookup is a legitimate query");
     assert!(dead);
+}
+
+#[test]
+fn internal_purge_rejects_ordinary_beam_callers_before_argument_checks() {
+    let vm = boot();
+    let actual: (bool, bool) = vm.node().eval_blocking(
+        "purge_live_frame", "internal_purge_rejections", &[] as &[i64],
+        Duration::from_secs(5),
+    ).expect("ordinary internal purge calls return caught notsup");
+    assert_eq!(actual, (true, true));
+}
+
+#[test]
+fn internal_walltime_uses_exact_vm_state_and_true_only_enablement() {
+    let vm = boot();
+    let actual: Vec<bool> = vm.node().eval_blocking(
+        "node_eval_probe", "internal_walltime_values", &[] as &[i64],
+        Duration::from_secs(5),
+    ).expect("internal wall-time returns each prior state");
+    assert_eq!(actual, [false, false, true, false]);
 }

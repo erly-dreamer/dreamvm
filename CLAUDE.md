@@ -351,8 +351,8 @@ tests               test (nextest), dreamvm-process standalone default
 SDK consumers       default, native-only, and feature-unified Rust
                     consumers; native SDK lints
 Rustler oracle      stock BEAM NIF differential
-JIT                 unsafe-jit clippy, unsafe-jit test, sieve
-                    stack-overflow regression (release, unsafe-jit)
+object inspection   private object-loader clippy and test, scheduled sieve
+                    stack regression (release)
 migration matrix    temporary term-heap kernel composition check
 integrity           corpus-status, check-ecosystem-anchors,
                     check-layers, check-version-stamps,

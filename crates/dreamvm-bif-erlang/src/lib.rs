@@ -384,6 +384,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_new_connection_selected_shim as *const (),
         erts_internal::bif_erts_internal_create_dist_channel_selected_shim as *const (),
         erts_internal::bif_erts_internal_map_hashmap_children_selected_shim as *const (),
+        erts_internal::bif_erts_internal_purge_module_selected_shim as *const (),
+        erts_internal::bif_erts_internal_scheduler_wall_time_selected_shim as *const (),
         erts_internal::bif_erts_internal_system_flag_scheduler_wall_time_selected_shim as *const (),
         erts_internal::bif_erts_internal_get_dflags_selected_shim as *const (),
         erts_internal::bif_erts_internal_get_creation_selected_shim as *const (),

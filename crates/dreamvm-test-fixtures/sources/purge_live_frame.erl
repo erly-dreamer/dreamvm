@@ -55,7 +55,7 @@
 -module(purge_live_frame).
 -export([bootstrap/0, bootstrap_many/0, anonymous_worker/0,
          bootstrap_self_purger/0, self_purger/0, worker/0, park/0,
-         check/1, check_trap_exit/1, check_cpc/2, stop/1, do_purge/1]).
+         check/1, check_trap_exit/1, check_cpc/2, stop/1, do_purge/1, internal_purge_rejections/0]).
 
 %% Spawn the parked worker through the BEAM spawn path, then exit normally.
 bootstrap() ->
@@ -148,3 +148,16 @@ do_purge(Mod) ->
 %% Identity wrapper -- forces the wrapped call out of tail position.
 id(X) ->
     X.
+
+%% The emulator admits this primitive only for its privileged code purger.
+%% Ordinary callers receive notsup before module or operation validation.
+internal_purge_rejections() ->
+    Valid = try erts_internal:purge_module(?MODULE, prepare) of
+        _ -> false
+    catch error:notsup -> true
+    end,
+    Invalid = try erts_internal:purge_module(42, invalid_operation) of
+        _ -> false
+    catch error:notsup -> true
+    end,
+    {Valid, Invalid}.

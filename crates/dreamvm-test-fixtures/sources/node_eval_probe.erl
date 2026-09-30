@@ -1,7 +1,7 @@
 -module(node_eval_probe).
 -export([add/2, pair/2, boom/0, stuck/0, shutdown_master/0,
          atom_limit/0, scheduler_info/0, scheduler_mask/2,
-         park_scheduler_workers/2]).
+         park_scheduler_workers/2, internal_walltime_values/0]).
 
 add(A, B) ->
     A + B.
@@ -75,3 +75,11 @@ spin(0) ->
     ok;
 spin(Count) ->
     spin(Count - 1).
+
+%% The internal primitive treats every value except true as disabling.
+internal_walltime_values() ->
+    _ = erts_internal:scheduler_wall_time(false),
+    [erts_internal:scheduler_wall_time(false),
+     erts_internal:scheduler_wall_time(true),
+     erts_internal:scheduler_wall_time(123),
+     erts_internal:scheduler_wall_time(false)].

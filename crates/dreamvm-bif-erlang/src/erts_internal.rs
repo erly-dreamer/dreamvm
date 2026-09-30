@@ -1742,6 +1742,70 @@ pub fn bif_erts_internal_system_check_selected<'call>(
 // gather_sched_wall_time_result/1. Its receive loops consume the messages
 // produced by the runtime; native immediate-result overrides suppress them.
 
+/// Reject direct purge requests from ordinary processes with `error:notsup`.
+///
+/// OTP reserves this primitive for its privileged code-purger execution role
+/// and checks that role before either argument. DREAM's code service owns
+/// public purge operations and exposes no such internal execution role.
+///
+/// OTP source: `erts/emulator/beam/beam_bif_load.c::erts_internal_purge_module_2`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "purge_module",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erts_internal_purge_module_selected<'call>(
+    call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.raise(ExceptionSpec::ErrorName("notsup"))
+        .expect("ordinary purge refusal retains its exception terminal")
+}
+
+/// Set scheduler wall-time accounting on the calling VM and return its prior state.
+///
+/// The internal OTP primitive enables accounting only for `true`; every other
+/// value disables it. The public `system_flag/2` wrapper validates booleans.
+/// Enabling from a disabled state resets the existing VM accounting epoch.
+///
+/// OTP source: `erts/emulator/beam/bif.c::erts_internal_scheduler_wall_time_1`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "scheduler_wall_time",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_erts_internal_scheduler_wall_time_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::process_bif::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    let enable = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(atom)) => atom.is_some_and(|atom| atom.as_str() == "true"),
+        Ok(Err(rejection)) => return call
+            .raise(crate::arith::selected_projection_exception(rejection))
+            .expect("wall-time projection retains its exception terminal"),
+        Err(rejection) => return call
+            .raise(crate::arith::selected_access_exception(rejection))
+            .expect("wall-time access retains its exception terminal"),
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => return selected_scalar_install_failure(call, rejection),
+    };
+    if matches!(&outcome, NativeOutcome::Return(_)) {
+        process.select_system_flag(
+            dreamvm_process::process_bif::SelectedSystemFlag::SchedulerWallTime(enable),
+        ).expect("wall-time call owns one system flag effect");
+    }
+    outcome
+}
+
 /// `erts_internal:system_flag_scheduler_wall_time(Enable) -> boolean()`.
 ///
 /// Reference-counts scheduler wall-time enablement via `kernel_refc` and

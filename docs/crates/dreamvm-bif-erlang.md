@@ -87,8 +87,9 @@ Enumeration captures one exact-VM live PID inventory and reads each target at
 ordered owner ingress. PID lenses use the same scalar request and then read
 node metadata through that VM's canonical CodeService. Immutable completed
 observations survive caller destination retries without another owner read.
-Real-BEAM evidence and replaced raw reader deletion are still unfinished;
-this family is not accepted as a complete selected diagnostic authority.
+The replaced raw reader is deleted and the existing real-BEAM native spawn
+fixture covers its diagnostic join. Runtime verification of that fixture
+remains required before this family is accepted.
 
 ## Dispatch model
 
@@ -2475,3 +2476,15 @@ The most useful focused suites are:
 
 Finish cross-crate changes with `just gate`. Use `just preflight` at integration
 checkpoints.
+
+The selected `erts_internal:scheduler_wall_time/1` producer uses the same
+exact-VM system flag effect as `erlang:system_flag/2`. It returns the previous
+boolean and uses the existing accounting epoch reset on enable. As in the
+pinned internal ERTS primitive, only `true` enables accounting; other values
+disable it. Lexical projection and terminal preparation finish before the
+effect is admitted, with resource refusal classified as `system_limit`.
+
+The selected `erts_internal:purge_module/2` leaf raises `error:notsup` for every
+ordinary call before argument validation, matching OTP's privileged code-purger
+role check. Public purge operations retain their canonical code-service path.
+No process name or token confers the internal C execution role.
