@@ -306,10 +306,10 @@ impl ResumeRecipe for PgResumeRecipe {
                 };
                 match selected_recipe(source, domain) {
                     Ok(recipe) => this.recipe = Some(recipe),
-                    Err(dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Capacity) => {
+                    Err(dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Allocation) => {
                         return context.return_prepared_term_or_retry(
                             this,
-                            Err(dreamvm_term::RegionSetTermBuildRejection::Capacity),
+                            Err(dreamvm_term::RegionSetTermBuildRejection::Allocation),
                         );
                     }
                     Err(_) => return Err(ResumeFailure::new(ResumeFailureKind::Build, false)),

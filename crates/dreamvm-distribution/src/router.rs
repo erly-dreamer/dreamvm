@@ -326,7 +326,8 @@ fn compile_selected_etf_recipe(
         ),
     ) {
         Ok(recipe) => recipe,
-        Err(SelectedEtfTermBuildRecipeFailure::Capacity)
+        Err(SelectedEtfTermBuildRecipeFailure::Allocation)
+        | Err(SelectedEtfTermBuildRecipeFailure::Capacity)
         | Err(SelectedEtfTermBuildRecipeFailure::LocalIdentity(_)) => return Ok(None),
         Err(SelectedEtfTermBuildRecipeFailure::Identity(error)) => return Err(error.into()),
     };

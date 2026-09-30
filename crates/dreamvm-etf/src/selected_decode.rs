@@ -156,7 +156,10 @@ impl SelectedEtfTermBuildLimits {
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum SelectedEtfTermBuildRecipeFailure {
-    /// The explicit term or scalar-byte envelope was exhausted.
+    /// Fallible immutable-recipe storage could not be reserved.
+    Allocation,
+    /// The explicit envelope, representation bound or node directory quota
+    /// was exhausted.
     Capacity,
     /// A pid, port, or reference was invalid for the receiving VM.
     Identity(IdentityClassificationError),
@@ -167,6 +170,7 @@ pub enum SelectedEtfTermBuildRecipeFailure {
 impl fmt::Display for SelectedEtfTermBuildRecipeFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation => formatter.write_str("ETF semantic recipe allocation refused"),
             Self::Capacity => formatter.write_str("ETF semantic recipe capacity exhausted"),
             Self::Identity(error) => {
                 write!(formatter, "ETF identity classification failed: {error}")
@@ -1677,7 +1681,7 @@ enum CompileWork<'a> {
 fn try_push<T>(values: &mut Vec<T>, value: T) -> Result<(), SelectedEtfTermBuildRecipeFailure> {
     values
         .try_reserve(1)
-        .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+        .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
     values.push(value);
     Ok(())
 }
@@ -1685,7 +1689,7 @@ fn try_push<T>(values: &mut Vec<T>, value: T) -> Result<(), SelectedEtfTermBuild
 fn clone_bytes(bytes: &[u8]) -> Result<Box<[u8]>, SelectedEtfTermBuildRecipeFailure> {
     let mut copy = Vec::new();
     copy.try_reserve_exact(bytes.len())
-        .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+        .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
     copy.extend_from_slice(bytes);
     Ok(copy.into_boxed_slice())
 }
@@ -1897,7 +1901,7 @@ impl SelectedEtfTermBuildRecipe {
         let used = i64::try_from(used).map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
         let mut ops = self.ops.into_vec();
         ops.try_reserve(2)
-            .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+            .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
         ops.push(BuildOp::Small(used));
         ops.push(BuildOp::Tuple(2));
         self.semantic_work = self
@@ -1916,8 +1920,9 @@ impl SelectedEtfTermBuildRecipe {
     ///
     /// # Errors
     ///
-    /// Returns [`SelectedEtfTermBuildRecipeFailure::Capacity`] when allocation
-    /// fails or the source exceeds the term or scalar-byte envelope. Invalid
+    /// Returns [`SelectedEtfTermBuildRecipeFailure::Allocation`] when storage
+    /// reservation fails. [`SelectedEtfTermBuildRecipeFailure::Capacity`] denotes
+    /// an exhausted envelope, representation bound or node directory quota. Invalid
     /// canonical identities return
     /// [`SelectedEtfTermBuildRecipeFailure::Identity`], while a local fun whose
     /// creator cannot be normalized for the receiving VM returns
@@ -2041,14 +2046,14 @@ impl SelectedEtfTermBuildRecipe {
                         Term::Tuple(fields) => {
                             try_push(&mut work, CompileWork::Tuple(fields.len()))?;
                             work.try_reserve(fields.len())
-                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
                             work.extend(fields.iter().rev().map(CompileWork::Visit));
                         }
                         Term::List { elements, tail } => {
                             try_push(&mut work, CompileWork::List(elements.len()))?;
                             try_push(&mut work, CompileWork::Visit(tail))?;
                             work.try_reserve(elements.len())
-                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
                             work.extend(elements.iter().rev().map(CompileWork::Visit));
                         }
                         Term::Map(pairs) => {
@@ -2058,7 +2063,7 @@ impl SelectedEtfTermBuildRecipe {
                                 .checked_mul(2)
                                 .ok_or(SelectedEtfTermBuildRecipeFailure::Capacity)?;
                             work.try_reserve(children)
-                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
                             for (key, value) in pairs.iter().rev() {
                                 work.push(CompileWork::Visit(value));
                                 work.push(CompileWork::Visit(key));
@@ -2087,7 +2092,7 @@ impl SelectedEtfTermBuildRecipe {
                             }
                             try_push(&mut work, CompileWork::NativeRecord(record))?;
                             work.try_reserve(record.fields.len())
-                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
                             work.extend(
                                 record
                                     .fields
@@ -2135,7 +2140,7 @@ impl SelectedEtfTermBuildRecipe {
                             let creator = identity_domain.mint_pid(0, 0)?;
                             try_push(&mut work, CompileWork::LocalFun(fun, creator))?;
                             work.try_reserve(fun.free_vars.len())
-                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+                                .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
                             work.extend(fun.free_vars.iter().rev().map(CompileWork::Visit));
                         }
                     }
@@ -2147,7 +2152,7 @@ impl SelectedEtfTermBuildRecipe {
                     let mut field_names = Vec::new();
                     field_names
                         .try_reserve_exact(record.fields.len())
-                        .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+                        .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
                     field_names.extend(record.fields.iter().map(|(name, _)| name.clone()));
                     try_push(
                         &mut ops,

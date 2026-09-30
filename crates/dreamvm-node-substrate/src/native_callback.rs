@@ -543,7 +543,7 @@ impl SelectedApplyMfaSource {
         let mut arguments = Vec::new();
         arguments
             .try_reserve_exact(args.len())
-            .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+            .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
         for argument in args {
             arguments.push(SelectedEtfTermBuildRecipe::from_structurally_validated(
                 argument,
@@ -726,7 +726,7 @@ impl SelectedNativeApplyFunSource {
         let mut values = Vec::new();
         values
             .try_reserve_exact(value_count)
-            .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+            .map_err(|_| SelectedEtfTermBuildRecipeFailure::Allocation)?;
         for value in args.iter().chain(captures) {
             values.push(Self::recipe(value, identity_domain)?);
         }

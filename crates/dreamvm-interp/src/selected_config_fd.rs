@@ -350,7 +350,7 @@ impl ConfigFdCall {
                             dreamvm_etf::SelectedEtfTermBuildLimits::new(usize::MAX, usize::MAX),
                         )
                         .map_err(|failure| match failure {
-                            dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Capacity => {
+                            dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Allocation => {
                                 super::ResidentStatelessBifFailure::HolderAllocation
                             }
                             _ => super::ResidentStatelessBifFailure::ForeignOperand,

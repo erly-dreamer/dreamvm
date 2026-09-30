@@ -49,6 +49,12 @@ borrow a process heap after its destination scope ends.
 - `EtfError` reports malformed input, size and depth bounds, unsupported
   values, identity errors, and allocation or projection failures.
 
+Immutable recipe compilation distinguishes fallible storage allocation from
+permanent representation, configured-envelope and node-directory capacity
+limits. Completed asynchronous consumers can retain the unchanged source and
+retry allocation without repeating their host operation; permanent capacity
+and identity failures remain typed terminals.
+
 The selected decoder validates structure before destination admission. It
 preserves wire-order atom and export effects, rejects duplicate map keys,
 and stops after the first complete term when trailing bytes are present.
