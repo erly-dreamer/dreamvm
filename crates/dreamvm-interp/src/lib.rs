@@ -1732,40 +1732,6 @@ impl ProcessBifCtx<'_> {
     }
 }
 
-/// True when `list` is a proper list containing the atom named `name`.
-///
-/// Used by the port-monitor `demonitor/2` intercept to read the `[flush]`
-/// option without materialising an owned option struct.
-fn list_contains_atom(list: &Term, name: &str) -> bool {
-    let mut cur = list.clone();
-    while let ReprView::Cons(head, tail) = cur.view() {
-        if matches!(head.view(), ReprView::Atom(a) if a.atom().as_str() == name) {
-            return true;
-        }
-        cur = tail.clone();
-    }
-    false
-}
-
-/// True when `msg` is a `{'DOWN', Ref, port, _, _}` whose `Ref` is `mref` -- the
-/// shape a `demonitor(Ref, [flush])` sweeps from the caller's mailbox.
-fn is_port_down_for_ref(msg: &Term, mref: &dreamvm_term::Ref) -> bool {
-    let ReprView::Tuple(t) = msg.view() else {
-        return false;
-    };
-    if t.len() != 5 {
-        return false;
-    }
-    if !matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN") {
-        return false;
-    }
-    if !matches!(t[2].view(), ReprView::Atom(a) if a.atom().as_str() == "port") {
-        return false;
-    }
-    matches!(t[1].view(), ReprView::Ref(r) if r == mref)
-}
-
-
 // ---------------------------------------------------------------------------
 // Test-only ProcessBifCtx constructor
 // ---------------------------------------------------------------------------
@@ -3373,50 +3339,6 @@ pub enum InterpError {
     ExternalFunAutoloadResolved {
         /// Exact module whose previous waiter membership must be retired.
         module: AtomIndex,
-    },
-
-    /// A higher-order BIF returned `NativeOutcome::ApplyFunCall { cont, execution }` (#54).
-    ///
-    /// Analogous to [`Self::Trapped`] for async I/O BIFs. The dispatcher
-    /// raises this when a BIF wants the scheduler to park the process with a
-    /// continuation so the closure body can run through the normal preemptible
-    /// dispatch loop on the next scheduler slot.
-    ///
-    /// The scheduler handles this by:
-    /// 1. Installing `cont` on the interpreter's `pending_apply_fun` stack.
-    /// 2. Keeping the process runnable and re-enqueueing it.
-    /// 3. Selecting the bytecode entry IP, or retaining the native callback
-    ///    for slot-entry MFA dispatch.
-    /// 4. Letting the callback return through the apply-fun sentinel.
-    ///
-    /// `resume_ip` is stored on `PendingApplyFun.resume_ip` so the scheduler
-    /// can return there after the HO BIF's resume hook produces a final result.
-    ///
-    #[error(
-        "apply_fun call requested by HO BIF (execution: {execution:?}, resume ip: {resume_ip})"
-    )]
-    ApplyFunRequested {
-        /// Bytecode-entry or native-dispatch state staged by
-        /// `ProcessImpl::setup_closure_entry`.
-        execution: ApplyFunExecution,
-        /// Instruction pointer to resume at when the HO BIF completes.
-        /// Set to the post-BIF-call IP so the process continues execution
-        /// after the entire HO BIF (not just the closure) finishes.
-        /// Stored on `PendingApplyFun.resume_ip`; bytecode execution uses its
-        /// staged entry IP instead.
-        resume_ip: usize,
-        /// Whether the higher-order call consumed its outer raise-site frame.
-        /// The scheduler stores this beside the continuation so later callback
-        /// iterations preserve the original tail position.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        omit_raise_site_frame: bool,
-        /// The HO BIF's typed iteration continuation, to be stored on
-        /// the interpreter's `pending_apply_fun` stack by the scheduler.
-        ///
-        /// Boxed to keep `InterpError` within clippy's `result_large_err`
-        /// budget. `ApplyFunContinuation` carries Vec fields per variant;
-        /// inlining would add ~160 bytes to every `Err` arm.
-        cont: Box<ApplyFunContinuation>,
     },
 
     /// A native body returned `NativeOutcome::AwaitMailbox(spec)`: the process
@@ -14199,37 +14121,6 @@ fn apply_fun_stack_exhausted(depth: u32) -> bool {
         || stacker::remaining_stack().is_some_and(|remaining| remaining < APPLY_FUN_STACK_RED_ZONE)
 }
 
-/// Build the `error:system_limit` exception raised when the synchronous
-/// `apply_fun` path runs out of native stack ([`apply_fun_stack_exhausted`]).
-///
-/// OTP raises `SYSTEM_LIMIT` (reason atom `am_system_limit`,
-/// `erts/emulator/beam/beam_common.c`) on stack/heap exhaustion; DREAM mirrors
-/// the reason atom so caught exceptions match C BEAM's shape.
-/// Materialise a `Vec<Term>` as an Erlang proper list, head-first
-/// (OTP `arg_reg` order: `[arg0, arg1, ...]`). Used by hibernate's undef
-/// raise to surface the missing-MFA's args as the synthesised top frame's
-/// third element.
-fn vec_to_list_term(args: Vec<Term>) -> Term {
-    let mut list = Term::nil();
-    for arg in args.into_iter().rev() {
-        list = Term::cons(arg, list);
-    }
-    list
-}
-
-/// Build an OTP args list term from a register slice.
-///
-/// Used by `undef` raise sites to materialise the actual args at the top
-/// frame rather than the integer arity, so OTP pattern-matchers that
-/// destructure `[{Mod, Fun, [Args], _}|_]` see what they expect.
-fn args_list_from_slice(regs: &[Term]) -> Term {
-    let mut list = Term::nil();
-    for reg in regs.iter().rev() {
-        list = Term::cons(reg.clone(), list);
-    }
-    list
-}
-
 /// Build the exact `undef` terminal for a dynamic `M:F(Args)` dispatch.
 ///
 /// `Args` is already an Erlang list at `apply/3`; retaining that term avoids
@@ -14565,17 +14456,6 @@ fn is_genuine_otp_bif(module: &str, function: &str, arity: u32) -> bool {
     GENUINE_BIF_TAB
         .binary_search(&(module, function, arity))
         .is_ok()
-}
-
-fn with_synthetic_mfa_top_frame(
-    exc: Exception,
-    module_name: &str,
-    func_name: &str,
-    arity: u32,
-) -> Exception {
-    let atom =
-        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
-    exc.with_synthetic_top_frame(atom(module_name), atom(func_name), Term::int(arity as i64))
 }
 
 /// OTP's `MAX_ARG`: the maximum number of arguments a function may take, and
@@ -17681,219 +17561,6 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
     }
 }
 
-/// Intercept a `file:Func/Arity` external call for the subset that can be
-/// handled directly via `prim_file:*` BIFs without a running `file_server_2`.
-///
-/// With `file_server_2` running (B2 green), `file:open/2`, `file:write/2`, and
-/// `file:close/1` fall through here as `None` and are handled by OTP's
-/// `file.beam` via the gen_server/io_request protocol.  Only stateless,
-/// whole-file operations (read_file, write_file, stat, delete, rename, etc.)
-/// are intercepted -- they delegate directly to `prim_file:*` BIFs, which is
-/// safe regardless of `file_server_2` state.
-///
-/// Returns the delegated [`NativeOutcome`] for handled MFAs. `None` falls
-/// through to the module table, which autoloads `file.beam` and routes through
-/// `file_server_2` (with a loud `noproc` if it is not registered).
-///
-/// Reference: `lib/kernel/src/file.erl` + `lib/kernel/src/file_server.erl`.
-fn dispatch_file_bif_impl<D>(
-    args: &[Term],
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    func_name: &str,
-    arity: u32,
-    dispatch: &mut D,
-) -> Option<NativeOutcome>
-where
-    D: FnMut(BifRef, &[Term]) -> NativeOutcome,
-{
-    /// Invoke a `module:fn_name/len(args)` BIF and preserve its outcome.
-    fn delegate_module<D>(
-        bif_table: &dreamvm_bif_erlang::BifTable,
-        module: &str,
-        fn_name: &str,
-        args: &[Term],
-        dispatch: &mut D,
-    ) -> Option<NativeOutcome>
-    where
-        D: FnMut(BifRef, &[Term]) -> NativeOutcome,
-    {
-        let bif_ref = bif_table.lookup(module, fn_name, args.len() as u32)?;
-        Some(dispatch(bif_ref, args))
-    }
-
-    fn delegate<D>(
-        bif_table: &dreamvm_bif_erlang::BifTable,
-        fn_name: &str,
-        args: &[Term],
-        dispatch: &mut D,
-    ) -> Option<NativeOutcome>
-    where
-        D: FnMut(BifRef, &[Term]) -> NativeOutcome,
-    {
-        delegate_module(bif_table, "prim_file", fn_name, args, dispatch)
-    }
-
-    match (func_name, arity) {
-        // -----------------------------------------------------------------------
-        // Read side (already worked via prim_file:* BIFs; alias for file:* callers)
-        // -----------------------------------------------------------------------
-        // file:read_file(Filename) -> {ok, Binary} | {error, Posix}
-        ("read_file", 1) => delegate(bif_table, "read_file", args, dispatch),
-        // file:read_file_info(Filename) -> {ok, #file_info{}} | {error, Posix}
-        ("read_file_info", 1) => delegate(bif_table, "read_file_info", args, dispatch),
-        // file:read_file_info(Filename, Opts) -> {ok, #file_info{}} | {error, Posix}
-        ("read_file_info", 2) => delegate(bif_table, "read_file_info", args, dispatch),
-        // file:read_link_info(Path) -> {ok, #file_info{}} | {error, Posix}
-        ("read_link_info", 1) => delegate(bif_table, "read_link_info", args, dispatch),
-        // file:read_link_info(Path, Opts) -> {ok, #file_info{}} | {error, Posix}
-        ("read_link_info", 2) => delegate(bif_table, "read_link_info", args, dispatch),
-        // `file:list_dir/1` is process-aware because +fnuw emits a logger
-        // event; `try_intercept_file` routes it through the Env BIF directly.
-        // `list_dir_all/1` never warns and remains a regular BIF.
-        ("list_dir_all", 1) => delegate(bif_table, "list_dir_all", args, dispatch),
-        // file:get_cwd() -> {ok, Dir} | {error, Posix}
-        ("get_cwd", 0) => delegate(bif_table, "get_cwd", args, dispatch),
-        // file:set_cwd(Dir) -> ok | {error, Posix}
-        ("set_cwd", 1) => delegate(bif_table, "set_cwd", args, dispatch),
-        // file:read_link(Path) -> {ok, Charlist} | {error, Posix}
-        ("read_link", 1) => delegate(bif_table, "read_link", args, dispatch),
-        // file:read_link_all(Path) -> {ok, Charlist | Binary} | {error, Posix}
-        ("read_link_all", 1) => delegate(bif_table, "read_link_all", args, dispatch),
-        // -----------------------------------------------------------------------
-        // Write side (v0.6 Chain F)
-        // -----------------------------------------------------------------------
-        // file:write_file(Filename, Bytes) -> ok | {error, Posix}
-        ("write_file", 2) => delegate_module(bif_table, "file", "write_file", args, dispatch),
-        // file:write_file(Filename, Bytes, Modes) -> ok | {error, Posix}
-        ("write_file", 3) => delegate_module(bif_table, "file", "write_file", args, dispatch),
-        // file:write_file_info(Filename, Info) -> ok | {error, Posix | badarg}
-        ("write_file_info", 2) => delegate(bif_table, "write_file_info", args, dispatch),
-        // file:write_file_info(Filename, Info, Opts) -> ok | {error, Posix | badarg}
-        ("write_file_info", 3) => delegate(bif_table, "write_file_info", args, dispatch),
-        // file:delete(Filename) -> ok | {error, Posix}
-        ("delete", 1) => delegate(bif_table, "delete", args, dispatch),
-        // file:rename(Source, Destination) -> ok | {error, Posix}
-        ("rename", 2) => delegate(bif_table, "rename", args, dispatch),
-        // file:make_dir(Dir) -> ok | {error, Posix}
-        ("make_dir", 1) => delegate(bif_table, "make_dir", args, dispatch),
-        // file:del_dir(Dir) -> ok | {error, Posix}
-        ("del_dir", 1) => delegate(bif_table, "del_dir", args, dispatch),
-        // file:make_link(Existing, New) -> ok | {error, Posix}
-        ("make_link", 2) => delegate(bif_table, "make_link", args, dispatch),
-        // file:make_symlink(Existing, New) -> ok | {error, Posix}
-        ("make_symlink", 2) => delegate(bif_table, "make_symlink", args, dispatch),
-        // file:open/2, file:write/2, file:close/1 -- fall through to OTP's file.beam.
-        //
-        // B3 (file_server_2 green): file:open/2 routes through file_server_2 ->
-        // file_io_server:start_link/3 and returns {ok, IoPid} -- a live Pid, not
-        // a prim_file #file_descriptor{} resource. Removing the prim_file intercept
-        // for open/2, write/2, and close/1 lets file.erl route through the gen_server
-        // protocol. file:close(Pid) sends {file_request,...,close} to file_io_server;
-        // file:write(Pid, Data) sends {io_request,...,{put_chars,latin1,Data}}.
-        //
-        // OTP source: lib/kernel/src/file.erl::open/2 (non-raw/non-ram path ->
-        // gen_server:call(file_server_2, {open, Name, ModeList})).
-        //
-        // `file:copy/2,3` is handled separately by `try_intercept_file`.
-        // Bare-filename copies use `dreamvm_bif_file::copy_paths`, which can
-        // trap; open handles and `{Filename, Modes}` continue through
-        // `file.beam`. This synchronous helper must never absorb either form.
-        // Everything else: fall through. Unknown file:* calls autoload file.beam
-        // and attempt the gen_server protocol, raising loudly if file_server_2
-        // is not registered.
-        _ => None,
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn dispatch_file_bif_accounted<P: SchedulingPolicy>(
-    args: &[Term],
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    func_name: &str,
-    arity: u32,
-    process: &mut ProcessImpl<P>,
-) -> Option<NativeOutcome> {
-    dispatch_file_bif_impl(args, bif_table, func_name, arity, &mut |bif, args| {
-        process.dispatch_bif(bif_table, bif, args)
-    })
-}
-
-#[cfg(test)]
-fn dispatch_file_bif(
-    args: &[Term],
-    bif_table: &dreamvm_bif_erlang::BifTable,
-    func_name: &str,
-    arity: u32,
-) -> Option<Result<Term, Exception>> {
-    // The runtime routes this trapping case in `try_intercept_file`. Keep the
-    // long-standing pure behavior tests below focused on the same production
-    // helper without constructing a full Dispatcher.
-    if matches!((func_name, arity), ("copy", 2 | 3))
-        && is_bare_filename(&args[0])
-        && is_bare_filename(&args[1])
-    {
-        let infinity;
-        let length = if arity == 3 {
-            &args[2]
-        } else {
-            infinity = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").expect("static atom"));
-            &infinity
-        };
-        return Some(
-            match dreamvm_bif_file::copy_paths(&args[0], &args[1], length) {
-                Ok(NativeOutcome::Return(value)) => Ok(value),
-                Ok(NativeOutcome::Except(error)) | Err(error) => Err(error),
-                Ok(NativeOutcome::Trap(_)) => {
-                    unreachable!("off-slot path-copy tests return synchronously")
-                }
-                Ok(NativeOutcome::Yielding(_)) => {
-                    unreachable!("file:copy does not yield CPU continuations")
-                }
-                Ok(NativeOutcome::AwaitMailbox(_)) => {
-                    unreachable!("file:copy does not await a mailbox")
-                }
-                Ok(NativeOutcome::ApplyFunCall { .. }) => {
-                    unreachable!("file:copy is not a higher-order BIF")
-                }
-            },
-        );
-    }
-    dispatch_file_bif_impl(args, bif_table, func_name, arity, &mut |bif, args| {
-        bif_table.dispatch(bif, args)
-    })
-    .map(|outcome| match outcome {
-        NativeOutcome::Return(value) => Ok(value),
-        NativeOutcome::Except(error) => Err(error),
-        NativeOutcome::Trap(_) => {
-            unreachable!("off-slot file dispatch tests return synchronously")
-        }
-        NativeOutcome::Yielding(_) => {
-            unreachable!("file BIFs do not yield CPU continuations")
-        }
-        NativeOutcome::AwaitMailbox(_) => {
-            unreachable!("file BIFs do not await a mailbox")
-        }
-        NativeOutcome::ApplyFunCall { .. } => {
-            unreachable!("file BIFs are not higher-order")
-        }
-    })
-}
-
-/// Compute `init:fetch_loaded/0`'s answer -- the list of loaded modules in
-/// the OTP shape `[{Mod, File}]`.
-///
-/// `code_server.erl` uses this only to populate its `?moddb` ETS
-/// table; once populated, `code_server` queries it via `is_loaded(Mod)` to
-/// short-circuit `code:ensure_loaded`. DREAM autoloads on demand through
-/// its own code-server registry, so the `moddb` is a redundant cache.
-/// Returning `[]` keeps `moddb` empty and `is_loaded/1` returning `false`
-/// for every module, which is correct: every `code:*` path then falls
-/// through to DREAM's autoload, which routes `code:ensure_loaded` through
-/// the code server.
-fn init_fetch_loaded_answer() -> Term {
-    Term::nil()
-}
-
 fn init_get_arguments_entries(
     root: Option<&str>,
     init_args: Option<&InitArgs>,
@@ -18002,39 +17669,6 @@ fn init_get_arguments_entries(
 
     entries
 }
-
-fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -> Term {
-    let charlist = |s: &str| {
-        let mut acc = Term::nil();
-        for ch in s.chars().rev() {
-            acc = Term::cons(Term::from(ch as i64), acc);
-        }
-        acc
-    };
-
-    let mut list = Term::nil();
-    for (flag, arguments) in init_get_arguments_entries(root, init_args)
-        .into_iter()
-        .rev()
-    {
-        let mut values = Term::nil();
-        for argument in arguments.iter().rev() {
-            values = Term::cons(charlist(argument), values);
-        }
-        let entry = Term::tuple(vec![Term::atom(flag), values]);
-        list = Term::cons(entry, list);
-    }
-    list
-}
-
-fn charlist_from_str(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
-    }
-    acc
-}
-
 
 /// `file.erl`: `consult/1` and `consult_stream/1`.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -19469,47 +19103,6 @@ fn code_module_status(
     }
 }
 
-/// Resolve `code:lib_dir(App[, Sub])` / `code:priv_dir(App)` against the code
-/// path: find the app's `<App>/ebin` (or `<App>-<vsn>/ebin`) dir on the path,
-/// take its parent as the lib dir, optionally append `Sub`. Returns a charlist
-/// path or `{error, bad_name}` (OTP's outcome when the app is not on the path).
-fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) -> Term {
-    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-    let Some(app) = (match app_term.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
-        _ => None,
-    }) else {
-        return Term::tuple(vec![atom("error"), atom("bad_name")]);
-    };
-    let path_arc = ctx.code_path.clone();
-    let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
-    let path = match path_guard.as_deref() {
-        Some(p) => p,
-        None => return Term::tuple(vec![atom("error"), atom("bad_name")]),
-    };
-    // The app's lib dir is the parent of an `ebin` dir whose grandparent dir
-    // name is `<App>` or `<App>-<vsn>`.
-    for ebin in path.get_path() {
-        if ebin.file_name().and_then(|n| n.to_str()) != Some("ebin") {
-            continue;
-        }
-        let Some(lib) = ebin.parent() else { continue };
-        let matches = lib
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|name| name == app || name.starts_with(&format!("{app}-")))
-            .unwrap_or(false);
-        if matches {
-            let mut dir = lib.to_path_buf();
-            if let Some(s) = sub {
-                dir.push(s);
-            }
-            return charlist_from_str(&dir.to_string_lossy());
-        }
-    }
-    Term::tuple(vec![atom("error"), atom("bad_name")])
-}
-
 /// Intercept an `erlang:Func/Arity` external call that needs scheduler-owned
 /// state (code-server registry, atom table, runtime constants) and that the
 /// pure `#[bif]` macro surface cannot reach. Returns `Some(Ok(term))` /
@@ -20628,77 +20221,6 @@ fn classify_selected_trace_pattern_source(
 
 // Code-loading BIF arms live in dispatch::runtime_code_loading.
 
-/// A `Term` rendered as a UTF-8 string when it is an atom, a binary, or a
-/// string-shaped charlist. Used for `.app` `vsn`/`description` values, which
-/// OTP carries as strings.
-fn term_to_string(term: &Term) -> Option<String> {
-    match term.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
-        ReprView::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
-        ReprView::Nil | ReprView::Cons(_, _) => term_to_charlist_string(term),
-        _ => None,
-    }
-}
-
-/// Decode one proper list of Unicode codepoints without accepting other
-/// filename forms or an improper list tail.
-fn term_to_charlist_string(term: &Term) -> Option<String> {
-    let mut string = String::new();
-    let mut cursor = term;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return Some(string),
-            ReprView::Cons(head, tail) => {
-                let ReprView::Int(codepoint) = head.view() else {
-                    return None;
-                };
-                let codepoint = u32::try_from(codepoint).ok()?;
-                string.push(char::from_u32(codepoint)?);
-                cursor = tail;
-            }
-            _ => return None,
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn term_to_module_list(term: &Term) -> Option<Vec<erly_symbols::Atom>> {
-    let mut modules = Vec::new();
-    let mut cursor = term;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return Some(modules),
-            ReprView::Cons(head, tail) => {
-                let ReprView::Atom(module) = head.view() else {
-                    return None;
-                };
-                modules.push(module.atom().clone());
-                cursor = tail;
-            }
-            _ => return None,
-        }
-    }
-}
-
-/// Borrow a proper list of prepared-code references without cloning its spine.
-fn prepared_code_handles(term: &Term) -> Option<Vec<dreamvm_term::Ref>> {
-    let mut handles = Vec::new();
-    let mut cursor = term;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return Some(handles),
-            ReprView::Cons(head, tail) => {
-                let ReprView::Ref(handle) = head.view() else {
-                    return None;
-                };
-                handles.push(handle.clone());
-                cursor = tail;
-            }
-            _ => return None,
-        }
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn decode_selected_prepared_code_handles(
     context: &dreamvm_process::ProcessTermContext<'_>,
@@ -20776,20 +20298,6 @@ fn decode_selected_prepared_code_handles(
         })
         .map_err(|_| PreparedCodeClaimRejection::InvalidHandle)?;
     result.expect("an admitted loader list read invokes its callback")
-}
-
-/// Iterate the elements of a proper list term (stops at the first non-cons).
-fn proper_list_iter(list: &Term) -> impl Iterator<Item = Term> + '_ {
-    let mut cur = list.clone();
-    std::iter::from_fn(move || {
-        if let ReprView::Cons(pair_h, pair_t) = cur.view() {
-            let head = pair_h.clone();
-            cur = pair_t.clone();
-            Some(head)
-        } else {
-            None
-        }
-    })
 }
 
 /// The default process type, using the BEAM-compatible [`LatencyPolicy`].
@@ -46553,106 +46061,6 @@ enum Apply2Setup {
     },
 }
 
-/// Normalise a wire-decoded local closure against its loaded module.
-///
-/// A `NEW_FUN_EXT` closure that arrived over distribution or through
-/// `binary_to_term` is a [`FunKind::Local`](dreamvm_term::FunKind::Local) fun
-/// whose `fun_label` is the `u32::MAX` "resolve at call time" sentinel and
-/// whose `function` atom is a placeholder (the ETF decode mirrors `module`
-/// into it -- `dreamvm-etf::conv` NEW_FUN_EXT arm). Such a closure cannot be
-/// dispatched by either the external-`fun M:F/A` path (its placeholder
-/// `function` is the module name, not an exported function) or the
-/// regular-closure path (its `fun_label` is the sentinel). Before this, that
-/// raised `badarg`/`undef` where C BEAM runs the fun -- the
-/// `erpc:call(Peer, Fun)` divergence (`rpc_erpc_surface_diff`).
-///
-/// OTP resolves the decoded fun against the loaded module's `ErlFunEntry`
-/// table at decode/call time via `erts_fun_entry_get_or_make_stub`, keying on
-/// `(module, index, arity, md5_uniq)` (`erts/emulator/beam/erl_fun.c`
-/// `fun_cmp`). DREAM does the same here: it looks the defining module up among
-/// the already-loaded modules (the caller's home module, then the module
-/// table) and recovers the lambda's canonical function, label, and legacy
-/// metadata from the module's complete ordered `FunT` declarations. The
-/// exact module digest is part of that query. The resolved closure carries
-/// the captured `env` unchanged and a real label, so the existing
-/// regular-closure dispatch runs it. The ordinary path returns a borrowed
-/// closure; allocation and the `env` clone happen only when a wire-decoded
-/// local fun needs normalization.
-///
-/// Returns the input closure UNCHANGED when:
-/// - it is not a wire-decoded local fun (already has a real label, or is an
-///   external `fun M:F/A` -- both dispatch correctly as-is);
-/// - the defining module is not currently loaded (OTP raises here too; the
-///   downstream path autoloads then raises `badfun`/`undef` -- the
-///   module-not-loaded error, distinct from this resolve bug);
-/// - the loaded module has no declaration with the fun's exact
-///   `(index, arity, md5_uniq)` key (a stale or alien fun, so the downstream
-///   path raises `badfun`, matching OTP).
-///
-/// Exposed for the scheduler's native-callback-into-BEAM fun-apply path
-/// (`HostOp::ApplyFunNative`): a native site hands a wire-decoded closure (a TLS
-/// `sni_fun` / `verify_fun`, encoded to ETF then decoded by the handle) to the
-/// transient applier, which must recover the real `(function, fun_label)` before
-/// it can enter the closure body -- the exact same resolution the in-process
-/// `apply/2` and `apply_fun` paths do.
-///
-/// # Panics
-///
-/// Panics if a validated local-fun declaration resolves to a function atom
-/// locus missing from its activated module image.
-pub fn resolve_wire_decoded_local_fun<'a>(
-    closure: &'a FunClosure,
-    home_module: Option<&ActivatedExecutionModule>,
-    module_table: Option<&Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
-) -> Cow<'a, FunClosure> {
-    // Only wire-decoded LOCAL funs need resolution. An external `fun M:F/A`
-    // also carries `fun_label == u32::MAX` but dispatches by MFA; a locally-
-    // minted closure carries a real label already.
-    if closure.fun_label != u32::MAX || closure.kind != dreamvm_term::FunKind::Local {
-        return Cow::Borrowed(closure);
-    }
-
-    // Find the defining module among the already-loaded modules. We do NOT
-    // autoload here: OTP's module-not-loaded path raises a distinct error the
-    // downstream sync path already reproduces faithfully.
-    let module = match home_module {
-        Some(home)
-            if home
-                .atom(home.module().name)
-                .is_some_and(|name| name == &closure.module) =>
-        {
-            Some(home)
-        }
-        _ => module_table
-            .and_then(|mt| mt.get(&closure.module))
-            .map(Arc::as_ref),
-    };
-    let Some(module) = module else {
-        return Cow::Borrowed(closure);
-    };
-
-    // Recover the canonical target and legacy metadata from the complete FunT
-    // table using the exact entry index, callable arity, and module digest.
-    let Some(resolution) = closure.new_uniq.as_deref().and_then(|uniq| {
-        module
-            .module()
-            .resolve_wire_lambda(closure.index, closure.arity, *uniq)
-    }) else {
-        return Cow::Borrowed(closure);
-    };
-
-    Cow::Owned(FunClosure {
-        function: module
-            .atom(resolution.function)
-            .expect("a resolved local fun name was activated with its module")
-            .clone(),
-        fun_label: resolution.fun_label,
-        old_index: resolution.old_index,
-        old_uniq: resolution.old_uniq,
-        ..closure.clone()
-    })
-}
-
 /// Which callable generation a local closure dispatches into.
 ///
 /// DREAM resolves the closure's logical ErlFunEntry identity against current
@@ -46679,41 +46087,6 @@ pub(crate) enum LocalFunGeneration {
     /// no-current-code arm, which autoloads through
     /// `error_handler:undefined_lambda/3` and raises `undef` when that fails.
     NoModule,
-}
-
-/// Admit one local-closure invocation through the CodeServer's exact current
-/// and old records.
-///
-/// The registry checks current first by logical fun identity, then checks old
-/// only when a distinct current does not own it. It mints a move-only lease
-/// while holding the same mutex that serializes purge admission, so an old
-/// call either enters before `PurgePending` or receives a wakeable retry after
-/// it. A missing code server fails closed as `Unloaded`; an activated snapshot
-/// is visibility, not callable-generation authority.
-///
-/// # Panics
-///
-/// Panics when the code-server mutex is poisoned, matching every other
-/// code-server acquisition on the dispatch paths: a panic while the code
-/// server was being mutated leaves generation bookkeeping torn, and running a
-/// fun against it is worse than stopping.
-#[inline]
-pub(crate) fn acquire_local_fun_generation(
-    closure: &FunClosure,
-    code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
-) -> LocalFunGeneration {
-    let Some(server) = code_server else {
-        return LocalFunGeneration::Unloaded;
-    };
-    let guard = server.lock().expect("code server lock poisoned");
-    match guard.admit_local_fun(closure) {
-        CallableGenerationAdmission::Callable(lease) => {
-            LocalFunGeneration::Callable(ExecutionModuleOwner::callable(lease))
-        }
-        CallableGenerationAdmission::Pending(retry) => LocalFunGeneration::Pending(retry),
-        CallableGenerationAdmission::Unloaded => LocalFunGeneration::Unloaded,
-        CallableGenerationAdmission::NoModule => LocalFunGeneration::NoModule,
-    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -46877,7 +46250,7 @@ fn acquire_selected_local_fun_generation(
 /// # Panics
 ///
 /// Panics when the code-server mutex is poisoned, for the same reason
-/// [`acquire_local_fun_generation`] does.
+/// other callable-generation acquisitions do.
 #[inline]
 fn acquire_external_fun_generation(
     module: &AtomIndex,
@@ -47179,24 +46552,6 @@ fn static_bif_target_requires_wrapper(
     }
     dreamvm_code_server::nif_interception::module_interception(module)
         .is_some_and(|interception| entry.native_impl == interception.native_impl)
-}
-
-/// OTP's observable when a NIF stub is entered before `load_nif/2` commits.
-fn nif_not_loaded_exception() -> Exception {
-    let atom = |name: &str| {
-        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid atom"))
-    };
-    let reason = atom("nif_not_loaded");
-    Exception::error(reason.clone())
-        .with_synthetic_top_frame(
-            atom("erlang"),
-            atom("nif_error"),
-            args_list_from_slice(std::slice::from_ref(&reason)),
-        )
-        .with_top_frame_error_info(Term::map_from_pairs(vec![(
-            atom("module"),
-            atom("erl_erts_errors"),
-        )]))
 }
 
 /// Whether dispatch-table presence is sufficient for a native wrapper call.
@@ -49554,24 +48909,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !needs_trap {
             return None;
         }
-        // Build the `unicode:<int_func>/2` target. The module atom is reused from
-        // the running call (`unicode`); the function atom is interned fresh.
-        // `AtomIndex` equality is by canonical string, so a freshly-built atom
-        // resolves against the loaded module's function table.
-        let unicode_mod =
-            match Term::atom(erly_symbols::Atom::from_utf8(b"unicode").expect("unicode atom"))
-                .as_atom()
-            {
-                Some(a) => a.clone(),
-                None => return None,
-            };
-        let int_fn_atom = match Term::atom(
-            erly_symbols::Atom::from_utf8(int_func.as_bytes()).expect("int func atom"),
-        )
-        .as_atom()
-        {
-            Some(a) => a.clone(),
-            None => return None,
+        // Synthetic redirects retain canonical atom-table identities without
+        // constructing an owning term or fabricating an activated image locus.
+        let atoms = self.proc_ctx.as_deref()?.atom_table;
+        let target = atoms.intern("unicode").and_then(|module| {
+            atoms.intern(int_func).map(|function| (module, function))
+        });
+        let (unicode_mod, int_fn_atom) = match target {
+            Ok(target) => target,
+            Err(_) => return Some(Err(self.process.request_system_limit_materialization()
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))),
         };
         // The two args (Data, Encoding) are already in x_regs[0..2] -- the trap
         // forwards them unchanged, so no register shuffle is needed.
@@ -53390,116 +52737,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         raw.saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
             .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
             .unwrap_or(0)
-    }
-
-    /// Stamp a faulting native `erlang`-module BIF's MFA + EEP-54 `error_info`
-    /// onto its exception, so the materialised stacktrace's top frame names the
-    /// BIF itself (`{erlang, F, Args, [{error_info, #{module => erl_erts_errors}}]}`)
-    /// rather than the caller.
-    ///
-    /// This is DREAM's analog of OTP `save_stacktrace`
-    /// (`erts/emulator/beam/beam_common.c:880-1003`): when a BIF other than
-    /// `error/1,2,3` / `exit/1` / `throw/1` faults, OTP sets `s->current` to the
-    /// BIF's MFA, conses the actual argument registers into the top frame, and
-    /// -- for the `erlang` module -- attaches `#{module => erl_erts_errors}` as
-    /// the frame's `error_info`. The `error_info` map is what
-    /// `erl_error:format_exception/3` reads to print the `*** argument N: ...`
-    /// hint in shell errors and crash reports.
-    ///
-    /// Scope: every BIF module OTP's `save_stacktrace` switch maps to a
-    /// `format_module` (`beam_common.c:937-988`). The mapping is, verbatim:
-    ///
-    /// - `erl_erts_errors`: `atomics`, `counters`, `erlang`, `erts_internal`,
-    ///   `persistent_term`
-    /// - `erl_kernel_errors`: `code`, `os`
-    /// - `erl_stdlib_errors`: `binary`, `ets`, `lists`, `maps`, `math`, `re`,
-    ///   `unicode`
-    ///
-    /// A BIF in one of those modules gets `{Mod, F, Args, [{error_info, #{module
-    /// => FormatModule}}]}` as its top frame. The `error_info` map is what
-    /// `erl_error:format_exception/3` reads to print the `*** argument N: ...`
-    /// hint in shell errors and crash reports (EEP-54). A faulting BIF in a
-    /// module OUTSIDE the switch (e.g. a NIF surface like `crypto`) hits OTP's
-    /// `default:` arm: OTP still saves the BIF MFA + arglist as the top frame
-    /// but attaches NO `error_info`. DREAM does not synthesise a frame for those
-    /// unmapped modules -- the dispatch path for native-Rust helper BIFs that do
-    /// not correspond to a user-visible OTP BIF call site would otherwise grow a
-    /// spurious frame -- so the conservative rule is: synthesise iff the module
-    /// is in the switch (see [`bif_format_module`]).
-    ///
-    /// A BIF that already carries a synthetic top frame or its own `error_info`
-    /// (e.g. `erlang:error/3` EEP-54, or `term_to_binary/2`'s hand-rolled map) is
-    /// left untouched -- those paths are already OTP-faithful.
-    ///
-    /// Only `Error`-class exceptions get a frame; an `exit`/`throw` raised by a
-    /// BIF (e.g. `erlang:exit/1`) carries no stacktrace frame, matching OTP's
-    /// `goto non_bif_stacktrace` skip for `error`/`exit`/`throw`.
-    fn inject_erlang_bif_fault(&self, bif: BifRef, args: &[Term], exc: Exception) -> Exception {
-        // Never overwrite a frame a deeper path already synthesised.
-        if exc.synthetic_top_frame.is_some() || exc.prebuilt_top_frame.is_some() {
-            return exc;
-        }
-        if exc.class != dreamvm_error::Class::Error {
-            return exc;
-        }
-        let Some(view) = self.bif_table.entry_view(bif) else {
-            return exc;
-        };
-        // error/1,2,3, exit/1, throw/1 raise their own reason directly; OTP's
-        // save_stacktrace skips the BIF frame for them (beam_common.c:907-924).
-        // Guard the `erlang` module specifically -- other modules' identically
-        // named functions are not the reason-raising BIFs.
-        if view.module == "erlang" && matches!(view.function, "error" | "exit" | "throw") {
-            return exc;
-        }
-        // OTP `save_stacktrace` per-module `format_module` mapping
-        // (beam_common.c:937-988). A module outside the switch is not a known
-        // OTP error-formatting module: DREAM synthesises no frame for it, since
-        // the dispatch path for native-Rust helper BIFs that do not correspond
-        // to a user-visible OTP call site would otherwise grow a spurious frame
-        // (see fn-level doc).
-        let Some(format_module) = bif_format_module(view.module) else {
-            return exc;
-        };
-        let atom =
-            |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
-        // Every faulting call in a mapped OTP module names ITSELF as the top
-        // frame -- `{Mod, F, Args, Loc}` -- whether reached as a direct call or
-        // an apply. DREAM registers many pure-Erlang stdlib functions as
-        // `#[bif]` for performance; when such a shim faults (e.g.
-        // `lists:nth(0, L)` -> function_clause), OTP's top frame is still
-        // `{lists, nth, [0, L], [{file, ...}, {line, ...}]}` -- the stdlib
-        // function, NOT the caller. A bare BIF exception with no synthesised
-        // frame dropped that top frame entirely, leaving the CALLER at the head
-        // of the trace (a divergence the rpc / erpc differential sweep
-        // surfaced: an `rpc:call` to a callee that hit `lists:nth(0, L)`
-        // reported a stacktrace headed by the callee, not `lists`). So
-        // synthesise the `{Mod, F, Args}` frame for every mapped-module BIF.
-        let exc = exc.with_synthetic_top_frame(
-            atom(view.module),
-            atom(view.function),
-            args_list_from_slice(args),
-        );
-        // The `error_info` proplist element is the genuine-C-BIF marker: OTP's
-        // `save_stacktrace` attaches `[{error_info, #{module => FormatModule}}]`
-        // only to `bif.tab` entries (`maps:get/2`, `ets:lookup/2`, ...). The
-        // pure-Erlang stdlib functions DREAM registers as `#[bif]`
-        // (`lists:nth/2`, ...) fault as ordinary calls in OTP -- their `Loc`
-        // carries `[{file, ...}, {line, ...}]` (which DREAM cannot reconstruct
-        // for a native BIF, leaving the OTP-faithful `[]` empty-loc), never an
-        // `error_info` map. So stamp `error_info` only for genuine BIFs;
-        // `erlang` is faithful unconditionally. Reuse a BIF's own `error_info`
-        // (e.g. `term_to_binary/2`) when it set one.
-        let is_genuine_bif =
-            view.module == "erlang" || is_genuine_otp_bif(view.module, view.function, view.arity);
-        if exc.top_frame_error_info.is_some() || !is_genuine_bif {
-            exc
-        } else {
-            exc.with_top_frame_error_info(Term::map_from_pairs(vec![(
-                atom("module"),
-                atom(format_module),
-            )]))
-        }
     }
 
     /// Opcode helper for [`Instruction::NifStartBifIntercept`].
@@ -65869,124 +65106,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Stamp a faulting BIF / process-BIF exception's top stacktrace frame.
-    ///
-    /// Two effects, single-sourced here for the `CallExt*`, exact `node/1`
-    /// Bif1, and dynamic-apply paths:
-    ///
-    /// 1. **Mapped-module BIF fault** (Finding 1 / OTP `save_stacktrace`,
-    ///    `beam_common.c:880-1003`): OTP's top frame for a faulting BIF is the
-    ///    BIF itself -- `{Mod, F, Args, [{error_info, #{module =>
-    ///    FormatModule}}]}` -- *prepended* before the caller's frame. The
-    ///    `error_info` map is what `erl_error:format_exception/3` reads to print
-    ///    the `*** argument N: ...` hint. The direct `CallExt` path used to pass
-    ///    the exception through verbatim (the interpreted caller frame stood in
-    ///    as the top), which dropped both the BIF frame and the hint; this
-    ///    stamps them. Covers every module OTP's switch maps to a `format_module`
-    ///    (`erlang`/erts -> `erl_erts_errors`, `binary`/`ets`/`lists`/`maps`/
-    ///    `math`/`re`/`unicode` -> `erl_stdlib_errors`, `code`/`os` ->
-    ///    `erl_kernel_errors`); see [`bif_format_module`] and
-    ///    [`Self::inject_erlang_bif_fault`].
-    /// 2. **Dynamic-apply site** (the original behaviour): the apply boundary has
-    ///    no interpreted frame of its own, so a BIF fault in a module OUTSIDE the
-    ///    switch reached via apply still synthesises a bare `{M, F, Args}` frame
-    ///    so the trace names the resolved MFA (no `error_info`, matching OTP's
-    ///    `default:` arm). A direct `CallExt` of such an unmapped BIF keeps its
-    ///    interpreted caller frame as the top (no synthetic frame).
-    ///
-    /// `error/1,2,3` / `exit/1` / `throw/1` are skipped (they carry their own
-    /// reason; OTP's `save_stacktrace` does `goto non_bif_stacktrace` for them).
-    /// An exception that already carries a frame or its own `error_info`
-    /// (`error/3` EEP-54, `term_to_binary/2`'s hand-rolled map) is never
-    /// overwritten.
-    fn maybe_wrap_apply_top_frame(
-        site: DispatchSite,
-        exc: Exception,
-        module_name: &str,
-        func_name: &str,
-        args: &[Term],
-    ) -> Exception {
-        // Never overwrite a frame the BIF (or a deeper dispatch) already
-        // synthesised -- it knows its own MFA + args better than this site.
-        if exc.synthetic_top_frame.is_some() || exc.prebuilt_top_frame.is_some() {
-            return exc;
-        }
-        let is_error_class = exc.class == dreamvm_error::Class::Error;
-        // error/1,2,3, exit/1, throw/1 carry their own reason; OTP's
-        // save_stacktrace skips the BIF frame for them (beam_common.c:907-924).
-        // Only the `erlang` module's error/exit/throw are the reason-raisers.
-        let is_reason_bif =
-            module_name == "erlang" && matches!(func_name, "error" | "exit" | "throw");
-
-        // Mapped-module BIF fault (Finding 1): OTP names the BIF as the top
-        // frame -- `{Mod, F, Args, Loc}` -- whether reached by a direct call or
-        // via apply, for EVERY function in a known OTP error-formatting module.
-        // Synthesise that frame.
-        //
-        // The genuine-C-BIF vs pure-Erlang-shim distinction governs the `Loc`
-        // (4th) element, NOT whether the frame exists:
-        //   * Genuine `bif.tab` entries (`maps:get/2`, `ets:lookup/2`, ...) get
-        //     `[{error_info, #{module => FormatModule}}]` (EEP-54) so
-        //     `erl_error` can print the `*** argument N: ...` hint.
-        //   * Pure-Erlang stdlib functions DREAM registers as `#[bif]` for
-        //     performance (`lists:nth/2`, `lists:last/1`, ...) fault as ordinary
-        //     interpreted calls in OTP: their `Loc` is `[{file, ...}, {line,
-        //     ...}]` (DREAM cannot reconstruct the `.erl` line for a native BIF,
-        //     leaving the OTP-faithful `[]` empty-loc), never an `error_info`.
-        //
-        // A bare BIF exception with no synthesised frame dropped the top frame
-        // entirely for the pure-Erlang shims, leaving the CALLER at the head of
-        // the trace -- a divergence the rpc / erpc differential sweep surfaced
-        // (an `rpc:call` to a callee that hit `lists:nth(0, L)` reported a
-        // stacktrace headed by the callee, not `lists`).
-        if is_error_class
-            && !is_reason_bif
-            && let Some(format_module) = bif_format_module(module_name)
-        {
-            let atom = |s: &str| {
-                Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
-            };
-            let exc = exc.with_synthetic_top_frame(
-                atom(module_name),
-                atom(func_name),
-                args_list_from_slice(args),
-            );
-            let is_genuine_bif_frame = module_name == "erlang"
-                || carries_error_info(module_name, func_name, args.len() as u32);
-            return if exc.top_frame_error_info.is_some() || !is_genuine_bif_frame {
-                exc
-            } else {
-                exc.with_top_frame_error_info(Term::map_from_pairs(vec![(
-                    atom("module"),
-                    atom(format_module),
-                )]))
-            };
-        }
-
-        // Non-erlang BIF reached via a dynamic-apply site: synthesise the MFA
-        // frame so the apply boundary still names the resolved function (the
-        // direct CallExt path keeps its interpreted caller frame as the top).
-        //
-        // The reason-raisers (`error/1,2,3`, `exit/1`, `throw/1`) are the
-        // exception: OTP's `save_stacktrace` does `goto non_bif_stacktrace` for
-        // them (beam_common.c:907-924), so they never appear in their own
-        // trace -- the top frame is the *caller* (e.g. `erl_eval:do_apply/7`),
-        // not `{erlang, error, [Reason]}`. `error/2`'s arglist substitution
-        // into the caller frame is handled by the EXF_ARGLIST path, not here.
-        if site.wraps_apply_top_frame() && !is_reason_bif {
-            let atom = |s: &str| {
-                Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
-            };
-            exc.with_synthetic_top_frame(
-                atom(module_name),
-                atom(func_name),
-                args_list_from_slice(args),
-            )
-        } else {
-            exc
-        }
-    }
-
     /// Handle an `erts_internal:breakpoint/4` hit while a debugger is attached:
     /// deliver the debugger event and park the calling process until resumed.
     ///
@@ -72777,16 +71896,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(Arc::clone(m));
         }
         None
-    }
-
-    /// Build the OTP `{{Module, Name}, Field}` fvalue term used as the payload
-    /// of a `badfield` / `novalue` native-record error.
-    fn record_field_fvalue(&self, module: &AtomIndex, name: &AtomIndex, field: &AtomIndex) -> Term {
-        let mod_name = Term::tuple(vec![
-            Term::atom_indexed(module.clone()),
-            Term::atom_indexed(name.clone()),
-        ]);
-        Term::tuple(vec![mod_name, Term::atom_indexed(field.clone())])
     }
 
     /// Evaluate an operand expected to be an atom and return its `AtomIndex`.
@@ -80322,14 +79431,6 @@ fn write_freg<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, fr: FReg, value
     process.fr_regs[idx] = value;
 }
 
-/// Coerce a term into an `f64` for `fconv`, or `None` for a non-number.
-///
-/// Mirrors OTP's `fconv` (`float_instrs.tab`): small integer -> `(double)`,
-/// bignum -> `big_to_double`, float -> identity, anything else -> `badarith`.
-fn float_of_term(t: &Term) -> Option<f64> {
-    t.as_number_f64()
-}
-
 // ---------------------------------------------------------------------------
 // resolve_label
 // ---------------------------------------------------------------------------
@@ -80452,83 +79553,6 @@ fn find_function_entry_ip(
     // first lookup), replacing the per-call `functions.iter().find(...)`
     // linear scan this helper previously did. Same first-wins semantics.
     module.module().resolve_function(function.atom(), arity)
-}
-
-// ---------------------------------------------------------------------------
-// build_backtrace_text
-// ---------------------------------------------------------------------------
-
-/// Build the human-readable text backtrace binary for a live process: one
-/// `Mod:Fun/Arity\n` line per frame, most-recent first, capped at the default
-/// backtrace depth.
-///
-/// One builder serves the `process_info(P, backtrace)` self-intercept and the
-/// `{process_dump}` trace match-spec action. Both reach the
-/// running process's live call stack at a yield-safe / call-dispatch point and
-/// want the same dump shape, so the formatting lives here, mirroring OTP,
-/// where `process_info`'s `backtrace` item and the `process_dump` match-spec
-/// action both funnel through the same stack-dump printer.
-///
-/// DREAM emits `Mod:Fun/Arity` lines with no source locations; OTP's dump is
-/// a richer crash-dump block, but the observable contract the oracle pins is "a non-empty binary containing the live frames' MFA
-/// names" (the backtrace text is a debug dump, allocator/layout-flavoured, so
-/// it is matched by content rather than byte-for-byte).
-///
-/// OTP source: `erl_bif_info.c` `ERTS_PI_IX_BACKTRACE`
-/// (`erts_print_stack`) and `erl_db_util.c`
-/// `matchProcessDump` (`print_process_info`).
-fn build_backtrace_text(
-    cur_module: &ExecutionModuleDispatchBorrow,
-    cur_ip: usize,
-    call_stack: &[ReturnFrame],
-) -> Term {
-    let cap = dreamvm_error::DEFAULT_BACKTRACE_SIZE;
-    let mut buf = String::new();
-    let mut frames_written = 0usize;
-
-    let push_line =
-        |m: &ExecutionModuleDispatchBorrow, ip: usize, buf: &mut String, written: &mut usize| {
-            if *written >= cap {
-                return;
-            }
-            if let Some(func) = m.function_at_ip(ip) {
-                buf.push_str(m.atom(m.name).atom().as_str());
-                buf.push(':');
-                buf.push_str(m.atom(func.name).atom().as_str());
-                buf.push('/');
-                buf.push_str(&func.arity.to_string());
-                buf.push('\n');
-                *written += 1;
-            }
-        };
-
-    // Top frame: cur_module at cur_ip.
-    push_line(cur_module, cur_ip, &mut buf, &mut frames_written);
-
-    // Call stack: most-recent (top) first, so iterate in reverse. Intra-module
-    // frames (`return_module: None`) inherit the last cross-module module, the
-    // same walk the selected stack frame metadata uses.
-    let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
-    for ret_frame in call_stack.iter().rev() {
-        if frames_written >= cap {
-            break;
-        }
-        let m = match &ret_frame.return_module {
-            Some(owner) => {
-                active_module = Some(owner.dispatch_borrow());
-                active_module
-                    .as_ref()
-                    .expect("the return owner was installed")
-            }
-            None => match active_module {
-                Some(ref module) => module,
-                None => cur_module,
-            },
-        };
-        push_line(m, ret_frame.return_ip, &mut buf, &mut frames_written);
-    }
-
-    Term::binary(buf.into_bytes())
 }
 
 /// Scan a process's live frames for a continuation pointer into the old

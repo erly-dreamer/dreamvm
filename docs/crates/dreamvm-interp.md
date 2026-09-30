@@ -1703,3 +1703,11 @@ beside the warmed topology source. The unused generic owning-term dispatcher,
 its default-context renderer, and its renderer-only tests are deleted.
 Selected process observations still require their complete actual-owner joins;
 deleting the unreachable renderer does not supply missing valid query forms.
+
+File intercepts dispatch through the current selected process or stateless
+provider. Their inverse owning-term delegate, list and filename projections,
+and owning exception-frame injectors are deleted. Selected fun dispatch reads
+canonical fun metadata and admits its logical identity through CodeServer;
+the owning closure normalization and admission bridge are deleted. Unicode
+encoding redirects use the VM atom table directly and preserve the existing
+selected system-limit terminal on atom admission refusal.
