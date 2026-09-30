@@ -111,9 +111,12 @@ The private bounded semantic map lookup cursor compares prepared keys across
 backings and hands a found value off as one independently owned result. A
 rejected nested Store projection retains its exact source for retry. ETS
 `SelectedTraceSemanticOperation::MapLookup` supplies an input path and a
-program key node. The interpreter still needs to resolve both to retained
-owners, drive this cursor across reductions, and install its result in the ETS
-semantic reply. Receive `MapLookup` routes remain pending until that join exists.
+program key node. Selected call matching resolves both to retained owners and
+drives the existing cursor through the complete cross-backing schedules. The
+running scheduler publishes a nested Store value through the fixed descriptor
+seam; its exact edge remains in the cursor on storage refusal. The resulting
+canonical value is retained before ETS receives the boolean lookup reply.
+Receive `MapLookup` routes remain pending until their source boundary joins.
 
 The narrow audited unsafe representation is confined to the canonical
 execution-word and B5 storage modules selected by ADRs 0013 and 0049. The

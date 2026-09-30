@@ -6323,6 +6323,7 @@ struct SelectedCallTraceEvaluationHolder {
     armed_return_trace: Option<Box<ReturnTraceMark>>,
     arguments_source: Option<SelectedCallTraceSource>,
     exact_inputs: Option<selected_call_trace::SourceRequest>,
+    source_cache: selected_call_trace::SourceCache,
 }
 
 /// Same-IP holder for one selected process send and its bounded detach.
@@ -37160,7 +37161,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ) && !holder
             .exact_inputs
             .as_ref()
-            .is_some_and(|request| request.literal_plan_pending())
+            .is_some_and(|request| request.literal_plan_pending() || request.map_finish_pending())
         {
             return None;
         }
@@ -37189,6 +37190,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
         Ok(())
+    }
+
+    /// Publish the completed map value at its exact call boundary.
+    /// Returns `Some(true)` only for a retained storage retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_selected_call_trace_map_lookup(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Option<bool>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let Some(source) = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.exact_inputs.as_mut())
+        else {
+            return Ok(None);
+        };
+        if !source.map_finish_pending() {
+            return Ok(None);
+        }
+        source
+            .finish_map_lookup(lease)
+            .map(Some)
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)
     }
 
     /// Transfer the sealed literal plan only at its exact running call boundary.
@@ -37502,6 +37529,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .checked_add(1)
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
         holder.workspace = None;
+        holder.source_cache = Default::default();
         Ok(())
     }
 
@@ -55317,6 +55345,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 arguments_source: requires_arguments
                     .then(|| SelectedCallTraceSource::Building(self.process.nil_word)),
                 exact_inputs: None,
+                source_cache: Default::default(),
             });
         }
 
@@ -55351,6 +55380,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .expect("retained exact call request")
                     .resume(
                         holder.workspace.as_ref().expect("retained ETS evaluator"),
+                        &mut holder.source_cache,
                         budget,
                     );
                 match progress {
@@ -55541,6 +55571,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 SelectedTraceSemanticOperation::ExactInputs { .. }
                                     | SelectedTraceSemanticOperation::Describe { .. }
                                     | SelectedTraceSemanticOperation::ExactInputLiteral { .. }
+                                    | SelectedTraceSemanticOperation::MapLookup { .. }
                             ) {
                                 let holder = self
                                     .process
@@ -55651,6 +55682,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .expect("a nonmatching call route retains its holder");
                 holder.next_route += 1;
                 holder.workspace = None;
+                holder.source_cache = Default::default();
                 continue;
             }
             let timestamp = dreamvm_trace::message::snapshot_timestamp(

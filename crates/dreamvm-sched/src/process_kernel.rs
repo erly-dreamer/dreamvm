@@ -18183,6 +18183,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningSelectedCallTraceSourceFailure as Failure,
             RunningSelectedTracePatternDetachOutcome as Outcome,
         };
+        if let Some(retry) = task
+            .interp
+            .finish_selected_call_trace_map_lookup(request, self.context.state.term_domain_lease())?
+        {
+            task.interp.charge_reductions(1);
+            return Ok(if retry { Some(true) } else { None });
+        }
         if let Some(plan) = task.interp.take_selected_call_trace_literal_plan(request)? {
             let atom_table = self.context.state.arc_atom_table();
             let result = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(

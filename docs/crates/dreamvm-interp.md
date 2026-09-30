@@ -79,9 +79,16 @@ slices. Qualified literal cursors feed the existing bounded term build session; 
 scheduler publishes the retained plan as one canonical source for exact
 comparison. Magnitude limbs transfer into that same plan without a second
 copy, and storage refusal retains the exact pending step. These builder and
-immutable sources carry no resident words. Map lookup, guards, and general
-body settlement still need to join this boundary before ordinary match
-programs are complete.
+immutable sources carry no resident words. Map patterns resolve their qualified
+keys through that same literal source and the existing bounded exact lookup
+cursor. Found values remain canonical owners cached by exact ETS path and key
+node, so later child paths retain their source without rescanning or copying
+the graph. Cache search consumes one retained entry per unit. The running
+source service publishes nested Store descriptors once and retains them on
+storage refusal; a refusal never replies that the key is missing. The cache
+belongs to one route evaluation and is cleared before the next route. Guards
+and general body settlement still need to join this boundary before ordinary
+match programs are complete.
 The ETS workspace remains the sole match evaluator.
 
 ## Process state

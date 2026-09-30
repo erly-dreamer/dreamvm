@@ -349,11 +349,19 @@ source_match() ->
     Parent = self(),
     Tracer = spawn(?MODULE, source_tracer, [[]]),
     Worker = spawn(?MODULE, source_worker, [Tracer]),
-    Match = [{[
-        '_', '_',
-        {source_value, 16#100000000000000000000, '$1'},
-        {source_value, 16#100000000000000000000, '$1'}
-    ], [], []}],
+    Match = [
+        {['_', '_',
+          {source_value, 16#100000000000000000000,
+           #{items => '$1', bits => '$2'}},
+          {source_value, 16#100000000000000000000,
+           #{items => '$1', bits => '$2'}}], [], []},
+        {['_', numeric_mismatch,
+          {source_value, 16#100000000000000000000, '$1'},
+          {source_value, 16#100000000000000000000, '$1'}], [], []},
+        {['_', equal_float,
+          {source_value, 16#100000000000000000000, '$1'},
+          {source_value, 16#100000000000000000000, '$1'}], [], []}
+    ],
     1 = erlang:trace_pattern({?MODULE, source_pair, 4}, Match, [local]),
     1 = erlang:trace(Worker, true, [call, {tracer, Tracer}]),
     Worker ! {source_go, Parent},

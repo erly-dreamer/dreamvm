@@ -17,7 +17,7 @@
 mod owned_comparison;
 pub use owned_comparison::{
     OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure,
-    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
+    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace, OwnedTermMapLookupFinishFailure,
 };
 
 use core::cmp::Ordering;
@@ -20759,6 +20759,36 @@ mod tests {
         };
         let left = owned(left);
         let right = owned(right);
+        let (_domain, lease) =
+            super::super::term_domain::TermDomainOwner::from_runtime_claim(domains.vm.clone());
+        for (key, expected) in [(1, Some(10)), (2, None)] {
+            let mut lookup = OwnedTermExactCompareWorkspace::for_map_lookup(
+                left.clone(),
+                OwnedTerm::portable_small(key).unwrap(),
+                Default::default(),
+            );
+            loop {
+                match lookup.resume_map_lookup(1) {
+                    Ok(OwnedTermExactCompareProgress::Pending { work_charged }) => {
+                        assert_eq!(work_charged, 1)
+                    }
+                    Ok(OwnedTermExactCompareProgress::Ready { work_charged, .. }) => {
+                        assert_eq!(work_charged, 1);
+                        break;
+                    }
+                    Err(_) => panic!("valid retained map lookup refused"),
+                }
+            }
+            let result = match lookup.finish_map_lookup(&lease) {
+                Ok(result) => result,
+                Err(_) => panic!("valid selected map value refused"),
+            };
+            assert_eq!(
+                result.as_ref().and_then(OwnedTerm::as_portable_small),
+                expected
+            );
+            assert!(lookup.finish_map_lookup(&lease).is_err());
+        }
         let mut retry = OwnedTermExactCompareWorkspace::new(
             left.clone(),
             right.clone(),

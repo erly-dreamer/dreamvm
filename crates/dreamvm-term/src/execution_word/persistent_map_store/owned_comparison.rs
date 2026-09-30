@@ -1,5 +1,7 @@
 //! Exact immutable comparisons through the existing complete source schedule.
 
+use super::super::fragment_lifecycle::{FragmentBuildRejection, SharedRootPublicationRejection};
+use super::super::structural_fragment::StructuralFragmentSealRejection;
 use super::*;
 
 /// The result of one bounded exact-comparison slice.
@@ -82,6 +84,7 @@ enum Phase {
     Right,
     Compare,
     Shape,
+    Lookup,
     Ready(Ordering),
 }
 
@@ -94,6 +97,8 @@ enum Phase {
 #[doc(hidden)]
 pub struct OwnedTermExactCompareWorkspace {
     shape_only: bool,
+    lookup_mode: bool,
+    lookup: Option<OwnedSemanticMapLookupCursor>,
     shape: Option<OwnedTermContainerShape>,
     left: OwnedTerm,
     right: OwnedTerm,
@@ -118,6 +123,8 @@ impl OwnedTermExactCompareWorkspace {
         let initial = Some(OwnedSemanticMapDiscovery::new(left.clone()));
         Self {
             shape_only: false,
+            lookup_mode: false,
+            lookup: None,
             shape: None,
             left,
             right,
@@ -137,6 +144,106 @@ impl OwnedTermExactCompareWorkspace {
         let mut workspace = Self::new(source.clone(), source, path, Default::default());
         workspace.shape_only = true;
         workspace
+    }
+
+    /// Retain a map path and canonical key for the existing exact lookup cursor.
+    pub fn for_map_lookup(
+        map: OwnedTerm,
+        key: OwnedTerm,
+        path: std::collections::VecDeque<usize>,
+    ) -> Self {
+        let mut workspace = Self::new(map, key, path, Default::default());
+        workspace.lookup_mode = true;
+        workspace
+    }
+
+    /// Advance map lookup through the complete source schedule and exact keys.
+    pub fn resume_map_lookup(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedTermExactCompareProgress, OwnedTermExactCompareFailure> {
+        if !self.lookup_mode {
+            return Err(OwnedTermExactCompareFailure {
+                rejection: PersistentMapRejection::SemanticContract {
+                    message: "workspace is not a map lookup",
+                },
+                work_charged: 0,
+            });
+        }
+        self.resume_slice(work_budget)
+    }
+
+    /// Transfer a completed map value once, retaining its exact source on refusal.
+    /// A missing key returns `None`; failed publication never changes that result.
+    pub fn finish_map_lookup(
+        &mut self,
+        lease: &SchedulerTermLease,
+    ) -> Result<Option<OwnedTerm>, OwnedTermMapLookupFinishFailure> {
+        if !self.lookup_mode || !matches!(self.phase, Phase::Ready(_)) {
+            return Err(OwnedTermMapLookupFinishFailure { storage: false });
+        }
+        let schedule = self
+            .schedule
+            .as_ref()
+            .expect("complete map lookup schedule");
+        let fragment_edge = |owner: usize| {
+            schedule
+                .fragments
+                .get(owner)
+                .and_then(|sorter| sorter.builder.discovery.edge.as_ref())
+        };
+        let nested_store = |store: usize| {
+            let Some(OwnedSemanticCrossBackingStoreState::Ready(sorter)) = schedule.store.as_ref()
+            else {
+                return None;
+            };
+            sorter.builder.discovery.stores.get(store)
+        };
+        let (left, _) = schedule
+            .borrowed_pair_sources(&fragment_edge, &nested_store)
+            .map_err(|error| OwnedTermMapLookupFinishFailure {
+                storage: matches!(error, PersistentMapRejection::Storage { .. }),
+            })?;
+        self.lookup
+            .as_mut()
+            .expect("completed map lookup cursor")
+            .finish_owned(&left, lease)
+            .map_err(|error| {
+                let storage = match error {
+                    OwnedSemanticMapLookupFinishRejection::Lookup(
+                        PersistentMapRejection::Storage { .. },
+                    ) => true,
+                    OwnedSemanticMapLookupFinishRejection::Projection(
+                        OwnedSemanticResultProjectionRejection::Detach(
+                            RegionSetFragmentDetachRejection::AllocationFailure,
+                        ),
+                    ) => true,
+                    OwnedSemanticMapLookupFinishRejection::Projection(
+                        OwnedSemanticResultProjectionRejection::Detach(
+                            RegionSetFragmentDetachRejection::Structural(
+                                StructuralFragmentSealRejection::TemporaryAllocation,
+                            ),
+                        ),
+                    ) => true,
+                    OwnedSemanticMapLookupFinishRejection::Projection(
+                        OwnedSemanticResultProjectionRejection::Detach(
+                            RegionSetFragmentDetachRejection::Fragment(
+                                FragmentBuildRejection::ManifestStorage,
+                            ),
+                        ),
+                    ) => true,
+                    OwnedSemanticMapLookupFinishRejection::Projection(
+                        OwnedSemanticResultProjectionRejection::Publish(
+                            OwnedTermPublicationRejection::Roots(
+                                SharedRootPublicationRejection::Storage
+                                | SharedRootPublicationRejection::FaultInjected,
+                            ),
+                        ),
+                    ) => true,
+                    _ => false,
+                };
+                OwnedTermMapLookupFinishFailure { storage }
+            })
     }
 
     /// A refused transition can restart its read-only census from the exact
@@ -298,7 +405,7 @@ impl OwnedTermExactCompareWorkspace {
                     OwnedSemanticOverrideProgress::Ready { .. } => self.phase = Phase::Left,
                 }
             }
-            Phase::Left | Phase::Right | Phase::Compare | Phase::Shape => {
+            Phase::Left | Phase::Right | Phase::Compare | Phase::Shape | Phase::Lookup => {
                 let schedule = self
                     .schedule
                     .as_ref()
@@ -332,7 +439,17 @@ impl OwnedTermExactCompareWorkspace {
                     },
                     Phase::Right => match self.right_path.resume(&right, 1)? {
                         OwnedSemanticRoleProgress::Pending { .. } => {}
-                        OwnedSemanticRoleProgress::Ready { .. } => self.phase = Phase::Compare,
+                        OwnedSemanticRoleProgress::Ready { .. } => {
+                            if self.lookup_mode {
+                                self.lookup = Some(OwnedSemanticMapLookupCursor::new(
+                                    self.left_path.selected()?,
+                                    self.right_path.selected()?,
+                                ));
+                                self.phase = Phase::Lookup;
+                            } else {
+                                self.phase = Phase::Compare;
+                            }
+                        }
                     },
                     Phase::Shape => {
                         let value = OwnedSemanticPairCursor::<PreparedSemanticObject>::value_at(
@@ -356,6 +473,25 @@ impl OwnedTermExactCompareWorkspace {
                         });
                         self.phase = Phase::Ready(Ordering::Equal);
                         return Ok(Some(Ordering::Equal));
+                    }
+                    Phase::Lookup => {
+                        let cursor = self.lookup.as_mut().expect("retained map lookup cursor");
+                        match cursor.resume(&left, &right, 1)? {
+                            OwnedSemanticMapLookupProgress::Pending { .. } => {}
+                            OwnedSemanticMapLookupProgress::NeedCapacity {
+                                required_tasks,
+                                required_seen,
+                                ..
+                            } => cursor.reserve_capacity(required_tasks, required_seen)?,
+                            OwnedSemanticMapLookupProgress::Found { .. } => {
+                                self.phase = Phase::Ready(Ordering::Equal);
+                                return Ok(Some(Ordering::Equal));
+                            }
+                            OwnedSemanticMapLookupProgress::Missing { .. } => {
+                                self.phase = Phase::Ready(Ordering::Less);
+                                return Ok(Some(Ordering::Less));
+                            }
+                        }
                     }
                     Phase::Compare => {
                         let left = PreparedSemanticLocusSource {
@@ -419,7 +555,7 @@ impl OwnedTermExactCompareWorkspace {
         &mut self,
         work_budget: usize,
     ) -> Result<OwnedTermExactCompareProgress, OwnedTermExactCompareFailure> {
-        if self.shape_only {
+        if self.shape_only || self.lookup_mode {
             return Err(OwnedTermExactCompareFailure {
                 rejection: PersistentMapRejection::SemanticContract {
                     message: "shape workspace is not an exact comparison",
@@ -464,5 +600,17 @@ impl OwnedTermExactCompareWorkspace {
         Ok(OwnedTermExactCompareProgress::Pending {
             work_charged: work_budget,
         })
+    }
+}
+
+/// Refusal of the retained map value's canonical publication.
+#[doc(hidden)]
+pub struct OwnedTermMapLookupFinishFailure {
+    storage: bool,
+}
+impl OwnedTermMapLookupFinishFailure {
+    /// Whether the retained value can be retried after storage becomes available.
+    pub fn is_storage_refusal(&self) -> bool {
+        self.storage
     }
 }

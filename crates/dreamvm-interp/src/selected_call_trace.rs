@@ -19,6 +19,8 @@ use dreamvm_term::{
 struct SourcePath {
     current: SelectedTraceInputPathId,
     steps: VecDeque<usize>,
+    resolved: Option<OwnedTerm>,
+    cache_search: Option<usize>,
     complete: bool,
     matched: bool,
 }
@@ -28,15 +30,32 @@ impl SourcePath {
         Self {
             current,
             steps: VecDeque::new(),
+            resolved: None,
+            cache_search: None,
             complete: false,
             matched: false,
         }
     }
 
-    fn step(&mut self, workspace: &SelectedTraceMatchEvaluationWorkspace) -> Result<(), Failure> {
+    fn step(
+        &mut self,
+        workspace: &SelectedTraceMatchEvaluationWorkspace,
+        cache: &SourceCache,
+    ) -> Result<(), Failure> {
         if let Some((parent, step)) = workspace.input_path_parent_step(self.current) {
-            let SelectedTraceInputPathStep::Child(index) = step else {
-                return Err(Failure::Semantic);
+            let index = match step {
+                SelectedTraceInputPathStep::Child(index) => index,
+                SelectedTraceInputPathStep::MapValue(key) => {
+                    let remaining = self.cache_search.get_or_insert(cache.entries.len());
+                    *remaining = remaining.checked_sub(1).ok_or(Failure::Semantic)?;
+                    let entry = &cache.entries[*remaining];
+                    if entry.map == parent && entry.key == key {
+                        self.resolved = Some(entry.value.clone());
+                        self.complete = true;
+                        self.matched = true;
+                    }
+                    return Ok(());
+                }
             };
             self.steps.try_reserve(1).map_err(|_| Failure::Storage)?;
             self.steps.push_front(index as usize);
@@ -50,6 +69,17 @@ impl SourcePath {
         }
         Ok(())
     }
+}
+
+struct CacheEntry {
+    map: SelectedTraceInputPathId,
+    key: SelectedTraceProgramNode,
+    value: OwnedTerm,
+}
+
+#[derive(Default)]
+pub(super) struct SourceCache {
+    entries: Vec<CacheEntry>,
 }
 
 pub(super) enum Failure {
@@ -89,6 +119,8 @@ pub(super) struct SourceRequest {
     pair: Option<OwnedTermExactCompareWorkspace>,
     literal_node: Option<SelectedTraceProgramNode>,
     literal_source: Option<LiteralSource>,
+    lookup_done: bool,
+    lookup_value: Option<Option<OwnedTerm>>,
 }
 
 impl SourceRequest {
@@ -104,6 +136,7 @@ impl SourceRequest {
             SelectedTraceSemanticOperation::ExactInputLiteral { input, literal } => {
                 (input, input, false, Some(literal))
             }
+            SelectedTraceSemanticOperation::MapLookup { map, key } => (map, map, false, Some(key)),
             _ => return Err(Failure::Semantic),
         };
         Ok(Self {
@@ -120,8 +153,36 @@ impl SourceRequest {
             },
             pair: None,
             literal_node,
+            lookup_done: false,
+            lookup_value: None,
             literal_source: literal_node.map(|_| LiteralSource::Building(None)),
         })
+    }
+
+    pub(super) fn map_finish_pending(&self) -> bool {
+        self.lookup_done && self.lookup_value.is_none()
+    }
+
+    pub(super) fn finish_map_lookup(
+        &mut self,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<bool, Failure> {
+        if !self.map_finish_pending() {
+            return Ok(false);
+        }
+        match self
+            .pair
+            .as_mut()
+            .ok_or(Failure::Semantic)?
+            .finish_map_lookup(lease)
+        {
+            Ok(value) => {
+                self.lookup_value = Some(value);
+                Ok(false)
+            }
+            Err(failure) if failure.is_storage_refusal() => Ok(true),
+            Err(_) => Err(Failure::Semantic),
+        }
     }
 
     pub(super) fn literal_plan_pending(&self) -> bool {
@@ -159,6 +220,7 @@ impl SourceRequest {
     pub(super) fn resume(
         &mut self,
         workspace: &SelectedTraceMatchEvaluationWorkspace,
+        cache: &mut SourceCache,
         budget: usize,
     ) -> Result<Progress, Failure> {
         if budget == 0 {
@@ -209,12 +271,38 @@ impl SourceRequest {
                 allocation_retry: false,
             });
         }
+        if self.lookup_done {
+            let Some(value) = self.lookup_value.as_mut() else {
+                return Ok(Progress::Pending {
+                    work_charged: 0,
+                    allocation_retry: false,
+                });
+            };
+            if value.is_some() && cache.entries.try_reserve(1).is_err() {
+                return Ok(Progress::Pending {
+                    work_charged: 0,
+                    allocation_retry: true,
+                });
+            }
+            let request = self.request.take().ok_or(Failure::Semantic)?;
+            let SelectedTraceSemanticOperation::MapLookup { map, key } = request.operation() else {
+                return Err(Failure::Semantic);
+            };
+            let found = value.is_some();
+            if let Some(value) = value.take() {
+                cache.entries.push(CacheEntry { map, key, value });
+            }
+            return Ok(Progress::Ready {
+                work_charged: 1,
+                reply: request.reply_boolean(found),
+            });
+        }
         let mut charged = 0;
         while charged < budget && self.pair.is_none() {
             let step = if !self.left.complete {
-                self.left.step(workspace)
+                self.left.step(workspace, cache)
             } else if !self.right.complete {
-                self.right.step(workspace)
+                self.right.step(workspace, cache)
             } else {
                 if !self.left.matched || !self.right.matched {
                     return Ok(Progress::Rootless {
@@ -222,7 +310,8 @@ impl SourceRequest {
                         request: self.request.take().ok_or(Failure::Semantic)?,
                     });
                 }
-                let source = self.source.take().ok_or(Failure::Semantic)?;
+                let base = self.source.take().ok_or(Failure::Semantic)?;
+                let source = self.left.resolved.take().unwrap_or_else(|| base.clone());
                 self.pair = Some(
                     if matches!(
                         self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
@@ -235,15 +324,26 @@ impl SourceRequest {
                     } else {
                         let right = match self.literal_source.as_ref() {
                             Some(LiteralSource::Ready(literal)) => literal.clone(),
-                            None => source.clone(),
+                            None => self.right.resolved.take().unwrap_or(base),
                             _ => return Err(Failure::Semantic),
                         };
-                        OwnedTermExactCompareWorkspace::new(
-                            source,
-                            right,
-                            std::mem::take(&mut self.left.steps),
-                            std::mem::take(&mut self.right.steps),
-                        )
+                        if matches!(
+                            self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
+                            SelectedTraceSemanticOperation::MapLookup { .. }
+                        ) {
+                            OwnedTermExactCompareWorkspace::for_map_lookup(
+                                source,
+                                right,
+                                std::mem::take(&mut self.left.steps),
+                            )
+                        } else {
+                            OwnedTermExactCompareWorkspace::new(
+                                source,
+                                right,
+                                std::mem::take(&mut self.left.steps),
+                                std::mem::take(&mut self.right.steps),
+                            )
+                        }
                     },
                 );
                 Ok(())
@@ -311,12 +411,17 @@ impl SourceRequest {
                 Err(_) => Err(Failure::Semantic),
             };
         }
-        match self
-            .pair
-            .as_mut()
-            .ok_or(Failure::Semantic)?
-            .resume(budget - charged)
-        {
+        let lookup = matches!(
+            self.request.as_ref().ok_or(Failure::Semantic)?.operation(),
+            SelectedTraceSemanticOperation::MapLookup { .. }
+        );
+        let pair = self.pair.as_mut().ok_or(Failure::Semantic)?;
+        let result = if lookup {
+            pair.resume_map_lookup(budget - charged)
+        } else {
+            pair.resume(budget - charged)
+        };
+        match result {
             Ok(OwnedTermExactCompareProgress::Pending { work_charged }) => Ok(Progress::Pending {
                 work_charged: charged + work_charged,
                 allocation_retry: false,
@@ -325,6 +430,13 @@ impl SourceRequest {
                 work_charged,
                 ordering,
             }) => {
+                if lookup {
+                    self.lookup_done = true;
+                    return Ok(Progress::Pending {
+                        work_charged: charged + work_charged,
+                        allocation_retry: false,
+                    });
+                }
                 let request = self.request.take().ok_or(Failure::Semantic)?;
                 Ok(Progress::Ready {
                     work_charged: charged + work_charged,
