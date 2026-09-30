@@ -23,6 +23,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
         access::maps_get_2_selected_shim as *const (),
         from_list::maps_from_list_selected_shim as *const (),
+        from_list::maps_from_keys_selected_shim as *const (),
         access::maps_put_selected_shim as *const (),
         access::maps_update_selected_shim as *const (),
         access::maps_remove_selected_shim as *const (),

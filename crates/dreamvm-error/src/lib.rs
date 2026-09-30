@@ -2471,6 +2471,16 @@ impl Default for YieldingEtfDecodeOptions {
     }
 }
 
+/// Qualification of one retained canonical-map pair cohort.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingCanonicalMapOrder {
+    /// Source order; the destination sorts exact keys and retains last values.
+    SourceOrder,
+    /// The producer has boundedly qualified strictly ascending unique exact keys.
+    ExactUniqueAscending,
+}
+
 /// One rootless ETF identity projection from a retained resident root.
 #[doc(hidden)]
 pub enum YieldingEtfIdentity {
@@ -3068,8 +3078,9 @@ pub trait YieldingResumeDestination {
         &mut self,
         target: YieldingRootId,
         pairs: &[(YieldingRootId, YieldingRootId)],
+        order: YieldingCanonicalMapOrder,
     ) -> Result<(), YieldingResumeFailure> {
-        let _ = (target, pairs);
+        let _ = (target, pairs, order);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -3836,7 +3847,28 @@ impl<'resume> YieldingResumeContext<'resume> {
         pairs: &[(YieldingRootId, YieldingRootId)],
     ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
-        self.destination.install_canonical_map(target, pairs)
+        self.destination
+            .install_canonical_map(target, pairs, YieldingCanonicalMapOrder::SourceOrder)
+    }
+
+    /// Install producer-qualified strictly ascending unique exact keys.
+    ///
+    /// The producer retains qualification across retries. Success consumes
+    /// every pair seat; refusal retains the cohort and target unchanged.
+    ///
+    /// # Errors
+    /// Returns [`YieldingResumeFailure`] for a rejected destination transaction.
+    pub fn replace_root_with_ordered_canonical_map(
+        &mut self,
+        target: YieldingRootId,
+        pairs: &[(YieldingRootId, YieldingRootId)],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.install_canonical_map(
+            target,
+            pairs,
+            YieldingCanonicalMapOrder::ExactUniqueAscending,
+        )
     }
 
     /// Prepare and install one graph into a retained root slot.
@@ -5134,7 +5166,9 @@ mod selected_yielding_resume_tests {
             &mut self,
             target: YieldingRootId,
             pairs: &[(YieldingRootId, YieldingRootId)],
+            order: YieldingCanonicalMapOrder,
         ) -> Result<(), YieldingResumeFailure> {
+            assert_eq!(order, YieldingCanonicalMapOrder::SourceOrder);
             assert_eq!(target, self.root);
             assert_eq!(pairs, &[(self.root, self.root)]);
             self.map_calls += 1;

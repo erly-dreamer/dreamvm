@@ -41574,6 +41574,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         &mut self,
         target: dreamvm_error::YieldingRootId,
         pairs: &[(dreamvm_error::YieldingRootId, dreamvm_error::YieldingRootId)],
+        order: dreamvm_error::YieldingCanonicalMapOrder,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let target_partition = self.task.interp.prepare_resident_yielding_build_target(
             dreamvm_error::YieldingBuildTarget::Retained(target),
@@ -41606,66 +41607,68 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         indices.extend(0..pairs.len());
         scratch.resize(pairs.len(), 0);
-        let mut width = 1usize;
-        while width < indices.len() {
-            let stride = width
-                .checked_mul(2)
-                .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
-            let mut start = 0usize;
-            while start < indices.len() {
-                let middle = start.saturating_add(width).min(indices.len());
-                let end = start.saturating_add(stride).min(indices.len());
-                let (mut left, mut right, mut output) = (start, middle, start);
-                while left < middle && right < end {
-                    let order = self.task.interp.resident_yielding_roots_total_cmp(
-                        self.heap_scope,
-                        pairs[indices[left]].0,
-                        pairs[indices[right]].0,
-                    )?;
-                    scratch[output] = if order != core::cmp::Ordering::Greater {
-                        let selected = indices[left];
+        if order == dreamvm_error::YieldingCanonicalMapOrder::SourceOrder {
+            let mut width = 1usize;
+            while width < indices.len() {
+                let stride = width
+                    .checked_mul(2)
+                    .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
+                let mut start = 0usize;
+                while start < indices.len() {
+                    let middle = start.saturating_add(width).min(indices.len());
+                    let end = start.saturating_add(stride).min(indices.len());
+                    let (mut left, mut right, mut output) = (start, middle, start);
+                    while left < middle && right < end {
+                        let order = self.task.interp.resident_yielding_roots_total_cmp(
+                            self.heap_scope,
+                            pairs[indices[left]].0,
+                            pairs[indices[right]].0,
+                        )?;
+                        scratch[output] = if order != core::cmp::Ordering::Greater {
+                            let selected = indices[left];
+                            left += 1;
+                            selected
+                        } else {
+                            let selected = indices[right];
+                            right += 1;
+                            selected
+                        };
+                        output += 1;
+                    }
+                    while left < middle {
+                        scratch[output] = indices[left];
                         left += 1;
-                        selected
-                    } else {
-                        let selected = indices[right];
+                        output += 1;
+                    }
+                    while right < end {
+                        scratch[output] = indices[right];
                         right += 1;
-                        selected
-                    };
-                    output += 1;
+                        output += 1;
+                    }
+                    start = end;
                 }
-                while left < middle {
-                    scratch[output] = indices[left];
-                    left += 1;
-                    output += 1;
-                }
-                while right < end {
-                    scratch[output] = indices[right];
-                    right += 1;
-                    output += 1;
-                }
-                start = end;
+                indices.copy_from_slice(&scratch);
+                width = stride;
             }
-            indices.copy_from_slice(&scratch);
-            width = stride;
-        }
-        let mut read = 0usize;
-        let mut write = 0usize;
-        while read < indices.len() {
-            let mut last = read;
-            while last + 1 < indices.len()
-                && self.task.interp.resident_yielding_roots_total_cmp(
-                    self.heap_scope,
-                    pairs[indices[last]].0,
-                    pairs[indices[last + 1]].0,
-                )? == core::cmp::Ordering::Equal
-            {
-                last += 1;
+            let mut read = 0usize;
+            let mut write = 0usize;
+            while read < indices.len() {
+                let mut last = read;
+                while last + 1 < indices.len()
+                    && self.task.interp.resident_yielding_roots_total_cmp(
+                        self.heap_scope,
+                        pairs[indices[last]].0,
+                        pairs[indices[last + 1]].0,
+                    )? == core::cmp::Ordering::Equal
+                {
+                    last += 1;
+                }
+                indices[write] = indices[last];
+                write += 1;
+                read = last + 1;
             }
-            indices[write] = indices[last];
-            write += 1;
-            read = last + 1;
+            indices.truncate(write);
         }
-        indices.truncate(write);
 
         let plan = PreparedTermBuildPlan::build(roots.len(), move |builder, local| {
             let mut ordered = Vec::new();

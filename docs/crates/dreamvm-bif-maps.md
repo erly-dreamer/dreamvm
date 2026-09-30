@@ -5,14 +5,17 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 ## Purpose
 
 `dreamvm-bif-maps` registers the selected lexical `maps:*` BIF admissions
-and owns the bounded continuation for `maps:from_list/1` retains the actual list argument in the existing yielding
+and owns the bounded continuation for `maps:from_list/1` and `maps:from_keys/2` retain the actual list argument in the existing yielding
 root slab. It validates proper-list structure and exact pair arity before
 publishing a map through the current canonical map service. Fresh key and
-value seats retain input order, so stable exact-key canonicalization keeps
-the last value for duplicate keys. Preparation refusal retains the complete
-cohort; successful publication consumes it once. Pair admission is bounded,
-while canonical destination sorting currently uses the existing synchronous
-semantic comparison service.
+value seats retain source ordinals. Bounded stable ordering and adjacent
+exact-key deduplication keep the last value for duplicate keys. `from_keys`
+retains a fresh seat for its common value at each key, without synthesizing
+input tuples. Preparation refusal retains the complete
+cohort; successful publication consumes it once. Pair admission, semantic comparison, and each coordinate move are bounded.
+The typed exact unique ascending qualification lets the same canonical
+destination build skip synchronous graph comparisons. Existing unqualified
+callers retain their current source-order destination preparation.
 
 `maps:keys/1` and
 `maps:values/1`. It has no owning `Term` map, callback table, or
