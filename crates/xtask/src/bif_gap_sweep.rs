@@ -59,10 +59,8 @@ use crate::mfa_set::MfaSet;
 ///   1. dispatch-loop opcodes (`apply`, the `spawn` family) -- handled by
 ///      `dreamvm-interp`'s `try_intercept_apply{2,3}` and the spawn opcode
 ///      handlers, not as BIFs.
-///   2. interp-dispatch intercepts -- `dispatch_runtime_bif` and the
-///      `dispatch/` sub-dispatchers (`runtime_code_loading`, `runtime_memory`,
-///      `runtime_statistics`, `runtime_system_info`, `runtime_match_spec`) plus
-///      the `try_intercept_*` family (`port`, `hibernate`,
+///   2. selected interp-dispatch services and the `try_intercept_*` family
+///      (`port`, `hibernate`,
 ///      `check_process_code`, ...).
 ///   3. real `erlang.beam` wrapper bodies that delegate to a registered
 ///      `erts_internal:*` / native BIF (`port_control/3`, `process_display/2`,

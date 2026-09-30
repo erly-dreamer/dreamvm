@@ -98,6 +98,9 @@ intercepts. The inverse generic dispatcher, its owning value/exception outcome,
 and its raw argument-vector call path are deleted. Remaining selected runtime
 families still need full valid-input closure; no generic owning fallback supplies
 their missing observations.
+The unused owning statistics and match-spec-test sub-dispatchers are deleted
+with their generic caller. Current selected providers, semantic cursors, and
+real BEAM evidence own the remaining family closure.
 
 `ProcessImpl<P>` contains the execution state that belongs to one BEAM process:
 

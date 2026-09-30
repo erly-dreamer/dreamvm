@@ -14,7 +14,7 @@ use dreamvm_term::{
     OtpUtfSizingRole, OwnedBitstringBytes, RegionSetBinarySizeInteger, RegionSetNumber,
     RegionSetTermRef, RegionSetWritableAppendMode, SelectedBinaryBuilderReservationFailure,
 };
-use crate::{ProcessImpl, SchedulingPolicy};
+use crate::{ProcessImpl, SchedulingPolicy, resolve_label};
 
 #[cfg(feature = "test-observability")]
 use std::cell::Cell;

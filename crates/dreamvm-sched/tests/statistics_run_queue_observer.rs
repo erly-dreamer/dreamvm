@@ -8,11 +8,10 @@
 //! reflects the actual per-scheduler queue depth: seed processes on a specific
 //! scheduler and watch that scheduler's entry -- and no other -- rise.
 //!
-//! The interp-side term SHAPES (list/tuple lengths, dirty-slot padding, the
-//! `total == sum` invariants) are covered by the `dreamvm-interp`
-//! `runtime_statistics` unit tests; here we validate the sched->registry wiring
-//! that feeds them, against real crossbeam run queues rather than a synthetic
-//! observer.
+//! The committed run_queue_probe fixture defines list/tuple lengths,
+//! dirty-slot padding, and sum invariants. This test verifies the live
+//! scheduler-to-registry wiring over actual crossbeam run queues. The selected
+//! statistics result still requires its complete observation/publication join.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
