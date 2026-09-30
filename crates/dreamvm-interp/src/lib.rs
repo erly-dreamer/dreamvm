@@ -242,6 +242,8 @@ mod dispatch_trace;
 pub mod map_update_observation;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_receive_trace_match;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_call_trace;
 
 /// Cache host facts needed by `erlang:system_info/1` before BEAM work starts.
 #[doc(hidden)]
