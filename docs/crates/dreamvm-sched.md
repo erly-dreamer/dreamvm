@@ -90,6 +90,12 @@ counters. The scheduler prepares a fixed `ok` destination before put, add, or
 successful compare exchange. Other atomic results retain their rootless build
 plan across destination retries, so a resource operation executes once.
 
+Ordinary stateless cons results first use the existing bounded nonmoving
+writer under exact source pins. That path preserves the declared BIF cost and
+does not enumerate unrelated execution roots. Capacity misses retain their
+prepared receipt, precharge the existing moving transaction, and admit the
+complete running inventory before growth and semantic refresh.
+
 The selected yielding map snapshot keeps each prepared resident key or value
 root in the complete running inventory while the heap appends its result cons.
 On B5 growth the same inventory rewrites every holder and refreshes the
@@ -3457,9 +3463,3 @@ normal home restores its original host CPU mask and retires its realized
 binding before that thread can enter another host task. Binding prior-result
 heap preparation runs without the setter lock; checked owner generation is
 revalidated before the allocation-free return and policy publication.
-
-Ordinary stateless cons results first use the existing bounded nonmoving
-writer under exact source pins. That path preserves the declared BIF cost and
-does not enumerate unrelated execution roots. Capacity misses retain their
-prepared receipt, precharge the existing moving transaction, and admit the
-complete running inventory before growth and semantic refresh.

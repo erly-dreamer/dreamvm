@@ -26642,8 +26642,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Attempt::NeedsGrowth(pending) => pending,
             };
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let slab_extent = task.interp.resident_yielding_root_storage_extent()
-                .map_err(|_| ResidentStatelessBifFailure::RootInventory)?;
+            let slab_extent = task.interp.optional_resident_yielding_root_storage_extent();
             let root_plan = RootCountPlan::running(
                 self.process(),
                 &task.interp,

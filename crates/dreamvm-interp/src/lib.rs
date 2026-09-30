@@ -42245,6 +42245,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .saturating_add(holder.map_snapshots.slots.len()))
     }
 
+    /// Physical yielding slots visited by a complete running root inventory.
+    ///
+    /// An absent yielding holder contributes no storage. A present holder
+    /// includes vacant root and snapshot slots examined during traversal.
+    #[doc(hidden)]
+    pub fn optional_resident_yielding_root_storage_extent(&self) -> usize {
+        self.yielding_bif.as_ref().map_or(0, |holder| {
+            holder.roots.slots.len().saturating_add(holder.map_snapshots.slots.len())
+        })
+    }
+
     /// Translate continuation-local root IDs into their category ordinals.
     ///
     /// This is the sole bridge into the scheduler's verified category-major
