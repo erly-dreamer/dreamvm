@@ -10,21 +10,20 @@
 //! call    := 'len' '(' 'arg' <N> ')'
 //! ```
 //!
-//! `argN` refers to the Nth function parameter (1-indexed). `len(argN)`
+//! `argN` refers to the Nth BEAM argument (1-indexed). `len(argN)`
 //! evaluates to the size of the term at argument position N: a list counts its
 //! cons cells, a binary counts its bytes, a tuple counts its arity, a map
 //! counts its key-value pairs; any other term returns 1 (a non-zero base cost
 //! rather than a panic).
 //!
 //! A `cost = "..."` expression that references `len(argN)` is *dynamic*: the
-//! `#[bif]` macro emits a `BifCostFn` (`fn(&[Term]) -> u32`) registered
+//! `#[bif]` macro emits a `BifCostFn` (`fn(BifArgs) -> u32`) registered
 //! alongside the BIF so the dispatch path charges reductions proportional to
 //! the live input size. A constant expression (`Literal`/`Path` and arithmetic
 //! over them) stays a compile-time `cost` constant with no cost function.
 
 use proc_macro2::{Literal, Span, TokenStream as TokenStream2};
-use quote::{format_ident, quote};
-use syn::Ident;
+use quote::quote;
 
 // ---------------------------------------------------------------------------
 // AST
@@ -69,20 +68,6 @@ impl CostExpr {
         Ok(expr)
     }
 
-    /// Lower the `CostExpr` into a Rust `TokenStream2`.
-    ///
-    /// `param_names` maps the 1-indexed `argN` references to the actual
-    /// Rust parameter name idents. The generated code uses the `_`-prefixed
-    /// names that the cost function signature declares (to suppress unused
-    /// warnings for constant costs).
-    ///
-    /// Returns `Err` if any `len(argN)` reference is out of range for the
-    /// supplied `param_names` slice (which mirrors the BIF's Rust arity).
-    /// This turns a DSL index error into a macro compile error with a span.
-    pub(crate) fn to_token_stream(&self, param_names: &[Ident]) -> syn::Result<TokenStream2> {
-        self.lower(param_names)
-    }
-
     /// Lower against the selected lexical argument facade.
     ///
     /// The selected callback receives one `BifArgs` cohort rather than an
@@ -125,83 +110,6 @@ impl CostExpr {
             | CostExpr::Sub(l, r)
             | CostExpr::Mul(l, r)
             | CostExpr::Div(l, r) => l.is_dynamic() || r.is_dynamic(),
-        }
-    }
-
-    fn lower(&self, params: &[Ident]) -> syn::Result<TokenStream2> {
-        match self {
-            CostExpr::Literal(n) => {
-                let lit = Literal::u32_suffixed(*n);
-                Ok(quote! { #lit })
-            }
-            CostExpr::Len(idx) => {
-                // 1-indexed in the DSL; 0-indexed in params.
-                if *idx == 0 || *idx > params.len() {
-                    // Out of range: hard compile error with span pointing at
-                    // the macro call site. `idx == 0` is blocked at parse
-                    // time (tokenizer rejects arg0); this branch handles
-                    // argN where N > arity, which the tokenizer cannot catch
-                    // (it does not know the arity).
-                    return Err(syn::Error::new(
-                        Span::call_site(),
-                        format!(
-                            "cost DSL `len(arg{idx})` is out of range: \
-                             the BIF has {} parameter(s) (1-indexed)",
-                            params.len()
-                        ),
-                    ));
-                }
-                // The cost function receives `_argN: &Term`. Use the
-                // prefixed name to match the generated parameter name.
-                let prefixed = format_ident!("_{}", params[*idx - 1]);
-                Ok(quote! {
-                    {
-                        // List terms have no cached length, so the shared
-                        // helper bounds their synchronous scheduler-thread
-                        // scan. Constant-time binary, tuple, and map lengths
-                        // remain exact; other terms retain the non-zero
-                        // fallback.
-                        ::dreamvm_error::bif_cost_term_len(#prefixed)
-                    }
-                })
-            }
-            CostExpr::Add(l, r) => {
-                let l = l.lower(params)?;
-                let r = r.lower(params)?;
-                Ok(quote! { (#l).saturating_add(#r) })
-            }
-            CostExpr::Sub(l, r) => {
-                let l = l.lower(params)?;
-                let r = r.lower(params)?;
-                Ok(quote! { (#l).saturating_sub(#r) })
-            }
-            CostExpr::Mul(l, r) => {
-                let l = l.lower(params)?;
-                let r = r.lower(params)?;
-                Ok(quote! { (#l).saturating_mul(#r) })
-            }
-            CostExpr::Div(l, r) => {
-                let l = l.lower(params)?;
-                let r = r.lower(params)?;
-                // Integer division; guard against divide-by-zero via
-                // `checked_div` (returns 0 on a zero denominator -- a BIF
-                // author bug; dividing by zero is nonsensical, so treat it as a
-                // free BIF rather than panicking at runtime). This is separate
-                // from the policy-level COST_MULTIPLIER_DENOMINATOR, which must
-                // always be > 0 (use NUMERATOR = 0 to express a free pool, not
-                // DENOMINATOR = 0).
-                //
-                // The numerator is parenthesised as `(#l)`: when `#l` lowers to
-                // a block expression (e.g. the `len(argN)` `{ match ... }`),
-                // a bare `{ ... } / d` is parsed by Rust as a block *statement*
-                // followed by a stray `/`, which is a syntax error. The leading
-                // `(` forces expression position -- the same guard `Add`/`Sub`/
-                // `Mul` get for free from their `(#l).saturating_*` form.
-                Ok(quote! {
-                    (#l).checked_div(#r).unwrap_or(0u32)
-                })
-            }
-            CostExpr::Path(path) => Ok(quote! { #path }),
         }
     }
 
