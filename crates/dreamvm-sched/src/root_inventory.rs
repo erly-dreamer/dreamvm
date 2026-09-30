@@ -1657,13 +1657,17 @@ impl RootCountPlan {
     ///
     /// Logical Y registers count down from the active stack top, while the
     /// complete inventory enumerates the physical live slice bottom-up. This
-    /// translation is therefore performed only from the immutable root plan.
+    /// translation uses the active frame top within the complete physical scan.
     /// No execution word or mutable slot reference crosses into the request.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn update_record_term_build_root_map(
         self,
         registers: &[dreamvm_ir::Register],
+        active_y_top: usize,
     ) -> Result<TermBuildRootMap, UpdateRecordTermBuildRootMapRejection> {
+        if active_y_top > self.y_extent {
+            return Err(UpdateRecordTermBuildRootMapRejection::RegisterOutOfRange);
+        }
         let mut ordinals = Vec::new();
         ordinals
             .try_reserve_exact(registers.len())
@@ -1682,10 +1686,10 @@ impl RootCountPlan {
                 }
                 dreamvm_ir::Register::Y(index) => {
                     let logical = usize::from(*index);
-                    if logical >= self.y_extent {
+                    if logical >= active_y_top {
                         return Err(UpdateRecordTermBuildRootMapRejection::RegisterOutOfRange);
                     }
-                    (RootCategory::YStack, self.y_extent - 1 - logical)
+                    (RootCategory::YStack, active_y_top - 1 - logical)
                 }
             };
             let ordinal = self

@@ -26262,7 +26262,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
             let root_map = root_plan
-                .update_record_term_build_root_map(request.registers())
+                .update_record_term_build_root_map(
+                    request.registers(),
+                    task.interp.initialized_y_root_extent(),
+                )
                 .map_err(|_| UpdateRecordMaterializationFailure::RootInventory)?;
             let atom_table = self.context.state.arc_atom_table();
             let built = self
