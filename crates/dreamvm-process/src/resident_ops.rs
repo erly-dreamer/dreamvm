@@ -263,8 +263,6 @@ declare_resident_semantic_callbacks! {
 
 
 
-        fn suspend_target(suspender: &Pid, target: &Pid) -> u32;
-        fn resume_target(suspender: &Pid, target: &Pid) -> Option<u32>;
         fn record_dist_spawn_reply_state(
             requester: &Pid,
             request_ref: DreamRef,
@@ -994,13 +992,7 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::mark_monitor_priority(self, observer, monitor_ref);
     }
 
-    fn suspend_target(&mut self, suspender: &Pid, target: &Pid) -> u32 {
-        ProcessTable::suspend_target(self, suspender, target)
-    }
 
-    fn resume_target(&mut self, suspender: &Pid, target: &Pid) -> Option<u32> {
-        ProcessTable::resume_target(self, suspender, target)
-    }
 
     fn record_dist_spawn_reply_state(
         &mut self,
@@ -4204,6 +4196,11 @@ fn commit_prepared_resident_receive_payload_from(
             process.flags.seq_trace_token = None;
         }
         ResidentInboxMsgToken::Token(token) => {
+            if !token.is_current() {
+                process.retire_stale_seq_trace_state();
+                return;
+            }
+
             assert!(live_token);
             let metadata = ResidentSeqTraceMetadata::snapshot(&token);
             let arriving_serial = metadata.arriving_serial();
@@ -4249,6 +4246,11 @@ fn commit_selected_mailbox_await_token(
             process.flags.seq_trace_token = None;
         }
         ResidentInboxMsgToken::Token(token) => {
+            if !token.is_current() {
+                process.retire_stale_seq_trace_state();
+                return;
+            }
+
             assert!(live_token);
             let arriving_serial = ResidentSeqTraceMetadata::snapshot(&token).arriving_serial();
             let rare = process
@@ -5826,6 +5828,10 @@ fn take_native_mailbox_message_owned_from(
                     process.flags.seq_trace_token = None;
                     None
                 }
+                ResidentInboxMsgToken::Token(token) if !token.is_current() => {
+                    process.retire_stale_seq_trace_state();
+                    None
+                }
                 ResidentInboxMsgToken::Token(token) => {
                     assert!(live_token);
                     let metadata = ResidentSeqTraceMetadata::snapshot(&token);
@@ -6583,20 +6589,7 @@ impl<'a> ResidentOps<'a> {
         self.backend.mark_monitor_priority(observer, monitor_ref);
     }
 
-    /// Suspend a co-resident target on behalf of a process.
-    ///
-    /// The backend must project a plain `Waiting` receive to `Suspended` on the
-    /// first hold. Mailbox delivery remains accepted but cannot wake the target
-    /// until the last matching resume. `TrapWaiting` and `Hibernated` retain
-    /// their separate continuation protocols.
-    pub fn suspend_target(&mut self, suspender: &Pid, target: &Pid) -> u32 {
-        self.backend.suspend_target(suspender, target)
-    }
 
-    /// Resume a co-resident target on behalf of a process.
-    pub fn resume_target(&mut self, suspender: &Pid, target: &Pid) -> Option<u32> {
-        self.backend.resume_target(suspender, target)
-    }
 
     /// Record state for an outstanding distributed spawn reply.
     pub fn record_dist_spawn_reply_state(
@@ -7941,13 +7934,6 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Whether `suspender` currently owns a suspend count on `target`.
-    #[must_use]
-    pub fn is_suspended_by(&self, target: &Pid, suspender: &Pid) -> bool {
-        self.read_process(target, |process| {
-            process.is_some_and(|process| process.is_suspended_by(suspender))
-        })
-    }
 
     /// Replace `trap_exit` and return its prior value.
     pub fn set_trap_exit(&mut self, pid: &Pid, value: bool) -> Option<bool> {
@@ -8291,16 +8277,6 @@ impl<'a> ResidentOps<'a> {
         self.backend.queue_dist_relationship_noproc(pending);
     }
 
-    /// Record that one process may hold a suspend on a sibling resident.
-    pub fn record_sibling_suspend(&mut self, owner: &Pid, target: Pid) -> bool {
-        self.write_process(owner, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process.rare_mut().suspending_remote.insert(target);
-            true
-        })
-    }
 
     /// Install one process-owned synchronous sibling-reply slot.
     pub fn register_sibling_reply(

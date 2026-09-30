@@ -1564,6 +1564,18 @@ belong above this layer. A `ProcessTable` may decide that a target is remote and
 emit a typed pending operation; it must not open a socket or block on transport
 work.
 
+Sequential token metadata carries an exact VM service stamp from the shared
+process directory. Its checked, nonwrapping generation invalidates older local
+tokens independently of scheduler-home timing. Local carrier copies preserve
+the stamp, while foreign ingress receives the destination service's current
+stamp at final inbox publication; the private stamp never changes the OTP wire
+tuple. Inactive labels remain visible to the existing root visitors until their
+carrier is retired. A stale prepared send, exit, or receive cannot overwrite a
+newer valid current token. Owner scrubs remove stale tokens and preserve fresh
+postactivation local or foreign tokens. Selected reset fanout and token BIF
+setter/read joins are still required before this service is the active reset
+producer.
+
 A dying process's active sequential-trace token is captured on the exit path,
 with the serial bump OTP applies when it generates an exit signal, and parked
 on the pending link-exit value alongside the reason. The connection layer puts

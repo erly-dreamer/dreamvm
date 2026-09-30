@@ -5361,7 +5361,7 @@ impl Process {
             });
         }
         let seq_trace = if include_seq_trace {
-            self.flags.seq_trace_token.as_ref().map(|token| {
+            self.flags.seq_trace_token.as_ref().filter(|token| token.is_current()).map(|token| {
                 let label_pin = ordinal_base + pins.len();
                 let pin = scope
                     .with_term_ref(token.label, |value| {
@@ -5792,7 +5792,7 @@ impl Process {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn has_selected_seq_trace_token(&self) -> bool {
-        self.flags.seq_trace_token.is_some()
+        self.flags.seq_trace_token.as_ref().is_some_and(|token| token.is_current())
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -5800,7 +5800,7 @@ impl Process {
         &mut self,
         use_token: impl for<'token> FnOnce(Option<&'token ResidentSeqTraceToken>) -> Result<R, E>,
     ) -> Result<R, E> {
-        let Some(token) = self.flags.seq_trace_token.as_ref() else {
+        let Some(token) = self.flags.seq_trace_token.as_ref().filter(|token| token.is_current()) else {
             return use_token(None);
         };
         let sender = self.pid.clone();
@@ -5820,7 +5820,7 @@ impl Process {
     pub(crate) fn prepare_resident_seq_trace_for_bounded_send(
         &self,
     ) -> Option<PreparedResidentSeqTraceSend> {
-        let token = self.flags.seq_trace_token.as_ref()?;
+        let token = self.flags.seq_trace_token.as_ref().filter(|token| token.is_current())?;
         let sender = self.pid.clone();
         let (prior_clock, lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
             (rare.seq_trace_clock, rare.seq_trace_lastcnt)
@@ -5838,6 +5838,11 @@ impl Process {
         &mut self,
         prepared: PreparedResidentSeqTraceSend,
     ) {
+        if !prepared.token.is_current() {
+            self.retire_stale_seq_trace_state();
+            return;
+        }
+
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
     }
@@ -6553,7 +6558,7 @@ impl Process {
     pub(crate) fn prepare_resident_seq_trace_for_exit(
         &self,
     ) -> Option<PreparedResidentSeqTraceExit> {
-        let token = self.flags.seq_trace_token.as_ref()?;
+        let token = self.flags.seq_trace_token.as_ref().filter(|token| token.is_current())?;
         let (prior_clock, lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
             (rare.seq_trace_clock, rare.seq_trace_lastcnt)
         });
@@ -6570,6 +6575,11 @@ impl Process {
         &mut self,
         prepared: PreparedResidentSeqTraceExit,
     ) {
+        if !prepared.token.is_current() {
+            self.retire_stale_seq_trace_state();
+            return;
+        }
+
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
     }
@@ -6704,6 +6714,16 @@ impl Process {
         self.pending_owner_exit_reason
             .take()
             .expect("a pending owner-exit attachment retains its exact reason")
+    }
+
+    /// Retire invalidated local token state without erasing a fresh token.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_stale_seq_trace_state(&mut self) {
+        if self.flags.seq_trace_token.as_ref().is_none_or(|token| !token.is_current()) {
+            self.reset_seq_trace_state();
+        }
+        self.inbox.clear_stale_seq_trace_tokens();
     }
 
     /// Clear the active token and both process counters.
@@ -8067,6 +8087,34 @@ impl Process {
         rare.links_unlinking.remove(&target);
     }
 
+    /// Reserve an ordinary link and its optional caller-owned priority overlay.
+    /// Capacity changes alone do not establish or change a relationship.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_process_link_options(
+        &mut self,
+        priority: bool,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.try_reserve_selected_process_link()?;
+        if priority {
+            self.rare_mut().priority_links.try_reserve(1)?;
+        }
+        Ok(())
+    }
+
+    /// Publish a reserved link, cancelling any earlier unlink correlation.
+    /// Plain linking removes an earlier priority overlay, as OTP does.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_process_link_options(&mut self, target: Pid, priority: bool) {
+        self.commit_selected_process_link(target.clone());
+        if priority {
+            self.rare_mut().priority_links.insert(target);
+        } else {
+            self.rare_mut().priority_links.remove(&target);
+        }
+    }
+
     /// Remove one selected link half after a dead route or exact unlink.
     ///
     /// This rollback is allocation-free and clears every relationship marker
@@ -8344,7 +8392,8 @@ impl Process {
         alias_monitor: bool,
     ) -> Result<(), ()> {
         if link {
-            self.try_reserve_selected_process_link().map_err(|_| ())?;
+            self.try_reserve_selected_process_link_options(priority_link)
+                .map_err(|_| ())?;
         }
         if monitor {
             self.try_reserve_selected_process_monitor_origin()
@@ -8353,7 +8402,7 @@ impl Process {
         if tagged_monitor {
             self.try_reserve_selected_monitor_tag()?;
         }
-        if priority_link {
+        if priority_link && !link {
             self.rare_mut()
                 .priority_links
                 .try_reserve(1)
@@ -8391,10 +8440,7 @@ impl Process {
         alias_mode: Option<AliasMonitorMode>,
     ) {
         if link {
-            self.commit_selected_process_link(child.clone());
-            if priority_link {
-                self.rare_mut().priority_links.insert(child.clone());
-            }
+            self.commit_selected_process_link_options(child.clone(), priority_link);
         }
         if let Some(reference) = monitor_ref {
             self.commit_selected_process_monitor_origin(reference.clone(), child);
@@ -9003,24 +9049,6 @@ impl Process {
         hold.total
     }
 
-    /// Record one more suspend from `suspender`, returning the new total.
-    ///
-    /// Increments `suspender`'s nested count (inserting at `1` on first
-    /// suspend). Transitioning the process into [`ProcessStatus::Suspended`]
-    /// when the total crosses `0 -> 1` is the caller's responsibility (the BIF
-    /// layer owns the scheduler-state transition + run-queue interaction).
-    ///
-    /// OTP: increments the caller's `ErtsMonitorSuspend` counter
-    /// (`erts_atomic_inc_read_relb(&msp->state)`).
-    pub fn add_suspender(&mut self, suspender: Pid) -> u32 {
-        let suspenders = &mut self.rare_mut().suspenders;
-        if let Some(count) = suspenders.get_mut(&suspender) {
-            *count = count.saturating_add(1);
-        } else {
-            suspenders.insert(suspender, 1);
-        }
-        self.suspend_count()
-    }
 
     /// Remove one suspend from `suspender`, returning `Some(new_total)`.
     ///
@@ -9402,6 +9430,42 @@ mod migration_tests {
         let admission = Process::new_in_term_domain(domain, pid, SpawnOpts::default(), &lease)
             .expect("the matching scheduler lease admits one process");
         (admission, lease, term_owner, runtime_owner)
+    }
+
+    #[test]
+    fn selected_suspend_admission_refuses_count_overflow_without_a_new_hold() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let first = process.identity_domain.mint_pid(2, 0).unwrap();
+        let second = process.identity_domain.mint_pid(3, 0).unwrap();
+        process.rare_mut().suspenders.insert(first.clone(), u32::MAX);
+        assert!(matches!(process.prepare_selected_suspend_hold(first.clone()), Err(SelectedSuspendRejection::SystemLimit)));
+        assert!(matches!(process.prepare_selected_suspend_hold(second.clone()), Err(SelectedSuspendRejection::SystemLimit)));
+        assert_eq!(process.suspend_count(), u32::MAX);
+        assert_eq!(process.rare_opt().unwrap().suspenders.get(&first), Some(&u32::MAX));
+        assert!(!process.is_suspended_by(&second));
+    }
+
+    #[test]
+    fn selected_suspend_origin_admission_cancel_and_nested_release_keep_one_owner() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let target = process.identity_domain.mint_pid(2, 0).unwrap();
+        let prepared = process.prepare_selected_suspend_origin(target.clone(), false, true).unwrap().unwrap();
+        drop(prepared);
+        assert_eq!(process.selected_suspend_origin_count(&target), 0);
+        assert!(!process.rare_opt().unwrap().suspending_remote.contains(&target));
+        for _ in 0..2 {
+            let prepared = process.prepare_selected_suspend_origin(target.clone(), false, true).unwrap().unwrap();
+            process.commit_selected_suspend_origin(prepared);
+        }
+        assert_eq!(process.selected_suspend_origin_count(&target), 2);
+        assert!(process.prepare_selected_suspend_origin(target.clone(), true, true).unwrap().is_none());
+        process.release_selected_suspend_origin(&target);
+        assert_eq!(process.selected_suspend_origin_count(&target), 1);
+        process.release_selected_suspend_origin(&target);
+        assert_eq!(process.selected_suspend_origin_count(&target), 0);
+        assert!(!process.rare_opt().unwrap().suspending_remote.contains(&target));
     }
 
     #[test]

@@ -134,6 +134,7 @@ fn message_gc_root_count(token: &ResidentInboxMsgToken) -> usize {
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct ResidentSeqTraceMetadata {
+    generation: Option<crate::seq_trace_generation::SeqTraceGenerationStamp>,
     serial_prev: i64,
     serial_curr: i64,
     send: bool,
@@ -198,6 +199,7 @@ impl InboxSeqTraceTokenMetadata {
 
     fn into_metadata(self) -> ResidentSeqTraceMetadata {
         ResidentSeqTraceMetadata {
+            generation: None,
             serial_prev: self.serial_prev,
             serial_curr: self.serial_curr,
             send: self.send,
@@ -223,8 +225,21 @@ pub enum InboxMessageTokenPurpose {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSeqTraceMetadata {
+    pub(crate) fn is_current(&self) -> bool {
+        self.generation.as_ref().is_none_or(|stamp| stamp.is_current())
+    }
+
+    fn admit_destination(&mut self, service: &crate::SeqTraceResetGeneration) {
+        match &self.generation {
+            None => self.generation = Some(service.stamp()),
+            Some(stamp) if stamp.belongs_to(service) => {}
+            Some(_) => self.generation = Some(service.invalid_stamp()),
+        }
+    }
+
     pub(crate) fn snapshot(token: &ResidentSeqTraceToken) -> Self {
         let Self {
+            generation,
             serial_prev,
             serial_curr,
             send,
@@ -236,6 +251,7 @@ impl ResidentSeqTraceMetadata {
             sender,
         } = &token.metadata;
         Self {
+            generation: generation.clone(),
             serial_prev: *serial_prev,
             serial_curr: *serial_curr,
             send: *send,
@@ -250,6 +266,7 @@ impl ResidentSeqTraceMetadata {
 
     pub(crate) fn retain_scalar_contract(&self) {
         let Self {
+            generation,
             serial_prev,
             serial_curr,
             send,
@@ -260,6 +277,7 @@ impl ResidentSeqTraceMetadata {
             strict_monotonic_timestamp,
             sender,
         } = self;
+        let _: &Option<crate::seq_trace_generation::SeqTraceGenerationStamp> = generation;
         let _: &i64 = serial_prev;
         let _: &i64 = serial_curr;
         let _: &bool = send;
@@ -331,6 +349,7 @@ impl ResidentSeqTraceMetadata {
 
     fn snapshot_from_metadata(metadata: &Self) -> Self {
         Self {
+            generation: metadata.generation.clone(),
             serial_prev: metadata.serial_prev,
             serial_curr: metadata.serial_curr,
             send: metadata.send,
@@ -359,6 +378,11 @@ pub struct OwnedSeqTraceToken {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl OwnedSeqTraceToken {
+    /// Whether the token belongs to its VM's active reset generation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_current(&self) -> bool { self.metadata.is_current() }
+
     pub(crate) fn new(label: OwnedTerm, metadata: ResidentSeqTraceMetadata) -> Self {
         Self { label, metadata }
     }
@@ -376,6 +400,7 @@ impl OwnedSeqTraceToken {
         Self {
             label,
             metadata: ResidentSeqTraceMetadata {
+                generation: None,
                 serial_prev,
                 serial_curr,
                 sender,
@@ -622,6 +647,8 @@ pub struct ResidentSeqTraceToken {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSeqTraceToken {
+    pub(crate) fn is_current(&self) -> bool { self.metadata.is_current() }
+
     pub(crate) fn prepared_for_send(
         &self,
         sender: dreamvm_term::Pid,
@@ -651,6 +678,7 @@ impl ResidentSeqTraceToken {
         Self {
             label,
             metadata: ResidentSeqTraceMetadata {
+                generation: None,
                 serial_prev,
                 serial_curr,
                 send: true,
@@ -810,6 +838,22 @@ impl ResidentMonitorDownMessageBox {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentInboxMsgToken {
+    fn admit_seq_trace_destination(&mut self, service: &crate::SeqTraceResetGeneration) {
+        match self {
+            Self::Token(token) => token.metadata.admit_destination(service),
+            Self::MonitorDown(message) => message.token_mut().admit_seq_trace_destination(service),
+            Self::Undefined | Self::Nil => {}
+        }
+    }
+
+    fn reset_stale_seq_trace(&mut self) -> usize {
+        match self {
+            Self::Token(token) if !token.is_current() => self.reset_seq_trace(),
+            Self::MonitorDown(message) => message.token_mut().reset_stale_seq_trace(),
+            _ => 0,
+        }
+    }
+
     fn gc_root_count(&self) -> usize {
         match self {
             Self::Undefined | Self::Nil => 1,
@@ -840,7 +884,7 @@ impl ResidentInboxMsgToken {
     fn live_trace_parts(&self) -> Option<(ExecutionWord, ResidentSeqTraceMetadata)> {
         match self {
             Self::Undefined | Self::Nil => None,
-            Self::Token(token) => Some((token.label, ResidentSeqTraceMetadata::snapshot(token))),
+            Self::Token(token) => token.is_current().then(|| (token.label, ResidentSeqTraceMetadata::snapshot(token))),
             Self::MonitorDown(message) => message.token().live_trace_parts(),
         }
     }
@@ -9758,6 +9802,8 @@ impl ArrivalIngress {
 /// by the scan. The signal-facing API (`push_signal`, `next_signal`,
 /// `pending_fatal_exit`, ...) presents the prior `SignalQueue` behaviour.
 pub struct Inbox {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    seq_trace_generation: Option<crate::SeqTraceResetGeneration>,
     /// Safe owner identity and exclusive nonwrapping publication epoch.
     #[cfg(feature = "term-heap-kernel-migration")]
     publication_identity: InboxPublicationIdentity,
@@ -10229,9 +10275,18 @@ impl Inbox {
         true
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn bind_seq_trace_generation(&mut self, service: crate::SeqTraceResetGeneration) {
+        assert!(self.seq_trace_generation.as_ref().is_none_or(|existing| existing.same_service(&service)),
+            "an inbox binds only its exact VM generation service");
+        self.seq_trace_generation = Some(service);
+    }
+
     /// Construct an empty inbox.
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            seq_trace_generation: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             publication_identity: InboxPublicationIdentity::new(),
             entries: VecDeque::new(),
@@ -10437,12 +10492,15 @@ impl Inbox {
                 ResidentInboxMsgToken::Token(metadata.into_resident(roots[1]))
             }
         };
-        let token = match reservation.monitor_down {
+        let mut token = match reservation.monitor_down {
             Some(monitor_down) => {
                 ResidentInboxMsgToken::MonitorDown(monitor_down.install_token(token))
             }
             None => token,
         };
+        if let Some(service) = &self.seq_trace_generation {
+            token.admit_seq_trace_destination(service);
+        }
         let entry = InboxEntry::Message {
             term,
             token,
@@ -11373,10 +11431,13 @@ impl Inbox {
         let final_state = match kind {
             SchedulerResidentInboxPostcommitKind::Message {
                 credit,
-                entry,
+                mut entry,
                 priority,
                 from: _,
             } => {
+                if let (Some(service), InboxEntry::Message { token, .. }) = (&self.seq_trace_generation, &mut entry) {
+                    token.admit_seq_trace_destination(service);
+                }
                 if priority {
                     self.priority_messages.push_back(entry);
                 } else {
@@ -11386,7 +11447,14 @@ impl Inbox {
                 credit.reservation.finish();
                 final_state
             }
-            SchedulerResidentInboxPostcommitKind::Signal { credit, signal } => {
+            SchedulerResidentInboxPostcommitKind::Signal { credit, mut signal } => {
+                if let Some(service) = &self.seq_trace_generation {
+                    match signal.as_mut() {
+                        Signal::AliasMsg { token, .. } => token.admit_seq_trace_destination(service),
+                        Signal::Exit { trace_token: Some(token), .. } => token.metadata.admit_destination(service),
+                        _ => {}
+                    }
+                }
                 match credit.lane {
                     ResidentSignalPublicationLane::Normal => {
                         self.entries.push_back(InboxEntry::Signal(signal));
@@ -11742,7 +11810,33 @@ impl Inbox {
                 },
             }
         }
+        for signal in &mut self.high_prio {
+            if let Signal::Exit { trace_token, .. } = signal { *trace_token = None; }
+        }
         self.remove_message_counts(0, removed_roots);
+    }
+
+    /// Retire only tokens invalidated by the exact VM generation service.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn clear_stale_seq_trace_tokens(&mut self) {
+        let mut removed_roots = 0;
+        for entry in self.entries.iter_mut().chain(self.priority_messages.iter_mut()) {
+            match entry {
+                InboxEntry::Message { token, .. } => removed_roots += token.reset_stale_seq_trace(),
+                InboxEntry::Signal(signal) => Self::clear_stale_signal_token(signal),
+            }
+        }
+        for signal in &mut self.high_prio { Self::clear_stale_signal_token(signal); }
+        self.remove_message_counts(0, removed_roots);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn clear_stale_signal_token(signal: &mut Signal) {
+        match signal {
+            Signal::AliasMsg { token, .. } => { token.reset_stale_seq_trace(); }
+            Signal::Exit { trace_token, .. } if trace_token.as_ref().is_some_and(|token| !token.is_current()) => { *trace_token = None; }
+            _ => {}
+        }
     }
 
     /// Number of queued messages (excludes signals).
@@ -12326,6 +12420,7 @@ impl Inbox {
                 .expect("resident signal root count overflowed");
         });
         let Self {
+            seq_trace_generation,
             publication_identity,
             entries,
             priority_messages,
@@ -12337,6 +12432,7 @@ impl Inbox {
             signal_floor,
             removals,
         } = self;
+        let _: &mut Option<crate::SeqTraceResetGeneration> = seq_trace_generation;
         let _: &mut InboxPublicationIdentity = publication_identity;
         let _: &mut VecDeque<InboxEntry> = entries;
         let _: &mut VecDeque<InboxEntry> = priority_messages;
@@ -12872,6 +12968,44 @@ impl Inbox {
             .flatten()
     }
 
+    /// Snapshot the next link source without consuming its ordered signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_signal_selected_link_source(&self) -> Option<dreamvm_term::Pid> {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return None;
+        }
+        self.entries.iter().skip(self.signal_floor).find_map(|entry| {
+            match entry {
+                InboxEntry::Signal(signal) => Some(match &**signal {
+                    Signal::Link { from } => Some(from.clone()),
+                    _ => None,
+                }),
+                InboxEntry::Message { .. } => None,
+            }
+        }).flatten()
+    }
+
+    /// Snapshot an unlink's exact acknowledgement identity before mutation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_signal_selected_unlink_source(&self) -> Option<(dreamvm_term::Pid, u64)> {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return None;
+        }
+        self.entries.iter().skip(self.signal_floor).find_map(|entry| {
+            match entry {
+                InboxEntry::Signal(signal) => Some(match &**signal {
+                    Signal::Unlink { from, id } => Some((from.clone(), *id)),
+                    _ => None,
+                }),
+                InboxEntry::Message { .. } => None,
+            }
+        }).flatten()
+    }
+
     /// Whether the next ordinary signal needs the selected owner signal fold.
     ///
     /// The signal stays in place. A direct kill remains ahead of this lane and
@@ -13336,6 +13470,7 @@ mod migration_tests {
 
     fn trace_metadata() -> ResidentSeqTraceMetadata {
         ResidentSeqTraceMetadata {
+            generation: None,
             serial_prev: 17,
             serial_curr: 18,
             sender: None,
@@ -14460,6 +14595,44 @@ mod migration_tests {
             payloads,
             [10, 30].map(|value| proof.small(value).expect("fixture small"))
         );
+    }
+
+    #[test]
+    fn selected_seq_trace_stamp_rejects_another_vm_at_the_same_generation() {
+        let source = crate::SeqTraceResetGeneration::new();
+        let destination = crate::SeqTraceResetGeneration::new();
+        let mut metadata = trace_metadata();
+        metadata.admit_destination(&source);
+        assert!(metadata.is_current());
+        metadata.admit_destination(&destination);
+        assert!(!metadata.is_current());
+        destination.advance().expect("the destination can advance");
+        assert!(!metadata.is_current());
+    }
+
+    #[test]
+    fn selected_seq_trace_stale_scrub_preserves_fresh_token_and_label_roots() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let service = crate::SeqTraceResetGeneration::new();
+        let old_ref = monitor_ref(&domain, 73);
+        let fresh_ref = monitor_ref(&domain, 74);
+        let mut inbox = Inbox::new();
+        inbox.bind_seq_trace_generation(service.clone());
+        publish_monitor_down(&mut inbox, old_ref.clone(), 10, false, true);
+        service.advance().expect("one checked reset advances");
+        publish_monitor_down(&mut inbox, fresh_ref.clone(), 20, true, true);
+        assert_eq!(inbox.resident_root_counts(), (2, 2));
+        inbox.clear_stale_seq_trace_tokens();
+        assert_eq!(inbox.resident_root_counts(), (2, 1));
+        assert!(inbox.has_delivered_monitor_down(&old_ref));
+        assert!(inbox.has_delivered_monitor_down(&fresh_ref));
+        let mut labels = Vec::new();
+        inbox.visit_roots_mut(|kind, word| {
+            if kind == InboxRootKind::SeqTraceLabel { labels.push(*word); }
+        }).retain();
+        assert_eq!(labels, vec![dreamvm_term::execution_word_proof().small(120).expect("fresh label")]);
+        inbox.clear_stale_seq_trace_tokens();
+        assert_eq!(inbox.resident_root_counts(), (2, 1));
     }
 
     #[test]

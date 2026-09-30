@@ -157,6 +157,9 @@ macro_rules! observe_selective_receive_removal {
 pub mod name_registry;
 mod pending;
 mod pending_work_limits;
+mod seq_trace_generation;
+#[doc(hidden)]
+pub use seq_trace_generation::SeqTraceResetGeneration;
 mod pid_directory;
 mod pid_gen;
 mod pid_route;

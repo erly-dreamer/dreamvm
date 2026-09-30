@@ -1100,60 +1100,10 @@ pub enum CrossSchedSignal {
         /// process heap and moved exactly once into this envelope.
         result: OwnedTerm,
     },
-    /// A `suspend_process` request routed to the owning scheduler of a
-    /// sibling-owned target (`erlang:suspend_process/1,2` /
-    /// `erts_internal:suspend_process/2` at N>1).
-    ///
-    /// The per-suspender suspend COUNT lives on the target's `Process` record
-    /// (`Process::suspenders`), which is only mutable under the target's owning
-    /// scheduler's `&mut`. A suspender on a different scheduler therefore cannot
-    /// apply the suspend itself; it routes this request to the owner, whose drain
-    /// applies the shared suspend operation (incrementing the count, flipping
-    /// the target to `Suspended`) and acks the boolean result back via the shared
-    /// [`Self::IntrospectReply`] reply path so the trapped synchronous
-    /// caller resumes. The `unless_suspending` opt is resolved at the owner
-    /// because the count it consults is owner-side state.
-    ///
-    /// Reuses the introspection request/reply machinery -- the requester traps on
-    /// a `introspect_reply_waiters[req_ref]` slot, the owner routes an
-    /// `IntrospectReply { target: requester, req_ref, result }` home -- rather than
-    /// building a second request/reply primitive. Never enqueued at N=1 / for a
-    /// self-owned target (the BIF applies the suspend against its own resident
-    /// directly there).
-    SuspendProcess {
-        /// The process to suspend (owning-scheduler-local).
-        target: Pid,
-        /// The suspender that gets the ack (the trapped caller).
-        requester: Pid,
-        /// Correlates the ack to the requester's trapped suspend BIF.
-        req_ref: Ref,
-        /// `suspend_process/2`'s `unless_suspending` opt: when set, the owner
-        /// acks `false` (no increment) if `requester` is already suspending the
-        /// target, matching OTP's caller-monitor `unless_suspending` check.
-        unless_suspending: bool,
-    },
-
-    /// A `resume_process` request routed to the owning scheduler of a
-    /// sibling-owned target (`erlang:resume_process/1` at N>1). The mirror of
-    /// [`Self::SuspendProcess`]: the owner applies the shared resume operation
-    /// (decrementing this suspender's count, re-enqueuing the target when the
-    /// total hits zero) and acks the result -- `true`, or `badarg` when the
-    /// requester holds no suspend on the target (OTP's "no previous suspend or
-    /// dead suspendee") -- back via the shared [`Self::IntrospectReply`] reply
-    /// leg. Never enqueued at N=1 / for a self-owned target.
-    ResumeProcess {
-        /// The process to resume (owning-scheduler-local).
-        target: Pid,
-        /// The resumer that gets the ack (the trapped caller).
-        requester: Pid,
-        /// Correlates the ack to the requester's trapped resume BIF.
-        req_ref: Ref,
-    },
-
     /// An on-exit release of a suspend a dead suspender held on a sibling-owned
     /// target, routed to the target's owning scheduler.
     ///
-    /// The mirror of [`Self::SuspendProcess`] for the exit-cleanup path. When a
+    /// The target half of selected suspension exit cleanup. When a
     /// process exits, its owning scheduler releases the suspends it held. The
     /// per-suspender count lives on each target's `Process` record, mutable only
     /// under the target's owning `&mut`; for a co-resident target the exit path
@@ -1163,7 +1113,7 @@ pub enum CrossSchedSignal {
     /// suspender's full nested count on the target and resuming the target if its
     /// total thereby reaches zero).
     ///
-    /// Unlike [`Self::SuspendProcess`] / [`Self::ResumeProcess`], this is
+    /// This notification is
     /// fire-and-forget: the suspender is already dead, so there is no trapped
     /// caller to ack and no reply leg. It is idempotent -- an entry the target no
     /// longer carries (the suspender resumed it before dying, or it never took
@@ -1323,26 +1273,6 @@ impl CrossSchedSignal {
                 let _: &OwnedTerm = result;
             }
 
-            Self::SuspendProcess {
-                target,
-                requester,
-                req_ref,
-                unless_suspending,
-            } => {
-                let _: &Pid = target;
-                let _: &Pid = requester;
-                let _: &Ref = req_ref;
-                let _: &bool = unless_suspending;
-            }
-            Self::ResumeProcess {
-                target,
-                requester,
-                req_ref,
-            } => {
-                let _: &Pid = target;
-                let _: &Pid = requester;
-                let _: &Ref = req_ref;
-            }
             Self::ReleaseSuspend { target, suspender } => {
                 let _: &Pid = target;
                 let _: &Pid = suspender;
@@ -1942,8 +1872,8 @@ impl CrossSchedSignal {
             | CrossSchedSignal::Exit { target, .. }
             | CrossSchedSignal::GroupLeader { target, .. }
             | CrossSchedSignal::IntrospectReply { target, .. }
-            | CrossSchedSignal::SuspendProcess { target, .. }
-            | CrossSchedSignal::ResumeProcess { target, .. }
+
+
             | CrossSchedSignal::ReleaseSuspend { target, .. }
             | CrossSchedSignal::SetTraceFlags { target, .. } => target,
 

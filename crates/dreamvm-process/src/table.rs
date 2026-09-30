@@ -8204,7 +8204,7 @@ impl ProcessState {
 
     fn bind_fresh_runtime_process_inner(
         &mut self,
-        process: StoredProcess,
+        mut process: StoredProcess,
         mut reservation: FreshPidReservation,
         resident_home: usize,
     ) -> Result<ReservedProcess, SpawnLimitError> {
@@ -8219,6 +8219,8 @@ impl ProcessState {
         {
             return Err(SpawnLimitError);
         }
+
+        stored_process_mut(&mut process).inbox.bind_seq_trace_generation(self.seq_trace_generation());
 
         #[cfg(feature = "term-heap-kernel-migration")]
         let route = self.inbox_directory.as_ref().map(|_| resident_home);
@@ -8266,7 +8268,7 @@ impl ProcessState {
         let defaults = self.spawn_defaults.get();
 
         #[cfg(feature = "term-heap-kernel-migration")]
-        let process = Process::new_with_defaults_in_term_domain(
+        let mut process = Process::new_with_defaults_in_term_domain(
             self.identity_domain.clone(),
             pid,
             opts,
@@ -8274,6 +8276,7 @@ impl ProcessState {
             &self.term_domain_lease,
         )
         .map_err(|_| SpawnLimitError)?;
+        stored_process_mut(&mut process).inbox.bind_seq_trace_generation(self.seq_trace_generation());
         debug_assert_eq!(stored_process(&process).status, ProcessStatus::Created);
         debug_assert!(stored_process(&process).spawn_intent.is_none());
 
@@ -9160,6 +9163,12 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn live_pids(&self) -> Vec<Pid> {
         self.pid_directory.live_set().snapshot()
+    }
+
+    /// Borrow the exact VM scalar token-generation service.
+    #[doc(hidden)]
+    pub fn seq_trace_generation(&self) -> crate::SeqTraceResetGeneration {
+        self.pid_directory.seq_trace_generation()
     }
 
     /// Fallibly snapshot exact VM live addresses for complete owner fanout.
@@ -13527,105 +13536,7 @@ impl ProcessTable {
     // resume_process/1)
     // -----------------------------------------------------------------------
 
-    /// Record a suspend of `target` by `suspender`, maintaining the per-caller
-    /// nested count and the symmetric origin/target bookkeeping.
-    ///
-    /// Increments `suspender`'s count on `target`. The first suspend (total
-    /// `0 -> 1`) transitions `target` to [`ProcessStatus::Suspended`], holding
-    /// it off the run queue; later increments only bump the count. Returns the
-    /// target's new total suspend count.
-    ///
-    /// Callers must already have verified `target` is alive and `suspender !=
-    /// target` (both `badarg` at the BIF layer). OTP layers
-    /// `ERTS_PSFLG_SUSPENDED` over the run state, and
-    /// `erts_process_state2status` reports it ahead of `waiting`. DREAM folds
-    /// that projection into one status, so the transition covers a plain
-    /// [`ProcessStatus::Waiting`] receive as well as `Created`, `Runnable`, and
-    /// `Running`. Messages still enter the mailbox, but `Suspended` is not wake
-    /// eligible and they cannot publish a run-queue seat until the last resume.
-    ///
-    /// `TrapWaiting` and `Hibernated` remain outside this projection. Each has
-    /// a distinct continuation protocol that cannot safely be reconstructed by
-    /// the ordinary `Suspended -> Runnable` resume edge.
-    ///
-    /// OTP also pauses the process receive timer and BIF timers on the first
-    /// active suspend, then restores each saved remaining duration on the last
-    /// resume. DREAM does not yet preserve those paused durations. This method
-    /// therefore supplies exact plain parked-receive holds, not timed-receive
-    /// suspension parity.
-    ///
-    /// OTP: `erts_internal_suspend_process_2` (origin monitor insert/increment +
-    /// `suspend_process`).
-    pub fn suspend_target(&mut self, suspender: &Pid, target: &Pid) -> u32 {
-        let total = {
-            let Some(proc) = self.get_mut(target) else {
-                return 0;
-            };
-            let total = proc.add_suspender(suspender.clone());
-            if total == 1
-                && matches!(
-                    proc.status,
-                    ProcessStatus::Created
-                        | ProcessStatus::Runnable
-                        | ProcessStatus::Running
-                        | ProcessStatus::Waiting
-                )
-            {
-                proc.status = ProcessStatus::Suspended;
-            }
-            total
-        };
-        // Origin half: remember that `suspender` is suspending `target`.
-        if let Some(origin) = self.get_mut(suspender) {
-            origin.rare_mut().suspending.insert(target.clone(), 1);
-        }
-        total
-    }
 
-    /// Record a resume of `target` by `suspender`, returning `Some(new_total)`
-    /// or `None` if `suspender` was not currently suspending `target`.
-    ///
-    /// `None` is the BIF layer's `badarg` signal ("no previous suspend" --
-    /// OTP's `resume_process_1` errors when the caller has no suspend monitor
-    /// on the target). Decrements `suspender`'s count; when the target's total
-    /// reaches `0` the process is transitioned back to [`ProcessStatus::Runnable`]
-    /// and pushed onto [`Self::pending_wakeups`] so the scheduler re-enqueues
-    /// it. While other suspenders remain, the target stays suspended.
-    ///
-    /// OTP: `resume_process_1`
-    /// (origin monitor decrement; delete + resume at zero).
-    pub fn resume_target(&mut self, suspender: &Pid, target: &Pid) -> Option<u32> {
-        let (total, fully_clear) = {
-            let proc = self.get_mut(target)?;
-            let total = proc.remove_suspender(suspender)?;
-            // Only return the target to the run queue when NO hold remains: a
-            // process still parked on a busy distribution port (`dist_busy_ports`)
-            // stays suspended even after its last `suspend_process` suspender
-            // resumes it. `has_suspend_hold` folds both kinds.
-            let fully_clear = total == 0 && !proc.has_suspend_hold();
-            if fully_clear && proc.status == ProcessStatus::Suspended {
-                proc.status = ProcessStatus::Runnable;
-            }
-            (total, fully_clear)
-        };
-        // Origin half: this suspender no longer suspends the target once its
-        // own count hits zero. Re-check the target's per-suspender map because
-        // the suspender may still hold other nested suspends on it.
-        let still_suspending = self
-            .get(target)
-            .map(|p| p.is_suspended_by(suspender))
-            .unwrap_or(false);
-        if !still_suspending
-            && let Some(origin) = self.get_mut(suspender)
-            && let Some(r) = origin.rare_opt_mut()
-        {
-            r.suspending.remove(target);
-        }
-        // The target became schedulable; ask the scheduler to re-enqueue it.
-        // Only when every hold cleared -- a dist-busy park keeps it parked.
-        if fully_clear {}
-        Some(total)
-    }
 
     /// Release every suspend held by `suspender` (called when it exits).
     ///

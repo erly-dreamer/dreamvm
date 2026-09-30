@@ -28,6 +28,7 @@ use crate::process_limit::{ProcessAdmission, ProcessAdmissionReservation};
 /// One VM's joined process-birth authority.
 #[doc(hidden)]
 pub struct PidDirectory {
+    seq_trace_generation: crate::SeqTraceResetGeneration,
     identity_domain: VmIdentityDomain,
     pid_gen: Arc<PidGenerator>,
     admission: Arc<ProcessAdmission>,
@@ -58,6 +59,7 @@ impl PidDirectory {
         process_limit: u32,
     ) -> Arc<Self> {
         Arc::new(Self {
+            seq_trace_generation: crate::SeqTraceResetGeneration::new(),
             live_set: new_shared(identity_domain.clone()),
             identity_domain,
             pid_gen,
@@ -69,6 +71,7 @@ impl PidDirectory {
 
     pub(crate) fn assert_detached_root_contract(&self) {
         let Self {
+            seq_trace_generation,
             identity_domain,
             pid_gen,
             admission,
@@ -76,6 +79,7 @@ impl PidDirectory {
             #[cfg(feature = "test-observability")]
             migration_counters,
         } = self;
+        let _: &crate::SeqTraceResetGeneration = seq_trace_generation;
         let _: &VmIdentityDomain = identity_domain;
         let _: &Arc<PidGenerator> = pid_gen;
         let _: &Arc<ProcessAdmission> = admission;
@@ -97,6 +101,10 @@ impl PidDirectory {
         let _ = PidMigration::prepare_source_restoration;
         let _ = PreparedPidMigrationActivation::publish;
         let _ = PreparedPidMigrationRestoration::publish;
+    }
+
+    pub(crate) fn seq_trace_generation(&self) -> crate::SeqTraceResetGeneration {
+        self.seq_trace_generation.clone()
     }
 
     /// Observe the VM-wide process-seat release epoch.
