@@ -48,12 +48,10 @@ fn in_resource_callback_context() -> bool {
 /// retained exact generation remains searchable and the VM is running. ERTS
 /// defines no supported resource allocation behavior in its load/upgrade
 /// contexts; DREAM vetoes an attempted allocation in its Rustler load callback.
-/// On the default legacy backend,
-/// encoding may occur from any later loaded-resource call in the same DREAM VM.
-/// Decoding is stricter: the current module generation must own the exact
-/// registered resource type. Selected resource callbacks do not encode or
-/// decode the opaque resource-reference term. They may still construct a
-/// registered resource and expose its bytes through
+/// Encoding may occur from an admitted loaded-resource call or resource
+/// callback in the same DREAM VM. Decoding requires the current module
+/// generation to own the exact registered resource type. Resource callbacks
+/// may also construct a registered resource and expose its bytes through
 /// [`make_binary`](Self::make_binary).
 ///
 /// After the final Rust or BEAM owner releases the allocation, DREAM queues a

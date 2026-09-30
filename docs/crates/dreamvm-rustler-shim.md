@@ -78,9 +78,9 @@ local pids, references, decoded ETF subtrees, dynamic predicates, semantic
 comparison and Rust hashing, resource references, and resource-backed
 binaries. It also supports vector/list codecs, list iteration and cell
 inspection, selected map documents, and same-VM local-pid lookup, liveness,
-and delivery. Raw tuple helpers, `Term::to_binary`, the
-Rustler term-hash methods, and checked sub-binary construction are outside the
-callback profile and reject before a second term owner can be created.
+and delivery. Tuple helpers and internal hashing use that same document.
+`Term::to_binary`, portable term hashing, and checked subbinary construction
+are unavailable and reject without creating a second term owner.
 The callback has no caller identity or timeslice authority.
 Typed resource decoding checks the exact registered lease for both a selected
 magic reference and a selected resource-backed binary.
@@ -143,20 +143,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   binary decoding borrows the term backing. Iodata decoding roots flattened
   bytes as a new binary term for `to_term`, `From<Binary> for Term`, and
   encoding, matching Rustler 0.37.4. It dereferences to `[u8]` and supports the safe
-  conversion, ownership, equality, hash, and borrow helpers. Checked subbinary
-  content, bounds, rooting, and backing retention are supported: ranges up to
-  64 bytes copy into small storage while larger ranges retain their root
-  allocation, including whole-byte inputs that begin at an unaligned bit
-  offset, matching OTP's observable `binary:referenced_byte_size/1` behavior.
-  The unsafe unchecked helper remains absent. Rustler's broad
-  `TermType::Binary` classification includes partial-byte bitstrings, while
-  `Term::is_binary`, `Binary::from_term`, and the typed `Binary<'a>` decoder
-  remain whole-byte-only. The same-source corpus checks exact `badarg` rejection
-  on copied 511-bit and retained 513-bit values, so classification cannot leak
-  a partial value into the byte-slice body. Selected resource callbacks may
-  inspect and send a complete whole binary, including one returned by
-  `ResourceArc::make_binary`, but `Binary::make_subbinary` remains a legacy-only
-  raw-term helper and fails loudly there.
+  conversion, ownership, equality, hash, and borrow helpers. Complete binary
+  inspection and resource-backed binaries use the same immutable document
+  authority. Checked subbinary construction retains its source signature but
+  currently refuses the capability; the unsafe unchecked helper is absent.
 - `OwnedBinary`: an owned mutable BEAM binary with the safe Rustler
   allocation, resize, conversion, release, collection, borrow, equality, and
   hash surface. Raw construction is declined; unchecked subbinary construction
@@ -173,41 +163,28 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   dirty-worker, initialization-callback, or resource-callback arena, not a
   re-export of DREAM's owning term. `get_env`, lifetime-generic same-arena
   `in_env`, `TermType` inspection, and predicates are supported across those
-  arenas. Safe list, tuple, map, binary, and iodata helpers are supported on the
-  default legacy backend. The selected resource-callback profile supports
-  direct whole-binary inspection, typed tuple and vector codecs, and list
-  iteration, length, and cell inspection. Other raw map, tuple-helper, and
-  iodata families remain unavailable. The generic destination lifetime
-  matches Rustler 0.37.4 source used by reusable helpers. DREAM creates one
+  arenas. Safe list, tuple, map, binary, iodata, and dynamic helpers operate
+  on immutable documents in every supported callback context. The generic
+  destination lifetime matches Rustler 0.37.4 source used by reusable helpers. DREAM creates one
   environment per supported callback, so a distinct callback arena is rejected
   rather than rebound.
   Every generated NIF routes values through one process-aware `Env` dispatch
-  path even when source omits `Env`; normal wrappers root raw arguments, while
-  dirty wrappers move detached argv into the worker arena.
+  path even when source omits `Env`; normal wrappers root source documents,
+  while dirty wrappers move detached argv into the worker arena.
   Both decode through Rustler's traits, apply semantic return conversion, and
   move the selected root out after the brand ends. Direct,
   `NifResult<Term>`, alias, and `Return::Term` paths are checked.
   Independently owned environments and application-created thread-transfer term
   shapes remain rejected with the permanently declined handleless `OwnedEnv`
   family.
-  On the legacy backend, `Term::to_binary` returns a fresh `OwnedBinary`
-  containing the option-free, version-prefixed external term format. Decoding
-  round-trips the same value; raw bytes are not cross-runtime canonical for
-  large maps because OTP may emit HAMT order while DREAM emits BEAM term order.
-  Legacy `hash_phash2` is the exact portable `erlang:phash2/1` value; resource
-  values participate through their minted magic-reference identity, never an
-  allocation address. Legacy `hash_internal` and Rust's `Hash` remain VM-local
-  implementation hashes and must not be persisted or compared across DREAM
-  and ERTS. Selected callback documents support semantic Rust `Hash`, equality,
-  and ordering, but `to_binary`, `hash_internal`, and `hash_phash2` fail loudly
-  rather than entering the raw-term backend. A decoded selected ETF subtree may
-  be inspected through the supported projections and resent as the same BEAM value. `Debug`
-  is likewise a DREAM representation diagnostic. DREAM ordering exact-tiebreaks values such
-  as integer `1` and float `1.0`, where Rustler's coercing comparison reports a
-  tie, so `Eq` and `Ord` remain a sound Rust pair. Both Rustler magic-payload
-  resources and DREAM-native legacy resources report `is_ref() == true` and
-  `TermType::Ref`, matching ERTS term classification; that broad category does
-  not grant `ResourceArc<T>` decoding across the two lifecycle systems.
+  `Term::to_binary` and portable `hash_phash2` retain source-compatible
+  signatures but currently refuse the capability. `hash_internal` and Rust's
+  `Hash` use document semantics and remain implementation hashes; do not
+  persist them or compare them with ERTS hashes. Decoded ETF subtrees can be
+  inspected and resent as the same BEAM value. `Debug` is a DREAM diagnostic.
+  Ordering exact-tiebreaks integer `1` and float `1.0`, preserving Rust's
+  `Eq`/`Ord` contract. Magic references report `is_ref() == true` and
+  `TermType::Ref`; that category alone does not grant typed resource decoding.
 - `Atom` and the `atoms!` macro. `Atom` wraps the env-free
   `erly_symbols::Atom`; the shim's call-scoped `Encoder`/`Decoder` admits an
   encoded canonical name through the current VM's atom table before rooting
@@ -217,20 +194,17 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   Rustler's shared-cell + accessor shape but interns env-free (no `OwnedEnv`).
   Its arbitrary string expressions are evaluated once in declaration order;
   the shared initializer enforces Rustler's Latin-1/255-codepoint contract and
-  retries after a panic. The exact built-in accessors and legacy-backend
+  retries after a panic. Built-in accessors and the document-backed
   `is_truthy` helper live under `types::atom`. Only `false` and the `nil` atom
-  are falsey; the empty list is truthy. Selected callbacks may decode `bool`
-  directly, but the raw-term `is_truthy` compatibility helper fails loudly
-  there. `Atom == Term` is supported in Rustler's one direction, and the
-  reverse comparison is deliberately a compile error.
+  are falsey; the empty list is truthy. `Atom == Term` is supported in Rustler's
+  one direction, and the reverse comparison is deliberately a compile error.
   Fidelity gap: Rustler's `Atom` is `Copy` (a term handle), DREAM's is an
   `Arc<str>`, so the shim's is `Clone`: the `atoms!` common case (an accessor
   per use site) is unaffected. Ordinary process calls support `to_term`,
   `from_term`, Latin-1 `from_str` / `from_bytes` / `try_from_bytes`, and
-  `Term::atom_to_string`. On the legacy backend,
-  `types::elixir_struct::{make_ex_struct, get_ex_struct_name}` constructs and
-  inspects the conventional `__struct__` marker with exact `BadArg` behavior;
-  those map-based helpers are unavailable in selected resource callbacks.
+  `Term::atom_to_string`. The document-backed
+  `types::elixir_struct::{make_ex_struct, get_ex_struct_name}` helpers construct
+  and inspect the conventional `__struct__` marker with exact `BadArg` behavior.
   Creation and existing-only lookup route through the
   live VM atom table; more than 255 Latin-1 codepoints is `BadArg`, absence is
   `Ok(None)`, and table-capacity failure raises `system_limit`. The macro uses
@@ -262,8 +236,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   bespoke application codec works without return-type spelling heuristics.
   The selected resource-callback subset is the semantic-document profile named
   above. Vector encoding uses a flat shared list spine so large vectors do not
-  create a recursive document drop chain; a legacy-only codec fails before it
-  can mix representations.
+  create a recursive document drop chain.
 - Product-shape derives: `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, and
   `NifException`, re-exported from the `rustler` root as upstream does.
   Named/unit maps use atom keys; tuple and record derives also support tuple
@@ -466,8 +439,7 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   that executor directly through its active caller. Missing effect authority
   and foreign-VM pids reject before the message encoder, so an unsupported
   path cannot trigger encoder side effects.
-  On the legacy backend, option-free ETF encoding is available directly on
-  `Term`. Source-exact Rustler `Env::binary_to_term` and unsafe
+  Rustler `Env::binary_to_term` and unsafe
   `Env::binary_to_term_trusted` are available in ordinary calls, dirty calls,
   the optional module-load callback, and resource destructor/down callbacks.
   Both decode one portable ETF prefix,
@@ -475,8 +447,8 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   compressed tags at any nesting depth, retain DREAM's 32 MiB default size
   bound, and apply no default depth ceiling. A selected resource callback gets
   an immutable semantic document that its supported projections can inspect
-  and `Env::send` can publish the same BEAM value. It cannot pass that document through
-  the legacy `Term::to_binary` path. Safe-mode active-export validation is
+  and `Env::send` can publish the same BEAM value. `Term::to_binary` currently
+  refuses serialization. Safe-mode active-export validation is
   iterative. BEAM-side callers that need a protocol-specific nesting bound
   can use `erlang:binary_to_term/2` with `{max_term_depth, N}`; Rustler's exact
   `Env` API has no limit option.
@@ -530,14 +502,14 @@ instruments, and application comparison method are recorded in
 The high-level profile has no unresolved design gate. The shipped call
 capabilities cover scheduling, caller identity and liveness, atom operations,
 references, process-name lookup, local-pid NIF delivery, `error_tuple`,
-portable ETF, same-VM `LOCAL_EXT`, and weak live-resource recovery in the
+portable ETF decoding, same-VM `LOCAL_EXT`, and weak live-resource recovery in the
 contexts itemized above. Exact-generation resource construction and codecs are
 supported in ordinary and dirty calls. A selected resource callback may
 construct a registered resource and expose its bytes as a resource-backed
 binary. The callback document owns the exact native-resource lease without a
 copy or raw term; scheduler publication builds the binary under the destination
-process owner. Encoding or decoding the opaque `ResourceArc` reference itself
-remains legacy-only. `Term::in_env` and
+process owner. Resource-reference encoding and decoding retain the exact
+registered generation in the same document authority. `Term::in_env` and
 `Reference::in_env` retain Rustler's lifetime-generic source shape within one
 checked callback arena. A genuinely independent destination requires the
 permanently declined handleless environment family; raw environment

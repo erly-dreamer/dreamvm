@@ -263,42 +263,30 @@ pub use types::{ErlOption, ListIterator, MapIterator};
 
 /// A copyable handle to one BEAM term for the duration of a NIF call.
 ///
-/// The handle points into a safe call-scoped root arena. It can be copied
-/// freely inside the call, but its invariant lifetime and call-local
-/// backing prevent it from escaping or crossing threads. A `Term` argument may
-/// be returned directly, through [`NifResult`], or through [`Return`]; the
-/// generated `#[nif]` wrapper moves the selected owned root out only after the
-/// branded call scope has ended. [`get_env`](Self::get_env) and the same-call
-/// form of [`in_env`](Self::in_env) are supported. Inspection and the safe
-/// list, tuple, map, binary, and iodata helpers live on this type where their
-/// environment backend supports them. A selected resource callback supports
-/// atom, boolean, integer, finite-float, unit and tuple, UTF-8 string and
-/// whole-binary, local-pid, and reference codecs, plus a subtree returned by
-/// [`Env::binary_to_term`] and a resource-backed binary returned by
-/// [`ResourceArc::make_binary`]. Dynamic term predicates, direct whole-binary
-/// inspection, semantic equality, ordering, and Rust [`Hash`] work for these
-/// selected documents. Resource references retain the exact loaded module
-/// generation and decode only through that generation's resource lease. List
-/// and map codecs and helpers, the raw tuple-helper module,
-/// [`to_binary`](Self::to_binary), [`hash_internal`](Self::hash_internal),
-/// [`hash_phash2`](Self::hash_phash2), and checked sub-binaries remain
-/// legacy-only. They panic before creating or inspecting a mixed-backend term.
-/// Dirty calls construct the arena on their worker after detached argv
-/// handoff; the handle itself never crosses threads. General VM-effectful
-/// constructors and copies between independently owned Rustler environments
-/// remain unsupported.
+/// The handle points into a safe call-scoped root arena. Its invariant
+/// lifetime prevents it from escaping the call or crossing threads. A term
+/// may be returned directly, through [`NifResult`], or through [`Return`]; the
+/// generated wrapper promotes one immutable document after the brand ends.
+/// [`get_env`](Self::get_env) and [`in_env`](Self::in_env) support the same arena.
 ///
-/// Equality is exact BEAM-term equality. Ordering adds an exact tie-breaker
-/// where stock Rustler's coercing `enif_compare` treats values such as `1` and
-/// `1.0` as equal, keeping this type's `Eq`/`Ord` contract sound. `Debug` is a
-/// DREAM representation diagnostic rather than ERTS's printed-term format,
-/// and the internal hash is stable only inside one runtime: neither runtime
-/// promises identical internal hash values or distribution across
-/// implementations. On the legacy backend,
-/// [`hash_phash2`](Self::hash_phash2) is the portable BEAM hash when a
-/// cross-runtime value is required. Selected callback documents implement
-/// semantic Rust equality, ordering, and [`Hash`], but do not expose either
-/// Rustler term-hash method.
+/// Scalar, tuple, list, map, whole-binary, and iodata codecs and helpers use
+/// immutable semantic documents. Dynamic predicates, exact comparison, Rust
+/// [`Hash`], and [`hash_internal`](Self::hash_internal) are available in every
+/// supported call arena. Resource references retain their exact registered
+/// generation; decoding requires its resource lease. Dirty workers receive
+/// detached arguments and construct their own arena. Arena handles never
+/// cross threads, and copying into an independently owned environment is
+/// unsupported.
+///
+/// [`to_binary`](Self::to_binary), [`hash_phash2`](Self::hash_phash2), and checked
+/// subbinary construction retain their source signatures but currently panic
+/// because the lexical call profile does not provide those capabilities.
+///
+/// Equality is exact BEAM equality. Ordering adds an exact tie-breaker where
+/// Rustler's coercing comparison treats integer `1` and float `1.0` as equal,
+/// preserving Rust's `Eq`/`Ord` contract. `Debug` is a DREAM diagnostic rather
+/// than ERTS printed-term syntax. Internal hashes are implementation values,
+/// unsuitable for persistence or comparisons with another runtime.
 pub struct Term<'call> {
     root: RootHandle<'call, CallTerm>,
     env: Env<'call>,
@@ -451,28 +439,13 @@ impl<'call> Term<'call> {
         }
     }
 
-    /// Encode this term in Erlang's external term format.
-    ///
-    /// This is Rustler's option-free `Term::to_binary`: the returned binary is
-    /// independently owned and includes the external-format version byte.
-    /// Decoding it reconstructs the same value. Raw bytes are not a portable
-    /// canonical form for large maps: OTP may emit its internal HAMT order,
-    /// while DREAM deliberately emits BEAM term order.
-    /// Encoding failure is an implementation failure and therefore panics, as
-    /// the upstream wrapper does when `enif_term_to_binary` fails.
+    /// Request an independently owned Erlang external-format binary.
     ///
     /// # Panics
     ///
-    /// Panics for a selected resource-callback document. That callback profile
-    /// may resend a document returned by [`Env::binary_to_term`], but does not
-    /// serialize it through the legacy raw-term encoder.
-    ///
-    /// Panics when `dreamvm_etf::term_to_binary` returns `Err`: this term
-    /// (or a value nested inside it) has no ETF representation, or carries
-    /// a magic-reference or `LOCAL_EXT` identity that cannot be published
-    /// during encoding. A term already rooted in a call arena is expected
-    /// to always encode; hitting this indicates an encoder or identity bug
-    /// rather than a caller mistake.
+    /// This source-compatible method currently panics: the lexical call
+    /// profile has no serialization capability. [`Env::binary_to_term`] can
+    /// decode admitted input, and [`Env::send`] can publish that document.
     #[inline]
     pub fn to_binary(self) -> OwnedBinary {
         panic!("Rustler term serialization is unavailable in the lexical call profile")
@@ -482,13 +455,8 @@ impl<'call> Term<'call> {
     ///
     /// Equal terms and equal salts produce the same value throughout one
     /// DREAM VM. Like ERTS's internal hash, the numeric result is deliberately
-    /// not a cross-runtime, cross-version, or persistence format. Use
-    /// [`hash_phash2`](Self::hash_phash2) when portable BEAM semantics matter.
-    ///
-    /// # Panics
-    ///
-    /// Panics for a selected resource-callback document. Rust's [`Hash`]
-    /// implementation remains available for semantic hashing within Rust.
+    /// not a cross-runtime, cross-version, or persistence format. Rust's
+    /// [`Hash`] implementation uses the same semantic document authority.
     #[inline]
     pub fn hash_internal(&self, salt: u32) -> u32 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -499,16 +467,13 @@ impl<'call> Term<'call> {
         hasher.finish() as u32
     }
 
-    /// Return the portable 27-bit `erlang:phash2/1` value for this term.
-    ///
-    /// DREAM and C BEAM produce the same value for the same supported BEAM
-    /// term. This method intentionally reuses DREAM's differential-tested BIF
-    /// implementation instead of maintaining a second hash algorithm.
+    /// Request the portable 27-bit `erlang:phash2/1` value.
     ///
     /// # Panics
     ///
-    /// Panics for a selected resource-callback document. Resend the document
-    /// when the portable BEAM value is needed by a BEAM process.
+    /// This source-compatible method currently panics: the lexical call
+    /// profile has no portable term-hash capability. Send the document to a
+    /// BEAM process when the BEAM hash is required.
     #[inline]
     pub fn hash_phash2(&self) -> u32 {
         panic!("Rustler portable term hashing is unavailable in the lexical call profile")
@@ -558,11 +523,9 @@ impl<'call> Term<'call> {
 /// decoding, atom, boolean, integer, finite-float, unit and tuple, UTF-8 string
 /// and whole-binary, local-pid, and reference codecs, local-pid liveness and
 /// lookup, resource-backed binary selection, and same-VM delivery. It does not
-/// support [`Env::pid`], timeslice accounting, or raw-term-only helpers. Under
-/// `term-heap-kernel-migration`, supported values remain immutable semantic
-/// documents until the scheduler constructs and publishes them for the target
-/// process. The default backend retains its existing legacy term behavior.
-/// General send targets, arbitrary term construction, and the remaining
+/// support [`Env::pid`] or timeslice accounting. Supported values remain
+/// immutable semantic documents until the scheduler constructs and publishes
+/// them for the target process. General send targets and the remaining
 /// Rustler `Env` verbs are not supported.
 #[derive(Clone, Copy)]
 pub struct Env<'call> {
@@ -751,9 +714,8 @@ impl<'call> Env<'call> {
     /// applies no default nesting-depth ceiling; its scanner, constructor, and
     /// cleanup are iterative. This operation is available in ordinary NIF
     /// calls, module-load callbacks, resource destructor/down callbacks, and
-    /// admitted dirty calls. Under `term-heap-kernel-migration`, a resource
-    /// callback receives an immutable selected document rather than a legacy
-    /// raw term. Its supported projections can inspect that document, and
+    /// admitted dirty calls. Decoding retains an immutable semantic document.
+    /// Its supported projections can inspect that document, and
     /// [`Env::send`] can publish the complete decoded subtree as the same BEAM value.
     #[inline]
     pub fn binary_to_term(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
@@ -831,11 +793,9 @@ impl<'call> Env<'call> {
     /// returned when the retained pid belongs to another DREAM VM, when the
     /// destination has exited before delivery admission, or when a process-call
     /// sender is exiting. A resource callback sends without a current sender.
-    /// Under `term-heap-kernel-migration`, its immutable selected document is
-    /// sealed and built only after the destination scheduler admits it. The
-    /// resulting message has the undefined message token and no sender identity
-    /// or sender-side send trace. The default backend retains its existing
-    /// legacy term path.
+    /// Its immutable document is sealed and built only after the destination
+    /// scheduler admits it. Resource-callback messages have the undefined
+    /// message token and no sender identity or sender-side send trace.
     /// This is Rustler/ERTS `enif_send` behavior, not BEAM `!`'s
     /// success-on-dead-pid contract.
     ///
@@ -852,9 +812,8 @@ impl<'call> Env<'call> {
     /// Panics when `self` was not constructed with a send capability. Only
     /// the normal, dirty, module-load, and resource-callback environments
     /// listed above carry one; an off-slot query environment does not, and
-    /// calling `send` on one is a caller error. A selected resource callback
-    /// also panics when `message` uses a legacy-only encoder. This happens
-    /// before any mixed-backend term can be published.
+    /// calling `send` on one is a caller error. An encoder panic is contained
+    /// by the enclosing NIF or resource-callback boundary.
     #[inline]
     pub fn send(self, pid: &LocalPid, message: impl Encoder) -> Result<(), crate::env::SendError> {
         // D2-process queries do not grant D2-process effects. Gate before
@@ -1285,10 +1244,9 @@ pub struct ResourceInitError;
 
 /// A Rust type that may be registered as a Rustler resource.
 ///
-/// DREAM supports normal-call allocation and legacy-backend term codecs through
-/// [`ResourceArc`]. Selected resource callbacks can construct a resource and
-/// expose its bytes through [`ResourceArc::make_binary`], but they cannot
-/// encode or decode the opaque resource reference itself. Custom destructors,
+/// [`ResourceArc`] supports allocation, exact-generation resource-reference
+/// codecs, and resource-backed binaries in admitted process and resource
+/// callbacks. Module-load callbacks veto resource allocation. Custom destructors,
 /// process-down callbacks, and ordinary Rust [`Drop`] run as scheduler
 /// auxiliary work owned by the allocation's VM. The callback receives a fresh
 /// no-caller [`Env`]: reference minting, ETF decode, local-pid lookup/liveness,
@@ -1581,30 +1539,14 @@ impl<'a> Binary<'a> {
         self.bytes
     }
 
-    /// A checked sub-binary of `length` bytes at `offset` (Rustler's
-    /// `Binary::make_subbinary`); `badarg` when the range is out of bounds.
-    ///
-    /// Like OTP, DREAM copies ranges up to 64 bytes into small binary storage
-    /// and lets larger ranges retain the source's shared root allocation. The
-    /// same rule applies when the source is a whole-byte binary at an
-    /// unaligned bit offset. The returned term owns that view in the call
-    /// arena, so it remains valid if the source handle is dropped.
-    /// `binary:referenced_byte_size/1` exposes the retained-root size; use
-    /// `binary:copy/1` on the BEAM side when a small long-lived value should
-    /// release a large parent. The unsafe unchecked variant is absent under
-    /// DREAM's safe-Rust policy.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::BadArg` when `offset + length` exceeds this binary's
-    /// byte length.
+    /// Request a checked subbinary of `length` bytes at `offset`.
     ///
     /// # Panics
     ///
-    /// Panics for a binary in a selected resource callback. Checked sub-binary
-    /// construction still depends on the legacy raw-term representation; the
-    /// selected callback profile supports inspecting and sending the complete
-    /// binary instead.
+    /// This source-compatible method currently panics: the lexical call
+    /// profile supports inspecting and sending a complete binary but has no
+    /// checked subbinary construction capability. The unchecked helper is
+    /// absent under DREAM's safe-Rust policy.
     #[inline]
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Binary<'a>> {
         let _ = (offset, length);
@@ -1961,9 +1903,8 @@ macro_rules! atoms {
 /// A NIF result (Rustler's `NifResult<T> = Result<T, Error>`).
 ///
 /// Generated normal and dirty `#[nif]` glue applies [`Error`]'s Rustler
-/// return/raise semantics inside the live call Env. In a dirty call, an
-/// atom-naming error path (which requires VM atom admission) is
-/// panic-contained as `nif_panicked`. Outcomes are selected inside the call
+/// return/raise semantics inside the live call Env. Admitted dirty calls carry
+/// explicit VM atom-admission authority. Outcomes are selected inside the call
 /// arena before the runtime publishes its return or exception terminal.
 pub type NifResult<T> = Result<T, Error>;
 
@@ -1995,8 +1936,8 @@ pub enum Return<'a> {
 /// semantically inside their live call arena. `RaiseTerm` and `Term` carry Rustler's
 /// `Box<dyn Encoder>` payload contract. Dirty argv and completion values cross
 /// the scheduler boundary only in detached storage; arena handles do not. A
-/// direct/off-slot dirty shim has no VM authority, so an atom-admitting variant
-/// there becomes `nif_panicked` rather than selecting ambient state.
+/// call environment without VM atom-admission authority rejects an
+/// atom-admitting variant at the enclosing panic boundary.
 pub enum Error {
     /// The NIF was called with the wrong number or type of arguments.
     BadArg,
@@ -2329,8 +2270,8 @@ pub mod __private {
     /// Run a Rustler `init!` callback over one source-free selected load-info
     /// document.
     ///
-    /// The callback gets the same resource, timeslice, identity, and
-    /// real-caller capabilities as the legacy entry. Its branded terms contain
+    /// The callback receives resource, timeslice, identity, and real-caller
+    /// capabilities. Its branded terms contain
     /// only immutable host semantic nodes and cannot expose an owning DREAM
     /// term or a resident process word.
     #[doc(hidden)]

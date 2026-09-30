@@ -1,14 +1,10 @@
 //! Rustler-compatible value types and call-scoped term helpers.
 //!
-//! The default backend supports the complete helper surface in this module.
-//! With `term-heap-kernel-migration`, resource destructor/down callbacks use
-//! immutable semantic documents. [`Term::into_binary`] and dynamic term
-//! predicates support that backend, as do the typed tuple codecs defined by
-//! [`crate::Encoder`] and [`crate::Decoder`]. The list helpers,
-//! [`ListIterator`], map helpers, [`MapIterator`], `atom::is_truthy`, Elixir
-//! struct helpers, and the `tuple` module still require a legacy raw term.
-//! Calling one of those helpers with a selected callback term panics before a
-//! mixed legacy/selected term can be created or inspected.
+//! Scalar, list, map, tuple, binary, truthiness, and Elixir struct helpers
+//! operate on immutable semantic documents in the current call arena. The
+//! same document authority serves normal calls, admitted dirty calls,
+//! module-load callbacks, and resource callbacks. Arena handles cannot escape
+//! the call or be rebound to an independently owned environment.
 
 use std::collections::{HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
@@ -304,7 +300,7 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when this term is not a binary (see
     /// [`Binary::from_term`]); a proper iolist that is not itself a binary
-    /// is also rejected, unlike the legacy-only iodata-flattening helper.
+    /// is also rejected, unlike the iodata-flattening helper.
     #[inline]
     pub fn into_binary(self) -> NifResult<Binary<'a>> {
         Binary::from_term(self)
