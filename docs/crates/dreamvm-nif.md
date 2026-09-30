@@ -40,7 +40,7 @@ to read a process heap outside its destination scope.
   Each import transfers destination-neutral sources or recipes and decodes
   the exact `OwnedTerm` reply. The generated import inventory is immutable;
   each VM owns its own validation state.
-- `#[derive(Encode, Decode, Inspect)]` implements the selected traits for
+- `#[derive(Encode, Decode)]` implements the selected traits for
   protocol types. A derived map uses fixed atom field names; tuple protocols
   retain arity. The codec never interns an atom taken from input.
 

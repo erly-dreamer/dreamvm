@@ -1,8 +1,8 @@
 //! Derive macros and attributes for the typed Rust and BEAM boundary.
 //!
-//! Generate `Encode`, `Decode`, and `DecodeRef` implementations for Rust
+//! Generate canonical `Encode` and `Decode` implementations for Rust
 //! structs and enums, plus typed request bindings, NIF resource types, BEAM
-//! module imports, and `application:get_env` accessors. Each macro resolves its
+//! module imports. Each macro resolves its
 //! generated runtime paths through `dreamvm-native` when the consumer depends
 //! on the SDK facade, or through the matching component crate for direct
 //! consumers, and preserves Cargo dependency renames.
@@ -53,7 +53,7 @@
 //! `Default` when its key is absent. `#[term(byte_list)]` confirms that a
 //! `Vec<u8>` field carries an integer list rather than a binary; a direct
 //! `Vec<u8>` boundary type is rejected so the shape is never ambiguous.
-//! `#[beam_module]` and `#[app_env]` use `ByteList` for that integer-list
+//! `#[beam_module]` uses `ByteList` for that integer-list
 //! shape and `Bytes` for a binary, with the same rejection rule.
 //!
 //! Generated decoders compare atom names by value without interning input, and
@@ -62,18 +62,16 @@
 //!
 //! # Main entry points
 //!
-//! - [`Encode`] / [`Decode`] / [`DecodeRef`]: derive the term codec for a
+//! - [`Encode`] / [`Decode`]: derive the term codec for a
 //!   struct or enum.
-//! - [`Inspect`]: render typed service state for `sys:get_state/1`.
 //! - [`Request`]: mark a type as a typed synchronous request paired with
 //!   `#[reply(Type)]`.
 //! - [`resource`]: register a NIF resource type for `dreamvm:resource_info`.
 //! - [`beam_module`]: generate typed Rust calls into a BEAM module's functions.
-//! - [`app_env`]: generate typed `application:get_env` accessors.
 //!
 //! # Related crates
 //!
-//! - `dreamvm-nif` defines the `Encode`, `Decode`, `DecodeRef`, and `Inspect`
+//! - `dreamvm-nif` defines the `Encode` and `Decode`
 //!   traits the derives implement.
 //! - `dreamvm-resources` defines the `NifResource` trait the `#[resource]`
 //!   attribute implements.
@@ -96,8 +94,8 @@ use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::visit::Visit;
 use syn::{
-    Data, DeriveInput, Fields, ForeignItemFn, GenericParam, Ident, Lifetime, LifetimeParam, LitStr,
-    ReturnType, Token, Type, Visibility, parse_macro_input, spanned::Spanned,
+    Data, DeriveInput, Fields, ForeignItemFn, Ident, LitStr, ReturnType, Token, Type, Visibility,
+    parse_macro_input, spanned::Spanned,
 };
 
 #[derive(Clone, Copy)]
@@ -737,27 +735,12 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
     )?;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
-    let body = match &input.data {
-        Data::Struct(s) => encode_struct_body(&container, ident, &s.fields)?,
-        Data::Enum(e) => {
-            let arms = encode_enum_body(e, false)?;
-            quote! { __b.produce(match self { #arms }) }
-        }
-        Data::Union(_) => {
-            return Err(syn::Error::new(
-                input.span(),
-                "Encode cannot be derived for unions",
-            ));
-        }
-    };
-    let owned_body = match &input.data {
-        Data::Struct(s) => encode_struct_owned_body(&container, ident, &s.fields)?,
-        Data::Enum(e) => {
-            let arms = encode_enum_body(e, true)?;
-            quote! { __b.produce(match self { #arms }) }
-        }
-        Data::Union(_) => unreachable!("unions were rejected above"),
-    };
+    if matches!(input.data, Data::Union(_)) {
+        return Err(syn::Error::new(
+            input.span(),
+            "Encode cannot be derived for unions",
+        ));
+    }
     let selected_count = selected_encode_role_count_body(&input.data)?;
     let selected_body = match &input.data {
         Data::Struct(data) => selected_encode_struct_body(&container, ident, &data.fields)?,
@@ -770,19 +753,7 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
             #[allow(unused_imports)]
             use #nif_path as dreamvm_nif;
 
-            dreamvm_nif::__private::__dreamvm_nif_codec_boundary! {
-                default {
-                    impl #impl_generics dreamvm_nif::Encode for #ident #ty_generics #where_clause {
-                        fn encode(&self, __b: &mut dreamvm_nif::TermBuilder) {
-                            #body
-                        }
 
-                        fn encode_owned(self, __b: &mut dreamvm_nif::TermBuilder) {
-                            #owned_body
-                        }
-                    }
-                }
-                selected {
                     impl #impl_generics dreamvm_nif::Encode for #ident #ty_generics #where_clause {
                         fn selected_owned_role_count(&self) -> usize {
                             #selected_count
@@ -798,8 +769,7 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
                             #selected_body
                         }
                     }
-                }
-            }
+
         };
     })
 }
@@ -1000,439 +970,14 @@ fn selected_encode_enum_body(data: &syn::DataEnum) -> syn::Result<TokenStream2> 
     Ok(quote!(match self { #(#arms)* }))
 }
 
-fn encode_struct_body(
-    container: &TermAttrs,
-    ident: &Ident,
-    fields: &Fields,
-) -> syn::Result<TokenStream2> {
-    if is_tuple_shaped(container, fields) {
-        // Tagged tuple: {tag, f0, f1, ...}. tag defaults to snake(TypeName).
-        let tag = container
-            .tag
-            .clone()
-            .unwrap_or_else(|| inferred_wire_name(ident));
-        let mut elems = vec![quote! { dreamvm_nif::__private::atom(#tag) }];
-        for (i, f) in fields.iter().enumerate() {
-            let access = match &f.ident {
-                Some(id) => quote!(&self.#id),
-                None => {
-                    let idx = syn::Index::from(i);
-                    quote!(&self.#idx)
-                }
-            };
-            elems.push(quote! { dreamvm_nif::__private::encode(#access) });
-        }
-        Ok(quote! { __b.produce(dreamvm_nif::__private::tuple(::std::vec![ #(#elems),* ])) })
-    } else {
-        // struct -> map (default), with Option-field key omission.
-        let Fields::Named(named) = fields else {
-            unreachable!("non-tuple-shaped structs always have named fields")
-        };
-        validate_unique_map_fields(&named.named)?;
-        let mut pushes = Vec::new();
-        for f in fields {
-            let id = f.ident.as_ref().unwrap();
-            let attrs = parse_term_attrs(&f.attrs)?;
-            let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
-            if option_inner(&f.ty).is_some() {
-                // None omits the key (the symmetric partner of absent -> None).
-                pushes.push(quote! {
-                    if let ::core::option::Option::Some(__v) = &self.#id {
-                        __pairs.push((
-                            dreamvm_nif::__private::atom(#key),
-                            dreamvm_nif::__private::encode(__v),
-                        ));
-                    }
-                });
-            } else {
-                pushes.push(quote! {
-                    __pairs.push((
-                        dreamvm_nif::__private::atom(#key),
-                        dreamvm_nif::__private::encode(&self.#id),
-                    ));
-                });
-            }
-        }
-        Ok(quote! {
-            let mut __pairs: ::std::vec::Vec<(
-                dreamvm_nif::__private::Term,
-                dreamvm_nif::__private::Term,
-            )> = ::std::vec::Vec::new();
-            #(#pushes)*
-            __b.produce(dreamvm_nif::__private::map(__pairs))
-        })
-    }
-}
-
-fn encode_struct_owned_body(
-    container: &TermAttrs,
-    ident: &Ident,
-    fields: &Fields,
-) -> syn::Result<TokenStream2> {
-    let (destructure, bindings): (TokenStream2, Vec<Ident>) = match fields {
-        Fields::Named(named) => {
-            let ids = named
-                .named
-                .iter()
-                .map(|field| field.ident.clone().expect("named field"))
-                .collect::<Vec<_>>();
-            (quote! { let Self { #(#ids),* } = self; }, ids)
-        }
-        Fields::Unnamed(unnamed) => {
-            let ids = (0..unnamed.unnamed.len())
-                .map(|index| format_ident!("__f{index}"))
-                .collect::<Vec<_>>();
-            (quote! { let Self( #(#ids),* ) = self; }, ids)
-        }
-        Fields::Unit => (quote! {}, Vec::new()),
-    };
-
-    if is_tuple_shaped(container, fields) {
-        let tag = container
-            .tag
-            .clone()
-            .unwrap_or_else(|| inferred_wire_name(ident));
-        let elems = bindings
-            .iter()
-            .map(|binding| quote! { dreamvm_nif::__private::encode_owned(#binding) });
-        Ok(quote! {
-            #destructure
-            __b.produce(dreamvm_nif::__private::tuple(::std::vec![
-                dreamvm_nif::__private::atom(#tag),
-                #(#elems),*
-            ]))
-        })
-    } else {
-        let Fields::Named(named) = fields else {
-            unreachable!("non-tuple-shaped structs always have named fields")
-        };
-        validate_unique_map_fields(&named.named)?;
-        let mut pushes = Vec::new();
-        for field in &named.named {
-            let id = field.ident.as_ref().expect("named field");
-            let attrs = parse_term_attrs(&field.attrs)?;
-            let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
-            if option_inner(&field.ty).is_some() {
-                pushes.push(quote! {
-                    if let ::core::option::Option::Some(__v) = #id {
-                        __pairs.push((
-                            dreamvm_nif::__private::atom(#key),
-                            dreamvm_nif::__private::encode_owned(__v),
-                        ));
-                    }
-                });
-            } else {
-                pushes.push(quote! {
-                    __pairs.push((
-                        dreamvm_nif::__private::atom(#key),
-                        dreamvm_nif::__private::encode_owned(#id),
-                    ));
-                });
-            }
-        }
-        Ok(quote! {
-            #destructure
-            let mut __pairs: ::std::vec::Vec<(
-                dreamvm_nif::__private::Term,
-                dreamvm_nif::__private::Term,
-            )> = ::std::vec::Vec::new();
-            #(#pushes)*
-            __b.produce(dreamvm_nif::__private::map(__pairs))
-        })
-    }
-}
-
+// #[derive(Decode)]
 // ===========================================================================
-// #[derive(Inspect)]
-// ===========================================================================
-
-/// Derive `Inspect` for typed service state exposed through `sys:get_state/1`.
-///
-/// Each named field renders under its canonical wire name through its `Encode`
-/// implementation. `#[term(rename = "...")]` supplies an explicit key, and
-/// `#[inspect(redact)]` renders the value as `'$redacted'`. Only structs with
-/// named fields are supported.
-#[proc_macro_derive(Inspect, attributes(inspect, term))]
-pub fn derive_inspect(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_inspect(input, ExpansionTarget::Component)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-#[doc(hidden)]
-#[allow(non_snake_case)]
-#[proc_macro_derive(NativeInspect, attributes(inspect, term))]
-pub fn derive_native_inspect(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_inspect(input, ExpansionTarget::NativeFacade)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-fn expand_inspect(input: DeriveInput, target: ExpansionTarget) -> syn::Result<TokenStream2> {
-    let ident = &input.ident;
-    let nif_path = sdk_component_path(SdkComponent::Nif, target);
-
-    let fields = match &input.data {
-        Data::Struct(s) => &s.fields,
-        _ => {
-            return Err(syn::Error::new(
-                input.span(),
-                "Inspect can only be derived for structs (process state is a \
-                 struct; a map render needs named fields)",
-            ));
-        }
-    };
-
-    // The map render needs field names.
-    let named = match fields {
-        Fields::Named(n) => &n.named,
-        _ => {
-            return Err(syn::Error::new_spanned(
-                ident,
-                "Inspect requires a struct with NAMED fields (the map keys are \
-                 the field names)",
-            ));
-        }
-    };
-    validate_unique_map_fields(named)?;
-
-    // Only visible fields render via `Encode`. A redacted secret is never
-    // converted and therefore does not need to implement the codec.
-    let mut generics = input.generics.clone();
-    let type_params = generics
-        .type_params()
-        .map(|parameter| parameter.ident.clone())
-        .collect::<Vec<_>>();
-    let visible_types = named
-        .iter()
-        .filter_map(|field| {
-            let ty = &field.ty;
-            match field_inspect_redacts(&field.attrs) {
-                Ok(false) => Some(Ok(codec_bound_types(ty, ident, &type_params))),
-                Ok(true) => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .collect::<syn::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    if !visible_types.is_empty() {
-        let where_clause = generics.make_where_clause();
-        for ty in visible_types {
-            where_clause
-                .predicates
-                .push(syn::parse_quote!(#ty: dreamvm_nif::Encode));
-        }
-    }
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
-
-    let mut pushes = Vec::new();
-    for f in named {
-        let id = f.ident.as_ref().expect("named field has an ident");
-        let attrs = parse_term_attrs(&f.attrs)?;
-        let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
-        if field_inspect_redacts(&f.attrs)? {
-            pushes.push(quote! {
-                __pairs.push((
-                    dreamvm_nif::__private::atom(#key),
-                    dreamvm_nif::__private::redacted(),
-                ));
-            });
-        } else {
-            pushes.push(quote! {
-                __pairs.push((
-                    dreamvm_nif::__private::atom(#key),
-                    dreamvm_nif::__private::encode(&self.#id),
-                ));
-            });
-        }
-    }
-
-    Ok(quote! {
-        const _: () = {
-            #[allow(unused_imports)]
-            use #nif_path as dreamvm_nif;
-
-            impl #impl_generics dreamvm_nif::Inspect for #ident #ty_generics #where_clause {
-                fn inspect(&self) -> dreamvm_nif::__private::Term {
-                    let mut __pairs: ::std::vec::Vec<(
-                        dreamvm_nif::__private::Term,
-                        dreamvm_nif::__private::Term,
-                    )> = ::std::vec::Vec::new();
-                    #(#pushes)*
-                    dreamvm_nif::__private::map(__pairs)
-                }
-            }
-        };
-    })
-}
-
-/// Whether a field carries `#[inspect(redact)]`.
-fn field_inspect_redacts(attrs: &[syn::Attribute]) -> syn::Result<bool> {
-    let mut redact = false;
-    for attr in attrs {
-        if !attr.path().is_ident("inspect") {
-            continue;
-        }
-        attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("redact") {
-                redact = true;
-                Ok(())
-            } else {
-                Err(meta.error("unknown `#[inspect(...)]` option; expected `redact`"))
-            }
-        })?;
-    }
-    Ok(redact)
-}
-
-fn encode_enum_body(e: &syn::DataEnum, owned: bool) -> syn::Result<TokenStream2> {
-    validate_unique_variant_tags(&e.variants)?;
-    let encode = if owned {
-        format_ident!("encode_owned")
-    } else {
-        format_ident!("encode")
-    };
-    let mut arms = Vec::new();
-    for v in &e.variants {
-        let vid = &v.ident;
-        let vattrs = parse_term_attrs(&v.attrs)?;
-        let tag = vattrs
-            .rename
-            .clone()
-            .unwrap_or_else(|| inferred_wire_name(vid));
-
-        let arm = match &v.fields {
-            Fields::Unit => quote! {
-                Self::#vid => dreamvm_nif::__private::atom(#tag),
-            },
-            Fields::Unnamed(unnamed) => {
-                let binds: Vec<_> = (0..unnamed.unnamed.len())
-                    .map(|i| format_ident!("__f{i}"))
-                    .collect();
-                quote! {
-                    Self::#vid( #(#binds),* ) => dreamvm_nif::__private::tuple(::std::vec![
-                        dreamvm_nif::__private::atom(#tag),
-                        #( dreamvm_nif::__private::#encode(#binds) ),*
-                    ]),
-                }
-            }
-            Fields::Named(named) => {
-                let ids: Vec<_> = named
-                    .named
-                    .iter()
-                    .map(|f| f.ident.clone().unwrap())
-                    .collect();
-                if vattrs.tuple {
-                    quote! {
-                        Self::#vid { #(#ids),* } => dreamvm_nif::__private::tuple(::std::vec![
-                            dreamvm_nif::__private::atom(#tag),
-                            #( dreamvm_nif::__private::#encode(#ids) ),*
-                        ]),
-                    }
-                } else {
-                    validate_unique_map_fields(&named.named)?;
-                    let mut pushes = Vec::new();
-                    for f in &named.named {
-                        let id = f.ident.as_ref().unwrap();
-                        let fattrs = parse_term_attrs(&f.attrs)?;
-                        let key = fattrs.rename.unwrap_or_else(|| inferred_wire_name(id));
-                        if option_inner(&f.ty).is_some() {
-                            pushes.push(quote! {
-                                if let ::core::option::Option::Some(__v) = #id {
-                                    __pairs.push((
-                                        dreamvm_nif::__private::atom(#key),
-                                        dreamvm_nif::__private::#encode(__v),
-                                    ));
-                                }
-                            });
-                        } else {
-                            pushes.push(quote! {
-                                __pairs.push((
-                                    dreamvm_nif::__private::atom(#key),
-                                    dreamvm_nif::__private::#encode(#id),
-                                ));
-                            });
-                        }
-                    }
-                    quote! {
-                        Self::#vid { #(#ids),* } => {
-                            let mut __pairs = ::std::vec::Vec::new();
-                            #(#pushes)*
-                            dreamvm_nif::__private::tuple(::std::vec![
-                                dreamvm_nif::__private::atom(#tag),
-                                dreamvm_nif::__private::map(__pairs),
-                            ])
-                        },
-                    }
-                }
-            }
-        };
-        arms.push(arm);
-    }
-    Ok(quote! { #(#arms)* })
-}
-
-// ===========================================================================
-// #[derive(Decode)] / #[derive(DecodeRef)]
-// ===========================================================================
-
-/// Which decode trait the expansion targets. `Owned` produces
-/// `impl Decode` (tier-portable); `Ref` produces `impl<'a> DecodeRef<'a>`
-/// (zero-copy, borrows the term backing).
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Owned,
-    Ref,
-}
-
-impl Mode {
-    /// `__private` helper for a REQUIRED map field.
-    fn req_helper(self) -> Ident {
-        match self {
-            Mode::Owned => format_ident!("map_field"),
-            Mode::Ref => format_ident!("map_field_ref"),
-        }
-    }
-    /// `__private` helper for a `#[term(default)]` map field.
-    fn default_helper(self) -> Ident {
-        match self {
-            Mode::Owned => format_ident!("map_field_or_default"),
-            Mode::Ref => format_ident!("map_field_or_default_ref"),
-        }
-    }
-    /// `__private` helper for an `Option<T>` (absent-tolerant) map field.
-    fn opt_helper(self) -> Ident {
-        match self {
-            Mode::Owned => format_ident!("map_field_optional"),
-            Mode::Ref => format_ident!("map_field_optional_ref"),
-        }
-    }
-    /// `__private` helper decoding one tuple element.
-    fn elem_helper(self) -> Ident {
-        match self {
-            Mode::Owned => format_ident!("elem"),
-            Mode::Ref => format_ident!("elem_ref"),
-        }
-    }
-    /// The trait method a field's own decode goes through (untagged / enum
-    /// newtype payloads call the field type's decode directly).
-    fn field_decode(self, ty: &Type, src: TokenStream2) -> TokenStream2 {
-        match self {
-            Mode::Owned => quote!( <#ty as dreamvm_nif::Decode>::decode(#src) ),
-            Mode::Ref => quote!( <#ty as dreamvm_nif::DecodeRef>::decode_ref(#src) ),
-        }
-    }
-}
 
 /// Derive `dreamvm_nif::Decode` for an owned Rust value.
 #[proc_macro_derive(Decode, attributes(term))]
 pub fn derive_decode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    expand_decode(input, Mode::Owned, ExpansionTarget::Component)
+    expand_decode(input, ExpansionTarget::Component)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -1442,166 +987,65 @@ pub fn derive_decode(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(NativeDecode, attributes(term))]
 pub fn derive_native_decode(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    expand_decode(input, Mode::Owned, ExpansionTarget::NativeFacade)
+    expand_decode(input, ExpansionTarget::NativeFacade)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
-/// Derive `dreamvm_nif::DecodeRef` for a value that borrows its term backing.
-///
-/// Every field must also implement `DecodeRef`; owned-only fields such as
-/// `String` produce a trait-bound diagnostic.
-#[proc_macro_derive(DecodeRef, attributes(term))]
-pub fn derive_decode_ref(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_decode(input, Mode::Ref, ExpansionTarget::Component)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-#[doc(hidden)]
-#[allow(non_snake_case)]
-#[proc_macro_derive(NativeDecodeRef, attributes(term))]
-pub fn derive_native_decode_ref(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_decode(input, Mode::Ref, ExpansionTarget::NativeFacade)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-fn expand_decode(
-    input: DeriveInput,
-    mode: Mode,
-    target: ExpansionTarget,
-) -> syn::Result<TokenStream2> {
+fn expand_decode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<TokenStream2> {
     validate_term_attribute_locations(&input)?;
     let ident = &input.ident;
     let container = parse_term_attrs(&input.attrs)?;
     let nif_path = sdk_component_path(SdkComponent::Nif, target);
-
-    let used_lifetimes = input
-        .generics
-        .lifetimes()
-        .map(|param| param.lifetime.ident.to_string())
-        .collect::<std::collections::HashSet<_>>();
-    let mut decode_lifetime_name = "__dreamvm_term".to_owned();
-    let mut suffix = 0_u32;
-    while used_lifetimes.contains(&decode_lifetime_name) {
-        suffix += 1;
-        decode_lifetime_name = format!("__dreamvm_term_{suffix}");
-    }
-    let life = Lifetime::new(&format!("'{decode_lifetime_name}"), Span::call_site());
-
-    let mut impl_generics_src = input.generics.clone();
-    if mode == Mode::Ref {
-        impl_generics_src
-            .params
-            .insert(0, GenericParam::Lifetime(LifetimeParam::new(life.clone())));
-        let output_lifetimes = input
-            .generics
-            .lifetimes()
-            .map(|param| param.lifetime.clone())
-            .collect::<Vec<_>>();
-        let where_clause = impl_generics_src.make_where_clause();
-        for output_lifetime in output_lifetimes {
-            where_clause
-                .predicates
-                .push(syn::parse_quote!(#life: #output_lifetime));
-        }
-    }
-    let trait_path = match mode {
-        Mode::Owned => quote!(dreamvm_nif::Decode),
-        Mode::Ref => quote!(dreamvm_nif::DecodeRef<#life>),
-    };
+    let mut generics = input.generics.clone();
     bound_codec_fields(
-        &mut impl_generics_src,
+        &mut generics,
         &input.data,
         ident,
-        &trait_path,
+        &quote!(dreamvm_nif::Decode),
         true,
     )?;
-
-    let (impl_generics, _, where_clause) = impl_generics_src.split_for_impl();
+    let (impl_generics, _, where_clause) = generics.split_for_impl();
     let (_, ty_generics, _) = input.generics.split_for_impl();
-    let method = match mode {
-        Mode::Owned => quote!(decode),
-        Mode::Ref => quote!(decode_ref),
-    };
-    let arg_ty = match mode {
-        Mode::Owned => quote!(dreamvm_nif::TermRef<'_>),
-        Mode::Ref => quote!(dreamvm_nif::TermRef<#life>),
-    };
-
-    let body = match &input.data {
-        Data::Struct(s) => decode_struct_body(&container, ident, &s.fields, mode)?,
-        Data::Enum(e) => {
-            if container.untagged {
-                decode_untagged_body(&e.variants, mode)?
-            } else {
-                decode_enum_body(&e.variants, mode)?
-            }
-        }
-        Data::Union(_) => {
-            return Err(syn::Error::new(
-                input.span(),
-                "Decode/DecodeRef cannot be derived for unions",
-            ));
-        }
-    };
-    let selected_impl = if mode == Mode::Ref {
-        quote! {}
-    } else {
-        match &input.data {
-            Data::Struct(data) if is_tuple_shaped(&container, &data.fields) => {
-                selected_decode_tuple_struct_impl(
-                    &container,
-                    ident,
-                    &data.fields,
-                    quote!(#impl_generics),
-                    quote!(#ty_generics),
-                    quote!(#where_clause),
-                )?
-            }
-            Data::Struct(data) => selected_decode_map_struct_impl(
+    let implementation = match &input.data {
+        Data::Struct(data) if is_tuple_shaped(&container, &data.fields) => {
+            selected_decode_tuple_struct_impl(
+                &container,
                 ident,
-                &input.vis,
                 &data.fields,
                 quote!(#impl_generics),
                 quote!(#ty_generics),
                 quote!(#where_clause),
-            )?,
-            Data::Enum(data) => selected_decode_enum_impl(
-                data,
-                ident,
-                &input.vis,
-                quote!(#impl_generics),
-                quote!(#ty_generics),
-                quote!(#where_clause),
-            )?,
-            Data::Union(_) => unreachable!("unions were rejected above"),
+            )?
+        }
+        Data::Struct(data) => selected_decode_map_struct_impl(
+            ident,
+            &input.vis,
+            &data.fields,
+            quote!(#impl_generics),
+            quote!(#ty_generics),
+            quote!(#where_clause),
+        )?,
+        Data::Enum(data) => selected_decode_enum_impl(
+            data,
+            ident,
+            &input.vis,
+            quote!(#impl_generics),
+            quote!(#ty_generics),
+            quote!(#where_clause),
+        )?,
+        Data::Union(_) => {
+            return Err(syn::Error::new(
+                input.span(),
+                "Decode cannot be derived for unions",
+            ));
         }
     };
-
     Ok(quote! {
         const _: () = {
             #[allow(unused_imports)]
             use #nif_path as dreamvm_nif;
-
-            dreamvm_nif::__private::__dreamvm_nif_codec_boundary! {
-                default {
-                    impl #impl_generics #trait_path for #ident #ty_generics #where_clause {
-                        fn #method(
-                            __t: #arg_ty,
-                        ) -> ::core::result::Result<Self, dreamvm_nif::ConvError> {
-                            let __term: &dreamvm_nif::__private::Term = __t.raw();
-                            #body
-                        }
-                    }
-                }
-                selected {
-                    #selected_impl
-                }
-            }
+            #implementation
         };
     })
 }
@@ -2217,255 +1661,6 @@ fn selected_decode_map_struct_impl(
     })
 }
 
-fn decode_struct_body(
-    container: &TermAttrs,
-    ident: &Ident,
-    fields: &Fields,
-    mode: Mode,
-) -> syn::Result<TokenStream2> {
-    if is_tuple_shaped(container, fields) {
-        // Tagged tuple: slot 0 is the tag, fields start at slot 1.
-        let tag = container
-            .tag
-            .clone()
-            .unwrap_or_else(|| inferred_wire_name(ident));
-        let arity = fields.len() + 1;
-        let elem_helper = mode.elem_helper();
-        let mut inits = Vec::new();
-        for (i, f) in fields.iter().enumerate() {
-            let pos = i + 1;
-            let dec = quote! { dreamvm_nif::__private::#elem_helper(__elems, #pos)? };
-            match &f.ident {
-                Some(id) => inits.push(quote!( #id: #dec )),
-                None => inits.push(dec),
-            }
-        }
-        let ctor = match fields {
-            Fields::Named(_) => quote!( Self { #(#inits),* } ),
-            Fields::Unnamed(_) => quote!( Self( #(#inits),* ) ),
-            Fields::Unit => quote!(Self),
-        };
-        Ok(quote! {
-            let __elems = dreamvm_nif::__private::tuple_of_arity(__term, #arity)?;
-            if dreamvm_nif::__private::tag_name(&__elems[0])
-                != ::core::option::Option::Some(#tag)
-            {
-                return ::core::result::Result::Err(
-                    dreamvm_nif::__private::wrong_tag(__term, #tag),
-                );
-            }
-            ::core::result::Result::Ok(#ctor)
-        })
-    } else {
-        // struct -> map (default), with Option absent-key tolerance.
-        let Fields::Named(named) = fields else {
-            unreachable!("non-tuple-shaped structs always have named fields")
-        };
-        validate_unique_map_fields(&named.named)?;
-        let mut inits = Vec::new();
-        for f in fields {
-            let id = f.ident.as_ref().unwrap();
-            let attrs = parse_term_attrs(&f.attrs)?;
-            let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
-            let getter = if option_inner(&f.ty).is_some() {
-                let helper = mode.opt_helper();
-                quote! { dreamvm_nif::__private::#helper(__term, #key)? }
-            } else if attrs.default {
-                let helper = mode.default_helper();
-                quote! { dreamvm_nif::__private::#helper(__term, #key)? }
-            } else {
-                let helper = mode.req_helper();
-                quote! { dreamvm_nif::__private::#helper(__term, #key)? }
-            };
-            inits.push(quote!( #id: #getter ));
-        }
-        Ok(quote! {
-            dreamvm_nif::__private::validate_struct_map(__term)?;
-            ::core::result::Result::Ok(Self { #(#inits),* })
-        })
-    }
-}
-
-fn decode_enum_body(
-    variants: &syn::punctuated::Punctuated<syn::Variant, syn::Token![,]>,
-    mode: Mode,
-) -> syn::Result<TokenStream2> {
-    validate_unique_variant_tags(variants)?;
-    let elem_helper = mode.elem_helper();
-    let req_helper = mode.req_helper();
-    let default_helper = mode.default_helper();
-    let mut unit_arms = Vec::new();
-    let mut tuple_arms = Vec::new();
-    let mut variant_tags = Vec::new();
-
-    for v in variants {
-        let vid = &v.ident;
-        let vattrs = parse_term_attrs(&v.attrs)?;
-        let tag = vattrs
-            .rename
-            .clone()
-            .unwrap_or_else(|| inferred_wire_name(vid));
-        variant_tags.push(tag.clone());
-
-        match &v.fields {
-            Fields::Unit => unit_arms.push(quote! {
-                #tag => return ::core::result::Result::Ok(Self::#vid),
-            }),
-            Fields::Unnamed(unnamed) => {
-                let n = unnamed.unnamed.len();
-                let arity = n + 1;
-                let inits = (0..n).map(|i| {
-                    let idx = i + 1;
-                    quote! {
-                        dreamvm_nif::__private::#elem_helper(__elems, #idx)
-                            .map_err(|error| error.at_field(#tag))?
-                    }
-                });
-                tuple_arms.push(quote! {
-                    #tag => {
-                        let __elems =
-                            dreamvm_nif::__private::tuple_of_arity(__term, #arity)
-                                .map_err(|error| error.at_field(#tag))?;
-                        return ::core::result::Result::Ok(Self::#vid( #(#inits),* ));
-                    }
-                });
-            }
-            Fields::Named(named) => {
-                if vattrs.tuple {
-                    let n = named.named.len();
-                    let arity = n + 1;
-                    let inits = named.named.iter().enumerate().map(|(i, f)| {
-                        let id = f.ident.as_ref().unwrap();
-                        let idx = i + 1;
-                        quote! {
-                            #id: dreamvm_nif::__private::#elem_helper(__elems, #idx)
-                                .map_err(|error| error.at_field(#tag))?
-                        }
-                    });
-                    tuple_arms.push(quote! {
-                        #tag => {
-                            let __elems =
-                                dreamvm_nif::__private::tuple_of_arity(__term, #arity)
-                                    .map_err(|error| error.at_field(#tag))?;
-                            return ::core::result::Result::Ok(Self::#vid { #(#inits),* });
-                        }
-                    });
-                } else {
-                    validate_unique_map_fields(&named.named)?;
-                    let mut inits = Vec::new();
-                    for f in &named.named {
-                        let id = f.ident.as_ref().unwrap();
-                        let fattrs = parse_term_attrs(&f.attrs)?;
-                        let key = fattrs.rename.unwrap_or_else(|| inferred_wire_name(id));
-                        let getter = if option_inner(&f.ty).is_some() {
-                            let opt_helper = mode.opt_helper();
-                            quote! {
-                                dreamvm_nif::__private::#opt_helper(__payload, #key)
-                                    .map_err(|error| error.at_field(#tag))?
-                            }
-                        } else if fattrs.default {
-                            quote! {
-                                dreamvm_nif::__private::#default_helper(__payload, #key)
-                                    .map_err(|error| error.at_field(#tag))?
-                            }
-                        } else {
-                            quote! {
-                                dreamvm_nif::__private::#req_helper(__payload, #key)
-                                    .map_err(|error| error.at_field(#tag))?
-                            }
-                        };
-                        inits.push(quote!( #id: #getter ));
-                    }
-                    tuple_arms.push(quote! {
-                        #tag => {
-                            let __elems =
-                                dreamvm_nif::__private::tuple_of_arity(__term, 2usize)
-                                    .map_err(|error| error.at_field(#tag))?;
-                            let __payload = &__elems[1];
-                            dreamvm_nif::__private::validate_struct_map(__payload)
-                                .map_err(|error| error.at_field(#tag))?;
-                            return ::core::result::Result::Ok(Self::#vid { #(#inits),* });
-                        }
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(quote! {
-        // Unit variants arrive as a bare atom.
-        if let ::core::option::Option::Some(__tag) =
-            dreamvm_nif::__private::tag_name(__term)
-        {
-            match __tag {
-                #(#unit_arms)*
-                _ => {}
-            }
-        }
-        // Non-unit variants arrive as {tag, ..}.
-        if let ::core::option::Option::Some(__tag) =
-            dreamvm_nif::__private::tuple_tag(__term)
-        {
-            match __tag {
-                #(#tuple_arms)*
-                _ => {}
-            }
-        }
-        ::core::result::Result::Err(
-            dreamvm_nif::__private::unknown_variant(
-                __term,
-                &[#(#variant_tags),*],
-            ),
-        )
-    })
-}
-
-fn decode_untagged_body(
-    variants: &syn::punctuated::Punctuated<syn::Variant, syn::Token![,]>,
-    mode: Mode,
-) -> syn::Result<TokenStream2> {
-    let mut tries = Vec::new();
-    let mut variant_names = Vec::new();
-    for v in variants {
-        let vid = &v.ident;
-        let variant_name = inferred_wire_name(vid);
-        variant_names.push(variant_name);
-        let Fields::Unnamed(unnamed) = &v.fields else {
-            return Err(syn::Error::new_spanned(
-                vid,
-                "`#[term(untagged)]` variants must be newtype (exactly one \
-                 unnamed field), e.g. `Plan(PlanRoute)`: the wire term is \
-                 decoded structurally into the inner type, so there is nothing \
-                 to name.",
-            ));
-        };
-        if unnamed.unnamed.len() != 1 {
-            return Err(syn::Error::new_spanned(
-                vid,
-                "`#[term(untagged)]` variants must have exactly one field",
-            ));
-        }
-        let ty = &unnamed.unnamed[0].ty;
-        // First-match structural decode in declaration order (02 / 04).
-        let dec = mode.field_decode(ty, quote!(__t));
-        tries.push(quote! {
-            if let ::core::result::Result::Ok(__v) = #dec {
-                return ::core::result::Result::Ok(Self::#vid(__v));
-            }
-        });
-    }
-    Ok(quote! {
-        #(#tries)*
-        ::core::result::Result::Err(
-            dreamvm_nif::__private::unknown_variant(
-                __term,
-                &[#(#variant_names),*],
-            ),
-        )
-    })
-}
-
-// ===========================================================================
 // #[derive(Request)] + #[reply(Type)] -- the typed-request marker.
 // ===========================================================================
 
@@ -2910,6 +2105,12 @@ fn expand_beam_module(
             ));
         }
         let inline = parse_import_attr(import_attr)?;
+        if inline {
+            return Err(syn::Error::new_spanned(
+                import_attr,
+                "inline imports are unavailable; use #[import] with the isolated async, blocking, or fiber wrapper",
+            ));
+        }
         check_import_signature(f)?;
 
         let fn_name = &f.sig.ident;
@@ -2951,7 +2152,6 @@ fn expand_beam_module(
             reject_ambiguous_byte_list(&arg.ty, "typed import argument", "encodes")?;
         }
         let arity = args.len() as u32;
-        let arity_usize = args.len();
 
         let arg_decls: Vec<_> = args
             .iter()
@@ -2959,13 +2159,6 @@ fn expand_beam_module(
                 let pat = &pt.pat;
                 let ty = &pt.ty;
                 quote!( #pat: #ty )
-            })
-            .collect();
-        let arg_encodes: Vec<_> = args
-            .iter()
-            .map(|pt| {
-                let pat = &pt.pat;
-                quote!( dreamvm_nif::__private::encode_owned(#pat) )
             })
             .collect();
         let selected_arg_sources: Vec<_> = args
@@ -3003,96 +2196,11 @@ fn expand_beam_module(
             }
         };
 
-        let wrapper = if inline {
-            quote! {
-                dreamvm_nif::__dreamvm_nif_codec_boundary! {
-                    default {
-                #(#fn_docs)*
-                #fn_vis fn #fn_name<__H: dreamvm_nif::imports::InlineImportHost>(
-                    host: &__H,
-                    #(#arg_decls),*
-                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args: [dreamvm_nif::__private::Term; #arity_usize] =
-                        [ #(#arg_encodes),* ];
-                    dreamvm_nif::imports::invoke_inline_and_decode(
-                        host,
-                        &#reg_name,
-                        &__args,
-                    )
-                }
-                    }
-                    selected {}
-                }
-            }
-        } else {
+        let wrapper = {
             let blocking_arg_decls = arg_decls.clone();
-            let blocking_arg_encodes = arg_encodes.clone();
             let fiber_arg_decls = arg_decls.clone();
-            let fiber_arg_encodes = arg_encodes.clone();
             quote! {
-                dreamvm_nif::__dreamvm_nif_codec_boundary! {
-                    default {
-                #(#fn_docs)*
-                #[doc = ""]
-                #[doc = "The timeout bounds VM execution and the reply wait. Dropping the future cancels the isolated helper process."]
-                #fn_vis async fn #fn_name<__H: dreamvm_nif::imports::AsyncImportHost>(
-                    host: &__H,
-                    #(#arg_decls,)*
-                    __timeout: ::core::time::Duration,
-                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args: ::std::vec::Vec<dreamvm_nif::OwnedTerm> =
-                        ::std::vec![ #(
-                            dreamvm_nif::OwnedTerm::from_raw(&#arg_encodes)
-                        ),* ];
-                    dreamvm_nif::imports::invoke_and_decode_async(
-                        host,
-                        &#reg_name,
-                        __args,
-                        __timeout,
-                    ).await
-                }
 
-                #[doc = concat!("Call [`", stringify!(#fn_name),
-                    "`] from a blocking OS thread.")]
-                #[doc = ""]
-                #[doc = "The timeout bounds VM execution and the reply wait. Ordinary OS threads and `tokio::task::spawn_blocking` are supported. A direct call from a multi-thread Tokio task hands off its worker; a current-thread runtime or DREAM scheduler/fiber panics. Prefer the async or fiber wrapper in those contexts."]
-                #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
-                    host: &__H,
-                    #(#blocking_arg_decls,)*
-                    __timeout: ::core::time::Duration,
-                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args: [dreamvm_nif::__private::Term; #arity_usize] =
-                        [ #(#blocking_arg_encodes),* ];
-                    dreamvm_nif::imports::invoke_and_decode(
-                        host,
-                        &#reg_name,
-                        &__args,
-                        __timeout,
-                    )
-                }
-
-                #[doc = concat!("Call [`", stringify!(#fn_name),
-                    "`] from a scheduler fiber on an isolated BEAM process.")]
-                #[doc = ""]
-                #[doc = "The fiber parks until the call returns or its timeout expires. Exiting the fiber cancels the helper process."]
-                #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberImportHost>(
-                    host: &mut __H,
-                    #(#fiber_arg_decls,)*
-                    __timeout: ::core::time::Duration,
-                ) -> ::core::result::Result<#ok_ty, dreamvm_nif::ImportError> {
-                    let __args: ::std::vec::Vec<dreamvm_nif::OwnedTerm> =
-                        ::std::vec![ #(
-                            dreamvm_nif::OwnedTerm::from_raw(&#fiber_arg_encodes)
-                        ),* ];
-                    dreamvm_nif::imports::invoke_and_decode_fiber(
-                        host,
-                        &#reg_name,
-                        __args,
-                        __timeout,
-                    )
-                }
-                    }
-                    selected {
                 #(#fn_docs)*
                 #[doc = ""]
                 #[doc = "The timeout bounds VM execution and the reply wait. Dropping the future cancels the isolated helper process."]
@@ -3148,26 +2256,11 @@ fn expand_beam_module(
                         __timeout,
                     )
                 }
-                    }
-                }
+
             }
         };
 
-        if inline {
-            items.push(quote! {
-                dreamvm_nif::__dreamvm_nif_codec_boundary! {
-                    default {
-                        #[allow(non_upper_case_globals)]
-                        static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
-
-                        dreamvm_nif::inventory::submit! { #reg_init }
-
-                        #wrapper
-                    }
-                    selected {}
-                }
-            });
-        } else {
+        {
             items.push(quote! {
                 #[allow(non_upper_case_globals)]
                 static #reg_name: dreamvm_nif::imports::BeamImportRegistration = #reg_init;
@@ -3184,265 +2277,6 @@ fn expand_beam_module(
         #mod_vis mod #mod_name {
             // Import the caller-scope types (Policy, RulesError, ..) the import
             // signatures name.
-            #[allow(unused_imports)]
-            use super::*;
-            #[allow(unused_imports)]
-            use #nif_path as dreamvm_nif;
-
-            #(#items)*
-        }
-    })
-}
-
-// ---------------------------------------------------------------------------
-// #[app_env] -- typed application:get_env accessors
-// ---------------------------------------------------------------------------
-//
-// The config twin of #[beam_module]. The grammar mirrors it:
-//
-//     #[app_env("skutter")]
-//     mod config {
-//         #[env]              fn pool_size() -> u32;    // inferred wire name
-//         #[env("db_url")]    fn database() -> String;  // explicit key
-//     }
-//
-// Each accessor is body-less, takes no args (a config read has no arguments --
-// the KEY is the input), and declares its decoded type as a bare return type.
-// The expansion preserves each declaration's visibility and documentation,
-// adding the host parameter and `Result<T, AppEnvError>`. Like #[import] inside
-// #[beam_module], #[env] is an inert helper #[app_env] parses, not a separate
-// proc-macro.
-
-/// `#[app_env("app")]` on a `mod` of `#[env]` accessor signatures.
-///
-/// The generated module and accessors keep their declared visibility and
-/// documentation. Each accessor takes the current environment host and returns
-/// `Result<T, AppEnvError>`, where `T` is its declared return type. The macro
-/// also registers the application and key for boot diagnostics; registration
-/// statics remain private.
-#[proc_macro_attribute]
-pub fn app_env(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let lit = parse_macro_input!(attr as LitStr);
-    let module = parse_macro_input!(item as BeamModule);
-    expand_app_env(lit, module, ExpansionTarget::Component)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-#[doc(hidden)]
-#[proc_macro_attribute]
-pub fn native_app_env(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let lit = parse_macro_input!(attr as LitStr);
-    let module = parse_macro_input!(item as BeamModule);
-    expand_app_env(lit, module, ExpansionTarget::NativeFacade)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-fn validate_app_string(lit: &LitStr) -> syn::Result<()> {
-    if is_valid_atom(&lit.value()) {
-        Ok(())
-    } else {
-        Err(syn::Error::new_spanned(
-            lit,
-            format!(
-                "invalid application name {:?}: expected a lowercase Erlang atom \
-                 (`my_app`, `kernel`)",
-                lit.value()
-            ),
-        ))
-    }
-}
-
-/// A lowercase Erlang atom (`my_app`, `a@b`). An application name and an env
-/// key are both atoms, never an Elixir dotted module; both are minted
-/// host-side, so a malformed name is caught at compile time, not at the first
-/// read.
-fn is_valid_atom(s: &str) -> bool {
-    let mut cs = s.chars();
-    matches!(cs.next(), Some(c) if c.is_ascii_lowercase())
-        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
-}
-
-/// Parse `#[env]` (canonical wire name) or `#[env("key")]` (explicit key).
-fn parse_env_attr(attr: &syn::Attribute, fn_name: &str) -> syn::Result<String> {
-    match &attr.meta {
-        syn::Meta::Path(_) => Ok(fn_name.to_string()),
-        syn::Meta::List(_) => {
-            let key: LitStr = attr.parse_args()?;
-            if is_valid_atom(&key.value()) {
-                Ok(key.value())
-            } else {
-                Err(syn::Error::new_spanned(
-                    &key,
-                    format!(
-                        "invalid env key {:?}: expected a lowercase Erlang atom",
-                        key.value()
-                    ),
-                ))
-            }
-        }
-        syn::Meta::NameValue(nv) => Err(syn::Error::new_spanned(
-            nv,
-            "`#[env]` takes a key string (`#[env(\"key\")]`) or nothing (key = \
-             function name), not `name = value`",
-        )),
-    }
-}
-
-fn check_env_signature(f: &ForeignItemFn) -> syn::Result<()> {
-    let sig = &f.sig;
-    if let Some(a) = &sig.asyncness {
-        return Err(syn::Error::new_spanned(
-            a,
-            "app-env accessors cannot be `async`: a config read is a synchronous \
-             `application:get_env`.",
-        ));
-    }
-    if let Some(rcv) = sig.receiver() {
-        return Err(syn::Error::new_spanned(
-            rcv,
-            "app-env accessors cannot take `self`: declare a free function.",
-        ));
-    }
-    if !sig.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &sig.generics,
-            "app-env accessors cannot be generic.",
-        ));
-    }
-    if let Some(arg) = sig.inputs.iter().next() {
-        return Err(syn::Error::new_spanned(
-            arg,
-            "app-env accessors take no arguments: the config KEY is the input, \
-             declared on `#[env(\"key\")]` (or the function name). The generated \
-             accessor takes only the host.",
-        ));
-    }
-    Ok(())
-}
-
-/// The decoded value type of an accessor: a bare return type `-> T`. A missing
-/// return type is an error (a config read must produce a value to decode into).
-fn env_return_type(f: &ForeignItemFn) -> syn::Result<&Type> {
-    match &f.sig.output {
-        ReturnType::Type(_, ty) => {
-            if let Type::Path(path) = ty.as_ref()
-                && path
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|segment| segment.ident == "Result")
-            {
-                return Err(syn::Error::new_spanned(
-                    ty,
-                    "an app-env accessor declares the value type, not its boundary error; use `-> T` and handle the generated `Result<T, AppEnvError>`",
-                ));
-            }
-            Ok(ty)
-        }
-        ReturnType::Default => Err(syn::Error::new_spanned(
-            &f.sig,
-            "an app-env accessor must declare its decoded type (`-> u32`): the \
-             read has no meaning without a target type to decode into.",
-        )),
-    }
-}
-
-fn expand_app_env(
-    lit: LitStr,
-    module: BeamModule,
-    target: ExpansionTarget,
-) -> syn::Result<TokenStream2> {
-    validate_app_string(&lit)?;
-    let nif_path = sdk_component_path(SdkComponent::Nif, target);
-    let app_str = lit.value();
-    let mod_attrs = &module.attrs;
-    let mod_name = &module.name;
-    let mod_vis = &module.vis;
-
-    let mut items = Vec::new();
-    let mut declared_keys = std::collections::HashSet::new();
-    for f in &module.fns {
-        let mut env_attrs = f
-            .attrs
-            .iter()
-            .filter(|attribute| attribute.path().is_ident("env"));
-        let env_attr = env_attrs.next().ok_or_else(|| {
-            syn::Error::new_spanned(
-                &f.sig.ident,
-                "every function inside `#[app_env]` must carry `#[env]` or \
-                     `#[env(\"key\")]`",
-            )
-        })?;
-        if let Some(duplicate) = env_attrs.next() {
-            return Err(syn::Error::new_spanned(
-                duplicate,
-                "duplicate `#[env]` attribute on one function",
-            ));
-        }
-        let fn_name = &f.sig.ident;
-        let fn_vis = &f.vis;
-        let fn_docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc"));
-        let fn_str = rust_identifier(fn_name);
-        let key = parse_env_attr(env_attr, &inferred_wire_name(fn_name))?;
-        if !declared_keys.insert(key.clone()) {
-            return Err(syn::Error::new_spanned(
-                fn_name,
-                format!(
-                    "more than one app-env accessor uses the BEAM key `{key}`; give each accessor a unique explicit `#[env(\"...\")]` key"
-                ),
-            ));
-        }
-        check_env_signature(f)?;
-        let ty = env_return_type(f)?;
-        reject_ambiguous_byte_list(ty, "typed app-env return", "decodes")?;
-        let type_name = quote!(#ty).to_string();
-
-        let reg_name = format_ident!("{}_APP_ENV", fn_str.to_uppercase());
-        let reg_init = quote! {
-            dreamvm_nif::app_env::AppEnvRegistration {
-                app: #app_str,
-                key: #key,
-                type_name: #type_name,
-            }
-        };
-
-        let accessor = match target {
-            ExpansionTarget::Component => quote! {
-                #(#fn_docs)*
-                #fn_vis fn #fn_name<__H: dreamvm_nif::app_env::AppEnvHost>(
-                    host: &__H,
-                ) -> ::core::result::Result<#ty, dreamvm_nif::app_env::AppEnvError> {
-                    dreamvm_nif::app_env::read_and_decode(host, &#reg_name)
-                }
-            },
-            ExpansionTarget::NativeFacade => {
-                let facade = native_facade_path();
-                quote! {
-                    #(#fn_docs)*
-                    #fn_vis fn #fn_name(
-                        env: &mut dyn #facade::env::EnvOps,
-                    ) -> ::core::result::Result<#ty, dreamvm_nif::app_env::AppEnvError> {
-                        #facade::__private::read_app_env(env, &#reg_name)
-                    }
-                }
-            }
-        };
-
-        items.push(quote! {
-            #[allow(non_upper_case_globals)]
-            static #reg_name: dreamvm_nif::app_env::AppEnvRegistration = #reg_init;
-
-            dreamvm_nif::inventory::submit! { #reg_init }
-
-            #accessor
-        });
-    }
-
-    Ok(quote! {
-        #(#mod_attrs)*
-        #mod_vis mod #mod_name {
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]

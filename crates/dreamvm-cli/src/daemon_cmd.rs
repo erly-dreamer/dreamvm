@@ -2020,22 +2020,6 @@ fn validate_native_boot_registrations(scheduler: &mut Scheduler) -> Result<(), D
             "native import target module is not loaded yet; validation deferred"
         );
     }
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    for reg in &report.app_env.unset {
-        tracing::warn!(
-            app = reg.app,
-            key = reg.key,
-            "native app-env accessor names an unset key"
-        );
-    }
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    for reg in &report.app_env.deferred {
-        tracing::warn!(
-            app = reg.app,
-            key = reg.key,
-            "native app-env application is not loaded yet; validation deferred"
-        );
-    }
 
     if report.imports.should_fail_boot() {
         let targets = report
@@ -3875,7 +3859,7 @@ fn seed_epmd_port_init_arg(scheduler: &mut Scheduler, epmd_addr: SocketAddr) {
 /// the boot script because OTP's `file_server` and `user_sup` synchronously RPC
 /// to the master while `kernel` starts. The returned runtime is retained and
 /// reused by the normal sync/start/serve phases; no second transport is built.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn install_selected_pg_runtime(
     scheduler: &Scheduler,
     node: &mut DreamNode,
@@ -3974,7 +3958,7 @@ async fn start_static_configured_distribution(
         listen_result.map_err(|error| DaemonError::load(format!("dist listen failed: {error}")))?;
     let creation = node.node_creation();
     dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, creation);
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     install_selected_pg_runtime(scheduler, &mut node)?;
 
     if config.dist.erl_dist_port.is_some() {
@@ -4045,7 +4029,7 @@ async fn start_dynamic_remsh_distribution(
     // not from its own flags. Keep the init-flag fallback rather than seeding
     // an unmeasured long-name answer here.
     install_native_net_kernel_host(scheduler, &node_name, false);
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     install_selected_pg_runtime(scheduler, &mut node)?;
     scheduler
         .set_dynamic_node_name_key(true)
@@ -4478,11 +4462,7 @@ async fn run_node(
     // it only sets an `Arc<dyn NativeSpawner>` hook on ProcessState, so
     // it has no dependency on the kernel applications being up and nothing to
     // gain from waiting.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    dreamvm_host_runtime::install_native_spawner(
-        &mut scheduler,
-        &tokio::runtime::Handle::current(),
-    );
+    ;
 
     // OTP's `-master` boot is distribution-dependent before `kernel` can
     // finish. `kernel:init/1` deliberately starts its master-mode file server
@@ -4507,18 +4487,13 @@ async fn run_node(
         _ => None,
     };
     let dynamic_host = dynamic_remsh.then(|| local_hostname_for_node(config.node_name_mode));
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let mut node_name = config.node.clone().or_else(|| {
         dynamic_host
             .as_ref()
             .map(|host| format!("undefined@{host}"))
     });
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let node_name = config.node.clone().or_else(|| {
-        dynamic_host
-            .as_ref()
-            .map(|host| format!("undefined@{host}"))
-    });
+
     let mut early_distribution = if let Some(master) = master_node.as_deref() {
         let node_name = config.node.as_deref().ok_or_else(|| {
             DaemonError::usage(format!(
@@ -4562,7 +4537,6 @@ async fn run_node(
         serve_master_distribution_boot_step(&mut distribution, &mut scheduler).await;
         Some(distribution)
     } else {
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             if let (Some(host), Some(target)) = (dynamic_host.as_deref(), dynamic_target.as_deref())
             {
@@ -4588,10 +4562,6 @@ async fn run_node(
             } else {
                 None
             }
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            None
         }
     };
 
@@ -4972,7 +4942,7 @@ async fn run_node(
         daemon_note!("dreamvm daemon: shutdown complete");
         return Ok(exit_code);
     };
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let _ = node_name;
 
     // K-A: the distributed path stays N=1 (the shim was run single-threaded, so
@@ -4990,32 +4960,10 @@ async fn run_node(
     // via `inet:gethostname/0`). The daemon's `--name dnode@host` path is already
     // fully qualified, so this is a no-op there; only the erl-mode `-sname`/short
     // path needs it. A name that already contains `@` is left untouched.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let node_name = if node_name.contains('@') {
-        node_name
-    } else {
-        let host = local_hostname_for_node(config.node_name_mode);
-        let qualified = format!("{node_name}@{host}");
-        daemon_note!("dreamvm daemon: qualified node name {node_name} -> {qualified}");
-        qualified
-    };
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     let mut distribution = early_distribution
         .take()
         .expect("selected named startup installs distribution before BEAM boot");
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let mut distribution = if let Some(distribution) = early_distribution.take() {
-        debug_assert!(!dynamic_remsh, "-master selects an explicit user relay");
-        distribution
-    } else if let (Some(host), Some(target)) = (dynamic_host.as_deref(), dynamic_target.as_deref())
-    {
-        let (distribution, _assigned_name) =
-            start_dynamic_remsh_distribution(&mut scheduler, &config, host, target).await?;
-        distribution
-    } else {
-        start_static_configured_distribution(&mut scheduler, &args, &config, &node_name).await?
-    };
 
     // C9: the seed nodes the daemon dials on boot + reconnects to on drop.
     let seeds = config
@@ -7670,7 +7618,7 @@ fn run_erl_shim_flags_scaled(
                             RunResult::ProcessCapacityWait(wait) => {
                                 sib.park_for_process_capacity(wait);
                             }
-                            #[cfg(feature = "term-heap-kernel-migration")]
+
                             RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                                 sib.park_for_io_public(10);
                             }
@@ -8572,18 +8520,34 @@ fn configure_vm_flags(
     if let Some(binding) = vm_flags.scheduler_bind_type.as_ref() {
         use dreamvm_config::SchedulerBindType as Binding;
         let policy = match binding {
-            Binding::Unbound => "unbound", Binding::DefaultBind => "default_bind",
-            Binding::Spread => "spread", Binding::ProcessorSpread => "processor_spread",
-            Binding::ThreadSpread => "thread_spread", Binding::ThreadNoNodeProcessorSpread => "thread_no_node_processor_spread",
-            Binding::NoNodeProcessorSpread => "no_node_processor_spread", Binding::NoNodeThreadSpread => "no_node_thread_spread",
+            Binding::Unbound => "unbound",
+            Binding::DefaultBind => "default_bind",
+            Binding::Spread => "spread",
+            Binding::ProcessorSpread => "processor_spread",
+            Binding::ThreadSpread => "thread_spread",
+            Binding::ThreadNoNodeProcessorSpread => "thread_no_node_processor_spread",
+            Binding::NoNodeProcessorSpread => "no_node_processor_spread",
+            Binding::NoNodeThreadSpread => "no_node_thread_spread",
             Binding::NoSpread => "no_spread",
         };
-        let strict = synthetic.flags.iter().rev().find_map(|flag| {
-            if flag.name.starts_with("+stbt") { Some(false) }
-            else if flag.name.starts_with("+sbt") { Some(true) } else { None }
-        }).unwrap_or(true);
+        let strict = synthetic
+            .flags
+            .iter()
+            .rev()
+            .find_map(|flag| {
+                if flag.name.starts_with("+stbt") {
+                    Some(false)
+                } else if flag.name.starts_with("+sbt") {
+                    Some(true)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(true);
         dreamvm_sched::affinity::configure_boot_binding(&scheduler.vm_registries(), policy, strict)
-            .map_err(|error| DaemonError::usage(format!("scheduler CPU binding is unavailable: {error:?}")))?;
+            .map_err(|error| {
+                DaemonError::usage(format!("scheduler CPU binding is unavailable: {error:?}"))
+            })?;
     }
     // +Q: wire into the PortTable limit.
     // OTP source: `io.c::erts_init_io` sets `port_tab_size` from the +Q value.
@@ -8772,8 +8736,6 @@ fn configure_vm_flags(
     //     persistent_term at start -- the same Rust->Erlang boot seam the loader
     //     config uses (`dreamvm_sched::ensure_prim_loader_config`).
     //     `latin1`/`unicode` atoms.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    seed_stdio_default_encoding(scheduler, stdio_unicode);
     tracing::info!(
         unicode = stdio_unicode,
         "standard_io/standard_error default encoding resolved from host locale codeset"
@@ -8826,31 +8788,6 @@ fn host_locale_codeset_is_utf8() -> bool {
     let codeset = codeset.trim().to_ascii_uppercase();
     // glibc reports `UTF-8`; be lenient about the hyphen for other libcs.
     codeset == "UTF-8" || codeset == "UTF8"
-}
-
-/// Seed `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)` so
-/// the no-TTY `dreamvm_user_io` server picks the boot-resolved locale
-/// default for its `?DEFAULT_OPTS` `{encoding, _}` entry at `start/0`. Mirrors
-/// [`dreamvm_sched::ensure_prim_loader_config`]'s Rust-to-Erlang boot seam; the
-/// io_server reads it
-/// with `persistent_term:get({dreamvm_user_io, encoding}, latin1)`, so an unset
-/// key (older boot path / unit harness) keeps the conservative `latin1` default.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn seed_stdio_default_encoding(scheduler: &mut Scheduler, unicode: bool) {
-    use dreamvm_term::Term;
-
-    let intern = |s: &str| {
-        scheduler
-            .atom_table()
-            .intern(s)
-            .expect("atom table cap exceeded interning stdio encoding atom")
-    };
-    let key = Term::tuple(vec![
-        Term::atom_indexed(intern("dreamvm_user_io")),
-        Term::atom_indexed(intern("encoding")),
-    ]);
-    let value = Term::atom_indexed(intern(if unicode { "unicode" } else { "latin1" }));
-    scheduler.persistent_term_table().put(key, value);
 }
 
 /// ADR 0011: drive the OTP-path `.boot`-script executor when the resolved
@@ -9021,23 +8958,6 @@ fn run_boot_script(
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::parse_boot_script;
 
-    // BOOT-ORDER GUARD (v0.8 E5 Stage 1b): the native spawner MUST be installed
-    // before ANY BEAM code runs. A supervised native child (`{:dreamvm,
-    // :spawn_native, [...]}` in an Elixir tree) is evaluated during the
-    // supervisor's own init, which happens inside this function -- so an
-    // installer placed after it (as the seam originally was, sitting with the
-    // other native hosts ~200 lines below) makes EVERY supervised native child
-    // fail `notsup`, while every unit test that drives `Scheduler` directly
-    // still passes. Assert the invariant here rather than trusting comment
-    // discipline: "installed at boot" has to mean "installed before BEAM code
-    // runs."
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    debug_assert!(
-        scheduler.has_native_spawner(),
-        "install_native_spawner must run BEFORE run_boot_script -- a supervised \
-         native child is evaluated during its supervisor's init and would fail \
-         `notsup`"
-    );
     use dreamvm_sched::BootExecutor;
 
     let Some(raw) = &args.boot else {
@@ -10556,7 +10476,7 @@ where
                         scheduler.park_for_process_capacity(wait);
                         break;
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     dreamvm_sched::RunResult::ResidentActionWait(_)
                     | dreamvm_sched::RunResult::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
@@ -10579,9 +10499,9 @@ where
 enum ServeRunObservation {
     Drained,
     ProcessCapacityWait(dreamvm_sched::ProcessCapacityWait),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     ResidentActionWait,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     ProfileDeliveryWait,
     Continue,
     Stop(u8),
@@ -10597,9 +10517,9 @@ fn observe_serve_run_result(
 
     match result {
         RunResult::ProcessCapacityWait(wait) => ServeRunObservation::ProcessCapacityWait(wait),
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         RunResult::ResidentActionWait(_) => ServeRunObservation::ResidentActionWait,
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         RunResult::ProfileDeliveryWait => ServeRunObservation::ProfileDeliveryWait,
         RunResult::Drained => ServeRunObservation::Drained,
         RunResult::NodeTerminated(reason) => {
@@ -10647,12 +10567,12 @@ where
                         scheduler.park_for_process_capacity(wait);
                         break;
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     ServeRunObservation::ResidentActionWait => {
                         scheduler.park_for_io_public(10);
                         break;
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     ServeRunObservation::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                         break;
@@ -11002,7 +10922,8 @@ async fn drive_scheduler_until_signal(
         // #158: this thread drives the primary scheduler (scheduler 1). Pin
         // it to its assigned logical CPU when a bind type (`+stbt` / `+sbt`)
         // is set; no-op when unbound.
-        let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(&scheduler.vm_registries(), 1);
+        let _affinity =
+            dreamvm_sched::affinity::enter_scheduler_thread(&scheduler.vm_registries(), 1);
 
         // Track whether we have already delivered teardown signals so we
         // call `begin_shutdown_drain` exactly once.
@@ -11126,7 +11047,7 @@ async fn drive_scheduler_until_signal(
                         scheduler.park_for_process_capacity(wait);
                         break;
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                         break;
@@ -11235,7 +11156,10 @@ async fn drive_scheduler_until_signal(
                     // #158: pin this scheduler thread to its assigned logical CPU
                     // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
                     // scheduler `i + 2` (the primary is 1). No-op when unbound.
-                    let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(&sib.vm_registries(), i + 2);
+                    let _affinity = dreamvm_sched::affinity::enter_scheduler_thread(
+                        &sib.vm_registries(),
+                        i + 2,
+                    );
                     loop {
                         if forced_scheduler_stop_requested(&stop_sib, &sib) {
                             break;
@@ -11247,7 +11171,7 @@ async fn drive_scheduler_until_signal(
                             RunResult::ProcessCapacityWait(wait) => {
                                 sib.park_for_process_capacity(wait);
                             }
-                            #[cfg(feature = "term-heap-kernel-migration")]
+
                             RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                                 sib.park_for_io_public(10);
                             }
@@ -11577,7 +11501,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
                 RunResult::ProcessCapacityWait(wait) => {
                     scheduler.park_for_process_capacity(wait);
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                     scheduler.park_for_io_public(10);
                     break;
@@ -11773,12 +11697,12 @@ async fn run_until_signal(
                         scheduler.park_for_process_capacity(wait);
                         break;
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     ServeRunObservation::ResidentActionWait => {
                         scheduler.park_for_io_public(10);
                         break;
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     ServeRunObservation::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                         break;
@@ -12170,7 +12094,7 @@ fn finish_on_demand_dist(
                     RunResult::ProcessCapacityWait(wait) => {
                         scheduler.park_for_process_capacity(wait);
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                     }
@@ -12236,7 +12160,7 @@ fn stop_on_demand_dist(
                         dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
                             scheduler.park_for_process_capacity(wait);
                         }
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         dreamvm_sched::RunResult::ResidentActionWait(_)
                         | dreamvm_sched::RunResult::ProfileDeliveryWait => {
                             scheduler.park_for_io_public(10);
@@ -14080,7 +14004,6 @@ mod tests {
     use super::*;
     use dreamvm_distribution::PeerVerifyMode;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn forced_sibling_stop_seals_the_vm_domain_before_worker_drop() {
         use dreamvm_term::{TermPublicationPhase, VmIdentityRuntimeOwner};
@@ -14223,28 +14146,6 @@ mod tests {
         assert!(primary_slots > 1024);
     }
 
-    /// Test-only native child used to prove that synchronous boot actions drive
-    /// fiber bodies, rather than merely receiving the daemon's old pre-move
-    /// acknowledgement. The first receive acknowledges init; consuming the
-    /// message then lets the body exit normally so BEAM can observe `DOWN`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    struct BootActionFiber;
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    impl dreamvm_host_runtime::NativeFiber for BootActionFiber {
-        fn run(
-            fiber: &mut dreamvm_host_runtime::Fiber<'_>,
-            _node: dreamvm_host_runtime::Node,
-            _init_args: erly_etf::Term,
-        ) -> Result<(), dreamvm_process::ExitReason> {
-            let _ = fiber.recv::<erly_symbols::Atom>();
-            Ok(())
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    dreamvm_host_runtime::register_native_fiber!(boot_action_fiber, BootActionFiber);
-
     /// Serialises the process-global `std::panic::set_hook` swap so P6 hook tests
     /// do not race each other (the hook is process-wide).
     static PANIC_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -14265,97 +14166,6 @@ mod tests {
         );
         assert!(implicit_otp_source(&minimal).is_none());
         assert!(!minimal.has_elixir());
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn synchronous_boot_actions_can_wait_for_a_native_fiber_body() {
-        let fixture_dir = dreamvm_test_fixtures::fixture_path("boot_action_native_fiber")
-            .parent()
-            .expect("fixture path has a parent")
-            .to_string_lossy()
-            .into_owned();
-        let cases = [
-            (
-                "-eval",
-                vec![
-                    "-noshell".to_owned(),
-                    "-eval".to_owned(),
-                    concat!(
-                        "{ok,Pid}=dreamvm:spawn_native(boot_action_fiber,[],boot_action_fiber),",
-                        "Ref=erlang:monitor(process,Pid),",
-                        "Pid ! finish,",
-                        "receive {'DOWN',Ref,process,Pid,normal} -> halt(0) ",
-                        "after 1000 -> halt(17) end."
-                    )
-                    .to_owned(),
-                ],
-            ),
-            (
-                "-s",
-                vec![
-                    "-noshell".to_owned(),
-                    "-pa".to_owned(),
-                    fixture_dir.clone(),
-                    "-s".to_owned(),
-                    "boot_action_native_fiber".to_owned(),
-                    "run".to_owned(),
-                ],
-            ),
-            (
-                "-run",
-                vec![
-                    "-noshell".to_owned(),
-                    "-pa".to_owned(),
-                    fixture_dir,
-                    "-run".to_owned(),
-                    "boot_action_native_fiber".to_owned(),
-                    "run".to_owned(),
-                ],
-            ),
-        ];
-
-        for (front, erl_flags) in cases {
-            let mut args = bare_daemon_args();
-            args.beam_env = BeamEnvMode::Empty;
-            args.erl_flags = erl_flags;
-
-            let mut config = VmConfig::default();
-            config.scheduler.scheduler_count = Some(1);
-            let bundle = crate::compiled_runtime_bundle(
-                dreamvm_code_server::RuntimeProfile::Elixir,
-                dreamvm_code_server::ApplicationBundle::empty(),
-            )
-            .expect("the default CLI test binary carries the OTP runtime");
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("test runtime builds");
-            let panic_capture = Arc::new(PanicCapture::default());
-
-            let result = run_node_on_scheduler_thread(
-                runtime,
-                args,
-                config,
-                None,
-                panic_capture,
-                RuntimeComposition {
-                    bundle,
-                    native_text_plan_input: None,
-                },
-                VmResourceSnapshot {
-                    atom_table: AtomTable::default(),
-                    memory_limit: None,
-                },
-            )
-            .unwrap_or_else(|error| panic!("{front} node boot failed: {}", error.message));
-
-            assert_eq!(
-                result, 0,
-                "{front} boot action timed out waiting for the native fiber body"
-            );
-        }
     }
 
     #[test]
@@ -14488,8 +14298,6 @@ mod tests {
         use dreamvm_atom_table::AtomTable;
         use dreamvm_bif_erlang::BifTable;
         use dreamvm_sched::Scheduler;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        use dreamvm_term::Term;
 
         let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
 
@@ -14499,18 +14307,15 @@ mod tests {
             .atom_table()
             .intern("erl_prim_loader")
             .expect("intern erl_prim_loader");
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let key = dreamvm_term::OwnedTerm::portable_atom(key_atom.atom().clone());
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let key = Term::atom_indexed(key_atom);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let absent = scheduler
             .persistent_term_table()
             .lookup(key.clone())
             .expect("selected loader key lookup")
             .is_none();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let absent = scheduler.persistent_term_table().get(&key).is_none();
+
         assert!(
             absent,
             "loader config should be unseeded before ensure_prim_loader_config"
@@ -14533,7 +14338,7 @@ mod tests {
             erly_etf::Term::Atom(efile.atom().clone()),
             erly_etf::Term::Atom(undefined.atom().clone()),
         ]);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let got = dreamvm_etf::owned_to_etf(
             scheduler
                 .persistent_term_table()
@@ -14542,14 +14347,7 @@ mod tests {
                 .expect("loader config must be seeded"),
         )
         .expect("selected loader config projects to ETF");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let got = dreamvm_etf::dream_to_etf(
-            &scheduler
-                .persistent_term_table()
-                .get(&key)
-                .expect("loader config must be seeded"),
-        )
-        .expect("loader config projects to ETF");
+
         assert_eq!(
             got, expected,
             "seed must install {{efile, undefined}} (OTP set_loader_config value)"
@@ -14561,53 +14359,6 @@ mod tests {
     // `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)` from
     // the boot-resolved host locale codeset. `unicode=true` installs `unicode`;
     // `false` installs `latin1` (the conservative POSIX / no-locale value).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn seed_stdio_default_encoding_installs_resolved_atom() {
-        use dreamvm_atom_table::AtomTable;
-        use dreamvm_bif_erlang::BifTable;
-        use dreamvm_sched::Scheduler;
-        use dreamvm_term::Term;
-
-        for (unicode, expect_atom) in [(true, "unicode"), (false, "latin1")] {
-            let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-            let key = Term::tuple(vec![
-                Term::atom_indexed(
-                    scheduler
-                        .atom_table()
-                        .intern("dreamvm_user_io")
-                        .expect("intern dreamvm_user_io"),
-                ),
-                Term::atom_indexed(
-                    scheduler
-                        .atom_table()
-                        .intern("encoding")
-                        .expect("intern encoding"),
-                ),
-            ]);
-            assert!(
-                scheduler.persistent_term_table().get(&key).is_none(),
-                "stdio encoding pt should be unseeded before seed_stdio_default_encoding"
-            );
-
-            seed_stdio_default_encoding(&mut scheduler, unicode);
-
-            let expected = Term::atom_indexed(
-                scheduler
-                    .atom_table()
-                    .intern(expect_atom)
-                    .expect("intern atom"),
-            );
-            let got = scheduler
-                .persistent_term_table()
-                .get(&key)
-                .expect("stdio encoding must be seeded");
-            assert_eq!(
-                got, expected,
-                "seed must install the {expect_atom} atom for unicode={unicode}"
-            );
-        }
-    }
 
     #[test]
     fn erl_flags_reshape_into_vm_args_flags() {
@@ -18977,10 +18728,7 @@ mod tests {
         apply_resolved_capacity_limits(&mut scheduler, &config).expect("resolved limits apply");
 
         assert_eq!(scheduler.max_processes(), 32_768);
-        assert_eq!(
-            scheduler.max_ets_tables(),
-            16_384
-        );
+        assert_eq!(scheduler.max_ets_tables(), 16_384);
     }
 
     /// `+zdbbl N` (KB) wires through to the scheduler's dist buffer busy limit
@@ -19072,13 +18820,7 @@ mod tests {
     /// BIF; the legacy build drives its registered callback directly.
     #[test]
     fn configure_vm_flags_plus_fnl_sets_native_name_encoding_latin1() {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        use dreamvm_error::NativeOutcome;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        use dreamvm_term::ReprView;
-
         fn report(sched: &Scheduler) -> &'static str {
-            #[cfg(feature = "term-heap-kernel-migration")]
             {
                 use dreamvm_resources::vm_settings::NativeNameEncoding;
                 match sched.vm_settings().native_name_encoding() {
@@ -19087,30 +18829,11 @@ mod tests {
                     None => panic!("filename encoding override was not installed"),
                 }
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                let _ = sched;
-                let bif = dreamvm_bif_file::BIF_REGISTRY
-                    .iter()
-                    .find(|e| {
-                        e.module == "file" && e.function == "native_name_encoding" && e.arity == 0
-                    })
-                    .expect("native_name_encoding/0 registered");
-                match (bif.func)(&[]) {
-                    NativeOutcome::Return(t) => match t.view() {
-                        ReprView::Atom(a) if a.atom().as_str() == "latin1" => "latin1",
-                        ReprView::Atom(a) if a.atom().as_str() == "utf8" => "utf8",
-                        other => panic!("expected encoding atom, got {other:?}"),
-                    },
-                    _ => panic!("expected a Term"),
-                }
-            }
         }
 
         let mut args = bare_daemon_args();
         args.erl_flags = vec!["+fnl".to_string()];
         let mut sched = test_scheduler();
-        #[cfg(feature = "term-heap-kernel-migration")]
         assert!(
             dreamvm_bif_erlang::BIF_REGISTRY.iter().any(|entry| {
                 entry.module == "file"
@@ -19895,7 +19618,6 @@ port_please(_Name, _Ip) -> {{port, {port}, 6}}.
             crate::build_bif_table(),
         )
     }
-
 
     fn assert_registered_live(sched: &dreamvm_sched::Scheduler, name: &str) {
         use dreamvm_process::RegName;

@@ -16,5 +16,10 @@ proc-macro2 = { workspace = true }
 proc-macro-crate = { workspace = true }
 heck = { workspace = true }
 
+[dev-dependencies]
+dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-gc = { path = "../dreamvm-gc" }
+dreamvm-term = { path = "../dreamvm-term" }
+
 [lints]
 workspace = true

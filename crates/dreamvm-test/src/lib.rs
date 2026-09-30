@@ -145,26 +145,15 @@ use dreamvm_code_server::{CodePath, CodePathSources};
 
 mod cluster;
 mod live;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod source;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[path = "source_selected.rs"]
 mod source;
 mod stub;
 
 pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
-/// Legacy heap terms remain available only in the old feature composition.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dreamvm::Term;
+
 pub use dreamvm::VmError;
-/// Register a legacy Rust double callable from BEAM as
-/// `DreamVM.Test.rust/2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dreamvm_error::register_rust_double;
-/// A raised exception and the erased signature of a registered Rust double
-/// (`fn(&[Term]) -> Result<Term, Exception>`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dreamvm_error::{Exception, RustDoubleFn};
+
 /// Structured failure from an eval performed through [`LiveVm`].
 pub use dreamvm_host_runtime::EvalError;
 /// Per-member VM configuration for [`TestClusterConfig::node_with`].
@@ -176,13 +165,10 @@ pub use dreamvm_messaging::traits::Request;
 /// Process-independent value returned by selected VM calls.
 pub use dreamvm_nif::OwnedTerm;
 /// The selected destination-neutral encode recipe.
-#[cfg(feature = "term-heap-kernel-migration")]
 pub use dreamvm_nif::SelectedEncodeRecipe;
 /// Codec traits used by the test facade.
 pub use dreamvm_nif::{ConvError, Decode, Encode};
-/// Borrowed legacy term views for the old non-selected composition.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dreamvm_nif::{DecodeRef, TermBuilder, TermRef};
+
 /// VM-bound process identity returned by [`LiveVm::sink_pid`].
 pub use dreamvm_term::Pid;
 /// Structured TOML error returned when an oracle file cannot be decoded.
@@ -231,12 +217,12 @@ pub enum TestVmError {
     Decode(#[from] ConvError),
 
     /// A selected owned term could not be projected or decoded.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[error("owned term decode error: {0:?}")]
     OwnedDecode(dreamvm_nif::OwnedDecodeRejection),
 
     /// A portable term could not be projected from a selected owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[error("portable term conversion: {0}")]
     Etf(#[from] dreamvm_etf::EtfError),
 
@@ -550,19 +536,6 @@ impl Vm {
         self.inner.enable_test_capability(tag);
     }
 
-    /// Decode an owned result into a Rust value through the production
-    /// [`Decode`] codec.
-    ///
-    /// This uses the same conversion as native application code.
-    ///
-    /// # Errors
-    ///
-    /// [`TestVmError::Decode`] when `term` does not match `T`'s shape.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn decode<T: Decode>(&self, term: &Term) -> Result<T, TestVmError> {
-        T::decode(TermRef::new(term)).map_err(TestVmError::Decode)
-    }
-
     /// Decode one selected process-independent owned result.
     ///
     /// The bounded decoder retains the exact owner until conversion finishes.
@@ -571,7 +544,7 @@ impl Vm {
     ///
     /// Returns [`TestVmError::Decode`] for a typed shape mismatch or
     /// [`TestVmError::OwnedDecode`] for projection and capacity failures.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn decode<T: Decode>(&self, term: &OwnedTerm) -> Result<T, TestVmError> {
         live::decode_sink_message(term.clone())
     }
@@ -613,8 +586,8 @@ impl Vm {
         &self,
         module: &str,
         function: &str,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] args: &[Term],
-        #[cfg(feature = "term-heap-kernel-migration")] args: &[OwnedTerm],
+
+        args: &[OwnedTerm],
     ) -> Result<dreamvm::VmRunValue, TestVmError> {
         self.inner
             .run_scheduled(module, function, args)
@@ -632,7 +605,7 @@ impl Vm {
     ///
     /// Returns [`TestVmError::Vm`] when the entry or an argument cannot be
     /// admitted, or when the BEAM process raises.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn call_etf(
         &self,
         module: &str,
@@ -684,17 +657,15 @@ impl Vm {
         &self,
         module: &str,
         function: &str,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] args: &[Term],
-        #[cfg(feature = "term-heap-kernel-migration")] args: &[OwnedTerm],
+
+        args: &[OwnedTerm],
         timeout: std::time::Duration,
     ) -> Result<dreamvm::VmRunValue, TestVmError> {
         let started = std::time::Instant::now();
         let runtime = dreamvm_host_runtime::SchedulerRuntime::spawn(
             self.inner.build_persistent_scheduler()?,
         )?;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let args = args.iter().map(dreamvm_nif::OwnedTerm::from_raw).collect();
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let args = args.to_vec();
         let remaining = timeout.saturating_sub(started.elapsed());
         let result = runtime
@@ -710,9 +681,6 @@ impl Vm {
         drop(runtime);
 
         match result {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Ok(term) => Ok(term.into_raw()),
-            #[cfg(feature = "term-heap-kernel-migration")]
             Ok(term) => Ok(term),
             Err(EvalError::Timeout) => Err(TestVmError::CallTimeout { timeout }),
             Err(EvalError::VmStopped) => Err(TestVmError::SchedulerStopped),
@@ -817,8 +785,8 @@ impl Vm {
     pub fn eval_erl_with(
         &mut self,
         src: &str,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] bindings: &[(&str, Term)],
-        #[cfg(feature = "term-heap-kernel-migration")] bindings: &[(&str, OwnedTerm)],
+
+        bindings: &[(&str, OwnedTerm)],
     ) -> Result<dreamvm::VmRunValue, TestVmError> {
         source::eval_erl(self, src, bindings)
     }
@@ -868,8 +836,8 @@ impl Vm {
     pub fn eval_ex_with(
         &mut self,
         src: &str,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] bindings: &[(&str, Term)],
-        #[cfg(feature = "term-heap-kernel-migration")] bindings: &[(&str, OwnedTerm)],
+
+        bindings: &[(&str, OwnedTerm)],
     ) -> Result<dreamvm::VmRunValue, TestVmError> {
         source::eval_ex(self, src, bindings)
     }
@@ -910,20 +878,6 @@ fn code_path_from_library_dirs(library_dirs: &[PathBuf]) -> CodePath {
     })
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl source::TermCall for Vm {
-    fn call_terms(
-        &mut self,
-        module: &str,
-        function: &str,
-        args: Vec<Term>,
-    ) -> Result<Term, TestVmError> {
-        self.ensure_entry_module(module)?;
-        self.call(module, function, &args)
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 impl source::TermCall for Vm {
     fn call_terms(
         &mut self,
@@ -998,20 +952,8 @@ pub fn replay(
     })?;
 
     for entry in &oracle.entries {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let mut args: Vec<Term> = Vec::with_capacity(entry.args.len());
-        #[cfg(feature = "term-heap-kernel-migration")]
         let mut args: Vec<erly_etf::Term> = Vec::with_capacity(entry.args.len());
         for raw in &entry.args {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let term = dreamvm_test_harness::parse_term_notation(raw).map_err(|e| {
-                TestVmError::OracleArg {
-                    entry: entry.name.clone(),
-                    arg: raw.clone(),
-                    msg: e.to_string(),
-                }
-            })?;
-            #[cfg(feature = "term-heap-kernel-migration")]
             let term = dreamvm_test_harness::parse_etf_term_notation(raw).map_err(|e| {
                 TestVmError::OracleArg {
                     entry: entry.name.clone(),
@@ -1024,14 +966,10 @@ pub fn replay(
 
         // Wrap the result in the harness's CallResult so the single canonical
         // assertion path (value / exception-class / reason) does the checking.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let result = vm.inner.run_scheduled(module, function, &args);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let result = vm.inner.run_scheduled_etf(module, function, &args);
         let call_result = dreamvm_test_harness::CallResult { result };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        dreamvm_test_harness::assert_matches_oracle(&call_result, entry);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         dreamvm_test_harness::assert_matches_oracle(call_result, entry);
     }
 

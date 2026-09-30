@@ -11,20 +11,11 @@
 
 extern crate self as dreamvm_nif;
 
-/// Select the lexical codec implementation emitted by generated derives.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __dreamvm_nif_codec_boundary {
-    (default { $($default:tt)* } selected { $($selected:tt)* }) => {
-        $($selected)*
-    };
-}
-
 mod selected;
 pub use selected::*;
 
 #[cfg(feature = "derive")]
-pub use dreamvm_nif_derive::{Decode, Encode, Inspect};
+pub use dreamvm_nif_derive::{Decode, Encode};
 
 /// Trait-only path for facades that re-export derives separately.
 #[doc(hidden)]

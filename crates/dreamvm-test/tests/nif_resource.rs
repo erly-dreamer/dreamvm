@@ -6,15 +6,12 @@
 //! poison, drop-catch, counting) are constructed-input tested in
 //! `dreamvm-resources/tests/nif_resource_lifecycle.rs`.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_nif::{Decode, EncodeExt, TermRef};
 use dreamvm_nif::{Resource, resource, resource_info_all};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_test::LiveVm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_test::Term;
+
 use dreamvm_test::{OwnedTerm, Vm};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use std::time::Duration;
 
 /// A first-party NIF resource, declared with the `#[resource]` attribute (which
@@ -40,63 +37,14 @@ fn loaded_vm() -> Vm {
     vm
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn loaded_live_vm() -> LiveVm {
     LiveVm::start(loaded_vm()).expect("resource fixture activates in the selected runtime")
-}
-
-/// Build a `Resource<Ticket>`, encode it to a term, pass it through the VM's
-/// `echo/1`, and decode the returned term back to a typed `Resource<Ticket>` --
-/// the handle survives real bytecode and the typed downcast recovers `T`.
-#[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn resource_term_round_trips_through_bytecode_and_decodes_typed() {
-    let vm = loaded_vm();
-
-    let ticket = Resource::new(Ticket { seat: 42 });
-    let term = ticket.clone().to_term();
-    assert!(term.is_resource(), "encoded to a resource term");
-
-    let echoed = vm
-        .call("nif_resource_fixture", "echo", &[term])
-        .expect("echo/1");
-    assert!(
-        echoed.is_resource(),
-        "the VM handed the resource back opaque"
-    );
-
-    let decoded = Resource::<Ticket>::decode(TermRef::new(&echoed)).expect("typed decode");
-    let seat = decoded.with_value(|t| t.seat).expect("resource live");
-    assert_eq!(
-        seat, 42,
-        "recovered the concrete state across the round trip"
-    );
-}
-
-/// Decoding a resource term to the wrong `T` is a clean `badarg`-class decode
-/// failure (`ConvError`), never a wrong-typed handle.
-#[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn wrong_typed_decode_of_resource_term_fails() {
-    #[resource(name = "other_ticket")]
-    struct Other;
-
-    let vm = loaded_vm();
-    let res = Resource::new(Ticket { seat: 1 });
-    let echoed = vm
-        .call("nif_resource_fixture", "echo", &[res.to_term()])
-        .expect("echo/1");
-
-    assert!(
-        Resource::<Other>::decode(TermRef::new(&echoed)).is_err(),
-        "a Ticket resource term must not decode as an Other resource"
-    );
 }
 
 /// Selected typed sources and results preserve the same exact resource
 /// allocation through the committed bytecode fixture.
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_resource_round_trips_through_bytecode_and_decodes_typed() {
     let vm = loaded_live_vm();
     let ticket = Resource::new(Ticket { seat: 42 });
@@ -115,7 +63,7 @@ fn selected_resource_round_trips_through_bytecode_and_decodes_typed() {
 
 /// A different resource type cannot decode the exact returned allocation.
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn selected_wrong_typed_decode_of_resource_term_fails() {
     #[resource(name = "other_ticket")]
     struct Other;

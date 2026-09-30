@@ -152,7 +152,6 @@ fn apply_opcode_badarg_frames_match_pinned_otp() {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     {
         let dream = run(command(support::dream_bin(), true, &otp_root, &dir));
         assert_eq!(

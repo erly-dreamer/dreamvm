@@ -521,7 +521,6 @@ fn controlling_process_edge_semantics_pin_otp() {
         "OTP inet ownership edge baseline changed:\n{otp}"
     );
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     {
         let dream = run_dream_escript(&otp_root, &script, &[]);
         let actual = result_lines(&dream);

@@ -13,30 +13,9 @@
 
 use std::time::{Duration, Instant};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprView;
 use dreamvm_test::{
     Atom, CLOCK_COMPANION_BEAM, CLOCK_COMPANION_MODULE, LiveVm, OwnedTerm, TestVmError, Vm,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_test::{Exception, Term, register_rust_double};
-
-/// A Rust double: sum its integer argument terms. Registered under `adder`, it
-/// stands in for a BEAM adder and is reachable from BEAM as
-/// `DreamVM.Test.rust(:adder, [..])` on a `doubles`-capable VM.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn adder(args: &[Term]) -> Result<Term, Exception> {
-    let mut sum: i64 = 0;
-    for arg in args {
-        match arg.view() {
-            ReprView::Int(n) => sum += n,
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    Ok(Term::int(sum))
-}
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-register_rust_double!("adder", adder);
 
 /// A compiled monitor: announce `armed` (so the test can fence on it), then park
 /// on a 30-second `receive ... after` and report the timeout. The announce and
@@ -166,9 +145,7 @@ fn rust_double_verb_is_absent_without_the_doubles_capability() {
         Err(e) => panic!("{e}"),
     };
     let sink = vm.sink();
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let sink_term = Term::atom(sink.clone());
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     let sink_term = OwnedTerm::portable_atom(sink.clone());
 
     vm.eval_erl_with(
@@ -187,40 +164,5 @@ fn rust_double_verb_is_absent_without_the_doubles_capability() {
     assert!(
         error.to_string().contains("undef"),
         "expected an undef error, got: {error}"
-    );
-}
-
-#[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn rust_double_is_callable_from_elixir_on_a_doubles_capable_vm() {
-    let mut vm = match Vm::with_otp() {
-        Ok(vm) => vm,
-        Err(TestVmError::NoOtpRoot) => {
-            eprintln!("SKIP: no OTP root");
-            return;
-        }
-        Err(e) => panic!("{e}"),
-    };
-    // Grant the `doubles` capability and load the companion; no clock needed.
-    vm.enable_test_capability("doubles");
-    vm.load_beam(CLOCK_COMPANION_BEAM)
-        .expect("load the DreamVM.Test.Clock companion");
-    let vm = LiveVm::start(vm).expect("doubles-capable live VM starts");
-    let sink = vm.sink();
-
-    // Call the registered Rust `adder` double through the Elixir companion,
-    // end to end: BEAM -> DreamVM.Test.rust/2 -> :dreamvm_test.rust/2 -> the Rust
-    // fn -> a result term back to BEAM.
-    vm.eval_erl_with(
-        &format!("Sink ! '{CLOCK_COMPANION_MODULE}':rust(adder, [20, 22])."),
-        &[("Sink", Term::atom(sink.clone()))],
-        Duration::from_secs(5),
-    )
-    .expect("call the rust double via the companion");
-
-    assert_eq!(
-        vm.assert_received_within::<i64>(Duration::from_secs(5)),
-        42,
-        "the adder double should sum its arguments"
     );
 }

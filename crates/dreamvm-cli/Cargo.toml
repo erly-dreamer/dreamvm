@@ -34,7 +34,7 @@ dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # OS-resolver access rather than inventing a second rule for them. Layer 6 dep,
 # downward from the CLI at layer 9.
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
-dreamvm-bif-pg = { path = "../dreamvm-bif-pg", default-features = false, optional = true }
+dreamvm-bif-pg = { path = "../dreamvm-bif-pg", default-features = false }
 # Runtime code search path: -pa/-pz/ERL_LIBS resolve a module name to a .beam
 # on disk (ADR 0010). Layer 7 dep, downward from the CLI at layer 9.
 dreamvm-code-server = { path = "../dreamvm-code-server" }
@@ -186,16 +186,11 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 # The shipped executable embeds OTP, Elixir, and the assembly source bundle,
 # and uses jemalloc. The alloc-jemalloc and alloc-mimalloc features are
 # mutually exclusive; omitting both selects the system allocator.
-default = ["term-heap-kernel-migration", "embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
+default = ["embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
 # Forwards to `dreamvm/unsafe-arena`.
 # The selected C1 heap, word, and root authority is the ordinary interpreter
 # composition. Generated native entry remains closed until its later authority
 # cutover.
-term-heap-kernel-migration = [
-    "dep:dreamvm-bif-pg",
-    "dreamvm-jit-cranelift/term-heap-kernel-migration",
-    "dreamvm-node/term-heap-kernel-migration",
-]
 # S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT
 # (optional dep, compiled only when enabled), turns on the interpreter's
 # `LeafJitHook` seam, and `main` registers the Cranelift factory at startup.

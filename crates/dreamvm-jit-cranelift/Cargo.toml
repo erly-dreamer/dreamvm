@@ -57,7 +57,7 @@ required-features = ["code-lifetime-tournament"]
 # The production C1 runtime uses the selected term and interpreter authority.
 # Native lowering and object inspection remain available without a generated
 # execution entry until their resident binding is replaced.
-default = ["term-heap-kernel-migration"]
+default = []
 
 # The older owning-term generated execution entry uses raw frame pointers.
 # It requires an explicit legacy profile and cannot be combined with the
@@ -70,7 +70,6 @@ unsafe-jit = ["dreamvm-interp/unsafe-jit"]
 # Preserve safe lowering and AOT object inspection while selecting the
 # interpreter-only V0 term-kernel vertical. Enabling `unsafe-jit` alongside
 # this feature converges on dreamvm-term's compile-time rejection.
-term-heap-kernel-migration = []
 
 # Expose one pointer-free, tool-only observation of the real prepared-build,
 # object-emission, P1 load, P2 seal, and final-drop path. This feature carries

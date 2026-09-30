@@ -50,7 +50,6 @@ impl std::error::Error for BeamException {}
 /// Runtime helpers used by selected derive expansions.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::__dreamvm_nif_codec_boundary;
     /// Resource derives use the defining crate through this stable path.
     pub use dreamvm_resources as resources;
     pub use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};

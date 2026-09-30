@@ -18,23 +18,18 @@ use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender};
 use std::time::Duration;
 
 use dreamvm_host_runtime::{ClockCapabilityError, Node, SchedulerRuntime, TestClock};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_nif::TermRef;
+
 use dreamvm_nif::{Decode, OwnedTerm};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_node_substrate::HostOp;
+
 use dreamvm_node_substrate::HostOpSender;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_node_substrate::SelectedNativeExitSource;
 use dreamvm_process::SpawnOpts;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::RootRustHostConfig;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 use dreamvm_term::{AtomIndex, Pid as DreamPid};
 use erly_symbols::Atom;
 
@@ -51,31 +46,15 @@ struct MessageSink {
     tx: StdSender<SinkTerm>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 type SinkTerm = OwnedTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type SinkTerm = OffHeapTerm;
 
 impl RustProcess for MessageSink {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn handle_message(&mut self, msg: Term) -> Vec<Term> {
-        let _ = self.tx.send(OffHeapTerm::detach(&msg));
-        Vec::new()
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let _ = self.tx.send(msg);
         Vec::new()
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn decode_sink_message<T: Decode>(term: SinkTerm) -> Result<T, crate::TestVmError> {
-    T::decode(TermRef::new(term.as_term())).map_err(crate::TestVmError::Decode)
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn decode_sink_message<T: Decode>(term: SinkTerm) -> Result<T, crate::TestVmError> {
     let mut session = OwnedDecodeSession::<T>::new(term);
     loop {
@@ -507,8 +486,8 @@ impl LiveVm {
     pub fn eval_erl_with(
         &self,
         src: &str,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] bindings: &[(&str, Term)],
-        #[cfg(feature = "term-heap-kernel-migration")] bindings: &[(&str, OwnedTerm)],
+
+        bindings: &[(&str, OwnedTerm)],
         timeout: Duration,
     ) -> Result<dreamvm::VmRunValue, crate::TestVmError> {
         crate::source::eval_erl(&mut LiveCall::new(self, timeout), src, bindings)
@@ -553,8 +532,8 @@ impl LiveVm {
     pub fn eval_ex_with(
         &self,
         src: &str,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] bindings: &[(&str, Term)],
-        #[cfg(feature = "term-heap-kernel-migration")] bindings: &[(&str, OwnedTerm)],
+
+        bindings: &[(&str, OwnedTerm)],
         timeout: Duration,
     ) -> Result<dreamvm::VmRunValue, crate::TestVmError> {
         crate::source::eval_ex(&mut LiveCall::new(self, timeout), src, bindings)
@@ -584,14 +563,6 @@ impl LiveVm {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn request_termination(host_op_tx: &HostOpSender, pid: DreamPid) -> Result<(), crate::TestVmError> {
-    host_op_tx
-        .send(HostOp::TerminateLocal { pid, reason: None })
-        .map_err(|_| crate::TestVmError::SchedulerStopped)
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn request_termination(host_op_tx: &HostOpSender, pid: DreamPid) -> Result<(), crate::TestVmError> {
     host_op_tx
         .send_selected_native_exit_source(pid, SelectedNativeExitSource::normal())
@@ -616,25 +587,6 @@ impl<'a> LiveCall<'a> {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl crate::source::TermCall for LiveCall<'_> {
-    fn call_terms(
-        &mut self,
-        module: &str,
-        function: &str,
-        args: Vec<Term>,
-    ) -> Result<Term, crate::TestVmError> {
-        let args = args.iter().map(OwnedTerm::from_raw).collect();
-        let remaining = self.timeout.saturating_sub(self.started.elapsed());
-        self.vm
-            .node()
-            .eval_terms_blocking(module, function, args, remaining)
-            .map(OwnedTerm::into_raw)
-            .map_err(crate::TestVmError::Eval)
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 impl crate::source::TermCall for LiveCall<'_> {
     fn call_terms(
         &mut self,
@@ -663,47 +615,14 @@ mod tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    use dreamvm_host_runtime::SchedulerRuntimeService;
+
     use dreamvm_sched::Scheduler;
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    struct NoopRuntimeService;
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    impl SchedulerRuntimeService for NoopRuntimeService {
-        fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
-
-        fn begin_shutdown(
-            &mut self,
-            _scheduler: &mut Scheduler,
-            _runtime: &tokio::runtime::Handle,
-        ) {
-        }
-
-        fn finish_shutdown(
-            self: Box<Self>,
-            _scheduler: &mut Scheduler,
-            _runtime: &tokio::runtime::Handle,
-        ) {
-        }
-    }
 
     struct SlowHost {
         started: Option<std::sync::mpsc::Sender<()>>,
     }
 
     impl RustProcess for SlowHost {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
-            if let Some(started) = self.started.take() {
-                let _ = started.send(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
-            Vec::new()
-        }
-
-        #[cfg(feature = "term-heap-kernel-migration")]
         fn handle_message_owned(&mut self, _msg: OwnedTerm) -> Vec<OwnedTerm> {
             if let Some(started) = self.started.take() {
                 let _ = started.send(());
@@ -765,10 +684,7 @@ mod tests {
             .expect("runtime builds");
 
         for value in 0_i64..256 {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            rt.block_on(vm.node().send(vm.sink(), &value))
-                .expect("idle-VM sink send accepted before fence");
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             rt.block_on(vm.node().send(vm.sink(), value))
                 .expect("idle-VM sink send accepted before fence");
             vm.drain();
@@ -778,35 +694,6 @@ mod tests {
                 "fence returned before accepted send {value} was delivered"
             );
         }
-    }
-
-    #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn drain_does_not_wait_for_a_future_timer_or_idle_process() {
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
-        let idle_pid = scheduler.test_admit_resident(SpawnOpts::default());
-        let vm = SchedulerRuntime::spawn_with_service(scheduler, move |scheduler, _runtime| {
-            let dest = Term::pid(idle_pid.clone());
-            scheduler
-                .test_with_resident_mut_rescheduled(&idle_pid, |process| {
-                    process.status = dreamvm_process::ProcessStatus::Waiting;
-                })
-                .expect("idle process alive on its scheduler owner");
-            scheduler
-                .test_with_resident_ops(|residents| {
-                    residents.arm_native_timer(&dest, 10_000, &Term::int(1), false)
-                })
-                .expect("future timer arms on its scheduler owner");
-            Ok::<_, std::convert::Infallible>(NoopRuntimeService)
-        })
-        .expect("test scheduler runtime starts");
-
-        let started = std::time::Instant::now();
-        assert!(vm.quiesce(), "the scheduler acknowledges quiescence");
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "future timers and idle processes are outside quiescence"
-        );
     }
 
     #[test]

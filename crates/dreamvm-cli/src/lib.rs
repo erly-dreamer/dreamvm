@@ -1828,12 +1828,7 @@ fn native_text_runtime_features() -> std::collections::BTreeSet<String> {
         ("alloc-mimalloc", cfg!(feature = "alloc-mimalloc")),
         ("embedded-elixir", cfg!(feature = "embedded-elixir")),
         ("embedded-otp", cfg!(feature = "embedded-otp")),
-        (
-            "term-heap-kernel-migration",
-            cfg!(feature = "term-heap-kernel-migration"),
-        ),
         ("test-observability", cfg!(feature = "test-observability")),
-        ("unsafe-arena", cfg!(feature = "unsafe-arena")),
         ("unsafe-jit", cfg!(feature = "unsafe-jit")),
     ]
     .into_iter()
@@ -2601,30 +2596,25 @@ fn cmd_run(
     let run_result = vm.run_scheduled_etf(&module, &function, &args);
 
     match run_result {
-        Ok(result) => {
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                match dreamvm_etf::owned_to_etf(result) {
-                    Ok(result) => {
-                        let fallback = format!("{}", erly_dialect::Dialect::Erlang.term(&result));
-                        if let Some(rendered) = result_format::pretty_format_result(
-                            &mut vm,
-                            result,
-                            code_sources.bundle.otp_archive(),
-                        ) {
-                            print!("{rendered}");
-                        } else {
-                            println!("{fallback}");
-                        }
-                        ExitCode::from(EXIT_SUCCESS)
-                    }
-                    Err(error) => {
-                        eprintln!("error: cannot format selected result: {error}");
-                        ExitCode::from(EXIT_INTERNAL)
-                    }
+        Ok(result) => match dreamvm_etf::owned_to_etf(result) {
+            Ok(result) => {
+                let fallback = format!("{}", erly_dialect::Dialect::Erlang.term(&result));
+                if let Some(rendered) = result_format::pretty_format_result(
+                    &mut vm,
+                    result,
+                    code_sources.bundle.otp_archive(),
+                ) {
+                    print!("{rendered}");
+                } else {
+                    println!("{fallback}");
                 }
+                ExitCode::from(EXIT_SUCCESS)
             }
-        }
+            Err(error) => {
+                eprintln!("error: cannot format selected result: {error}");
+                ExitCode::from(EXIT_INTERNAL)
+            }
+        },
         Err(dreamvm::VmError::UnknownModule(name)) => {
             eprintln!("error: no module named {name:?} was loaded");
             ExitCode::from(EXIT_LOAD_ERROR)
@@ -2640,12 +2630,6 @@ fn cmd_run(
         Err(dreamvm::VmError::CallError(interp_err)) => {
             use dreamvm_interp::InterpError;
             match interp_err {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                InterpError::Exception(exc) => {
-                    eprintln!("error: runtime exception: {exc:?}");
-                    ExitCode::from(EXIT_EXCEPTION)
-                }
-                #[cfg(feature = "term-heap-kernel-migration")]
                 InterpError::OwnedUncaughtException(exc) => {
                     eprintln!("error: runtime exception: {exc:?}");
                     ExitCode::from(EXIT_EXCEPTION)
@@ -2950,40 +2934,6 @@ mod unit_tests {
             dreamvm_native_code::VmNativeTextPlanError::RuntimeMismatch {
                 dimension: dreamvm_native_code::ArtifactDimensionKind::RuntimeFeatures,
             }
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn stock_cli_links_only_platform_native_services() {
-        let table = build_bif_table();
-        assert!(
-            table.lookup("Elixir.ExTokenize", "version", 0).is_none(),
-            "the Tokenboard demo BIFs belong to an explicit native assembly"
-        );
-
-        // Inventory is link-unit-wide. This unit-test binary deliberately
-        // registers `boot_action_fiber` in daemon_cmd's test module to prove
-        // synchronous boot can drive a native fiber. That registration is
-        // behind `cfg(test)` and cannot enter the stock executable.
-        let mut native_types: Vec<_> =
-            dreamvm_host_runtime::inventory::iter::<dreamvm_host_runtime::NativeChildType>()
-                .map(|registration| registration.name)
-                .collect();
-        native_types.sort_unstable();
-        assert_eq!(
-            native_types,
-            [
-                "boot_action_fiber",
-                "dreamvm_os_mon_cpu_sup",
-                "dreamvm_os_mon_disksup",
-                "dreamvm_os_mon_memsup",
-            ],
-            "the stock CLI may link platform services, but not application-specific child types"
-        );
-        assert!(
-            dreamvm_resources::build_info().is_none(),
-            "an unstamped stock CLI reports a non-generated build with no natives"
         );
     }
 

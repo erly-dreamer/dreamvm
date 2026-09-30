@@ -690,7 +690,7 @@ fn cli_dep_line(profile: ManifestRuntimeProfile) -> String {
         ""
     };
     format!(
-        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [\"term-heap-kernel-migration\", \"alloc-jemalloc\"{runtime_features}{observation_feature}] }}\n\
+        "dreamvm-cli = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-cli\", default-features = false, features = [\"alloc-jemalloc\"{runtime_features}{observation_feature}] }}\n\
          dreamvm-native-code = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm-native-code\" }}\n",
         cli_version(),
         cli_version(),
@@ -2167,7 +2167,6 @@ fn static_artifact_runtime_identity(
     }
     let mut features = std::collections::BTreeSet::from([
         "alloc-jemalloc".to_owned(),
-        "term-heap-kernel-migration".to_owned(),
     ]);
     match profile {
         ManifestRuntimeProfile::Minimal => {}
@@ -3154,10 +3153,6 @@ mod tests {
                 .lines()
                 .find(|line| line.starts_with("dreamvm-cli ="))
                 .unwrap();
-            assert!(
-                dependency.contains("\"term-heap-kernel-migration\""),
-                "{dependency}"
-            );
             assert!(!dependency.contains("\"unsafe-arena\""), "{dependency}");
             assert!(!dependency.contains("\"unsafe-jit\""), "{dependency}");
             for feature in present {

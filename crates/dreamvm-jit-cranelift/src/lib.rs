@@ -100,9 +100,7 @@ pub mod native_text_corpus_diagnostic {
                         relevant_features: NativeTextCorpusFeatureBasis {
                             unsafe_jit: cfg!(feature = "unsafe-jit"),
                             unsafe_arena: false,
-                            term_heap_kernel_migration: cfg!(
-                                feature = "term-heap-kernel-migration"
-                            ),
+                            term_heap_kernel_migration: true,
                             native_text_corpus: cfg!(feature = "native-text-corpus"),
                             test_observability: cfg!(feature = "test-observability"),
                             register_storage_tournament: false,

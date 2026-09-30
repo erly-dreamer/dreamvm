@@ -4,11 +4,17 @@ Layer: exempt (procedural macro; see ADR 0001 and `layer_excluded_crates`)
 
 `dreamvm-nif-derive` is the compile-time half of DREAM's typed Rust/BEAM
 boundary. It generates the codec implementations, typed request bindings,
-resource types, BEAM module imports, and application-environment accessors that
+resource types and BEAM module imports that
 `dreamvm-nif` and `dreamvm-native` expose at runtime.
 
 Nothing here executes in the VM. The crate produces tokens; the generated code
 runs in the consumer.
+
+Encode and Decode emit the canonical destination-neutral codec directly.
+Generated code has no owning-term branch or runtime selector. Borrowed
+DecodeRef, raw Inspect rendering, inline imports, and application-environment
+accessors are absent because their runtime APIs are absent. Service state
+inspection uses the current owned-value hook on the service itself.
 
 Bounded decoder state has the derived type's visibility so public protocol
 types expose a valid associated state through `Decode`. The generated state
@@ -18,20 +24,17 @@ stays hidden from the named application surface.
 
 Derive macros, each with a `Native*` twin:
 
-- `Encode` / `Decode` / `DecodeRef` — the term codec for structs and enums,
+- `Encode` / `Decode` - the term codec for structs and enums,
   driven by the `#[term(...)]` attribute (`tuple`, `map`, `rename`,
   `byte_list`).
-- `Inspect` — the `sys:get_state/1` view, with `#[inspect(redact)]`.
-- `Request` — links a request type to its reply through `#[reply(T)]`.
+- `Request` - links a request type to its reply through `#[reply(T)]`.
 
 Attribute macros:
 
-- `resource` — an opaque, reference-counted handle to Rust state.
-- `beam_module` — typed imports; generates the async, `_blocking`, and `_fiber`
+- `resource` - an opaque, reference-counted handle to Rust state.
+- `beam_module` - typed imports; generates the async, `_blocking`, and `_fiber`
   wrapper per `#[import]`.
-- `app_env`: typed readers over the live OTP application environment. The
-  runtime facade exports this macro only in the default owning-term
-  composition; its generated code requires that facade's app-env module.
+
 
 The `Native*` derives and the `native_*` attributes exist because a consumer
 may depend on the `dreamvm-native` SDK facade or on the component crates
