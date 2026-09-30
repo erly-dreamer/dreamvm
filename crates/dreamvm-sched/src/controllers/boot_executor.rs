@@ -1851,12 +1851,12 @@ mod tests {
         // from a background thread after a short delay so the target parks in
         // `receive ... after 60000` first -- exercising the deadline-sleep
         // block rather than finding the message already buffered on slot 0.
-        let socket_term = Term::atom(erly_symbols::Atom::from_utf8(b"race_sock").expect("atom"));
+        let socket = dreamvm_resources::Resource::new_unregistered(()).as_resource_ref();
         let (tx, rx) = channel();
         let reg = sched.socket_delivery_registry();
         let owner = target.clone();
         let id = reg
-            .register(owner.clone(), socket_term, SocketKind::Tcp)
+            .register(owner.clone(), socket, SocketKind::Tcp)
             .expect("the socket registration fits the VM-local id space");
         reg.arm(id, ActiveMode::Once, owner, Some(rx));
 
@@ -1878,10 +1878,10 @@ mod tests {
         feeder.join().expect("feeder thread");
 
         match outcome {
-            DriveOutcome::Returned(value) => match value.view() {
-                ReprView::Tuple(elems) if elems.len() == 2 && atom_str(&elems[0]) == Some("ok") => {
+            DriveOutcome::Returned(value) => match owned_tuple(&value) {
+                Some(elems) if elems.len() == 2 && etf_atom_str(&elems[0]) == Some("ok") => {
                     assert!(
-                        matches!(elems[1].view(), ReprView::Binary(b) if b == b"woke_up"),
+                        matches!(&elems[1], erly_etf::Term::Binary(b) if b == b"woke_up"),
                         "payload binary must round-trip through the socket delivery, got {:?}",
                         elems[1]
                     );
@@ -1970,7 +1970,7 @@ mod tests {
 
         match outcome {
             DriveOutcome::Returned(value) => assert_eq!(
-                atom_str(&value),
+                value.as_portable_atom().map(erly_symbols::Atom::as_str),
                 Some("done"),
                 "the napping target must run to completion"
             ),
@@ -2074,10 +2074,10 @@ mod tests {
             None,
         );
         match outcome {
-            DriveOutcome::Returned(value) => match value.view() {
-                ReprView::Tuple(elems) if elems.len() == 2 && atom_str(&elems[0]) == Some("ok") => {
+            DriveOutcome::Returned(value) => match owned_tuple(&value) {
+                Some(elems) if elems.len() == 2 && etf_atom_str(&elems[0]) == Some("ok") => {
                     assert_eq!(
-                        atom_str(&elems[1]),
+                        etf_atom_str(&elems[1]),
                         Some("woke"),
                         "the recovered receive must consume the delivered message"
                     );
@@ -2156,7 +2156,7 @@ mod tests {
         match outcome {
             DriveOutcome::Returned(value) => {
                 assert_eq!(
-                    atom_str(&value),
+                    value.as_portable_atom().map(erly_symbols::Atom::as_str),
                     Some("ok"),
                     "the `after` body must return `ok`"
                 );
@@ -2529,7 +2529,7 @@ mod tests {
             None,
         ) {
             DriveOutcome::Returned(value) => assert_eq!(
-                atom_str(&value),
+                value.as_portable_atom().map(erly_symbols::Atom::as_str),
                 Some("slept"),
                 "the receive must time out normally"
             ),
