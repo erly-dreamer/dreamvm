@@ -500,6 +500,13 @@ impl PreparedHostTerminalAttachment {
     }
 }
 
+/// Scheduler-selected lifecycle policy, independent of the external reason.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostTerminalExitPolicy {
+    Orderly,
+    UntrappableKill,
+}
+
 /// Result of selecting one live host's terminal callback.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HostTerminalSelection {
@@ -1575,6 +1582,7 @@ impl HostAttachmentStore {
         callback_reason: dreamvm_process::SelectedRustHostCallbackReason,
         attachment_reason: dreamvm_process::SelectedRustHostAttachmentReason,
         force_immediate: bool,
+        policy: HostTerminalExitPolicy,
         mark_exiting: impl FnOnce(),
     ) -> Result<HostTerminalSelection, ()> {
         if prepared.phase != PreparedHostTerminalPhase::Live
@@ -1611,7 +1619,13 @@ impl HostAttachmentStore {
             }
         };
         let callback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            host.exit_owned(callback_reason.into_owned())
+            if policy == HostTerminalExitPolicy::UntrappableKill {
+                drop(callback_reason);
+                host.kill();
+                ExitDisposition::Immediate
+            } else {
+                host.exit_owned(callback_reason.into_owned())
+            }
         }));
         let attachment_reason = attachment_reason.into_owned();
         match callback {

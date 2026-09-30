@@ -6060,6 +6060,7 @@ struct PreparedResidentTerminal {
     startup_selected: bool,
 
     force_immediate: bool,
+    host_exit_policy: crate::host_attachment::HostTerminalExitPolicy,
 
     holder_drop_panic: Option<crate::host_attachment::HostPanic>,
 
@@ -9783,6 +9784,7 @@ impl PreparedSelectedResidentTerminal {
                 callback_reason,
                 attachment_reason,
                 self.prepared.force_immediate,
+                self.prepared.host_exit_policy,
                 || {
                     debug_assert!(matches!(lease.process().status, ProcessStatus::Exiting(_)));
                 },
@@ -9915,6 +9917,11 @@ impl SelectedResidentTerminal {
     }
 
     pub(crate) fn replace_reason(&mut self, reason: ExitReason) {
+        self.prepared.host_exit_policy = if reason.is_kill() {
+            crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
+        } else {
+            crate::host_attachment::HostTerminalExitPolicy::Orderly
+        };
         self.reason = reason;
         #[cfg(feature = "beam")]
         {
@@ -10027,6 +10034,7 @@ fn prepare_resident_terminal(
         startup_selected: false,
 
         force_immediate: false,
+        host_exit_policy: crate::host_attachment::HostTerminalExitPolicy::Orderly,
 
         holder_drop_panic: None,
 
@@ -10098,6 +10106,7 @@ fn prepare_active_resident_terminal(
         startup_selected: false,
 
         force_immediate: false,
+        host_exit_policy: crate::host_attachment::HostTerminalExitPolicy::Orderly,
 
         holder_drop_panic: None,
 
@@ -50470,6 +50479,11 @@ impl ProcessKernel {
             }
         }
 
+        prepared.host_exit_policy = if reason.is_kill() {
+            crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
+        } else {
+            crate::host_attachment::HostTerminalExitPolicy::Orderly
+        };
         if let Some(key) = trace_blocked_host {
             prepared.force_immediate = reason.is_kill() || mode.force_immediate();
             lease.process_mut().transition_to_exiting(ExitStatusReason {

@@ -66,6 +66,11 @@ pub trait RustProcess: Send + Sync + 'static {
     #[doc(hidden)]
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm>;
 
+    /// Cancel hosted work for an untrappable kill without running an exit
+    /// callback. The scheduler closes the resource immediately afterward.
+    #[doc(hidden)]
+    fn handle_kill(&mut self) {}
+
     /// Called immediately before a VM-side exit tears this native process
     /// down.
     ///
@@ -75,8 +80,8 @@ pub trait RustProcess: Send + Sync + 'static {
     /// deliver the reason to their asynchronous drive task before the resource
     /// is closed. Return [`ExitDisposition::Deferred`] only when that task will
     /// queue an exit-completion effect after its cleanup has finished.
-    /// Untrappable kill and contained-panic teardown may ignore the disposition
-    /// and remove the process immediately.
+    /// Untrappable kill uses `handle_kill` instead. Contained-panic teardown
+    /// may ignore the disposition and remove the process immediately.
     /// Consume one VM-side exit reason without exposing a resident
     /// heap view or cloning its graph.
     ///

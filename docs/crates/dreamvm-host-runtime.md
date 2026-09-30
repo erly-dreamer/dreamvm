@@ -540,8 +540,9 @@ failure rather than the requested stop reason.
 An orderly exit keeps the process in `Exiting` while `terminate` runs. Cleanup
 sends, timer cancellation, the promised reply, and the final completion use one
 FIFO host-effect lane; only completion removes the pid and publishes links or
-monitors. Untrappable kill and contained-panic paths still tear down
-immediately.
+monitors. Untrappable kill cancels the shared drive task without invoking
+`terminate`; it preserves `killed` for links and monitors. Contained-panic
+paths still tear down immediately.
 `ServiceSpec::typed` describes codec-driven request, cast, and info protocols
 without changing that lifecycle. Both paths share the receive, timeout,
 hibernation, system-message, and shutdown drivers.

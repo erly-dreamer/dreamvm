@@ -78,13 +78,13 @@ pub struct SupervisedGenServer {
     /// The inbound bridge to the drive task.
     inbound_tx: UnboundedSender<GenServerInboundEvent>,
     pending: PendingMessageTracker,
-    _cancel_tx: tokio::sync::watch::Sender<()>,
+    _cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 /// The receiver half of the inbound bridge, handed to the drive task.
 struct GenServerInbound {
     rx: UnboundedReceiver<GenServerInboundEvent>,
-    cancel_rx: tokio::sync::watch::Receiver<()>,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Scheduler-to-task events. A terminal event carries the exact reason while
@@ -99,7 +99,7 @@ enum GenServerInboundEvent {
 impl SupervisedGenServer {
     fn new() -> (Self, GenServerInbound) {
         let (inbound_tx, rx) = unbounded_channel::<GenServerInboundEvent>();
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(());
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         (
             Self {
                 inbound_tx,
@@ -135,6 +135,10 @@ impl RustProcess for SupervisedGenServer {
             .inbound_tx
             .send(GenServerInboundEvent::Message(self.pending.track(msg)));
         Vec::new()
+    }
+
+    fn handle_kill(&mut self) {
+        self._cancel_tx.send_replace(true);
     }
 
     fn handle_exit_owned(&mut self, reason: dreamvm_term::OwnedTerm) -> ExitDisposition {
@@ -1073,6 +1077,7 @@ where
         "gen_server",
         exit_route,
         drive::<D>(
+            boot.inbound.cancel_rx,
             boot.inbound.rx,
             boot.wiring,
             boot.pid,
@@ -1125,7 +1130,6 @@ where
         let (mut state, init_timeout, init_continue) = match startup {
             Ok(startup) => startup,
             Err(reason) => {
-
                 let cleanup = claim_selected_init_reason(&runtime_authority, reason);
 
                 let _ = ack_tx.send(InitAck::Failed { cleanup });
@@ -1134,7 +1138,15 @@ where
         };
         D::bind_pid(&mut state, &pid);
         let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
-        let drive = drive::<D>(inbound.rx, wiring, pid, state, init_timeout, init_continue);
+        let drive = drive::<D>(
+            inbound.cancel_rx,
+            inbound.rx,
+            wiring,
+            pid,
+            state,
+            init_timeout,
+            init_continue,
+        );
         if ack_tx.send(InitAck::Ready).is_err() {
             return;
         }
@@ -1201,7 +1213,15 @@ where
             return;
         }
         let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
-        let drive = drive::<D>(inbound.rx, wiring, pid, state, Timeout::Infinity, None);
+        let drive = drive::<D>(
+            inbound.cancel_rx,
+            inbound.rx,
+            wiring,
+            pid,
+            state,
+            Timeout::Infinity,
+            None,
+        );
         if ack_tx.send(InitAck::Ready).is_err() {
             return;
         }
@@ -1217,7 +1237,7 @@ where
 }
 
 async fn await_async_owned_init<S, Fut>(
-    mut cancel_rx: tokio::sync::watch::Receiver<()>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     init: Fut,
 ) -> Option<Result<S, AsyncOwnedInitFailure>>
 where
@@ -1271,7 +1291,7 @@ fn claim_selected_init_reason<R: InitFailureReason>(
     )
 }
 
-fn init_cancelled(cancel_rx: &tokio::sync::watch::Receiver<()>) -> bool {
+fn init_cancelled(cancel_rx: &tokio::sync::watch::Receiver<bool>) -> bool {
     cancel_rx.has_changed().unwrap_or(true)
 }
 
@@ -1420,6 +1440,7 @@ where
         "gen_server",
         exit_route,
         drive_hibernating::<D>(
+            boot.inbound.cancel_rx,
             boot.inbound.rx,
             boot.wiring,
             boot.pid,
@@ -1474,7 +1495,6 @@ where
         let (mut state, init_timeout, init_continue) = match startup {
             Ok(startup) => startup,
             Err(reason) => {
-
                 let cleanup = claim_selected_init_reason(&runtime_authority, reason);
 
                 let _ = ack_tx.send(InitAck::Failed { cleanup });
@@ -1484,6 +1504,7 @@ where
         D::bind_pid(&mut state, &pid);
         let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive_hibernating::<D>(
+            inbound.cancel_rx,
             inbound.rx,
             wiring,
             pid,
@@ -1560,6 +1581,7 @@ where
         }
         let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive_hibernating::<D>(
+            inbound.cancel_rx,
             inbound.rx,
             wiring,
             pid,
@@ -1765,6 +1787,75 @@ fn run_continue_chain<G: GenServer>(
 /// supervisor dropped its sender on process exit).
 #[allow(clippy::too_many_arguments)]
 async fn drive<D: HostedDriver>(
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
+    wiring: GenServerWiring,
+    pid: DreamPid,
+    state: D::State,
+    init_timeout: Timeout,
+    init_continue: Option<EtfTerm>,
+) {
+    until_untrappable_kill(
+        cancel_rx,
+        drive_inner::<D>(inbound_rx, wiring, pid, state, init_timeout, init_continue),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_hibernating<D: HostedHibernateDriver>(
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
+    wiring: GenServerWiring,
+    pid: DreamPid,
+    state: D::State,
+    init_timeout: Timeout,
+    init_continue: Option<EtfTerm>,
+    hibernate_after: HibernateAfter,
+) {
+    until_untrappable_kill(
+        cancel_rx,
+        drive_hibernating_inner::<D>(
+            inbound_rx,
+            wiring,
+            pid,
+            state,
+            init_timeout,
+            init_continue,
+            hibernate_after,
+        ),
+    )
+    .await;
+}
+
+async fn until_untrappable_kill(
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    drive: impl std::future::Future<Output = ()>,
+) {
+    tokio::pin!(drive);
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return;
+                }
+                if changed.is_err() {
+                    // Ordinary close still consumes the exact queued exit.
+                    drive.await;
+                    return;
+                }
+            }
+            () = &mut drive => return,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_inner<D: HostedDriver>(
     mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
     wiring: GenServerWiring,
     pid: DreamPid,
@@ -1888,7 +1979,7 @@ async fn drive<D: HostedDriver>(
 /// same `terminate` path as any other stop -- so the supervisor restarts it
 /// rather than leaving a server wedged around a dormant state it cannot rebuild.
 #[allow(clippy::too_many_arguments)]
-async fn drive_hibernating<D: HostedHibernateDriver>(
+async fn drive_hibernating_inner<D: HostedHibernateDriver>(
     mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
     wiring: GenServerWiring,
     pid: DreamPid,

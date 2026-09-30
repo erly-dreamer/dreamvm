@@ -18,7 +18,8 @@ APIs and by DREAM's Rust implementations of OTP services.
 
 - `RustProcess` is the synchronous message callback. Its move-only
   `handle_message_owned` and `handle_exit_owned` callbacks pass `OwnedTerm`
-  values across the host boundary.
+  values across the host boundary. Untrappable kill selects `handle_kill`
+  instead of an orderly exit callback, then closes the same resource.
 - `spawn_rust_process` is the doc-hidden bare-table adapter for low-level
   composition and focused tests. Production scheduler roots instead use one
   typed admission that prepares the host and tracker before joining resident
