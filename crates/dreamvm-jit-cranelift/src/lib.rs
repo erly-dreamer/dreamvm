@@ -1,113 +1,21 @@
-//! Compile hot BEAM instruction sequences to native code with Cranelift.
+//! Lower validated BEAM regions into pointer-free native objects for inspection.
 //!
-//! This crate lowers supported `dreamvm_ir::DreamModule` regions with
-//! Cranelift. The default selected term profile permits safe lowering, object
-//! emission, and artifact inspection. Generated execution awaits a resident
-//! binding for the selected runtime.
+//! [`emit_static_module_artifact`] produces a closed object and manifest;
+//! [`project_static_module_aot`] reports admission and object shape. Lowering
+//! preserves canonical interpreter semantics and reduction costs, while
+//! unsupported regions return typed admission errors.
 //!
-//! ## Quick start
+//! This crate provides no generated execution entry, scheduler hook, runtime
+//! helper address table, or callable native binding. The historical
+//! `LegacyOwningAbi12` tag remains recognizable for artifact inspection and
+//! typed stale-product rejection. No replacement executable product is selected.
 //!
-//! Applications do not call this crate directly. Runtime tooling can inspect
-//! generated objects through [`emit_static_module_artifact`] and
-//! [`project_static_module_aot`]. The older owning-term profile supports a
-//! leaf-JIT hook with its explicit `unsafe-jit` feature:
-//!
-//! ```ignore
-//! // Built once per scheduler thread; the interpreter drives it as functions
-//! // cross the hotness threshold.
-//! let hook = dreamvm_jit_cranelift::leaf_jit_factory();
-//! dreamvm_interp::register_leaf_jit_factory(move || hook);
-//! ```
-//!
-//! The older owning-term profile also offers `run_or_interpret` for standalone
-//! compile-and-run tests. The default selected profile omits this
-//! schedulerless route.
-//!
-//! ## How the JIT relates to the interpreter
-//!
-//! BEAM semantics live in the interpreter (`dreamvm-interp`) and the BIF
-//! crates. The JIT does not redefine them: generated code delegates term
-//! operations and BIF dispatch to the same Rust implementations through thin
-//! shims. A generated function borrows the process's register banks, call-
-//! scoped services, and reduction budget through an ABI-headed `JitFrame`,
-//! while a separate immutable code context binds the exact module generation.
-//! Portable compound operands remain module-image coordinates during offline
-//! planning and artifact emission. Before any native binding is published,
-//! the JIT resolves them through that exact activated module. It never stores
-//! an owning term or module owner in portable artifact bytes.
-//!
-//! Compilation is a whole-region decision. A candidate is admitted only when
-//! every instruction in the region can preserve the required semantics; the
-//! cache then remembers the outcome, so a region that cannot compile is never
-//! retried on every call. The compiler combines a general dynamically typed
-//! path with selective fixnum and type-lattice fast paths.
-//!
-//! Native execution shares the interpreter's reduction budget. Acyclic regions
-//! and self-tail loops charge the standard cost along the path actually taken;
-//! recursive groups use a conservative bounded-burst estimate and stay
-//! preemptible. A pure region may restore its saved arguments and replay in the
-//! interpreter after a guard miss, while process-aware regions return an exact
-//! resume record so an already-observable effect is never repeated.
-//!
-//! ## Main entry points
-//!
-//! - In the older owning-term profile, `run_or_interpret` compiles (if needed)
-//!   and runs one function, falling back to the interpreter on any failure.
-// `leaf_jit_factory` is re-exported only under `unsafe-jit`. Linking it
-// unconditionally makes `cargo doc` on the default feature set emit
-// "unresolved link to `leaf_jit_factory`", so the bullet carries the link in
-// the build where the item exists and plain code text in the one where it
-// does not.
-#![cfg_attr(
-    feature = "unsafe-jit",
-    doc = "- [`leaf_jit_factory`] builds the per-thread hook the interpreter drives\n  (requires the `unsafe-jit` feature)."
-)]
-#![cfg_attr(
-    not(feature = "unsafe-jit"),
-    doc = "- `leaf_jit_factory` builds the per-thread hook the interpreter drives\n  (requires the `unsafe-jit` feature)."
-)]
-#![cfg_attr(
-    feature = "test-observability",
-    doc = "- [`NativeLiveCodeRecorder`] inventories exact finalized definitions\n  from observed live diagnostic compiles.\n- [`JitCodeObservation`] reports exact current compilation, text, binding,\n  cache, and duplicate-source work."
-)]
-#![cfg_attr(
-    not(feature = "test-observability"),
-    doc = "- `NativeLiveCodeRecorder` inventories exact finalized definitions\n  from observed live diagnostic compiles (requires `test-observability`).\n- `JitCodeObservation` reports exact current compilation, text, binding,\n  cache, and duplicate-source work (requires `test-observability`)."
-)]
-//! - [`JitCompiler`] lowers IR regions to Cranelift IR and native code.
-//! - [`JitCache`] maps exact module generations to compiled or
-//!   interpreter-only outcomes.
-//! - [`DispatchTable`] resolves cross-module calls through versioned slots.
-//! - [`emit_static_module_artifact`] produces the exact object and manifest
-//!   pair consumed by generated-project assembly.
-//! - [`project_static_module_aot`] exposes value-only admission and generated
-//!   object shape for maintainer analysis without publication capability.
-//! - [`NativeDiagnosticBatch`] and the observed compiler/artifact entry points
-//!   collect one exact opt-in native diagnostic without changing normal
-//!   compilation.
-//! - [`decode_static_artifact_material`] validates and reconstructs typed
-//!   runtime materials from retained object data.
-//!
-//! ## Related crates
-//!
-//! `dreamvm-interp` is the canonical executor and the fallback for anything
-//! the JIT cannot handle. `dreamvm-ir` supplies the module IR that gets
-//! compiled. `dreamvm-native-code` owns the shared native ABI this crate
-//! targets. Application authors normally reach the JIT through the
-//! `dreamvm-native` facade rather than depending on this crate directly.
-//!
-//! ## Runtime stance and safety
-//!
-//! The default selected term profile forbids unsafe code and keeps only safe
-//! lowering and artifact inspection. The older owning-term profile can enable
-//! `unsafe-jit` for raw register access and transfer of control to generated
-//! machine code. That feature cannot be combined with the selected profile.
-//! Generated code trusts validated IR and runtime-owned frame invariants; it
-//! is not a hostile-code sandbox.
+//! Portable compound operands remain module-image coordinates. Object bytes
+//! contain material and helper identities rather than process-owned addresses.
+//! The private text loader and seal evidence do not expose publication or
+//! invocation capability.
 
-// Per ADR 0009 section 4: forbid unsafe_code in the default build.
-// The `unsafe-jit` feature enables the unsafe shim implementations in
-// `shims::shims_impl`. Allowing it there keeps the unsafe blast-radius minimal.
+// The default object-lowering build forbids unsafe code.
 #![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]
 
 mod artifact_material;
@@ -320,7 +228,6 @@ pub use code_lifetime_tournament::{
 };
 #[cfg(feature = "test-observability")]
 pub use code_observation::{
-    JitCodeObservation, JitCodeObservationError, JitCodeObservationSnapshot,
     JitCompileSourceIdentity, JitCompileSourceSnapshot, JitCurrentNativeDefinitionSnapshot,
     JitCurrentNativeLayouts, JitCurrentNativeObservationError, JitCurrentNativeObservationPacket,
     JitCurrentNativeUnavailable, JitNativeFrameField, JitNativeFrameFieldStores,
@@ -337,11 +244,6 @@ pub use compiler::{
     lattice_activations, project_static_module_aot, recursive_scc_lowerings, static_artifact_key,
     static_bif_callext_lowerings, static_entry_native_attempts, static_entry_native_completions,
     static_entry_native_resumes,
-};
-#[cfg(feature = "test-observability")]
-pub use compiler::{
-    NativeLiveCodeCaptureClock, NativeLiveCodeCaptureError, NativeLiveCodeRecorder,
-    dynamic_entry_native_completions,
 };
 #[cfg(feature = "register-storage-tournament")]
 pub use register_storage_tournament::{

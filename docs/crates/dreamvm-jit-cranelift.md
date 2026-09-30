@@ -48,11 +48,11 @@ Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose
 
-`dreamvm-jit-cranelift` compiles supported `dreamvm-ir::DreamModule` regions
-to native code with Cranelift. It is an optional execution tier behind the
-interpreter, not a second definition of BEAM semantics. Unsupported code,
-failed guards, tracing and debugger work, and recoverable compiler failures all
-return to `dreamvm-interp`.
+`dreamvm-jit-cranelift` lowers supported `dreamvm-ir::DreamModule` regions
+to closed native objects with Cranelift. Admission and artifact inspection
+remain available, while executable compiler, binding, helper, and invocation
+owners are absent. BEAM semantics and reduction costs remain canonical
+interpreter definitions. Unsupported regions produce typed admission errors.
 
 Applications normally reach the JIT through `dreamvm` or the `dreamvm-native`
 runtime facade. The crate's direct API is for runtime composition, diagnostics,
@@ -85,7 +85,7 @@ It does not own:
 thread owns its hook and therefore its compiler and cache. The CLI composition
 root installs the hook factory when JIT execution is enabled.
 
-## Execution model
+## Historical artifact ABI
 
 A generated entry point has the conceptual ABI:
 

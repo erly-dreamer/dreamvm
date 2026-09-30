@@ -191,9 +191,7 @@ impl StaticArtifactProvider {
 
 /// Early catalog classification of one inert static registration.
 #[derive(Debug)]
-pub enum StaticArtifactCandidate<'a> {
-    /// Exact current key-v2/product candidate, completely validated.
-    Current(Box<ValidatedStaticArtifactRegistration<'a>>),
+pub enum StaticArtifactCandidate {
     /// Source-addressable candidate that must not enter static execution.
     Fallback {
         /// Exact raw BEAM source retained in the stable key prefix.
@@ -546,7 +544,7 @@ impl StaticArtifactRegistration {
     pub fn classify(
         &self,
         _provider: &StaticArtifactProvider,
-    ) -> Result<StaticArtifactCandidate<'_>, StaticArtifactValidationError> {
+    ) -> Result<StaticArtifactCandidate, StaticArtifactValidationError> {
         let limits = ArtifactManifestDecodeLimits::default();
         let key_bytes = ArtifactManifest::embedded_key_bytes(self.manifest, limits)
             .map_err(StaticArtifactValidationError::Manifest)?;
@@ -1018,54 +1016,6 @@ mod tests {
         .expect("candidate dimensions preserve the structural manifest")
     }
 
-    fn dimension_fallback(
-        base: &ArtifactManifest,
-        provider: &StaticArtifactProvider,
-        dimensions: ArtifactDimensions,
-    ) -> CandidateFallback {
-        const MANIFEST_KEY_LEN_OFFSET: usize = 8 + 4 + 4;
-        const MANIFEST_KEY_OFFSET: usize = MANIFEST_KEY_LEN_OFFSET + 8;
-        let key = PersistentArtifactKey::try_new(
-            dreamvm_loader::BeamSourceIdentity::RawBeam(base.key().beam()),
-            dimensions,
-        )
-        .expect("raw fixture source remains persistent");
-        let key_bytes = key.canonical_bytes();
-        let base_bytes = base.canonical_bytes();
-        let old_key_len = u64::from_le_bytes(
-            base_bytes[MANIFEST_KEY_LEN_OFFSET..MANIFEST_KEY_OFFSET]
-                .try_into()
-                .expect("manifest key length field"),
-        ) as usize;
-        let mut bytes = Vec::with_capacity(base_bytes.len() - old_key_len + key_bytes.len());
-        bytes.extend_from_slice(&base_bytes[..MANIFEST_KEY_LEN_OFFSET]);
-        bytes.extend_from_slice(&(key_bytes.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&key_bytes);
-        bytes.extend_from_slice(&base_bytes[MANIFEST_KEY_OFFSET + old_key_len..]);
-        let registration = StaticArtifactRegistration::new(
-            key.digest(),
-            Box::leak(bytes.into_boxed_slice()),
-            &[],
-            &[],
-        );
-        match registration.classify(provider) {
-            Ok(StaticArtifactCandidate::Fallback { reason, .. }) => reason,
-            other => panic!("stale dimensions must be candidate fallback, got {other:?}"),
-        }
-    }
-
-    fn assert_dimension_fallback(
-        base: &ArtifactManifest,
-        provider: &StaticArtifactProvider,
-        dimensions: ArtifactDimensions,
-        expected: ArtifactDimensionKind,
-    ) {
-        assert_eq!(
-            dimension_fallback(base, provider, dimensions),
-            CandidateFallback::DimensionMismatch { kind: expected }
-        );
-    }
-
     #[test]
     fn classification_leaves_inactive_and_unsupported_products_untouched() {
         const MANIFEST_KEY_OFFSET: usize = 8 + 4 + 4 + 8;
@@ -1117,452 +1067,33 @@ mod tests {
     }
 
     #[test]
-    fn classification_types_stale_closed_dimensions() {
-        let base = manifest();
-        let provider = provider(&base);
-        let material = StaticArtifactRegistrationPlan::from_manifest(&base).materials()[0];
-
-        let mut dimensions = base.key().dimensions().clone();
-        dimensions.target.triple = "aarch64-unknown-linux-gnu".to_owned();
-        let stale_target = manifest_with_dimensions(&base, dimensions);
-        let stale_target = registration_with_material(
-            &stale_target,
-            material.definition(),
-            material.ordinal(),
-            b"canonical material",
-        );
-        assert!(matches!(
-            stale_target.classify(&provider),
-            Ok(StaticArtifactCandidate::Fallback {
-                reason: CandidateFallback::DimensionMismatch {
-                    kind: ArtifactDimensionKind::TargetTriple,
-                },
-                ..
-            })
-        ));
-
-        let mut dimensions = base.key().dimensions().clone();
-        dimensions.compiler.backend = "another-backend".to_owned();
-        let stale_compiler = manifest_with_dimensions(&base, dimensions);
-        let stale_compiler = registration_with_material(
-            &stale_compiler,
-            material.definition(),
-            material.ordinal(),
-            b"canonical material",
-        );
-        assert!(matches!(
-            stale_compiler.classify(&provider),
-            Ok(StaticArtifactCandidate::Fallback {
-                reason: CandidateFallback::DimensionMismatch {
-                    kind: ArtifactDimensionKind::CompilerBackend,
-                },
-                ..
-            })
-        ));
-
-        let mut dimensions = base.key().dimensions().clone();
-        dimensions.codegen.optimization_level = "none".to_owned();
-        let stale_codegen = manifest_with_dimensions(&base, dimensions);
-        let stale_codegen = registration_with_material(
-            &stale_codegen,
-            material.definition(),
-            material.ordinal(),
-            b"canonical material",
-        );
-        assert!(matches!(
-            stale_codegen.classify(&provider),
-            Ok(StaticArtifactCandidate::Fallback {
-                reason: CandidateFallback::DimensionMismatch {
-                    kind: ArtifactDimensionKind::CodegenOptimizationLevel,
-                },
-                ..
-            })
-        ));
-
-        let mut dimensions = base.key().dimensions().clone();
-        dimensions.runtime.helper_abi = Fingerprint::new([0xaa; 32]);
-        let stale_runtime = manifest_with_dimensions(&base, dimensions);
-        let stale_runtime = registration_with_material(
-            &stale_runtime,
-            material.definition(),
-            material.ordinal(),
-            b"canonical material",
-        );
-        assert!(matches!(
-            stale_runtime.classify(&provider),
-            Ok(StaticArtifactCandidate::Fallback {
-                reason: CandidateFallback::DimensionMismatch {
-                    kind: ArtifactDimensionKind::RuntimeHelperAbi,
-                },
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn classification_checks_every_schema_compiler_and_runtime_axis() {
-        let base = manifest();
-        let provider = provider(&base);
-        macro_rules! check {
-            ($kind:expr, $dimensions:ident, $body:block) => {{
-                let mut $dimensions = base.key().dimensions().clone();
-                $body
-                assert_dimension_fallback(&base, &provider, $dimensions, $kind);
-            }};
-        }
-
-        let schemas = base.key().dimensions().schemas;
-        check!(ArtifactDimensionKind::ManifestSchema, dimensions, {
-            dimensions.schemas = ArtifactSchemaVersions::new(
-                schemas.manifest() + 1,
-                schemas.lowering(),
-                schemas.helper(),
-                schemas.dispatch(),
-                schemas.admission(),
-                schemas.deopt(),
-                schemas.continuation(),
-                schemas.cost(),
-            );
-        });
-        check!(ArtifactDimensionKind::LoweringSchema, dimensions, {
-            dimensions.schemas = ArtifactSchemaVersions::new(
-                schemas.manifest(),
-                schemas.lowering() + 1,
-                schemas.helper(),
-                schemas.dispatch(),
-                schemas.admission(),
-                schemas.deopt(),
-                schemas.continuation(),
-                schemas.cost(),
-            );
-        });
-        check!(ArtifactDimensionKind::HelperSchema, dimensions, {
-            dimensions.schemas = ArtifactSchemaVersions::new(
-                schemas.manifest(),
-                schemas.lowering(),
-                schemas.helper() + 1,
-                schemas.dispatch(),
-                schemas.admission(),
-                schemas.deopt(),
-                schemas.continuation(),
-                schemas.cost(),
-            );
-        });
-        check!(ArtifactDimensionKind::DispatchSchema, dimensions, {
-            dimensions.schemas = ArtifactSchemaVersions::new(
-                schemas.manifest(),
-                schemas.lowering(),
-                schemas.helper(),
-                schemas.dispatch() + 1,
-                schemas.admission(),
-                schemas.deopt(),
-                schemas.continuation(),
-                schemas.cost(),
-            );
-        });
-        check!(ArtifactDimensionKind::AdmissionSchema, dimensions, {
-            dimensions.schemas = ArtifactSchemaVersions::new(
-                schemas.manifest(),
-                schemas.lowering(),
-                schemas.helper(),
-                schemas.dispatch(),
-                schemas.admission() + 1,
-                schemas.deopt(),
-                schemas.continuation(),
-                schemas.cost(),
-            );
-        });
-        check!(ArtifactDimensionKind::DeoptSchema, dimensions, {
-            dimensions.schemas = ArtifactSchemaVersions::new(
-                schemas.manifest(),
-                schemas.lowering(),
-                schemas.helper(),
-                schemas.dispatch(),
-                schemas.admission(),
-                schemas.deopt() + 1,
-                schemas.continuation(),
-                schemas.cost(),
-            );
-        });
-        check!(ArtifactDimensionKind::ContinuationSchema, dimensions, {
-            dimensions.schemas = ArtifactSchemaVersions::new(
-                schemas.manifest(),
-                schemas.lowering(),
-                schemas.helper(),
-                schemas.dispatch(),
-                schemas.admission(),
-                schemas.deopt(),
-                schemas.continuation() + 1,
-                schemas.cost(),
-            );
-        });
-        check!(ArtifactDimensionKind::CostSchema, dimensions, {
-            dimensions.schemas = ArtifactSchemaVersions::new(
-                schemas.manifest(),
-                schemas.lowering(),
-                schemas.helper(),
-                schemas.dispatch(),
-                schemas.admission(),
-                schemas.deopt(),
-                schemas.continuation(),
-                schemas.cost() + 1,
-            );
-        });
-
-        check!(ArtifactDimensionKind::CompilerBackend, dimensions, {
-            dimensions.compiler.backend.push_str("-stale");
-        });
-        check!(ArtifactDimensionKind::CompilerVersion, dimensions, {
-            dimensions.compiler.version.push_str("-stale");
-        });
-        check!(ArtifactDimensionKind::CompilerSharedFlags, dimensions, {
-            dimensions
-                .compiler
-                .shared_flags
-                .insert("stale".to_owned(), "true".to_owned());
-        });
-
-        check!(ArtifactDimensionKind::RuntimeOtpRelease, dimensions, {
-            dimensions.runtime.otp_release.push_str("-stale");
-        });
-        check!(ArtifactDimensionKind::RuntimeProfile, dimensions, {
-            dimensions.runtime.runtime_profile.push_str("-stale");
-        });
-        check!(ArtifactDimensionKind::RuntimeArchives, dimensions, {
-            dimensions
-                .runtime
-                .runtime_archives
-                .insert("stale".to_owned(), Fingerprint::new([0x31; 32]));
-        });
-        check!(ArtifactDimensionKind::RuntimeFeatures, dimensions, {
-            dimensions.runtime.features.insert("stale".to_owned());
-        });
-        check!(ArtifactDimensionKind::RuntimeCapabilities, dimensions, {
-            dimensions.runtime.capabilities.insert("stale".to_owned());
-        });
-        check!(ArtifactDimensionKind::RuntimeHelperAbi, dimensions, {
-            dimensions.runtime.helper_abi = Fingerprint::new([0x32; 32]);
-        });
-        check!(ArtifactDimensionKind::RuntimeBifAbi, dimensions, {
-            dimensions.runtime.bif_abi = Fingerprint::new([0x33; 32]);
-        });
-    }
-
-    #[test]
-    fn provider_prefixes_reject_undersized_and_mismatched_layouts_but_accept_extensions() {
-        let manifest = manifest();
-        let material = StaticArtifactRegistrationPlan::from_manifest(&manifest).materials()[0];
-        let registration = registration_with_material(
-            &manifest,
-            material.definition(),
-            material.ordinal(),
-            b"canonical material",
-        );
-        let required = manifest.abi();
-
-        let mut undersized = provider(&manifest);
-        let runtime = required.runtime_ctx();
-        undersized.runtime_ctx = AbiHeader::new(
-            runtime.kind,
-            runtime.minimum_version,
-            AbiLayout::new(
-                runtime.minimum_layout.size() - 1,
-                runtime.minimum_layout.align(),
-            ),
-        );
-        assert!(matches!(
-            registration.classify(&undersized),
-            Ok(StaticArtifactCandidate::Fallback {
-                reason: CandidateFallback::ProviderIncompatible {
-                    reason: ArtifactProviderCompatibilityError::RuntimeCtx(
-                        AbiCompatibilityError::Layout { .. }
-                    ),
-                },
-                ..
-            })
-        ));
-
-        let mut wrong_kind = provider(&manifest);
-        let code = required.code_ctx();
-        wrong_kind.code_ctx = AbiHeader::new(
-            AbiKind::RUNTIME_CTX,
-            code.minimum_version,
-            code.minimum_layout,
-        );
-        assert!(matches!(
-            registration.classify(&wrong_kind),
-            Ok(StaticArtifactCandidate::Fallback {
-                reason: CandidateFallback::ProviderIncompatible {
-                    reason: ArtifactProviderCompatibilityError::CodeCtx(
-                        AbiCompatibilityError::Kind { .. }
-                    ),
-                },
-                ..
-            })
-        ));
-
-        let mut wrong_version = provider(&manifest);
-        let frame = required.native_frame();
-        wrong_version.native_frame = AbiHeader::new(
-            frame.kind,
-            AbiVersion::new(frame.minimum_version.major() + 1, 0),
-            frame.minimum_layout,
-        );
-        assert!(matches!(
-            registration.classify(&wrong_version),
-            Ok(StaticArtifactCandidate::Fallback {
-                reason: CandidateFallback::ProviderIncompatible {
-                    reason: ArtifactProviderCompatibilityError::NativeFrame(
-                        AbiCompatibilityError::Version { .. }
-                    ),
-                },
-                ..
-            })
-        ));
-
-        let mut extended = provider(&manifest);
-        extended.runtime_ctx = AbiHeader::new(
-            runtime.kind,
-            AbiVersion::new(
-                runtime.minimum_version.major(),
-                runtime.minimum_version.minor() + 1,
-            ),
-            AbiLayout::new(
-                runtime.minimum_layout.size() + 64,
-                runtime.minimum_layout.align() * 2,
-            ),
-        );
-        extended.code_ctx = AbiHeader::new(
-            code.kind,
-            AbiVersion::new(
-                code.minimum_version.major(),
-                code.minimum_version.minor() + 1,
-            ),
-            AbiLayout::new(
-                code.minimum_layout.size() + 64,
-                code.minimum_layout.align() * 2,
-            ),
-        );
-        extended.native_frame = AbiHeader::new(
-            frame.kind,
-            AbiVersion::new(
-                frame.minimum_version.major(),
-                frame.minimum_version.minor() + 1,
-            ),
-            AbiLayout::new(
-                frame.minimum_layout.size() + 64,
-                frame.minimum_layout.align() * 2,
-            ),
-        );
-        extended.helper_catalog = AbiVersion::new(
-            required.helper_catalog().major(),
-            required.helper_catalog().minor() + 1,
-        );
-        extended.helper_count = required.helper_count() + 1;
-        assert!(matches!(
-            registration.classify(&extended),
-            Ok(StaticArtifactCandidate::Current(_))
-        ));
-    }
-
-    #[test]
-    fn hostile_dimension_payloads_collapse_to_fixed_size_per_hook_function() {
-        const HOOKS: usize = 64;
-        const FUNCTIONS_PER_HOOK: usize = 64;
-
-        assert!(!core::mem::needs_drop::<CandidateFallback>());
-        assert!(core::mem::size_of::<CandidateFallback>() <= 128);
-
-        let base = manifest();
-        let provider = provider(&base);
-        let mut dimensions = base.key().dimensions().clone();
-        dimensions.target.triple = "x".repeat(512 * 1024);
-        let target_reason = dimension_fallback(&base, &provider, dimensions);
-        assert_eq!(
-            target_reason,
-            CandidateFallback::DimensionMismatch {
-                kind: ArtifactDimensionKind::TargetTriple,
-            }
-        );
-
-        let mut dimensions = base.key().dimensions().clone();
-        dimensions.target.isa_flags = (0..4096)
-            .map(|index| (format!("hostile-flag-{index:04}"), "x".repeat(64)))
-            .collect();
-        let map_reason = dimension_fallback(&base, &provider, dimensions);
-        assert_eq!(
-            map_reason,
-            CandidateFallback::DimensionMismatch {
-                kind: ArtifactDimensionKind::TargetIsaFlags,
-            }
-        );
-
-        let retained = [target_reason, map_reason]
-            .into_iter()
-            .cycle()
-            .take(HOOKS * FUNCTIONS_PER_HOOK)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            core::mem::size_of_val(retained.as_slice()),
-            retained.len() * core::mem::size_of::<CandidateFallback>()
-        );
-    }
-
-    #[test]
-    fn classification_keeps_exact_current_malformed_and_digest_errors_fatal() {
+    fn classification_rejects_legacy_prefix_before_linked_entry_resolution() {
         let manifest = manifest();
         let provider = provider(&manifest);
         let material = StaticArtifactRegistrationPlan::from_manifest(&manifest).materials()[0];
         let valid = registration_with_material(
-            &manifest,
-            material.definition(),
-            material.ordinal(),
-            b"canonical material",
+            &manifest, material.definition(), material.ordinal(), b"canonical material",
         );
-        assert!(matches!(
-            valid.classify(&provider),
-            Ok(StaticArtifactCandidate::Current(_))
-        ));
-
+        assert!(valid.validate().is_ok(), "passive inspection remains available");
+        assert!(matches!(valid.classify(&provider), Ok(StaticArtifactCandidate::Fallback {
+            reason: CandidateFallback::LegacyProductUnavailable, ..
+        })));
         let bytes = valid.manifest_bytes();
         let key_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
         let malformed = StaticArtifactRegistration::new(
-            manifest.artifact(),
-            Box::leak(bytes[..24 + key_len].to_vec().into_boxed_slice()),
-            &[],
-            &[],
+            manifest.artifact(), Box::leak(bytes[..24 + key_len].to_vec().into_boxed_slice()), &[], &[],
         );
-        assert!(matches!(
-            malformed.classify(&provider),
-            Err(StaticArtifactValidationError::Manifest(
-                ArtifactManifestError::Truncated
-            ))
-        ));
-
+        assert!(matches!(malformed.classify(&provider), Ok(StaticArtifactCandidate::Fallback {
+            reason: CandidateFallback::LegacyProductUnavailable, ..
+        })));
+        assert!(matches!(malformed.validate(), Err(StaticArtifactValidationError::Manifest(ArtifactManifestError::Truncated))));
         let digest_invalid = StaticArtifactRegistration::new(
-            ArtifactKeyDigest::new([0xcc; 32]),
-            valid.manifest_bytes(),
-            valid.materials(),
-            valid.entries(),
+            ArtifactKeyDigest::new([0xcc; 32]), valid.manifest_bytes(), valid.materials(), valid.entries(),
         );
-        assert!(matches!(
-            digest_invalid.classify(&provider),
-            Err(StaticArtifactValidationError::Artifact { .. })
-        ));
-
-        let inventory_invalid = StaticArtifactRegistration::new(
-            manifest.artifact(),
-            valid.manifest_bytes(),
-            valid.materials(),
-            &[],
-        );
-        assert!(matches!(
-            inventory_invalid.classify(&provider),
-            Err(StaticArtifactValidationError::EntryCount {
-                expected: 2,
-                actual: 0,
-            })
-        ));
+        assert!(matches!(digest_invalid.classify(&provider), Ok(StaticArtifactCandidate::Fallback {
+            reason: CandidateFallback::LegacyProductUnavailable, ..
+        })));
+        assert!(matches!(digest_invalid.validate(), Err(StaticArtifactValidationError::Artifact { .. })));
     }
 
     #[test]

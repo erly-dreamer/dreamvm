@@ -144,3 +144,16 @@ pub const JITFRAME_PROCESS_STEP_WAIT: u32 = 1;
 
 /// Number of X-register slots in the JIT register file.
 pub const X_REG_COUNT: usize = 1024;
+
+/// Historical Y-register scratch geometry used by object inspection.
+pub(crate) const LEGACY_Y_STACK_WORDS: usize = 256;
+/// Historical continuation scratch geometry used by object inspection.
+pub(crate) const LEGACY_CONT_STACK_WORDS: usize = 8192;
+
+/// Portable location described by one historical fused-recursion continuation.
+#[derive(Debug, Clone)]
+pub(crate) struct LegacyRecursionSite {
+    pub(crate) id: usize,
+    pub(crate) resume_ip: usize,
+    pub(crate) y_len: usize,
+}
