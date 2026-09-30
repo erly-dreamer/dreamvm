@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwner};
-use dreamvm_term::{ErasedResource, Pid, ResourceRef, RegionSetNumber};
+use dreamvm_term::{ErasedResource, Pid, RegionSetNumber, ResourceRef};
 
 // ---------------------------------------------------------------------------
 // PrimFileHandle
@@ -110,7 +110,10 @@ impl PrimFileHandle {
         Some(Arc::new(Self {
             state,
             sequential_readable,
-            read_state: Mutex::new(SelectedReadState { ahead: read_ahead, buffer: Vec::new() }),
+            read_state: Mutex::new(SelectedReadState {
+                ahead: read_ahead,
+                buffer: Vec::new(),
+            }),
             controller,
             _owner_hook: owner_hook,
         }))
@@ -320,8 +323,16 @@ pub(crate) struct SelectedOpenModes {
 
 impl Default for SelectedOpenModes {
     fn default() -> Self {
-        Self { read_ahead: Some(RegionSetNumber::Small(0)), read: false, write: false,
-            append: false, exclusive: false, sync: false, directory: false, skip_type_check: false }
+        Self {
+            read_ahead: Some(RegionSetNumber::Small(0)),
+            read: false,
+            write: false,
+            append: false,
+            exclusive: false,
+            sync: false,
+            directory: false,
+            skip_type_check: false,
+        }
     }
 }
 
@@ -393,7 +404,9 @@ pub(crate) fn selected_open(
     if !proper_modes {
         return FileTrapTerminal::RaiseBuildFdDataFunctionClause;
     }
-    let Some(handle) = PrimFileHandle::new(file, sequential_readable, modes.read_ahead, Some(owner)) else {
+    let Some(handle) =
+        PrimFileHandle::new(file, sequential_readable, modes.read_ahead, Some(owner))
+    else {
         return FileTrapTerminal::Return(crate::reply::selected_error_posix(PosixError::Einval));
     };
     if cancel.is_cancelled() {
@@ -421,7 +434,9 @@ pub(crate) fn selected_handle_io(
     use crate::trap::{FileReply, FileTrapTerminal};
     use std::io::{ErrorKind, Write};
     let reply = match request {
-        SelectedHandleRequest::Read(handle, size) => return selected_read(&handle, Some(size), &token),
+        SelectedHandleRequest::Read(handle, size) => {
+            return selected_read(&handle, Some(size), &token);
+        }
         SelectedHandleRequest::ReadLine(handle) => return selected_read(&handle, None, &token),
         SelectedHandleRequest::Close(handle) => {
             if token.is_cancelled() {
@@ -439,13 +454,19 @@ pub(crate) fn selected_handle_io(
                     PosixError::Einval,
                 ));
             };
-            let mut state = handle.read_state.lock().expect("file read state lock poisoned");
+            let mut state = handle
+                .read_state
+                .lock()
+                .expect("file read state lock poisoned");
             if !state.buffer.is_empty() {
                 use std::io::{Seek, SeekFrom};
-                let offset = i64::try_from(state.buffer.len()).expect("read buffer fits host offset");
+                let offset =
+                    i64::try_from(state.buffer.len()).expect("read buffer fits host offset");
                 state.buffer.clear();
                 if let Err(error) = file.seek(SeekFrom::Current(-offset)) {
-                    return FileTrapTerminal::Return(crate::reply::selected_error_posix(io_error_to_posix(&error)));
+                    return FileTrapTerminal::Return(crate::reply::selected_error_posix(
+                        io_error_to_posix(&error),
+                    ));
                 }
             }
             let mut remainder = bytes.as_slice();
@@ -472,4 +493,156 @@ pub(crate) fn selected_handle_io(
         }
     };
     FileTrapTerminal::Return(reply)
+}
+
+fn selected_read(
+    handle: &PrimFileHandle,
+    request: Option<Option<RegionSetNumber>>,
+    cancel: &dreamvm_resources::CancelToken,
+) -> crate::trap::FileTrapTerminal {
+    use crate::trap::{FileReply, FileTrapTerminal};
+    use num_traits::ToPrimitive;
+    let reply = |value| FileTrapTerminal::Return(value);
+    let mut guard = handle.file_ref().lock().expect("file read lock poisoned");
+    let mut state = handle
+        .read_state
+        .lock()
+        .expect("file read state lock poisoned");
+    if !handle.sequential_readable() {
+        return reply(FileReply::error_named("ebadf"));
+    }
+    let take = |buffer: &mut Vec<u8>, count: usize| -> Result<Vec<u8>, ()> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(count).map_err(|_| ())?;
+        bytes.extend(buffer.drain(..count));
+        Ok(bytes)
+    };
+    let integer = |number: &RegionSetNumber| -> Option<num_bigint::BigInt> {
+        match number {
+            RegionSetNumber::Small(value) => Some((*value).into()),
+            RegionSetNumber::BigInt(value) => Some(value.clone()),
+            RegionSetNumber::Float(_) => None,
+        }
+    };
+    let read_block = |file: &mut File, size: i64| -> Result<Vec<u8>, PosixError> {
+        use std::io::{ErrorKind, Read};
+        let size = usize::try_from(size).map_err(|_| PosixError::Einval)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| PosixError::Enomem)?;
+        bytes.resize(size, 0);
+        let mut filled = 0;
+        while filled < size {
+            if cancel.is_cancelled() {
+                return Err(PosixError::Einval);
+            }
+            match file.read(&mut bytes[filled..]) {
+                Ok(0) => break,
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(io_error_to_posix(&error)),
+            }
+        }
+        bytes.truncate(filled);
+        Ok(bytes)
+    };
+    if let Some(size) = request {
+        let count = size.as_ref().and_then(integer);
+        if let Some(count) = &count {
+            if *count <= num_bigint::BigInt::from(state.buffer.len()) {
+                let Some(count) = count.to_usize() else {
+                    return reply(FileReply::error_named("badarg"));
+                };
+                return match take(&mut state.buffer, count) {
+                    Ok(bytes) => reply(FileReply::ok_value(FileReply::binary(bytes))),
+                    Err(()) => reply(FileReply::error_named("enomem")),
+                };
+            }
+        } else if let Some(RegionSetNumber::Float(value)) = size.as_ref() {
+            if *value <= state.buffer.len() as f64 {
+                return reply(FileReply::error_named("badarg"));
+            }
+        }
+        // OTP consumes buffered bytes before evaluating the next native size.
+        let mut bytes = std::mem::take(&mut state.buffer);
+        let Some(size) = size else {
+            return FileTrapTerminal::RaiseBadarith;
+        };
+        let Some(ahead) = state.ahead.as_ref() else {
+            return FileTrapTerminal::RaiseBadarith;
+        };
+        let Some(file) = guard.as_mut() else {
+            return reply(FileReply::error_named("einval"));
+        };
+        let Some(count) = integer(&size) else {
+            return reply(FileReply::error_named("einval"));
+        };
+        let Some(ahead) = integer(ahead) else {
+            return reply(FileReply::error_named("einval"));
+        };
+        let remaining = count - num_bigint::BigInt::from(bytes.len());
+        let Some(block_size) = (ahead + &remaining).to_i64().filter(|size| *size >= 0) else {
+            return reply(FileReply::error_named("einval"));
+        };
+        let data = match read_block(file, block_size) {
+            Ok(bytes) => bytes,
+            Err(error) => return reply(crate::reply::selected_error_posix(error)),
+        };
+        if bytes.is_empty() && data.is_empty() {
+            return reply(FileReply::atom("eof"));
+        }
+        let count = remaining.to_usize().unwrap_or(usize::MAX).min(data.len());
+        if bytes.try_reserve_exact(count).is_err() {
+            return reply(FileReply::error_named("enomem"));
+        }
+        bytes.extend_from_slice(&data[..count]);
+        state.buffer = data;
+        state.buffer.drain(..count);
+        return reply(FileReply::ok_value(FileReply::binary(bytes)));
+    }
+    loop {
+        if let Some(lf) = state.buffer.iter().position(|byte| *byte == b'\n') {
+            return match take(&mut state.buffer, lf + 1) {
+                Ok(mut bytes) => {
+                    if lf > 0 && bytes[lf - 1] == b'\r' {
+                        bytes.remove(lf - 1);
+                    }
+                    reply(FileReply::ok_value(FileReply::binary(bytes)))
+                }
+                Err(()) => reply(FileReply::error_named("enomem")),
+            };
+        }
+        let Some(file) = guard.as_mut() else {
+            return reply(FileReply::error_named("einval"));
+        };
+        let block_size = match state.ahead.as_ref() {
+            Some(RegionSetNumber::Float(value)) if *value <= 256.0 => 256,
+            Some(number) => match integer(number) {
+                Some(value) => match value.max(256.into()).to_i64() {
+                    Some(size) => size,
+                    None => return reply(FileReply::error_named("einval")),
+                },
+                None => return reply(FileReply::error_named("einval")),
+            },
+            None => return reply(FileReply::error_named("badarg")),
+        };
+        let data = match read_block(file, block_size) {
+            Ok(bytes) => bytes,
+            Err(error) => return reply(crate::reply::selected_error_posix(error)),
+        };
+        if data.is_empty() {
+            return if state.buffer.is_empty() {
+                reply(FileReply::atom("eof"))
+            } else {
+                reply(FileReply::ok_value(FileReply::binary(std::mem::take(
+                    &mut state.buffer,
+                ))))
+            };
+        }
+        if state.buffer.try_reserve_exact(data.len()).is_err() {
+            return reply(FileReply::error_named("enomem"));
+        }
+        state.buffer.extend(data);
+    }
 }

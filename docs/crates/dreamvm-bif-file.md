@@ -547,3 +547,11 @@ integer tails. Close, write, and owner-down cleanup serialize on the descriptor'
 existing pending-close mutex. The improper open-mode terminal carries the
 `prim_file:build_fd_data/5` synthetic frame through the existing owned-exception
 cohort boundary. Sequential read and read-ahead buffer closure remains pending.
+
+Sequential selected reads retain read-ahead bytes inside the existing
+descriptor resource. `read/2` consumes buffered bytes before requesting the
+remaining native read; `read_line/1` retains the suffix and translates CRLF
+only on a complete line. Buffer-only reads remain available after native
+close, as in the pinned `prim_file` wrapper. Writes restore the logical
+position before replacing cached bytes. Malformed-read exception frame
+validation remains part of the integrated closeout.

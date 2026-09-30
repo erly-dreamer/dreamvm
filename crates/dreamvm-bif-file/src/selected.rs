@@ -202,7 +202,10 @@ impl PathCollector {
                         continue;
                     }
                     if let Some(atom) = context.atom_identity(self.root)? {
-                        if matches!(self.policy, PathPolicy::Open(_) | PathPolicy::SetCwd(_) | PathPolicy::Mutation(_)) {
+                        if matches!(
+                            self.policy,
+                            PathPolicy::Open(_) | PathPolicy::SetCwd(_) | PathPolicy::Mutation(_)
+                        ) {
                             context.release_root(self.root)?;
                             self.phase = PathPhase::Done;
                             return Ok(PathCollection::Invalid);
@@ -274,8 +277,11 @@ impl PathCollector {
                             }
                             YieldingListCell::Cons { head } => {
                                 let codepoint = context.small_integer(head)?;
-                                if codepoint.is_none() && matches!(self.policy, PathPolicy::Open(_)) {
-                                    self.parents.try_reserve(1).map_err(|_| YieldingResumeFailure::Allocation)?;
+                                if codepoint.is_none() && matches!(self.policy, PathPolicy::Open(_))
+                                {
+                                    self.parents
+                                        .try_reserve(1)
+                                        .map_err(|_| YieldingResumeFailure::Allocation)?;
                                     self.parents.push(self.root);
                                     self.root = head;
                                     continue;
@@ -1399,7 +1405,9 @@ impl ByteCollector {
     ) -> Result<(), YieldingResumeFailure> {
         for piece in self.stack.drain(..) {
             let root = match piece {
-                BytePiece::Value(root) | BytePiece::ListTail(root) | BytePiece::Binary { root, .. } => root,
+                BytePiece::Value(root)
+                | BytePiece::ListTail(root)
+                | BytePiece::Binary { root, .. } => root,
             };
             context.release_root(root)?;
         }
@@ -1458,7 +1466,9 @@ fn descriptor(
     let valid = context
         .atom_identity(tag)?
         .is_some_and(|atom| atom.as_str() == "file_descriptor")
-        && context.atom_identity(module)?.is_some_and(|atom| atom.as_str() == "prim_file");
+        && context
+            .atom_identity(module)?
+            .is_some_and(|atom| atom.as_str() == "prim_file");
     let reference = if valid {
         context.resource_ref(data)?
     } else {
@@ -2372,21 +2382,34 @@ struct OpenSeed {
 }
 
 impl YieldingBifSeed for OpenSeed {
-    fn root_seed_count(&self) -> usize { 2 }
+    fn root_seed_count(&self) -> usize {
+        2
+    }
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
         (index < 2).then_some(YieldingRootSeed::Argument(index))
     }
-    fn bind(self: Box<Self>, roots: &[YieldingRootId], snapshots: &[dreamvm_error::YieldingMapSnapshotId])
-        -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
-        let [path, modes] = roots else { return Err(YieldingResumeFailure::InvalidRoot); };
-        if !snapshots.is_empty() { return Err(YieldingResumeFailure::InvalidRoot); }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [path, modes] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
         Ok(Box::new(OpenContinuation {
-            owner: Some(self.owner), path: {
+            owner: Some(self.owner),
+            path: {
                 let mut collector = PathCollector::for_mutation(*path, self.encoding);
                 collector.policy = PathPolicy::Open(self.encoding);
                 collector
             },
-            collected_path: None, modes: *modes, flags: Default::default(), seen_mode: false,
+            collected_path: None,
+            modes: *modes,
+            flags: Default::default(),
+            seen_mode: false,
         }))
     }
 }
@@ -2401,29 +2424,43 @@ struct OpenContinuation {
 }
 
 impl YieldingBifContinuation for OpenContinuation {
-    fn resume(&mut self, context: &mut YieldingResumeContext<'_>)
-        -> Result<YieldingBifStep, YieldingResumeFailure> {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         if self.collected_path.is_none() {
             match self.path.resume(context)? {
                 PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
-                PathCollection::Invalid => return finish_reply(context, FileReply::error_named("badarg")),
-                PathCollection::Untranslatable => return finish_reply(context, FileReply::error_named("no_translation")),
+                PathCollection::Invalid => {
+                    return finish_reply(context, FileReply::error_named("badarg"));
+                }
+                PathCollection::Untranslatable => {
+                    return finish_reply(context, FileReply::error_named("no_translation"));
+                }
                 PathCollection::Complete(path) => self.collected_path = Some(path),
             }
         }
         let mut proper = None;
         for _ in 0..LIST_SLICE {
             match context.pop_list_root(self.modes)? {
-                YieldingListCell::Nil => { proper = Some(true); break; }
+                YieldingListCell::Nil => {
+                    proper = Some(true);
+                    break;
+                }
                 YieldingListCell::Improper => {
-                    if !self.seen_mode { return finish_reply(context, FileReply::error_named("badarg")); }
-                    proper = Some(false); break;
+                    if !self.seen_mode {
+                        return finish_reply(context, FileReply::error_named("badarg"));
+                    }
+                    proper = Some(false);
+                    break;
                 }
                 YieldingListCell::Cons { head } => {
                     self.seen_mode = true;
                     if let Some(atom) = context.atom_identity(head)? {
                         match atom.as_str() {
-                            "read_ahead" => self.flags.read_ahead = Some(RegionSetNumber::Small(64 * 1024)),
+                            "read_ahead" => {
+                                self.flags.read_ahead = Some(RegionSetNumber::Small(64 * 1024))
+                            }
                             "read" => self.flags.read = true,
                             "write" => self.flags.write = true,
                             "append" => self.flags.append = true,
@@ -2431,13 +2468,16 @@ impl YieldingBifContinuation for OpenContinuation {
                             "sync" => self.flags.sync = true,
                             "directory" => self.flags.directory = true,
                             "skip_type_check" => self.flags.skip_type_check = true,
-                            _ => {},
+                            _ => {}
                         }
                     }
                     if context.tuple_arity(head)? == Some(2) {
                         let tag = context.retain_tuple_element(head, 0)?;
                         let value = context.retain_tuple_element(head, 1)?;
-                        if context.atom_identity(tag)?.is_some_and(|atom| atom.as_str() == "read_ahead") {
+                        if context
+                            .atom_identity(tag)?
+                            .is_some_and(|atom| atom.as_str() == "read_ahead")
+                        {
                             self.flags.read_ahead = context.number(value)?;
                         }
                         context.release_root(tag)?;
@@ -2447,17 +2487,28 @@ impl YieldingBifContinuation for OpenContinuation {
                 }
             }
         }
-        let Some(proper) = proper else { return Ok(YieldingBifStep::Yielded { reductions: 1 }); };
+        let Some(proper) = proper else {
+            return Ok(YieldingBifStep::Yielded { reductions: 1 });
+        };
         context.release_root(self.modes)?;
-        let path = self.collected_path.take().ok_or(YieldingResumeFailure::InvalidRoot)?;
-        let owner = self.owner.take().ok_or(YieldingResumeFailure::InvalidRoot)?;
+        let path = self
+            .collected_path
+            .take()
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
+        let owner = self
+            .owner
+            .take()
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
         let flags = std::mem::take(&mut self.flags);
         match trap_blocking_resume_future_with(
             move |token| crate::handles::selected_open(&path, flags, proper, owner, &token),
             file_resume_recipe,
             || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
         ) {
-            Ok(future) => Ok(YieldingBifStep::Trap { future, reductions: 1 }),
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
             Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
                 context.raise_system_limit()?;
                 Ok(YieldingBifStep::Complete { reductions: 1 })
@@ -2468,38 +2519,82 @@ impl YieldingBifContinuation for OpenContinuation {
 
 /// Open a raw file owned by the calling process on the dirty-I/O pool.
 /// The descriptor retains the controlling identity and closes on owner death.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "open", arity = 2,
-    cost = 5, charge_owner = "continuation", wants_process = true)]
-pub fn prim_file_open_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>,
-    _: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> NativeOutcome<'call> {
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "open",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_open_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
     if process.current_pid() != Some(caller) {
-        return call.raise(ExceptionSpec::RustPanic).expect("open caller terminal");
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("open caller terminal");
     }
     let owner = match dreamvm_resources::ResourceOwner::current() {
-        Ok(owner) if owner.pid().exact_local_identity_key() == caller.exact_local_identity_key() => owner,
-        _ => return call.raise(ExceptionSpec::RustPanic).expect("open owner terminal"),
+        Ok(owner)
+            if owner.pid().exact_local_identity_key() == caller.exact_local_identity_key() =>
+        {
+            owner
+        }
+        _ => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("open owner terminal");
+        }
     };
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(OpenSeed {
-        owner, encoding: crate::encoding::resolve_native_name_encoding(),
+        owner,
+        encoding: crate::encoding::resolve_native_name_encoding(),
     }))
 }
 
 #[derive(Clone, Copy)]
-enum HandleOperation { Close, Write }
+enum HandleOperation {
+    Close,
+    Write,
+    Read,
+    ReadLine,
+}
 
-struct HandleSeed { operation: HandleOperation, owner: Pid }
+struct HandleSeed {
+    operation: HandleOperation,
+    owner: Pid,
+}
 
 impl YieldingBifSeed for HandleSeed {
-    fn root_seed_count(&self) -> usize { match self.operation { HandleOperation::Close => 1, HandleOperation::Write => 2 } }
+    fn root_seed_count(&self) -> usize {
+        match self.operation {
+            HandleOperation::Close | HandleOperation::ReadLine => 1,
+            HandleOperation::Write | HandleOperation::Read => 2,
+        }
+    }
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
         (index < self.root_seed_count()).then_some(YieldingRootSeed::Argument(index))
     }
-    fn bind(self: Box<Self>, roots: &[YieldingRootId], snapshots: &[dreamvm_error::YieldingMapSnapshotId])
-        -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
-        if roots.len() != self.root_seed_count() || !snapshots.is_empty() { return Err(YieldingResumeFailure::InvalidRoot); }
-        Ok(Box::new(HandleContinuation { operation: self.operation, owner: self.owner,
-            descriptor: Some(roots[0]), handle: None,
-            bytes: roots.get(1).copied().map(ByteCollector::new),
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if roots.len() != self.root_seed_count() || !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(HandleContinuation {
+            operation: self.operation,
+            owner: self.owner,
+            descriptor: Some(roots[0]),
+            handle: None,
+            bytes: matches!(self.operation, HandleOperation::Write)
+                .then(|| ByteCollector::new(roots[1])),
+            size: matches!(self.operation, HandleOperation::Read).then(|| roots[1]),
         }))
     }
 }
@@ -2510,10 +2605,14 @@ struct HandleContinuation {
     descriptor: Option<YieldingRootId>,
     handle: Option<std::sync::Arc<crate::handles::PrimFileHandle>>,
     bytes: Option<ByteCollector>,
+    size: Option<YieldingRootId>,
 }
 
 impl YieldingBifContinuation for HandleContinuation {
-    fn resume(&mut self, context: &mut YieldingResumeContext<'_>) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         if let Some(root) = self.descriptor.take() {
             self.handle = Some(match descriptor(context, root, Some(&self.owner))? {
                 Ok(handle) => handle,
@@ -2529,17 +2628,35 @@ impl YieldingBifContinuation for HandleContinuation {
                 }
                 ByteCollection::Complete(bytes) => bytes,
             }
-        } else { Vec::new() };
-        let handle = self.handle.take().ok_or(YieldingResumeFailure::InvalidRoot)?;
+        } else {
+            Vec::new()
+        };
+        let handle = self
+            .handle
+            .take()
+            .ok_or(YieldingResumeFailure::InvalidRoot)?;
+        let size = if let Some(root) = self.size.take() {
+            let size = context.number(root)?;
+            context.release_root(root)?;
+            size
+        } else {
+            None
+        };
         let request = match self.operation {
+            HandleOperation::Read => crate::handles::SelectedHandleRequest::Read(handle, size),
+            HandleOperation::ReadLine => crate::handles::SelectedHandleRequest::ReadLine(handle),
             HandleOperation::Close => crate::handles::SelectedHandleRequest::Close(handle),
             HandleOperation::Write => crate::handles::SelectedHandleRequest::Write(handle, bytes),
         };
         match trap_blocking_resume_future_with(
-            move |token| crate::handles::selected_handle_io(request, token), file_resume_recipe,
+            move |token| crate::handles::selected_handle_io(request, token),
+            file_resume_recipe,
             || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
         ) {
-            Ok(future) => Ok(YieldingBifStep::Trap { future, reductions: 1 }),
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
             Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
                 context.raise_system_limit()?;
                 Ok(YieldingBifStep::Complete { reductions: 1 })
@@ -2548,26 +2665,91 @@ impl YieldingBifContinuation for HandleContinuation {
     }
 }
 
-fn start_handle<'call>(operation: HandleOperation, caller: &Pid, call: &mut NativeCall<'call>,
-    process: &mut ProcessBifContext<'_>) -> NativeOutcome<'call> {
+fn start_handle<'call>(
+    operation: HandleOperation,
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
     if process.current_pid() != Some(caller) {
-        return call.raise(ExceptionSpec::RustPanic).expect("file caller terminal");
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("file caller terminal");
     }
-    NativeOutcome::YieldingBifStart(YieldingBifStart::new(HandleSeed { operation, owner: caller.clone() }))
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(HandleSeed {
+        operation,
+        owner: caller.clone(),
+    }))
 }
 
 /// Close the descriptor on the dirty-I/O pool under its controlling identity.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "close", arity = 1,
-    cost = 5, charge_owner = "continuation", wants_process = true)]
-pub fn prim_file_close_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>,
-    _: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> NativeOutcome<'call> {
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "close",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_close_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
     start_handle(HandleOperation::Close, caller, call, process)
 }
 
 /// Write rooted iodata through the descriptor's existing resource owner.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "write", arity = 2,
-    cost = 5, charge_owner = "continuation", wants_process = true)]
-pub fn prim_file_write_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>,
-    _: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> NativeOutcome<'call> {
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "write",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_write_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
     start_handle(HandleOperation::Write, caller, call, process)
+}
+
+/// Read through the descriptor's existing sequential read-ahead state.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_read_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::Read, caller, call, process)
+}
+
+/// Read a line, retaining unread bytes in the same descriptor owner.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_line",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn prim_file_read_line_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    start_handle(HandleOperation::ReadLine, caller, call, process)
 }
