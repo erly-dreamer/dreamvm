@@ -1098,7 +1098,8 @@ fn boot_applications(
     let atoms = scheduler.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms)
         .map_err(|source| BootError::from(BeamBootError::from_kernel_application(source)))?;
-    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
+    let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms)
+        .map_err(|source| BootError::from(BeamBootError::from_kernel_application(source)))?;
 
     let atom = |name: &str| {
         Atom::from_utf8(name.as_bytes()).map_err(|source| {

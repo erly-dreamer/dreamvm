@@ -39,7 +39,7 @@ use erly_node_substrate::GenCallTag;
 use erly_node_substrate::{
     GenCallEnvelope, NodeSubstrate, SubstrateEvent, TimerError, classify_system_message,
 };
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Atom;
 use futures_util::FutureExt;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};

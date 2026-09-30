@@ -246,12 +246,11 @@ Generic `Node` and `ProcessHandle` send and cast payloads must implement
 semantic until the scheduler constructs the destination-local message or
 gen-cast envelope.
 
-All four owned-send methods use the same destination resolution and VM
-identity admission as generic sends. Portable values and existing external
-identities may cross VMs. An internal pid, port, or reference from a different
-non-distributed VM returns `SendError::Transfer`; a handle from another VM
-returns `SendError::Destination`. Same-VM binary and resource backing stays
-shared. These checks happen before the operation is queued.
+All four owned-send methods use the same destination resolution as generic
+sends. A process handle from another VM returns `SendError::Destination`.
+The message remains an immutable semantic source until the owning scheduler
+constructs it for the destination. Same-VM binary and resource backing stays
+shared. Success confirms queue acceptance, rather than encoding or delivery.
 
 An off-VM send has no application process waiting for a reply. DREAM still
 uses its VM-owned synthetic host pid where BEAM tracing or a distribution

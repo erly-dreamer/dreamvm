@@ -26,22 +26,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_fiber::{Fiber, FiberBuild, FiberFuture};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_fiber::{FiberOutcome, exit_outcome, normal_result_term};
 
 use crate::RuntimeHostEffects;
 use crate::node::{ProcessHandle, SpawnError, VmScopeId};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_messaging::SelectedDeliveryProgress;
-use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Sig,
     classify_scoped,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_nif::OwnedDecodeCapacityRequest;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_nif::encode_owned_to_term;
+
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 #[cfg(test)]
 use dreamvm_node_substrate::HostOpSender;
@@ -52,8 +48,7 @@ use dreamvm_node_substrate::{
 use dreamvm_node_substrate::{
     SelectedHostSendPreparation, SelectedHostSendSource, SelectedNativeExitSource,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ExitReason;
+
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PendingWorkLimits, SpawnOpts};
 use dreamvm_resources::ResourceOwner;
 use dreamvm_rust_process::RustProcess;
@@ -62,20 +57,13 @@ use dreamvm_sched::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTermRoleSelectionRejection;
-use dreamvm_term::{
-    OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term, next_ref_counter, ref_counter_words,
-};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
+
 use erly_symbols::{Atom, NodeName};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::gen_supervisor_host::{ChildFactory, PlannedChild, StartedChild};
-
-/// A body's boxed async closure: `FnOnce(AsyncCtx) -> impl Future`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) type AsyncBody = Box<
-    dyn FnOnce(AsyncCtx) -> Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>> + Send,
->;
 
 /// A selected async body returns one rootless scheduler-buildable terminal.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -87,90 +75,15 @@ pub(crate) type AsyncBody = Box<
         + Send,
 >;
 
-/// A body's boxed blocking closure: `FnOnce(ThreadCtx) -> Result<(), ExitReason>`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) type ThreadBody = Box<dyn FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send>;
-
 /// A selected thread body returns one rootless scheduler-buildable terminal.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) type ThreadBody =
     Box<dyn FnOnce(ThreadCtx) -> Result<(), SelectedNativeExitSource> + Send>;
 
-/// A fiber body's boxed closure: `FnOnce(&mut Fiber) -> Result<(), ExitReason>`
-/// The body's argument is `&mut Fiber`;
-/// it waits on its mailbox with the `Fiber` receive verbs (`recv` / `recv_timeout`
-/// / `recv_refs` / `sleep`) and returns `Result<(), ExitReason>` -- the
-/// closure's return is the process-owned exit reason.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) type FiberBody =
-    Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send>;
-
 /// A selected fiber body returns one rootless scheduler-buildable terminal.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) type FiberBody =
     Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), SelectedNativeExitSource> + Send>;
-
-// ---------------------------------------------------------------------------
-// ExitReason ergonomics: add constructors to the existing type rather than
-// forking it.
-// ---------------------------------------------------------------------------
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod sealed_exit_reason {
-    /// Seals [`super::ExitReasonExt`]: it is sugar over the concrete
-    /// [`ExitReason`](dreamvm_process::ExitReason), never a generic extension
-    /// point. Nothing consumes it generically, so a downstream impl could not
-    /// be called through it -- sealing says so at the type level instead of
-    /// leaving a trap.
-    pub trait Sealed {}
-    impl Sealed for dreamvm_process::ExitReason {}
-}
-
-/// Convenient [`ExitReason`] constructors for native process bodies.
-///
-/// With this extension trait in scope, a body may return
-/// `Err(ExitReason::shutdown("reason"))` or
-/// `Err(ExitReason::stop("reason"))` without constructing raw terms.
-///
-/// Sealed: implemented for `ExitReason` and nothing else.
-///
-/// **Stability: experimental.** The constructors may change before 1.0.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub trait ExitReasonExt: sealed_exit_reason::Sealed {
-    /// `{shutdown, Reason}` -- the supervisor-honoured graceful stop
-    /// (`:transient` restart reads it exactly as an Elixir child's).
-    fn shutdown(reason: impl Encode) -> Self;
-    /// An arbitrary abnormal reason term (the general let-it-crash exit).
-    fn stop(reason: impl Encode) -> Self;
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl ExitReasonExt for ExitReason {
-    fn shutdown(reason: impl Encode) -> Self {
-        let inner = OffHeapTerm::detach(&dreamvm_nif::encode_owned_to_term(reason)).into_term();
-        let tup = Term::tuple2(Term::atom(Atom::known("shutdown")), inner);
-        ExitReason::Abnormal(OffHeapTerm::detach(&tup).into_term())
-    }
-
-    fn stop(reason: impl Encode) -> Self {
-        ExitReason::Abnormal(
-            OffHeapTerm::detach(&dreamvm_nif::encode_owned_to_term(reason)).into_term(),
-        )
-    }
-}
-
-/// Detach an [`ExitReason`] into the public owned term shared by the init-ACK
-/// and process-exit paths. The two sentinels map to their message atoms
-/// (`normal` / `killed`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn exit_reason_to_owned(r: ExitReason) -> OwnedTerm {
-    let term = match r {
-        ExitReason::Normal => Term::atom(Atom::known("normal")),
-        ExitReason::Kill => Term::atom(Atom::known("killed")),
-        ExitReason::Abnormal(t) => t,
-    };
-    OwnedTerm::from_raw(&term)
-}
 
 // ---------------------------------------------------------------------------
 // The init handshake
@@ -185,8 +98,6 @@ pub(crate) enum InitAck {
     /// distinguished from a running child that crashed (`proc_lib`'s
     /// init-failure-vs-crash distinction). `reason` is the exact BEAM reason.
     Failed {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        reason: OwnedTerm,
         cleanup: Option<dreamvm_sched::StartupCloseClaim>,
     },
     /// The Rust body constructor or body panicked before initialization.
@@ -244,28 +155,6 @@ impl AckLatch {
         false
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn fail_initialization(&self, reason: OwnedTerm) -> bool {
-        let Some(runtime) = self.runtime.get() else {
-            return false;
-        };
-        let Some(tx) = self.sender.lock().expect("ack latch poisoned").take() else {
-            return false;
-        };
-        let cleanup = runtime
-            .fail_initialization_claim(ExitReason::from_exit_term(reason.clone().into_raw()));
-        let selected = cleanup.is_some();
-        match tx {
-            InitAckSender::Blocking(tx) => {
-                let _ = tx.send(InitAck::Failed { reason, cleanup });
-            }
-            InitAckSender::Async(tx) => {
-                let _ = tx.send(InitAck::Failed { reason, cleanup });
-            }
-        }
-        selected
-    }
-
     #[cfg(feature = "term-heap-kernel-migration")]
     fn fail_initialization(
         &self,
@@ -299,28 +188,6 @@ impl AckLatch {
             }
         }
         Ok(())
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn fail_factory(&self, message: String) -> bool {
-        let Some(runtime) = self.runtime.get() else {
-            return false;
-        };
-        let Some(tx) = self.sender.lock().expect("ack latch poisoned").take() else {
-            return false;
-        };
-        let reason = dreamvm_resources::rust_panic_reason(&message);
-        let cleanup = runtime.fail_initialization_claim(ExitReason::from_exit_term(reason));
-        let selected = cleanup.is_some();
-        match tx {
-            InitAckSender::Blocking(tx) => {
-                let _ = tx.send(InitAck::FactoryPanicked { message, cleanup });
-            }
-            InitAckSender::Async(tx) => {
-                let _ = tx.send(InitAck::FactoryPanicked { message, cleanup });
-            }
-        }
-        selected
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -399,8 +266,6 @@ impl AckLatch {
 // The task-is-pid bridge
 // ---------------------------------------------------------------------------
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type TaskBridgePayload = OffHeapTerm;
 #[cfg(feature = "term-heap-kernel-migration")]
 type TaskBridgePayload = OwnedTerm;
 
@@ -516,27 +381,6 @@ impl RustProcess for TaskBridge {
         Some(self.pending.clone())
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn handle_message(&mut self, msg: Term) -> Vec<Term> {
-        let msg = OffHeapTerm::detach(&msg);
-        // A send failure means the task/thread already ended; drop the message
-        // (the same fail-quiet the gen_server bridge uses).
-        match &mut self.home {
-            TaskBridgeHome::Async(tx) => {
-                let _ = tx.send(self.pending.track(msg));
-            }
-            TaskBridgeHome::Thread(tx) => {
-                // `handle_message` holds `&mut self`, so reach the sender through
-                // the mutable borrow without locking.
-                let _ = tx
-                    .get_mut()
-                    .expect("thread bridge poisoned")
-                    .send(self.pending.track(msg));
-            }
-        }
-        Vec::new()
-    }
-
     #[cfg(feature = "term-heap-kernel-migration")]
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let pending = self.pending.track(msg);
@@ -562,26 +406,6 @@ pub(crate) fn fresh_process_ref(
     identity_domain
         .mint_ref(words)
         .expect("fresh process monitor ref uses valid words")
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn timer_dest_to_term(
-    identity_domain: &dreamvm_term::VmIdentityDomain,
-    live_node: &NodeName,
-    dest: impl IntoDest,
-) -> Result<Term, ProcessEffectError> {
-    match dest.into_dest() {
-        Dest::Pid(pid) => {
-            if pid.local_parts(identity_domain).is_none() {
-                return Err(ProcessEffectError::RemoteUnsupported);
-            }
-            Ok(Term::pid(pid))
-        }
-        Dest::Name(name) => Ok(Term::atom(name)),
-        Dest::NameOnNode(name, node) if &node == live_node => Ok(Term::atom(name)),
-        Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
-        Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
-    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -635,14 +459,6 @@ struct TimerArmCancellationGuard {
 }
 
 impl TimerArmCancellationGuard {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn new(host_op_tx: RuntimeHostEffects, reference: DreamRef) -> Self {
-        Self {
-            host_op_tx,
-            reference: Some(reference),
-        }
-    }
-
     #[cfg(feature = "term-heap-kernel-migration")]
     fn new(host_op_tx: RuntimeHostEffects, subject: DreamPid, reference: DreamRef) -> Self {
         Self {
@@ -662,11 +478,7 @@ impl Drop for TimerArmCancellationGuard {
         let Some(reference) = self.reference.take() else {
             return;
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _ = self.host_op_tx.send(HostOp::CancelNativeTimer {
-            ref_: reference,
-            ack: None,
-        });
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _ = self.host_op_tx.send_selected_native_timer_access(
             self.subject.clone(),
@@ -1138,7 +950,7 @@ mod async_effect_cancellation_tests {
             } => {
                 assert_eq!(queued_from, from);
                 assert_eq!(queued_to, target);
-                assert_eq!(reason.into_term(), Term::int(42));
+                assert!(!reason.is_normal());
                 ack.complete(Ok(ProcessEffectOutcome::Done));
             }
             other => panic!("expected exit signal, got {other:?}"),
@@ -1196,41 +1008,6 @@ mod async_effect_cancellation_tests {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn dropped_node_snapshot_future_keeps_events_typed() {
-        let TestContext {
-            mut ctx,
-            inbound,
-            host_ops,
-            ..
-        } = test_context("nodes-cancel@localhost");
-
-        let mut subscribe = Box::pin(ctx.monitor_nodes());
-        let mut task_context = Context::from_waker(Waker::noop());
-        assert!(matches!(
-            subscribe.as_mut().poll(&mut task_context),
-            Poll::Pending
-        ));
-        assert!(matches!(
-            host_ops.recv().expect("queued node subscription"),
-            HostOp::MonitorNodes { .. }
-        ));
-        drop(subscribe);
-
-        let event = Term::tuple2(
-            Term::atom(Atom::known("nodeup")),
-            Term::atom(Atom::from_utf8(b"peer@localhost").expect("valid peer atom")),
-        );
-        inbound
-            .send(PendingMessageTracker::new().track(OffHeapTerm::detach(&event)))
-            .expect("queue node event");
-        match ctx.try_recv::<u64>().expect("queued typed node event") {
-            Delivery::NodeUp { node, .. } => assert_eq!(node.as_str(), "peer@localhost"),
-            other => panic!("expected typed nodeup after snapshot cancellation, got {other:?}"),
-        }
-    }
-
     #[test]
     fn failed_node_subscription_enqueue_restores_decode_mask() {
         let TestContext {
@@ -1246,44 +1023,6 @@ mod async_effect_cancellation_tests {
         ));
         drop(subscribe);
         assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
-    }
-
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    #[test]
-    fn dropped_signal_subscription_future_keeps_events_typed() {
-        let TestContext {
-            mut ctx,
-            inbound,
-            host_ops,
-            ..
-        } = test_context("signal-cancel@localhost");
-
-        let mut subscribe = Box::pin(ctx.trap_signal(Sig::Term));
-        let mut task_context = Context::from_waker(Waker::noop());
-        assert!(matches!(
-            subscribe.as_mut().poll(&mut task_context),
-            Poll::Pending
-        ));
-        match host_ops.recv().expect("queued signal subscription") {
-            HostOp::TrapSignal { signal, ack, .. } => {
-                assert_eq!(signal, Sig::Term);
-                ack.complete(Ok(ProcessEffectOutcome::Done));
-            }
-            other => panic!("expected signal subscription, got {other:?}"),
-        }
-        drop(subscribe);
-
-        let event = Term::tuple2(
-            Term::atom(Atom::known("notify")),
-            Term::atom(Atom::known("sigterm")),
-        );
-        inbound
-            .send(PendingMessageTracker::new().track(OffHeapTerm::detach(&event)))
-            .expect("queue signal event");
-        assert!(matches!(
-            ctx.try_recv::<u64>().expect("queued typed signal event"),
-            Delivery::Signal(Sig::Term)
-        ));
     }
 
     #[cfg(feature = "beam")]
@@ -1345,44 +1084,6 @@ where
                 ProcessEffectError::VmStopped
             });
     }
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        host_op_tx
-            .send(HostOp::Send {
-                from: from.clone(),
-                dest,
-                msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
-            })
-            .map_err(|_| ProcessEffectError::VmStopped)
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn send_from_process_home(
-    from: &DreamPid,
-    host_op_tx: &RuntimeHostEffects,
-    dest: impl IntoDest,
-    msg: impl Encode,
-) -> Result<(), ProcessEffectError> {
-    let dest = match dest.into_dest() {
-        Dest::Pid(pid) if pid.local_parts(host_op_tx.identity_domain()).is_some() => {
-            SendDest::LocalPid(pid)
-        }
-        Dest::Pid(pid) => SendDest::RemotePid(pid),
-        Dest::Name(name) => SendDest::LocalName(name),
-        Dest::NameOnNode(name, node) if node == host_op_tx.live_node() => SendDest::LocalName(name),
-        Dest::NameOnNode(name, node) => SendDest::RemoteName { node, name },
-        Dest::Global(_) | Dest::Via(..) => {
-            return Err(ProcessEffectError::UnroutableDestination);
-        }
-    };
-    host_op_tx
-        .send(HostOp::Send {
-            from: from.clone(),
-            dest,
-            msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
-        })
-        .map_err(|_| ProcessEffectError::VmStopped)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1402,24 +1103,7 @@ where
         value,
     )
     .map_err(|failure| ProcessEffectError::ReplyScope(failure.error))?;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let (target, msg) = into_scoped_reply_parts(reply_to, host_op_tx.reply_scope(), value)
-        .map_err(ProcessEffectError::ReplyScope)?;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let dest = match target {
-        ReplyTarget::Pid(pid) if pid.local_parts(host_op_tx.identity_domain()).is_some() => {
-            SendDest::LocalPid(pid)
-        }
-        ReplyTarget::Pid(pid) => SendDest::RemotePid(pid),
-        ReplyTarget::Alias(alias_ref)
-            if alias_ref
-                .local_parts(host_op_tx.identity_domain())
-                .is_some() =>
-        {
-            SendDest::LocalAliasRef { alias_ref }
-        }
-        ReplyTarget::Alias(alias_ref) => SendDest::AliasRef { alias_ref },
-    };
+
     #[cfg(feature = "term-heap-kernel-migration")]
     {
         return host_op_tx
@@ -1429,48 +1113,6 @@ where
                 ProcessEffectError::VmStopped
             });
     }
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        host_op_tx
-            .send(HostOp::Send {
-                from: from.clone(),
-                dest,
-                msg: OffHeapTerm::detach(&msg),
-            })
-            .map_err(|_| ProcessEffectError::VmStopped)
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn reply_from_process_home(
-    from: &DreamPid,
-    host_op_tx: &RuntimeHostEffects,
-    reply_to: ReplyTo,
-    value: impl Encode,
-) -> Result<(), ProcessEffectError> {
-    let (target, msg) = into_scoped_reply_parts(reply_to, host_op_tx.reply_scope(), value)
-        .map_err(ProcessEffectError::ReplyScope)?;
-    let dest = match target {
-        ReplyTarget::Pid(pid) if pid.local_parts(host_op_tx.identity_domain()).is_some() => {
-            SendDest::LocalPid(pid)
-        }
-        ReplyTarget::Pid(pid) => SendDest::RemotePid(pid),
-        ReplyTarget::Alias(alias_ref)
-            if alias_ref
-                .local_parts(host_op_tx.identity_domain())
-                .is_some() =>
-        {
-            SendDest::LocalAliasRef { alias_ref }
-        }
-        ReplyTarget::Alias(alias_ref) => SendDest::AliasRef { alias_ref },
-    };
-    host_op_tx
-        .send(HostOp::Send {
-            from: from.clone(),
-            dest,
-            msg: OffHeapTerm::detach(&msg),
-        })
-        .map_err(|_| ProcessEffectError::VmStopped)
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,21 +1183,6 @@ impl AsyncCtx {
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
 
-    /// Send a typed message to a pid or registered name.
-    ///
-    /// This has OTP `!` semantics: the message is fire-and-forget, and sending
-    /// to a pid that has already exited still succeeds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError::UnroutableDestination`] for a `global` or
-    /// `via` destination. Returns [`ProcessEffectError::VmStopped`] if the VM
-    /// stops before the send can be queued.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send(&self, dest: impl IntoDest, msg: impl Encode) -> Result<(), ProcessEffectError> {
-        send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
-    }
-
     /// Answer a received gen call as this process.
     ///
     /// The reply follows the caller's pid or alias route and has ordinary OTP
@@ -1582,48 +1209,6 @@ impl AsyncCtx {
         reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
     }
 
-    /// Answer a received gen call as this process.
-    ///
-    /// The reply follows the caller's pid or alias route and consumes the
-    /// one-shot reply capability.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError::VmStopped`] when the VM stops before the
-    /// reply can be queued.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn reply(&self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
-        reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
-    }
-
-    /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
-    ///
-    /// The scheduler uses millisecond precision. A nonzero fractional
-    /// millisecond rounds up, so the timer never fires earlier than requested.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError::RemoteUnsupported`] if `dest` resolves to
-    /// a non-local pid, or to a `{name, node}` pair naming a node other than
-    /// this one. Returns [`ProcessEffectError::UnroutableDestination`] for a
-    /// `global` or `via` destination. Returns
-    /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer can
-    /// be armed or the arm acknowledged.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping this future before it returns does not arm the timer. The poll
-    /// that returns the reference queues its commit before completing.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn start_timer(
-        &mut self,
-        dest: impl IntoDest,
-        delay: Duration,
-        msg: impl Encode,
-    ) -> Result<DreamRef, ProcessEffectError> {
-        self.arm_timer(dest, delay, msg, true).await
-    }
-
     /// Arm a selected one-shot timer from a scheduler-prepared message source.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub async fn start_timer<T>(
@@ -1638,33 +1223,6 @@ impl AsyncCtx {
         self.arm_timer(dest, delay, msg, true).await
     }
 
-    /// Arm a one-shot timer that delivers the bare encoded message.
-    ///
-    /// The scheduler uses millisecond precision. A nonzero fractional
-    /// millisecond rounds up, so the timer never fires earlier than requested.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`Self::start_timer`]: [`ProcessEffectError::RemoteUnsupported`]
-    /// for a non-local or other-node destination,
-    /// [`ProcessEffectError::UnroutableDestination`] for `global` or `via`, and
-    /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer is
-    /// armed and acknowledged.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping this future before it returns does not arm the timer. The poll
-    /// that returns the reference queues its commit before completing.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn send_after(
-        &mut self,
-        dest: impl IntoDest,
-        delay: Duration,
-        msg: impl Encode,
-    ) -> Result<DreamRef, ProcessEffectError> {
-        self.arm_timer(dest, delay, msg, false).await
-    }
-
     /// Arm a selected one-shot timer which delivers the bare message.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub async fn send_after<T>(
@@ -1677,48 +1235,6 @@ impl AsyncCtx {
         T: Encode + Send + 'static,
     {
         self.arm_timer(dest, delay, msg, false).await
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    async fn arm_timer(
-        &mut self,
-        dest: impl IntoDest,
-        delay: Duration,
-        msg: impl Encode,
-        wrapped: bool,
-    ) -> Result<DreamRef, ProcessEffectError> {
-        let dest = OffHeapTerm::detach(&timer_dest_to_term(
-            self.host_op_tx.identity_domain(),
-            &self.host_op_tx.live_node(),
-            dest,
-        )?);
-        let reference = fresh_process_ref(self.host_op_tx.identity_domain());
-        let (ack, rx) = ProcessEffectAck::channel();
-        self.host_op_tx
-            .send(HostOp::ArmNativeTimer {
-                ref_: reference.clone(),
-                dest,
-                after_ms: duration_to_relative_ms(delay),
-                msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
-                wrapped,
-                deferred: true,
-                ack: Some(ack),
-            })
-            .map_err(|_| ProcessEffectError::VmStopped)?;
-        let mut cancellation_guard =
-            TimerArmCancellationGuard::new(self.host_op_tx.clone(), reference.clone());
-        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
-            ProcessEffectOutcome::Done => {
-                self.host_op_tx
-                    .send(HostOp::CommitNativeTimer {
-                        ref_: reference.clone(),
-                    })
-                    .map_err(|_| ProcessEffectError::VmStopped)?;
-                cancellation_guard.disarm();
-                Ok(reference)
-            }
-            other => unreachable!("arm timer returned {other:?}"),
-        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1807,35 +1323,6 @@ impl AsyncCtx {
         timer: &DreamRef,
     ) -> Result<Option<Duration>, ProcessEffectError> {
         self.access_timer(timer, false).await
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    async fn access_timer(
-        &mut self,
-        timer: &DreamRef,
-        cancel: bool,
-    ) -> Result<Option<Duration>, ProcessEffectError> {
-        let (ack, rx) = ProcessEffectAck::channel();
-        let op = if cancel {
-            HostOp::CancelNativeTimer {
-                ref_: timer.clone(),
-                ack: Some(ack),
-            }
-        } else {
-            HostOp::ReadNativeTimer {
-                ref_: timer.clone(),
-                ack,
-            }
-        };
-        self.host_op_tx
-            .send(op)
-            .map_err(|_| ProcessEffectError::VmStopped)?;
-        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
-            ProcessEffectOutcome::TimerAccess(remaining) => {
-                Ok(remaining.map(Duration::from_millis))
-            }
-            other => unreachable!("timer access returned {other:?}"),
-        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1998,75 +1485,6 @@ impl AsyncCtx {
                 ProcessEffectOutcome::ExitAccepted { fatal_self: false } => Ok(()),
                 other => unreachable!("exit returned {other:?}"),
             };
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let reason = OffHeapTerm::detach(&encode_owned_to_term(reason));
-            let fatal_self_exit = target == self.pid
-                && (ExitReason::from_exit_term(reason.clone().into_term()).is_kill()
-                    || !self.trap_exit);
-            let self_exit_term = fatal_self_exit.then(|| reason.clone());
-            let (ack, rx) = ProcessEffectAck::channel();
-            self.host_op_tx
-                .send(HostOp::Exit {
-                    from: self.pid.clone(),
-                    to: target,
-                    reason,
-                    ack: Some(ack),
-                })
-                .map_err(|_| ProcessEffectError::VmStopped)?;
-            match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
-                ProcessEffectOutcome::Done if fatal_self_exit => raise_process_home_self_exit(
-                    self_exit_term.expect("fatal self exit retains its reason"),
-                ),
-                ProcessEffectOutcome::Done => Ok(()),
-                other => unreachable!("exit returned {other:?}"),
-            }
-        }
-    }
-
-    /// Send an `exit/2`-style signal to `target`.
-    ///
-    /// A missing local pid is a successful no-op. A fatal self-exit unwinds
-    /// the body only after the scheduler acknowledges the signal.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError::ProcessGone`],
-    /// [`ProcessEffectError::RemoteUnsupported`], or
-    /// [`ProcessEffectError::VmStopped`] when the corresponding scheduler
-    /// boundary rejects or cannot acknowledge the signal.
-    ///
-    /// # Panics
-    ///
-    /// A fatal self-exit uses a private unwind that the process drive loop
-    /// converts into the ordinary process terminal.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn exit(
-        &mut self,
-        target: DreamPid,
-        reason: impl Encode,
-    ) -> Result<(), ProcessEffectError> {
-        let reason = OffHeapTerm::detach(&encode_owned_to_term(reason));
-        let fatal_self_exit = target == self.pid
-            && (ExitReason::from_exit_term(reason.clone().into_term()).is_kill()
-                || !self.trap_exit);
-        let self_exit_term = fatal_self_exit.then(|| reason.clone());
-        let (ack, rx) = ProcessEffectAck::channel();
-        self.host_op_tx
-            .send(HostOp::Exit {
-                from: self.pid.clone(),
-                to: target,
-                reason,
-                ack: Some(ack),
-            })
-            .map_err(|_| ProcessEffectError::VmStopped)?;
-        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
-            ProcessEffectOutcome::Done if fatal_self_exit => raise_process_home_self_exit(
-                self_exit_term.expect("fatal self exit retains its reason"),
-            ),
-            ProcessEffectOutcome::Done => Ok(()),
-            other => unreachable!("exit returned {other:?}"),
         }
     }
 
@@ -2262,15 +1680,7 @@ impl AsyncCtx {
     /// unchanged; a later receive can still consume the next message.
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let raw = self.inbound.recv().await?.into_inner();
-            Some(classify_scoped::<T>(
-                OwnedTerm::from_off_heap(raw),
-                self.kernel_mask,
-                self.host_op_tx.reply_scope(),
-            ))
-        }
+
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let source = self.inbound.recv().await?.into_inner();
@@ -2302,18 +1712,7 @@ impl AsyncCtx {
         timeout: Duration,
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            match tokio::time::timeout(timeout, self.inbound.recv()).await {
-                Ok(Some(raw)) => Ok(classify_scoped::<T>(
-                    OwnedTerm::from_off_heap(raw.into_inner()),
-                    self.kernel_mask,
-                    self.host_op_tx.reply_scope(),
-                )),
-                Ok(None) => Err(RecvTimeout::Closed),
-                Err(_) => Err(RecvTimeout::Timeout),
-            }
-        }
+
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let source = match tokio::time::timeout(timeout, self.inbound.recv()).await {
@@ -2342,20 +1741,7 @@ impl AsyncCtx {
     /// Returns [`TryRecvError::Closed`] if the mailbox channel has closed.
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            match self.inbound.try_recv() {
-                Ok(raw) => Ok(classify_scoped::<T>(
-                    OwnedTerm::from_off_heap(raw.into_inner()),
-                    self.kernel_mask,
-                    self.host_op_tx.reply_scope(),
-                )),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    Err(TryRecvError::Closed)
-                }
-            }
-        }
+
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let source = match self.inbound.try_recv() {
@@ -2489,21 +1875,6 @@ impl ThreadCtx {
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
 
-    /// Send a typed message to a pid or registered name.
-    ///
-    /// This has OTP `!` semantics: the message is fire-and-forget, and sending
-    /// to a pid that has already exited still succeeds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError::UnroutableDestination`] for a `global` or
-    /// `via` destination. Returns [`ProcessEffectError::VmStopped`] if the VM
-    /// stops before the send can be queued.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send(&self, dest: impl IntoDest, msg: impl Encode) -> Result<(), ProcessEffectError> {
-        send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
-    }
-
     /// Answer a received gen call as this process.
     ///
     /// The reply follows the caller's pid or alias route and has ordinary OTP
@@ -2530,43 +1901,6 @@ impl ThreadCtx {
         reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
     }
 
-    /// Answer a received gen call as this process.
-    ///
-    /// The reply follows the caller's pid or alias route and consumes the
-    /// one-shot reply capability.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError::VmStopped`] when the VM stops before the
-    /// reply can be queued.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn reply(&self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
-        reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
-    }
-
-    /// Arm a one-shot timer that delivers `{timeout, Ref, msg}`.
-    ///
-    /// The scheduler uses millisecond precision. A nonzero fractional
-    /// millisecond rounds up, so the timer never fires earlier than requested.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError::RemoteUnsupported`] if `dest` resolves to
-    /// a non-local pid, or to a `{name, node}` pair naming a node other than
-    /// this one. Returns [`ProcessEffectError::UnroutableDestination`] for a
-    /// `global` or `via` destination. Returns
-    /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer can
-    /// be armed or the arm acknowledged.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn start_timer(
-        &mut self,
-        dest: impl IntoDest,
-        delay: Duration,
-        msg: impl Encode,
-    ) -> Result<DreamRef, ProcessEffectError> {
-        self.arm_timer(dest, delay, msg, true)
-    }
-
     /// Arm a selected one-shot timer from a scheduler-prepared message source.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn start_timer<T>(
@@ -2581,28 +1915,6 @@ impl ThreadCtx {
         self.arm_timer(dest, delay, msg, true)
     }
 
-    /// Arm a one-shot timer that delivers the bare encoded message.
-    ///
-    /// The scheduler uses millisecond precision. A nonzero fractional
-    /// millisecond rounds up, so the timer never fires earlier than requested.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`Self::start_timer`]: [`ProcessEffectError::RemoteUnsupported`]
-    /// for a non-local or other-node destination,
-    /// [`ProcessEffectError::UnroutableDestination`] for `global` or `via`, and
-    /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer is
-    /// armed and acknowledged.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send_after(
-        &mut self,
-        dest: impl IntoDest,
-        delay: Duration,
-        msg: impl Encode,
-    ) -> Result<DreamRef, ProcessEffectError> {
-        self.arm_timer(dest, delay, msg, false)
-    }
-
     /// Arm a selected one-shot timer which delivers the bare message.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_after<T>(
@@ -2615,41 +1927,6 @@ impl ThreadCtx {
         T: Encode + Send + 'static,
     {
         self.arm_timer(dest, delay, msg, false)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn arm_timer(
-        &mut self,
-        dest: impl IntoDest,
-        delay: Duration,
-        msg: impl Encode,
-        wrapped: bool,
-    ) -> Result<DreamRef, ProcessEffectError> {
-        let dest = timer_dest_to_term(
-            self.host_op_tx.identity_domain(),
-            &self.host_op_tx.live_node(),
-            dest,
-        )?;
-        let reference = fresh_process_ref(self.host_op_tx.identity_domain());
-        let (ack, rx) = ProcessEffectAck::channel();
-        self.host_op_tx
-            .send(HostOp::ArmNativeTimer {
-                ref_: reference.clone(),
-                dest: OffHeapTerm::detach(&dest),
-                after_ms: duration_to_relative_ms(delay),
-                msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
-                wrapped,
-                deferred: false,
-                ack: Some(ack),
-            })
-            .map_err(|_| ProcessEffectError::VmStopped)?;
-        match rx
-            .blocking_recv()
-            .map_err(|_| ProcessEffectError::VmStopped)??
-        {
-            ProcessEffectOutcome::Done => Ok(reference),
-            other => unreachable!("arm timer returned {other:?}"),
-        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2716,38 +1993,6 @@ impl ThreadCtx {
     /// is not an error: it resolves to `Ok(None)`.
     pub fn read_timer(&mut self, timer: &DreamRef) -> Result<Option<Duration>, ProcessEffectError> {
         self.access_timer(timer, false)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn access_timer(
-        &mut self,
-        timer: &DreamRef,
-        cancel: bool,
-    ) -> Result<Option<Duration>, ProcessEffectError> {
-        let (ack, rx) = ProcessEffectAck::channel();
-        let op = if cancel {
-            HostOp::CancelNativeTimer {
-                ref_: timer.clone(),
-                ack: Some(ack),
-            }
-        } else {
-            HostOp::ReadNativeTimer {
-                ref_: timer.clone(),
-                ack,
-            }
-        };
-        self.host_op_tx
-            .send(op)
-            .map_err(|_| ProcessEffectError::VmStopped)?;
-        match rx
-            .blocking_recv()
-            .map_err(|_| ProcessEffectError::VmStopped)??
-        {
-            ProcessEffectOutcome::TimerAccess(remaining) => {
-                Ok(remaining.map(Duration::from_millis))
-            }
-            other => unreachable!("timer access returned {other:?}"),
-        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2893,81 +2138,6 @@ impl ThreadCtx {
                 other => unreachable!("exit returned {other:?}"),
             };
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let reason = OffHeapTerm::detach(&encode_owned_to_term(reason));
-            let fatal_self_exit = target == self.pid
-                && (ExitReason::from_exit_term(reason.clone().into_term()).is_kill()
-                    || !self.trap_exit);
-            let self_exit_term = fatal_self_exit.then(|| reason.clone());
-            let (ack, rx) = ProcessEffectAck::channel();
-            self.host_op_tx
-                .send(HostOp::Exit {
-                    from: self.pid.clone(),
-                    to: target,
-                    reason,
-                    ack: Some(ack),
-                })
-                .map_err(|_| ProcessEffectError::VmStopped)?;
-            match rx
-                .blocking_recv()
-                .map_err(|_| ProcessEffectError::VmStopped)??
-            {
-                ProcessEffectOutcome::Done if fatal_self_exit => raise_process_home_self_exit(
-                    self_exit_term.expect("fatal self exit retains its reason"),
-                ),
-                ProcessEffectOutcome::Done => Ok(()),
-                other => unreachable!("exit returned {other:?}"),
-            }
-        }
-    }
-
-    /// Send an `exit/2`-style signal to `target`.
-    ///
-    /// A missing local pid is a successful no-op. A fatal self-exit unwinds
-    /// the body only after the scheduler acknowledges the signal.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessEffectError::ProcessGone`],
-    /// [`ProcessEffectError::RemoteUnsupported`], or
-    /// [`ProcessEffectError::VmStopped`] when the corresponding scheduler
-    /// boundary rejects or cannot acknowledge the signal.
-    ///
-    /// # Panics
-    ///
-    /// A fatal self-exit uses a private unwind that the process drive loop
-    /// converts into the ordinary process terminal.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn exit(
-        &mut self,
-        target: DreamPid,
-        reason: impl Encode,
-    ) -> Result<(), ProcessEffectError> {
-        let reason = OffHeapTerm::detach(&encode_owned_to_term(reason));
-        let fatal_self_exit = target == self.pid
-            && (ExitReason::from_exit_term(reason.clone().into_term()).is_kill()
-                || !self.trap_exit);
-        let self_exit_term = fatal_self_exit.then(|| reason.clone());
-        let (ack, rx) = ProcessEffectAck::channel();
-        self.host_op_tx
-            .send(HostOp::Exit {
-                from: self.pid.clone(),
-                to: target,
-                reason,
-                ack: Some(ack),
-            })
-            .map_err(|_| ProcessEffectError::VmStopped)?;
-        match rx
-            .blocking_recv()
-            .map_err(|_| ProcessEffectError::VmStopped)??
-        {
-            ProcessEffectOutcome::Done if fatal_self_exit => raise_process_home_self_exit(
-                self_exit_term.expect("fatal self exit retains its reason"),
-            ),
-            ProcessEffectOutcome::Done => Ok(()),
-            other => unreachable!("exit returned {other:?}"),
-        }
     }
 
     /// Monitor a process.
@@ -3112,15 +2282,7 @@ impl ThreadCtx {
     /// promptly.
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let raw = self.inbound.recv().ok()?.into_inner();
-            Some(classify_scoped::<T>(
-                OwnedTerm::from_off_heap(raw),
-                self.kernel_mask,
-                self.host_op_tx.reply_scope(),
-            ))
-        }
+
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let source = self.inbound.recv().ok()?.into_inner();
@@ -3145,18 +2307,7 @@ impl ThreadCtx {
     /// Returns [`TryRecvError::Closed`] if the mailbox channel has closed.
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            match self.inbound.try_recv() {
-                Ok(raw) => Ok(classify_scoped::<T>(
-                    OwnedTerm::from_off_heap(raw.into_inner()),
-                    self.kernel_mask,
-                    self.host_op_tx.reply_scope(),
-                )),
-                Err(std::sync::mpsc::TryRecvError::Empty) => Err(TryRecvError::Empty),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
-            }
-        }
+
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let source = match self.inbound.try_recv() {
@@ -3187,18 +2338,7 @@ impl ThreadCtx {
         timeout: Duration,
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            match self.inbound.recv_timeout(timeout) {
-                Ok(raw) => Ok(classify_scoped::<T>(
-                    OwnedTerm::from_off_heap(raw.into_inner()),
-                    self.kernel_mask,
-                    self.host_op_tx.reply_scope(),
-                )),
-                Err(RecvTimeoutError::Timeout) => Err(RecvTimeout::Timeout),
-                Err(RecvTimeoutError::Disconnected) => Err(RecvTimeout::Closed),
-            }
-        }
+
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let source = match self.inbound.recv_timeout(timeout) {
@@ -3219,9 +2359,6 @@ impl ThreadCtx {
 // The async drive + finalize
 // ---------------------------------------------------------------------------
 
-/// A tier body's terminal fault (an `Err` return or a caught panic).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type NativeBodyExitSource = ExitReason;
 #[cfg(feature = "term-heap-kernel-migration")]
 type NativeBodyExitSource = SelectedNativeExitSource;
 
@@ -3235,15 +2372,6 @@ enum TaskFault {
 /// Private unwind payload that makes a fatal async or thread self-exit a
 /// terminal body boundary. The supported catch points translate it to an
 /// ordinary process exit instead of `{rust_panic, _}`.
-#[derive(Debug)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct ProcessHomeSelfExit(OffHeapTerm);
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn raise_process_home_self_exit(reason: OffHeapTerm) -> ! {
-    std::panic::resume_unwind(Box::new(ProcessHomeSelfExit(reason)))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 struct SelectedNativeSelfExit;
@@ -3262,51 +2390,6 @@ fn task_fault_from_panic(payload: Box<dyn std::any::Any + Send>) -> TaskFault {
                 dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned(),
             ),
         };
-    }
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    match payload.downcast::<ProcessHomeSelfExit>() {
-        Ok(exit) => TaskFault::Exit(ExitReason::from_exit_term(exit.0.into_term())),
-        Err(payload) => TaskFault::Panic(
-            dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned(),
-        ),
-    }
-}
-
-/// Select the one post-ready process exit, or consume a pre-ready failure.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn select_terminal_reason(
-    outcome: Result<(), TaskFault>,
-    latch: &AckLatch,
-    service: &str,
-) -> Option<Option<OffHeapTerm>> {
-    match outcome {
-        Ok(()) => {
-            // Completion acks init success (the loop-less-body case) if no recv
-            // fired it first; then a clean `normal` teardown.
-            let _ = latch.fire(InitAck::Ready);
-            Some(None)
-        }
-        Err(fault) => {
-            let reason = match fault {
-                TaskFault::Exit(r) => exit_reason_to_owned(r),
-                TaskFault::Panic(msg) => {
-                    // Loud, like the supervised host watcher: a native-process
-                    // panic is never silent.
-                    tracing::error!(
-                        service,
-                        payload = %msg,
-                        "native tier process panicked; exiting {{rust_panic, Msg}}"
-                    );
-                    OwnedTerm::from_raw(&dreamvm_resources::rust_panic_reason(&msg))
-                }
-            };
-            // Pre-ack -> InitFailed to the spawner (no-op if already acked, i.e.
-            // a post-ack fault, which instead reaches peers via the exit below).
-            if latch.fail_initialization(reason.clone()) {
-                return None;
-            }
-            Some(Some(OffHeapTerm::detach(&reason.into_raw())))
-        }
     }
 }
 
@@ -3338,23 +2421,6 @@ fn select_terminal_reason(
         Ok(()) => None,
         Err(source) => Some(source),
     }
-}
-
-/// Publish one already-selected body exit after ready becomes authoritative.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-async fn publish_terminal(
-    reason: Option<OffHeapTerm>,
-    latch: &AckLatch,
-    host_op_tx: &RuntimeHostEffects,
-    pid: &DreamPid,
-) {
-    if !latch.wait_startup_ready().await {
-        return;
-    }
-    let _ = host_op_tx.send(HostOp::TerminateLocal {
-        pid: pid.clone(),
-        reason,
-    });
 }
 
 /// Publish one selected rootless terminal after ready becomes authoritative.
@@ -3428,31 +2494,6 @@ pub struct ProcessSpec<H> {
 }
 
 impl ProcessSpec<crate::home::AsyncTask> {
-    /// Create a process whose body runs as a Tokio task.
-    ///
-    /// The body receives with `ctx.recv().await` and returns
-    /// `Result<(), ExitReason>`. The process is anonymous by default and is
-    /// addressed through the handle [`Node::spawn_process`](crate::Node::spawn_process)
-    /// returns. Use [`registered`](Self::registered) when BEAM code or another
-    /// process needs to find it by name.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn async_task<F, Fut>(body: F) -> Self
-    where
-        F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(), ExitReason>> + Send + 'static,
-    {
-        Self {
-            registration: None,
-            home: crate::home::AsyncTask {
-                body: Box::new(move |ctx| Box::pin(body(ctx))),
-            },
-            link_to_parent: None,
-            trap_exit: false,
-            init_timeout: None,
-            pending_work_limits: PendingWorkLimits::new(),
-        }
-    }
-
     /// Create a selected process whose Tokio body returns one rootless native
     /// exit source. The scheduler constructs the exact terminal reason under
     /// the process's resident heap authority.
@@ -3476,30 +2517,6 @@ impl ProcessSpec<crate::home::AsyncTask> {
 }
 
 impl ProcessSpec<crate::home::Thread> {
-    /// Create a process whose body runs on an admitted OS thread.
-    ///
-    /// Choose this home for blocking libraries, FFI, or thread-affine work. The
-    /// body receives with `ctx.recv()` or `ctx.recv_timeout(..)` and returns
-    /// `Result<(), ExitReason>`. Spawning past the configured thread ceiling
-    /// returns [`SpawnError::ThreadPoolSaturated`](crate::SpawnError)
-    /// instead of queueing an unbounded thread.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn thread<F>(body: F) -> Self
-    where
-        F: FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send + 'static,
-    {
-        Self {
-            registration: None,
-            home: crate::home::Thread {
-                body: Box::new(body),
-            },
-            link_to_parent: None,
-            trap_exit: false,
-            init_timeout: None,
-            pending_work_limits: PendingWorkLimits::new(),
-        }
-    }
-
     /// Create a selected process whose OS-thread body returns one rootless
     /// native exit source. The scheduler constructs the exact terminal reason
     /// under resident authority.
@@ -3522,42 +2539,6 @@ impl ProcessSpec<crate::home::Thread> {
 }
 
 impl ProcessSpec<crate::home::Fiber> {
-    /// Create a process whose body runs on a VM-owned coroutine stack.
-    ///
-    /// The body uses blocking-style Rust while cooperating with the scheduler.
-    /// It waits on its mailbox with the [`Fiber`] receive methods
-    /// (`fib.recv()` / `recv_timeout` / `recv_refs` / `sleep`) and returns
-    /// `Result<(), ExitReason>`. Choose this home for short, latency-coupled
-    /// receive loops that benefit from a straight-line
-    /// stack rather than a callback state machine.
-    ///
-    /// The process is anonymous by default. Spawn through
-    /// [`Node::spawn_process`](crate::Node::spawn_process). Builders: [`registered`](Self::registered), [`stack_size`](Self::stack_size),
-    /// [`link_to_parent`](Self::link_to_parent), [`trap_exit`](Self::trap_exit),
-    /// [`init_timeout`](Self::init_timeout).
-    ///
-    /// The [`Fiber`] handle also provides pid, send, call, eval, link, unlink,
-    /// monitor, demonitor, node monitoring, reply, and one-shot timer
-    /// operations. Eval returns `dreamvm_fiber::EvalError::Unavailable` when
-    /// the runtime was built without a BEAM engine.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn fiber<F>(body: F) -> Self
-    where
-        F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send + 'static,
-    {
-        Self {
-            registration: None,
-            home: crate::home::Fiber {
-                body: Box::new(body),
-                stack_bytes: None,
-            },
-            link_to_parent: None,
-            trap_exit: false,
-            init_timeout: None,
-            pending_work_limits: PendingWorkLimits::new(),
-        }
-    }
-
     /// Create a selected process whose VM-owned fiber returns one rootless
     /// native exit source.
     ///
@@ -3845,10 +2826,7 @@ pub(crate) fn async_spawn_factory(
                         if task_latch.fail_factory(message.clone()) {
                             return;
                         }
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        let reason = Some(OffHeapTerm::detach(
-                            &dreamvm_resources::rust_panic_reason(&message),
-                        ));
+
                         #[cfg(feature = "term-heap-kernel-migration")]
                         let reason = SelectedNativeExitSource::rust_panic(&message);
                         publish_terminal(reason, &task_latch, &host_op_tx, &task_pid).await;
@@ -4019,11 +2997,7 @@ fn finalize_thread(
         crate::retire_selected_native_exit_source(reason);
         return;
     }
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let _ = host_op_tx.send(HostOp::TerminateLocal {
-        pid: pid.clone(),
-        reason,
-    });
+
     #[cfg(feature = "term-heap-kernel-migration")]
     if let Err(source) = host_op_tx.send_selected_native_exit_source(pid.clone(), reason) {
         crate::retire_selected_native_exit_source(source);
@@ -4176,81 +3150,6 @@ pub(crate) fn sync_spawn_factory(
         Some(witness) => plan.linked_to_exact(witness),
         None => plan,
     })
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn prepare_fiber(
-    body: FiberBody,
-    registration: Option<&Atom>,
-    stack_bytes: usize,
-    latch: AckLatch,
-) -> Result<FiberFuture, SpawnError> {
-    if stack_bytes > isize::MAX as usize {
-        return Err(SpawnError::FiberStackAllocation {
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "fiber stack size exceeds the platform address range",
-            ),
-        });
-    }
-    let service = registration.map_or_else(
-        || "fiber process".to_owned(),
-        |name| name.as_str().to_owned(),
-    );
-    let ack_hook = latch.clone();
-    let done_latch = latch;
-    let build = FiberBuild {
-        label: service,
-        stack_bytes,
-        on_init_ack: Some(Box::new(move || {
-            let _ = ack_hook.fire(InitAck::Ready);
-        })),
-        // The wrapper below catches the complete user body so it can preserve
-        // the startup terminal before the FiberFuture publishes completion.
-        on_pre_ack_fault: None,
-    };
-    let fiber = FiberFuture::from_body(build, move |fib: &mut Fiber| -> FiberOutcome {
-        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(fib)));
-        let outcome = match outcome {
-            Ok(Ok(())) => {
-                // Completion acks init if no receive verb did (a loop-less body).
-                let _ = done_latch.fire(InitAck::Ready);
-                Ok(normal_result_term())
-            }
-            Ok(Err(reason)) => {
-                // Pre-ack Err -> typed InitFailed (idempotent: a no-op if a
-                // receive verb already acked, i.e. a post-ack Err); the abnormal
-                // exit reaches links/monitors via the FiberOutcome::Err.
-                let reason = exit_reason_to_owned(reason);
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _ = done_latch.fail_initialization(reason.clone());
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let _ = done_latch.fail_fiber_initialization(reason.clone());
-                exit_outcome(reason.into_raw())
-            }
-            Err(payload) => {
-                let message =
-                    dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned();
-                tracing::error!(
-                    payload = %message,
-                    "native fiber panicked; exiting {{rust_panic, Msg}}"
-                );
-                let reason = OwnedTerm::from_raw(&dreamvm_resources::rust_panic_reason(&message));
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _ = done_latch.fail_initialization(reason.clone());
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let _ = done_latch.fail_fiber_initialization(reason.clone());
-                exit_outcome(reason.into_raw())
-            }
-        };
-        // A false return happens only on the one destructor resume after exact
-        // owner cleanup selected Closing. Returning then unwinds the destroyed
-        // coroutine; it does not publish a competing ordinary resident exit.
-        let _ = done_latch.wait_startup_ready_fiber(fib);
-        outcome
-    })
-    .map_err(|source| SpawnError::FiberStackAllocation { source })?;
-    Ok(fiber)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

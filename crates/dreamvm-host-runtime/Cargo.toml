@@ -151,6 +151,7 @@ thiserror = { workspace = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Multi-thread runtime so block_on inside spawn() does not deadlock the single
 # worker that also runs the host task.

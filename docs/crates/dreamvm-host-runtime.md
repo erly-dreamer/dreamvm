@@ -128,19 +128,21 @@ Callers that already hold the canonical `erly_symbols::Mfa` use the matching
 `*_mfa` methods. Those methods reuse the target atoms and reject an argument
 count that does not match its arity before dispatch.
 
-Hosted gen_servers follow the same feature split at their mailbox boundary.
-The default composition decodes raw DREAM-term call envelopes inside each
-adapter. The selected composition instead consumes `OpenGenServerDelivery`
-directly in its raw and typed drivers, so its callback dispatch never compiles
-or consults the legacy envelope decoders.
+Hosted gen_servers retain canonical `OwnedTerm` messages through their
+pending-message trackers and consume `OpenGenServerDelivery` directly in the
+raw and typed drivers. Callback effects retain semantic send sources for
+construction by the owning scheduler. Async and thread task bridges retain
+the same canonical mailbox payload; this content boundary does not change
+which task or thread executes a native process body.
 
 `Node::send_owned` and `ProcessHandle::send_owned`, plus their blocking twins,
 consume an existing `OwnedTerm` directly into this ingress. Both paths resolve
 the same destinations and call the substrate's one iterative destination
 transfer. A generic send still encodes and detaches exactly once; the owned
 path avoids converting a detached term back into a raw term and traversing it
-again. Transfer failures remain typed in `SendError`, while a terminal VM
-continues to report `VmStopped`.
+again. A successful send confirms ingress acceptance; destination construction
+and delivery occur in the owning scheduler. A terminal VM reports `VmStopped`,
+and a process handle from another VM reports `SendError::Destination`.
 
 Malformed call and eval envelopes remain inspectable:
 `CallError::InvalidReply` and `EvalError::InvalidReply` carry the complete

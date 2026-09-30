@@ -52,13 +52,9 @@ use std::time::Duration;
 use dreamvm_messaging::runtime::ReplyTarget;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_messaging::runtime::into_scoped_node_reply_source;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_messaging::runtime::into_scoped_reply_parts;
+
 use dreamvm_messaging::{ReplyScopeError, ReplyTo, Request};
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-use dreamvm_nif::ExceptionClass;
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-use dreamvm_nif::encode_to_term;
+
 #[cfg(feature = "beam")]
 use dreamvm_nif::imports::{
     AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportError, raised_import_error,
@@ -71,8 +67,7 @@ use dreamvm_nif::{
     SelectedNodeKind, SelectedSemanticTermDocument, SelectedSemanticTermDocumentSource,
     SelectedTermDocument,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_nif::{TermBuilder, TermRef, encode_owned_to_term};
+
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDest};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_node_substrate::{
@@ -92,13 +87,9 @@ use dreamvm_sched::{
 use dreamvm_sched::{ResidentChildSpawner, ResidentRuntime};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTermRolePath;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
-use dreamvm_term::{
-    Pid as DreamPid, Ref as DreamRef, TermTransferError, next_ref_counter, ref_counter_words,
-};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use erly_genserver_core::GenServerError;
+
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
+
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
 #[cfg(test)]
 use erly_symbols::Ref;
@@ -842,13 +833,6 @@ impl std::fmt::Debug for SupervisorHandle {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Encode for SupervisorHandle {
-    fn encode(&self, builder: &mut TermBuilder) {
-        self.process.encode(builder);
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Encode for SupervisorHandle {
     fn encode_selected<'build>(
@@ -980,23 +964,13 @@ impl ProcessHandle {
                 cancellation.disarm();
                 Ok(reason)
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Ok(Err(reason)) => {
-                cancellation.disarm();
-                Ok(OwnedTerm::from_raw(reason.as_term()))
-            }
+
             #[cfg(feature = "term-heap-kernel-migration")]
             Ok(Ok(completion)) => {
                 cancellation.disarm();
                 Err(WaitError::UnexpectedCompletion(completion))
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Ok(Ok(completion)) => {
-                cancellation.disarm();
-                Err(WaitError::UnexpectedCompletion(OwnedTerm::from_raw(
-                    completion.as_term(),
-                )))
-            }
+
             Err(_) => {
                 cancellation.cancel();
                 Err(WaitError::VmStopped)
@@ -1056,23 +1030,13 @@ impl ProcessHandle {
                     cancellation.disarm();
                     Ok(reason)
                 }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                Ok(Err(reason)) => {
-                    cancellation.disarm();
-                    Ok(OwnedTerm::from_raw(reason.as_term()))
-                }
+
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Ok(Ok(completion)) => {
                     cancellation.disarm();
                     Err(WaitError::UnexpectedCompletion(completion))
                 }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                Ok(Ok(completion)) => {
-                    cancellation.disarm();
-                    Err(WaitError::UnexpectedCompletion(OwnedTerm::from_raw(
-                        completion.as_term(),
-                    )))
-                }
+
                 Err(_) => {
                     cancellation.cancel();
                     Err(WaitError::VmStopped)
@@ -1120,23 +1084,13 @@ impl ProcessHandle {
                     cancellation.disarm();
                     Ok(reason)
                 }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                Ok(Err(reason)) => {
-                    cancellation.disarm();
-                    Ok(OwnedTerm::from_raw(reason.as_term()))
-                }
+
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Ok(Ok(completion)) => {
                     cancellation.disarm();
                     Err(WaitError::UnexpectedCompletion(completion))
                 }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                Ok(Ok(completion)) => {
-                    cancellation.disarm();
-                    Err(WaitError::UnexpectedCompletion(OwnedTerm::from_raw(
-                        completion.as_term(),
-                    )))
-                }
+
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     cancellation.cancel();
                     Err(WaitError::Timeout)
@@ -1192,25 +1146,6 @@ impl ProcessHandle {
         self.node.call_blocking(self, req, timeout)
     }
 
-    /// Send a message to this process without waiting for a reply.
-    ///
-    /// # Errors
-    ///
-    /// The destination is this handle's own process, so
-    /// [`SendError::Resolve`] and [`SendError::Destination`] cannot occur
-    /// here. Returns [`SendError::VmStopped`] if the VM stops accepting
-    /// external work before the send is queued, and [`SendError::Transfer`]
-    /// if `msg` encodes an identity that cannot safely enter this VM.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping this future before VM ingress accepts the send abandons it.
-    /// After `Ok(())`, the message is queued and cannot be recalled.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn send(&self, msg: impl Encode) -> Result<(), SendError> {
-        self.node.send(self, msg).await
-    }
-
     /// Selected counterpart that moves one thread-safe semantic value to this
     /// process without constructing a term in the forwarding handle.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1244,20 +1179,6 @@ impl ProcessHandle {
         self.node.send_owned(self, msg).await
     }
 
-    /// Blocking counterpart to [`Self::send`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`SendError`] variants as [`Self::send`].
-    ///
-    /// # Panics
-    ///
-    /// Follows [`Node::send_blocking`]'s runtime-context contract.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send_blocking(&self, msg: impl Encode) -> Result<(), SendError> {
-        self.node.send_blocking(self, msg)
-    }
-
     /// Selected blocking counterpart that moves one thread-safe semantic
     /// value to this process without constructing a term in the forwarding
     /// handle.
@@ -1285,28 +1206,6 @@ impl ProcessHandle {
         self.node.send_owned_blocking(self, msg)
     }
 
-    /// Cast a message to this process without waiting for a reply.
-    ///
-    /// A gen_server receives the encoded payload through `handle_cast`, unlike
-    /// [`Self::send`], which delivers a bare message through `handle_info`.
-    ///
-    /// # Errors
-    ///
-    /// The destination is this handle's own process, so
-    /// [`SendError::Resolve`] and [`SendError::Destination`] cannot occur
-    /// here. Returns [`SendError::VmStopped`] if the VM stops accepting
-    /// external work before the cast is queued, and [`SendError::Transfer`]
-    /// if `msg` encodes an identity that cannot safely enter this VM.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping this future before VM ingress accepts the cast abandons it.
-    /// After `Ok(())`, the cast is queued and cannot be recalled.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn cast(&self, msg: impl Encode) -> Result<(), SendError> {
-        self.node.cast(self, msg).await
-    }
-
     /// Selected counterpart that moves one thread-safe semantic value to this
     /// process and leaves gen-cast envelope construction to [`Node`].
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1315,20 +1214,6 @@ impl ProcessHandle {
         T: Encode + Send + 'static,
     {
         self.node.cast(self, msg).await
-    }
-
-    /// Blocking counterpart to [`Self::cast`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`SendError`] variants as [`Self::cast`].
-    ///
-    /// # Panics
-    ///
-    /// Follows [`Node::cast_blocking`]'s runtime-context contract.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn cast_blocking(&self, msg: impl Encode) -> Result<(), SendError> {
-        self.node.cast_blocking(self, msg)
     }
 
     /// Selected blocking counterpart that moves one thread-safe semantic
@@ -1387,13 +1272,6 @@ impl std::hash::Hash for ProcessHandle {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Encode for ProcessHandle {
-    fn encode(&self, builder: &mut TermBuilder) {
-        self.identity.encode(builder);
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Encode for ProcessHandle {
     fn encode_selected<'build>(
@@ -1433,12 +1311,10 @@ enum NodeDestRepr {
     LocalName(Atom),
     #[cfg(feature = "beam")]
     NameOnNode(Atom, NodeName),
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    Global(OwnedTerm),
+
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     Global(SelectedSemanticTermDocument),
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    Via(Atom, OwnedTerm),
+
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     Via(Atom, SelectedSemanticTermDocument),
 }
@@ -1463,26 +1339,12 @@ impl NodeDest {
         Self(NodeDestRepr::NameOnNode(name, node))
     }
 
-    /// Address a process through `global:whereis_name/1`.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    #[must_use]
-    pub fn global(name: impl Encode) -> Self {
-        Self(NodeDestRepr::Global(OwnedTerm::encode_owned(name)))
-    }
-
     /// Address a process through `global:whereis_name/1` with one source-free
     /// selected semantic name.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     #[must_use]
     pub fn global(name: impl Into<SelectedSemanticTermDocument>) -> Self {
         Self(NodeDestRepr::Global(name.into()))
-    }
-
-    /// Address a process through `module:whereis_name/1`.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    #[must_use]
-    pub fn via(module: Atom, name: impl Encode) -> Self {
-        Self(NodeDestRepr::Via(module, OwnedTerm::encode_owned(name)))
     }
 
     /// Address a process through `module:whereis_name/1` with one source-free
@@ -1521,33 +1383,12 @@ impl NodeDest {
         }
     }
 
-    /// Borrow the encoded name, when this is a `global` address.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    #[must_use]
-    pub fn as_global(&self) -> Option<&OwnedTerm> {
-        match &self.0 {
-            NodeDestRepr::Global(name) => Some(name),
-            _ => None,
-        }
-    }
-
     /// Borrow the source-free name, when this is a selected `global` address.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     #[must_use]
     pub fn as_global(&self) -> Option<&SelectedSemanticTermDocument> {
         match &self.0 {
             NodeDestRepr::Global(name) => Some(name),
-            _ => None,
-        }
-    }
-
-    /// Borrow the registry module and encoded name, when this is a `via`
-    /// address.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    #[must_use]
-    pub fn as_via(&self) -> Option<(&Atom, &OwnedTerm)> {
-        match &self.0 {
-            NodeDestRepr::Via(module, name) => Some((module, name)),
             _ => None,
         }
     }
@@ -1972,39 +1813,6 @@ impl Node {
         }
     }
 
-    /// Answer a gen call after its [`ReplyTo`] has left the receiving process,
-    /// waiting for VM ingress capacity.
-    ///
-    /// The capability must have been received by a process in this VM. Inside
-    /// the receiving process, prefer its context's `reply` method so tracing
-    /// and sender-sensitive behavior retain that process's identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DetachedReplyError::Scope`] when the capability was parsed
-    /// from a raw term or belongs to another VM. A spent alias accepts and
-    /// drops the late reply, matching OTP.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping this future before VM ingress accepts the reply abandons it.
-    /// After this method returns `Ok(())`, the reply is queued and cannot be
-    /// recalled.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn reply(
-        &self,
-        reply_to: ReplyTo,
-        value: impl Encode,
-    ) -> Result<(), DetachedReplyError> {
-        let (target, msg) = into_scoped_reply_parts(reply_to, self.eval.reply_scope(), value)
-            .map_err(DetachedReplyError::Scope)?;
-        let dest = reply_target_to_send_dest(target, self.eval.vm_identity_domain());
-        self.eval
-            .send(dest, OffHeapTerm::detach(&msg))
-            .await
-            .map_err(|_| DetachedReplyError::VmStopped)
-    }
-
     /// Selected counterpart to [`Self::reply`] retaining the complete reply
     /// source until scheduler-local preparation.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2029,36 +1837,6 @@ impl Node {
             .send(dest, SelectedHostSendSource::from_reply_source(source))
             .await
             .map_err(|_| DetachedReplyError::VmStopped)
-    }
-
-    /// Blocking counterpart to [`Self::reply`]. It waits for VM ingress
-    /// capacity and returns once the reply is queued.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`DetachedReplyError`] variants as [`Self::reply`]:
-    /// [`DetachedReplyError::Scope`] when `reply_to` was parsed from a raw
-    /// term or belongs to another VM, and [`DetachedReplyError::VmStopped`]
-    /// if the VM stops accepting external work before the reply is queued.
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn reply_blocking(
-        &self,
-        reply_to: ReplyTo,
-        value: impl Encode,
-    ) -> Result<(), DetachedReplyError> {
-        crate::blocking::run(|| {
-            let (target, msg) = into_scoped_reply_parts(reply_to, self.eval.reply_scope(), value)
-                .map_err(DetachedReplyError::Scope)?;
-            let dest = reply_target_to_send_dest(target, self.eval.vm_identity_domain());
-            self.eval
-                .send_blocking(dest, OffHeapTerm::detach(&msg))
-                .map_err(|_| DetachedReplyError::VmStopped)
-        })
     }
 
     /// Selected blocking counterpart to [`Self::reply`].
@@ -2087,46 +1865,6 @@ impl Node {
         })
     }
 
-    /// Run `module:function(args)` on a fresh crash-isolated runner and decode
-    /// the result as `T`, completing the whole operation within `timeout`.
-    ///
-    /// Backpressure-aware: awaits ingress capacity before the eval is queued.
-    /// One deadline covers that wait and runner execution. On timeout the
-    /// request is reclaimed or the runner is cancelled (killed), and
-    /// [`EvalError::Timeout`] is returned; a raise surfaces as
-    /// [`EvalError::Raised`]. Module and function names are validated as BEAM
-    /// atoms; invalid names return [`EvalError::InvalidModuleName`] or
-    /// [`EvalError::InvalidFunctionName`] without dispatching a request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EvalError::InvalidModuleName`] or
-    /// [`EvalError::InvalidFunctionName`] when `module` or `function` cannot
-    /// parse as a BEAM atom. Returns [`EvalError::VmStopped`] if the VM stops
-    /// accepting external work, [`EvalError::Timeout`] once `timeout`
-    /// elapses, and [`EvalError::Raised`] when the target raises. Returns
-    /// [`EvalError::InvalidReply`] when the runner's reply does not have the
-    /// tagged eval-result shape, and [`EvalError::Decode`] when a successful
-    /// value does not decode into `T`.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping the returned future unregisters its reply alias and cancels the
-    /// transient runner.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub async fn eval<T: Decode, A: Encode>(
-        &self,
-        module: &str,
-        function: &str,
-        args: &[A],
-        timeout: Duration,
-    ) -> Result<T, EvalError> {
-        let outcome = self
-            .eval_outcome(module, function, encode_args(args), timeout)
-            .await?;
-        T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
-    }
-
     /// Selected owned-source counterpart to [`Self::eval`].
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub async fn eval<T, A>(
@@ -2144,45 +1882,6 @@ impl Node {
             .eval_outcome(module, function, encode_args(args), timeout)
             .await?;
         decode_eval_owned(outcome)
-    }
-
-    /// Run a pre-built [`Mfa`] and decode the result as `T`.
-    ///
-    /// Use this form when the target is stored, parsed from configuration, or
-    /// shared by several call sites. Its atoms are already canonical, so DREAM
-    /// does not parse the module and function again. The MFA's arity must match
-    /// `args.len()`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EvalError::ArityMismatch`] when `args.len()` does not match
-    /// `target.arity`, without dispatching a request. Otherwise returns the
-    /// same [`EvalError`] variants as [`Self::eval`], except
-    /// [`EvalError::InvalidModuleName`] and [`EvalError::InvalidFunctionName`]
-    /// cannot occur here since `target`'s atoms are already canonical.
-    ///
-    /// # Cancellation
-    ///
-    /// Has the same cancellation contract as [`Self::eval`]: dropping the
-    /// returned future unregisters its reply alias and cancels the transient
-    /// runner, including while the request is waiting for ingress capacity.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub async fn eval_mfa<T: Decode, A: Encode>(
-        &self,
-        target: &Mfa,
-        args: &[A],
-        timeout: Duration,
-    ) -> Result<T, EvalError> {
-        validate_mfa_arity(target, args.len())?;
-        let outcome = self
-            .eval_outcome_atoms(
-                target.module.clone(),
-                target.function.clone(),
-                encode_args(args),
-                timeout,
-            )
-            .await?;
-        T::decode(TermRef::new(&outcome)).map_err(EvalError::Decode)
     }
 
     /// Selected owned-source counterpart to [`Self::eval_mfa`].
@@ -2209,44 +1908,6 @@ impl Node {
         decode_eval_owned(outcome)
     }
 
-    /// Evaluate an MFA with heterogeneous owned term arguments, awaiting the
-    /// reply for at most `timeout`.
-    ///
-    /// This is the owned-term twin of [`Self::eval`]. Use it when one call has
-    /// arguments of different shapes or when the result should remain an
-    /// open-ended BEAM term. The method consumes the arguments and transfers
-    /// their detached storage into the eval request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EvalError::Raised`] when the target raises,
-    /// [`EvalError::Timeout`] when the reply deadline expires, and otherwise
-    /// preserves the same [`EvalError`] variants as [`Self::eval`]. The success
-    /// value is returned as a detached [`OwnedTerm`] and is not decoded into a
-    /// Rust protocol type.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping the returned future unregisters its reply alias and cancels the
-    /// transient runner, including while the request is waiting for ingress
-    /// capacity.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub async fn eval_terms(
-        &self,
-        module: &str,
-        function: &str,
-        args: Vec<OwnedTerm>,
-        timeout: Duration,
-    ) -> Result<OwnedTerm, EvalError> {
-        let args = args
-            .into_iter()
-            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
-            .collect();
-        self.eval_outcome(module, function, args, timeout)
-            .await
-            .map(|term| OwnedTerm::from_raw(&term))
-    }
-
     /// Selected exact-owner counterpart to [`Self::eval_terms`].
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub async fn eval_terms(
@@ -2261,48 +1922,6 @@ impl Node {
             .map(SelectedEncodeSource::from_owned)
             .collect();
         self.eval_outcome(module, function, args, timeout).await
-    }
-
-    /// Run a pre-built [`Mfa`] with heterogeneous owned term arguments.
-    ///
-    /// This combines [`Self::eval_mfa`]'s reusable typed target with
-    /// [`Self::eval_terms`]'s open-ended argument and return values.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EvalError::ArityMismatch`] when `args.len()` does not match
-    /// `target.arity`, without dispatching a request. Otherwise preserves the
-    /// same [`EvalError`] variants as [`Self::eval_terms`]: the success value
-    /// is returned as a detached [`OwnedTerm`], so [`EvalError::Decode`] is
-    /// not produced, and `target`'s atoms are already canonical, so
-    /// [`EvalError::InvalidModuleName`] / [`EvalError::InvalidFunctionName`]
-    /// cannot occur here.
-    ///
-    /// # Cancellation
-    ///
-    /// Has the same cancellation contract as [`Self::eval`]: dropping the
-    /// returned future unregisters its reply alias and cancels the transient
-    /// runner, including while the request is waiting for ingress capacity.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub async fn eval_terms_mfa(
-        &self,
-        target: &Mfa,
-        args: Vec<OwnedTerm>,
-        timeout: Duration,
-    ) -> Result<OwnedTerm, EvalError> {
-        validate_mfa_arity(target, args.len())?;
-        let args = args
-            .into_iter()
-            .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
-            .collect();
-        self.eval_outcome_atoms(
-            target.module.clone(),
-            target.function.clone(),
-            args,
-            timeout,
-        )
-        .await
-        .map(|term| OwnedTerm::from_raw(&term))
     }
 
     /// Selected exact-owner counterpart to [`Self::eval_terms_mfa`].
@@ -2327,24 +1946,6 @@ impl Node {
         .await
     }
 
-    /// The eval flow returning the raw success value (not decoded): mint alias,
-    /// request and await under one deadline, then decode the tagged eval wire.
-    /// Backs both [`Self::eval`] (which then decodes) and the
-    /// `{global,_}`/`{via,_,_}` resolver (which inspects the outcome for a pid).
-    /// Args are pre-built terms.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    async fn eval_outcome(
-        &self,
-        module: &str,
-        function: &str,
-        args: Vec<OffHeapTerm>,
-        timeout: Duration,
-    ) -> Result<Term, EvalError> {
-        let (module, function) = eval_mfa_atoms(module, function)?;
-        self.eval_outcome_atoms(module, function, args, timeout)
-            .await
-    }
-
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     async fn eval_outcome(
         &self,
@@ -2356,55 +1957,6 @@ impl Node {
         let (module, function) = eval_mfa_atoms(module, function)?;
         self.eval_outcome_atoms(module, function, args, timeout)
             .await
-    }
-
-    /// Eval after the callable identity has crossed the validation boundary.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    async fn eval_outcome_atoms(
-        &self,
-        module: Atom,
-        function: Atom,
-        args: Vec<OffHeapTerm>,
-        timeout: Duration,
-    ) -> Result<Term, EvalError> {
-        let deadline = AsyncDeadline::new(timeout);
-        let alias = self.eval.mint_alias().map_err(|_| EvalError::VmStopped)?;
-        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-        let (sender, rx) = completion_channel();
-        match deadline
-            .run(
-                self.eval
-                    .request(alias.clone(), sender, module, function, args),
-            )
-            .await
-        {
-            Some(Ok(())) => {}
-            Some(Err(_stopped)) => {
-                cancellation.disarm();
-                return Err(EvalError::VmStopped);
-            }
-            None => {
-                cancellation.cancel();
-                return Err(EvalError::Timeout);
-            }
-        }
-
-        match deadline.run(rx).await {
-            Some(Ok(reply)) => {
-                cancellation.disarm();
-                outcome_of(reply.as_term())
-            }
-            Some(Err(_closed)) => {
-                cancellation.cancel();
-                Err(EvalError::VmStopped)
-            }
-            None => {
-                // The caller owns the timeout: unregister the alias and kill the
-                // runner so an abandoned eval does not run forever.
-                cancellation.cancel();
-                Err(EvalError::Timeout)
-            }
-        }
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -2453,35 +2005,6 @@ impl Node {
         }
     }
 
-    /// The thread-tier twin of [`Self::eval`]: queue the eval and block the
-    /// calling thread until the reply arrives, the VM closes the channel, or
-    /// `timeout` elapses. One deadline covers argument encoding, non-blocking
-    /// VM ingress, runner execution, and the reply wait. A timeout unregisters
-    /// the reply alias and kills the transient runner.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`EvalError`] variants as [`Self::eval`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub fn eval_blocking<T: Decode, A: Encode>(
-        &self,
-        module: &str,
-        function: &str,
-        args: &[A],
-        timeout: Duration,
-    ) -> Result<T, EvalError> {
-        crate::blocking::run(|| {
-            let deadline = BlockingDeadline::new(timeout);
-            self.eval_blocking_detached_terms(module, function, encode_args(args), deadline)
-                .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
-        })
-    }
-
     /// Selected owned-source counterpart to [`Self::eval_blocking`].
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub fn eval_blocking<T, A>(
@@ -2499,34 +2022,6 @@ impl Node {
             let deadline = BlockingDeadline::new(timeout);
             self.eval_blocking_owned_terms(module, function, encode_args(args), deadline)
                 .and_then(decode_eval_owned)
-        })
-    }
-
-    /// Run a pre-built [`Mfa`] synchronously and decode its result.
-    ///
-    /// This is the blocking counterpart to [`Self::eval_mfa`]. It has the same
-    /// runtime-context contract as [`Self::eval_blocking`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`EvalError`] variants as [`Self::eval_mfa`].
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub fn eval_mfa_blocking<T: Decode, A: Encode>(
-        &self,
-        target: &Mfa,
-        args: &[A],
-        timeout: Duration,
-    ) -> Result<T, EvalError> {
-        crate::blocking::run(|| {
-            validate_mfa_arity(target, args.len())?;
-            let deadline = BlockingDeadline::new(timeout);
-            self.eval_blocking_detached_atoms(
-                target.module.clone(),
-                target.function.clone(),
-                encode_args(args),
-                deadline,
-            )
-            .and_then(|term| T::decode(TermRef::new(&term)).map_err(EvalError::Decode))
         })
     }
 
@@ -2552,42 +2047,6 @@ impl Node {
                 deadline,
             )
             .and_then(decode_eval_owned)
-        })
-    }
-
-    /// Evaluate an MFA with heterogeneous owned term arguments.
-    ///
-    /// This is the blocking counterpart to [`Self::eval_terms`]. The generic
-    /// [`Self::eval_blocking`] method is preferable when all arguments share a
-    /// Rust type; use this form when one call needs already-built terms of
-    /// different shapes, such as an abstract-forms list and a compiler options
-    /// list.
-    ///
-    /// The arguments and result are detached [`OwnedTerm`] values, never bare
-    /// VM term words. Crash classification and blocking behavior match
-    /// [`Self::eval_blocking`].
-    ///
-    /// # Errors
-    ///
-    /// Preserves the same [`EvalError`] variants as [`Self::eval_terms`]: the
-    /// success value is returned as a detached [`OwnedTerm`], so
-    /// [`EvalError::Decode`] is not produced.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub fn eval_terms_blocking(
-        &self,
-        module: &str,
-        function: &str,
-        args: Vec<OwnedTerm>,
-        timeout: Duration,
-    ) -> Result<OwnedTerm, EvalError> {
-        crate::blocking::run(|| {
-            let deadline = BlockingDeadline::new(timeout);
-            let args = args
-                .into_iter()
-                .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
-                .collect();
-            self.eval_blocking_detached_terms(module, function, args, deadline)
-                .map(|term| OwnedTerm::from_raw(&term))
         })
     }
 
@@ -2628,44 +2087,7 @@ impl Node {
         timeout: Duration,
     ) -> Result<OwnedTerm, EvalError> {
         crate::blocking::run(|| {
-            self.eval_blocking_owned_terms(
-                module,
-                function,
-                args,
-                BlockingDeadline::new(timeout),
-            )
-        })
-    }
-
-    /// Run a pre-built [`Mfa`] synchronously with heterogeneous terms.
-    ///
-    /// This is the blocking counterpart to [`Self::eval_terms_mfa`] and follows
-    /// [`Self::eval_blocking`]'s runtime-context contract.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`EvalError`] variants as [`Self::eval_terms_mfa`].
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub fn eval_terms_mfa_blocking(
-        &self,
-        target: &Mfa,
-        args: Vec<OwnedTerm>,
-        timeout: Duration,
-    ) -> Result<OwnedTerm, EvalError> {
-        crate::blocking::run(|| {
-            validate_mfa_arity(target, args.len())?;
-            let deadline = BlockingDeadline::new(timeout);
-            let args = args
-                .into_iter()
-                .map(|arg| OffHeapTerm::detach(&arg.into_raw()))
-                .collect();
-            self.eval_blocking_detached_atoms(
-                target.module.clone(),
-                target.function.clone(),
-                args,
-                deadline,
-            )
-            .map(|term| OwnedTerm::from_raw(&term))
+            self.eval_blocking_owned_terms(module, function, args, BlockingDeadline::new(timeout))
         })
     }
 
@@ -2693,34 +2115,6 @@ impl Node {
         })
     }
 
-    /// Raw-term implementation for [`Self::compile_and_load_blocking`] and
-    /// [`Self::eval_terms_blocking`].
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn eval_blocking_raw_terms(
-        &self,
-        module: &str,
-        function: &str,
-        args: Vec<OffHeapTerm>,
-        deadline: BlockingDeadline,
-    ) -> Result<Term, EvalError> {
-        self.eval_blocking_detached_terms(module, function, args, deadline)
-    }
-
-    /// Execute a blocking eval after the arguments have crossed the ownership
-    /// boundary. The public owned-term path can hand its storage over directly;
-    /// raw internal callers detach before reaching this seam.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn eval_blocking_detached_terms(
-        &self,
-        module: &str,
-        function: &str,
-        args: Vec<OffHeapTerm>,
-        deadline: BlockingDeadline,
-    ) -> Result<Term, EvalError> {
-        let (module, function) = eval_mfa_atoms(module, function)?;
-        self.eval_blocking_detached_atoms(module, function, args, deadline)
-    }
-
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn eval_blocking_owned_terms(
         &self,
@@ -2731,46 +2125,6 @@ impl Node {
     ) -> Result<OwnedTerm, EvalError> {
         let (module, function) = eval_mfa_atoms(module, function)?;
         self.eval_blocking_owned_atoms(module, function, args, deadline)
-    }
-
-    /// Blocking eval after the callable identity has crossed validation.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn eval_blocking_detached_atoms(
-        &self,
-        module: Atom,
-        function: Atom,
-        args: Vec<OffHeapTerm>,
-        deadline: BlockingDeadline,
-    ) -> Result<Term, EvalError> {
-        let alias = self.eval.mint_alias().map_err(|_| EvalError::VmStopped)?;
-        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-        let (sender, rx) = blocking_completion_channel();
-        match deadline.run(self.eval.request(alias, sender, module, function, args)) {
-            Some(Ok(())) => {}
-            Some(Err(_stopped)) => {
-                cancellation.disarm();
-                return Err(EvalError::VmStopped);
-            }
-            None => {
-                cancellation.cancel();
-                return Err(EvalError::Timeout);
-            }
-        }
-
-        match deadline.recv(&rx) {
-            Ok(reply) => {
-                cancellation.disarm();
-                outcome_of(reply.as_term())
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                cancellation.cancel();
-                Err(EvalError::Timeout)
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                cancellation.cancel();
-                Err(EvalError::VmStopped)
-            }
-        }
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -2812,42 +2166,6 @@ impl Node {
         }
     }
 
-    /// Run one compiler stage within the remaining compile timeout.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    async fn compile_eval(
-        &self,
-        stage: CompileStage,
-        args: Vec<OffHeapTerm>,
-        started: tokio::time::Instant,
-        timeout: Duration,
-    ) -> Result<OffHeapTerm, CompileError> {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err(CompileError::Eval {
-                stage: stage.label(),
-                source: EvalError::Timeout,
-            });
-        }
-        let (module, function) = stage.mfa();
-        match tokio::time::timeout(
-            remaining,
-            self.eval_outcome(module, function, args, remaining),
-        )
-        .await
-        {
-            Ok(result) => result
-                .map(|term| OffHeapTerm::detach(&term))
-                .map_err(|source| CompileError::Eval {
-                    stage: stage.label(),
-                    source,
-                }),
-            Err(_elapsed) => Err(CompileError::Eval {
-                stage: stage.label(),
-                source: EvalError::Timeout,
-            }),
-        }
-    }
-
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     async fn compile_eval(
         &self,
@@ -2879,87 +2197,6 @@ impl Node {
                 source: EvalError::Timeout,
             }),
         }
-    }
-
-    /// Compile Erlang source with the compiler modules loaded in this VM, load
-    /// the result, and return its canonical module [`Atom`].
-    ///
-    /// The pipeline is `erl_scan:string/1` -> `erl_parse:parse_form/1` per
-    /// form -> `compile:forms/2` -> `erlang:load_module/2`. The VM's code path
-    /// must include the OTP `compiler` and `stdlib` modules. `timeout` covers the
-    /// complete scan, parse, compile, and load pipeline, including waits for VM
-    /// ingress. Once this returns, the module is available to [`Self::eval`] and
-    /// BEAM processes. The returned identity comes from the compiler result and
-    /// can be moved directly into [`Mfa::new`]; use [`Atom::as_str`] when an
-    /// ordinary Rust string slice is needed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CompileError::Compiler`] with OTP's detached error and warning
-    /// terms when the source does not compile. Eval, scanner, parser, loader,
-    /// and protocol failures retain the stage that produced them.
-    ///
-    /// This is not a replacement for `erlc` in a build. `compile:forms/2` has no
-    /// `epp` file context, so filesystem includes are not resolved and the
-    /// generated module has no source-named chunks.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping the future cancels the currently running compiler stage and
-    /// unregisters its reply alias. Stages that already completed are not
-    /// rolled back. In particular, cancellation can race with the final load:
-    /// if `erlang:load_module/2` has already installed the module, dropping its
-    /// reply does not unload it.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub async fn compile_and_load(
-        &self,
-        src: &str,
-        timeout: Duration,
-    ) -> Result<Atom, CompileError> {
-        let started = tokio::time::Instant::now();
-        let chars = OffHeapTerm::detach(&compile_source_chars(src));
-        let scanned = self
-            .compile_eval(CompileStage::Scan, vec![chars], started, timeout)
-            .await?;
-        let tokens = OffHeapTerm::detach(&compile_scan_result(scanned.as_term())?);
-
-        let form_tokens = compile_form_tokens(tokens.as_term())
-            .into_iter()
-            .map(|term| OffHeapTerm::detach(&term))
-            .collect::<Vec<_>>();
-        let mut forms = Vec::new();
-        for form_tokens in form_tokens {
-            let parsed = self
-                .compile_eval(CompileStage::Parse, vec![form_tokens], started, timeout)
-                .await?;
-            forms.push(OffHeapTerm::detach(&compile_parse_result(
-                parsed.as_term(),
-            )?));
-        }
-
-        let compile_args = {
-            let forms = forms.iter().map(|term| term.as_term().clone()).collect();
-            compile_forms_args(forms)
-                .into_iter()
-                .map(|term| OffHeapTerm::detach(&term))
-                .collect()
-        };
-        let compiled = self
-            .compile_eval(CompileStage::Compile, compile_args, started, timeout)
-            .await?;
-        let (module, beam, name) = {
-            let (module, beam, name) = compile_result(compiled.as_term())?;
-            (
-                OffHeapTerm::detach(&module),
-                OffHeapTerm::detach(&beam),
-                name,
-            )
-        };
-        let loaded = self
-            .compile_eval(CompileStage::Load, vec![module, beam], started, timeout)
-            .await?;
-        validate_loaded_module(loaded.as_term(), &name)?;
-        Ok(name)
     }
 
     /// Selected exact-owner counterpart to [`Self::compile_and_load`].
@@ -3034,58 +2271,6 @@ impl Node {
             .await?;
         selected_validate_loaded_module(loaded, &name)?;
         Ok(name)
-    }
-
-    /// Blocking counterpart to [`Self::compile_and_load`] for an ordinary OS
-    /// thread. One `timeout` covers the complete compiler pipeline. Timing out
-    /// cancels the active runner but cannot roll back a stage that already
-    /// completed, including a final module load.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same structured [`CompileError`] variants as the async
-    /// method. A full ingress lane is reported through [`CompileError::Eval`]
-    /// because the blocking path does not wait for channel capacity.
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub fn compile_and_load_blocking(
-        &self,
-        src: &str,
-        timeout: Duration,
-    ) -> Result<Atom, CompileError> {
-        crate::blocking::run(|| {
-            let deadline = BlockingDeadline::new(timeout);
-            let eval = |stage: CompileStage, args: Vec<Term>| {
-                let (module, function) = stage.mfa();
-                self.eval_blocking_raw_terms(
-                    module,
-                    function,
-                    args.iter().map(OffHeapTerm::detach).collect(),
-                    deadline,
-                )
-                .map_err(|source| CompileError::Eval {
-                    stage: stage.label(),
-                    source,
-                })
-            };
-
-            let scanned = eval(CompileStage::Scan, vec![compile_source_chars(src)])?;
-            let tokens = compile_scan_result(&scanned)?;
-            let mut forms = Vec::new();
-            for form_tokens in compile_form_tokens(&tokens) {
-                let parsed = eval(CompileStage::Parse, vec![form_tokens])?;
-                forms.push(compile_parse_result(&parsed)?);
-            }
-            let compiled = eval(CompileStage::Compile, compile_forms_args(forms))?;
-            let (module, beam, name) = compile_result(&compiled)?;
-            let loaded = eval(CompileStage::Load, vec![module, beam])?;
-            validate_loaded_module(&loaded, &name)?;
-            Ok(name)
-        })
     }
 
     /// Selected exact-owner counterpart to [`Self::compile_and_load_blocking`].
@@ -3200,83 +2385,10 @@ impl Node {
             .resolve_dest(to.into_node_dest(), remaining)
             .await
             .map_err(call_resolution_error)?;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let request = encode_owned_to_term(req);
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let request = req;
         self.dispatch_call(dest, request, deadline).await
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    async fn call_encoded<T: Decode>(
-        &self,
-        to: NodeDest,
-        req: Arc<OwnedTerm>,
-        deadline: AsyncDeadline,
-    ) -> Result<T, CallError> {
-        let remaining = deadline.remaining();
-        let dest = self
-            .resolve_dest(to, remaining)
-            .await
-            .map_err(call_resolution_error)?;
-        let request = req.borrow().raw().clone();
-        self.dispatch_call(dest, request, deadline).await
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn dispatch_call<T: Decode>(
-        &self,
-        dest: SendDest,
-        req: Term,
-        deadline: AsyncDeadline,
-    ) -> impl Future<Output = Result<T, CallError>> + Send {
-        let eval = self.eval.clone();
-        let prepared = eval
-            .mint_alias()
-            .map_err(|_| CallError::VmStopped)
-            .map(|alias| {
-                let cancellation = eval.cancel_on_drop(alias.clone());
-                let envelope =
-                    OffHeapTerm::detach(&build_gen_call_envelope(eval.caller(), &alias, req));
-                let (sender, rx) = monitored_completion_channel();
-                (alias, cancellation, envelope, sender, rx)
-            });
-        async move {
-            let (alias, mut cancellation, envelope, sender, rx) = prepared?;
-            match deadline
-                .run(eval.request_call(alias.clone(), sender, dest, envelope))
-                .await
-            {
-                Some(Ok(())) => {}
-                Some(Err(_stopped)) => {
-                    cancellation.disarm();
-                    return Err(CallError::VmStopped);
-                }
-                None => {
-                    cancellation.cancel();
-                    return Err(CallError::Timeout);
-                }
-            }
-
-            match deadline.run(rx).await {
-                Some(Ok(Ok(reply))) => {
-                    cancellation.disarm();
-                    decode_call_reply::<T>(reply.as_term())
-                }
-                Some(Ok(Err(reason))) => {
-                    cancellation.disarm();
-                    Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
-                }
-                Some(Err(_closed)) => {
-                    cancellation.cancel();
-                    Err(CallError::VmStopped)
-                }
-                None => {
-                    cancellation.cancel();
-                    Err(CallError::Timeout)
-                }
-            }
-        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -3362,12 +2474,7 @@ impl Node {
                 .map_err(call_resolution_error)?;
             let alias = self.eval.mint_alias().map_err(|_| CallError::VmStopped)?;
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let envelope = OffHeapTerm::detach(&build_gen_call_envelope(
-                self.eval.caller(),
-                &alias,
-                encode_owned_to_term(req),
-            ));
+
             #[cfg(feature = "term-heap-kernel-migration")]
             let envelope = build_selected_gen_call_envelope(self.eval.caller(), &alias, req)?;
             let (sender, rx) = blocking_monitored_completion_channel();
@@ -3386,10 +2493,7 @@ impl Node {
             match deadline.recv(&rx) {
                 Ok(Ok(reply)) => {
                     cancellation.disarm();
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        decode_call_reply::<R::Reply>(reply.as_term())
-                    }
+
                     #[cfg(feature = "term-heap-kernel-migration")]
                     {
                         decode_selected_call_reply::<R::Reply>(reply)
@@ -3397,10 +2501,7 @@ impl Node {
                 }
                 Ok(Err(reason)) => {
                     cancellation.disarm();
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
-                    }
+
                     #[cfg(feature = "term-heap-kernel-migration")]
                     {
                         Err(CallError::ServerDown(reason))
@@ -3445,18 +2546,13 @@ impl Node {
         timeout: Duration,
     ) -> Vec<MultiCallOutcome<R::Reply>> {
         let deadline = AsyncDeadline::new(timeout);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let req = Arc::new(OwnedTerm::encode_owned(req));
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let req = Arc::new(req);
         let calls = dests.into_iter().map(|dest| {
             let dest = dest.into_node_dest();
             let req = Arc::clone(&req);
             async move {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let result = self
-                    .call_encoded::<R::Reply>(dest.clone(), req, deadline)
-                    .await;
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let result = match self
                     .resolve_dest(dest.clone(), deadline.remaining())
@@ -3515,8 +2611,7 @@ impl Node {
         timeout: Duration,
     ) -> Vec<MultiCallOutcome<R::Reply>> {
         let deadline = BlockingDeadline::new(timeout);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let req = OwnedTerm::encode_owned(req);
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let req = Arc::new(req);
         let mut outcomes: Vec<MultiCallSlot<R::Reply>> = dests
@@ -3555,12 +2650,7 @@ impl Node {
                 }
             };
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let envelope = OffHeapTerm::detach(&build_gen_call_envelope(
-                self.eval.caller(),
-                &alias,
-                req.borrow().raw().clone(),
-            ));
+
             #[cfg(feature = "term-heap-kernel-migration")]
             let envelope = match build_selected_gen_call_envelope(
                 self.eval.caller(),
@@ -3575,10 +2665,7 @@ impl Node {
                 }
             };
             let indexed_tx = completion_tx.clone();
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let sender = CompletionSender::new_monitored(move |completion| {
-                let _ = indexed_tx.send((index, completion));
-            });
+
             #[cfg(feature = "term-heap-kernel-migration")]
             let sender = CompletionSender::new_monitored_owned(move |completion| {
                 let _ = indexed_tx.send((index, completion));
@@ -3610,20 +2697,12 @@ impl Node {
                     cancellation.disarm();
                     outcomes[index].result = Some(match completion {
                         Ok(term) => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                decode_call_reply::<R::Reply>(term.as_term())
-                            }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
                                 decode_selected_call_reply::<R::Reply>(term)
                             }
                         }
                         Err(reason) => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
-                            }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
                                 Err(CallError::ServerDown(reason))
@@ -3665,33 +2744,6 @@ impl Node {
             .collect()
     }
 
-    /// Send `msg` to `to` without waiting for a reply, awaiting ingress
-    /// capacity. The fire-and-forget BEAM `!`: a bare send lands in the target's
-    /// mailbox (a gen_server sees it as `handle_info`). `{global, _}` /
-    /// `{via, _, _}` dests are resolved via `Mod:whereis_name` eval with a
-    /// five-second lookup bound. That bound does not cover the later wait for
-    /// VM ingress capacity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError::Resolve`] when a `global` or `via` destination's
-    /// registry lookup fails or returns a non-pid, and
-    /// [`SendError::Destination`] when `to` is a process handle from another
-    /// VM. Returns [`SendError::VmStopped`] if the VM stops accepting
-    /// external work before the send is queued, and [`SendError::Transfer`]
-    /// if `msg` encodes an identity that cannot safely enter this VM.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping the returned future before the send is accepted abandons the
-    /// operation. Once it returns `Ok(())`, the message is queued and cannot be
-    /// recalled.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn send(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
-        let term = OffHeapTerm::detach(&encode_owned_to_term(msg));
-        self.send_encoded(to.into_node_dest(), term).await
-    }
-
     /// Selected counterpart to [`Self::send`] retaining the Rust value until
     /// the scheduler prepares its bounded semantic build plan.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -3700,38 +2752,6 @@ impl Node {
         T: Encode + Send + 'static,
     {
         self.send_source(to.into_node_dest(), SelectedHostSendSource::from_typed(msg))
-            .await
-    }
-
-    /// Consume and send an already detached term without encoding it again.
-    ///
-    /// This is the direct path for a value retained across a task, thread, or
-    /// suspension. Destination resolution and VM-identity admission are the
-    /// same as [`Self::send`]. Same-VM resource and binary owners remain shared;
-    /// identities that cannot safely enter this VM return
-    /// [`SendError::Transfer`] before the operation is queued.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError::Resolve`] when a `global` or `via` destination's
-    /// registry lookup fails or returns a non-pid, [`SendError::Destination`]
-    /// when `to` is a process handle from another VM,
-    /// [`SendError::VmStopped`] if the VM stops accepting external work
-    /// before the send is queued, and [`SendError::Transfer`] when `message`
-    /// carries an identity that cannot safely enter this VM.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping this future before VM ingress accepts the send abandons it and
-    /// drops the consumed message. After `Ok(())`, the VM owns the queued
-    /// message and it cannot be recalled.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn send_owned(
-        &self,
-        to: impl IntoNodeDest,
-        message: OwnedTerm,
-    ) -> Result<(), SendError> {
-        self.send_encoded(to.into_node_dest(), message.into_off_heap())
             .await
     }
 
@@ -3750,18 +2770,6 @@ impl Node {
         .await
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    async fn send_encoded(&self, to: NodeDest, term: OffHeapTerm) -> Result<(), SendError> {
-        let dest = self
-            .resolve_dest(to, Self::RESOLVE_TIMEOUT)
-            .await
-            .map_err(send_resolution_error)?;
-        self.eval
-            .send(dest, term)
-            .await
-            .map_err(send_dispatch_error)
-    }
-
     #[cfg(feature = "term-heap-kernel-migration")]
     async fn send_source(
         &self,
@@ -3778,27 +2786,6 @@ impl Node {
             .map_err(send_dispatch_error)
     }
 
-    /// Send `msg` synchronously, waiting only for VM ingress capacity. The
-    /// message is fire-and-forget once queued.
-    ///
-    /// Global and `via` names use the same five-second registry lookup bound as
-    /// [`Self::send`]. That bound covers only `whereis_name/1`; after lookup,
-    /// this method waits normally for VM ingress capacity.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`SendError`] variants as [`Self::send`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send_blocking(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
-        let term = OffHeapTerm::detach(&encode_owned_to_term(msg));
-        self.send_encoded_blocking(to.into_node_dest(), term)
-    }
-
     /// Selected blocking counterpart to [`Self::send`].
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_blocking<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
@@ -3806,29 +2793,6 @@ impl Node {
         T: Encode + Send + 'static,
     {
         self.send_source_blocking(to.into_node_dest(), SelectedHostSendSource::from_typed(msg))
-    }
-
-    /// Blocking counterpart to [`Self::send_owned`].
-    ///
-    /// It consumes the detached owner and waits only for destination
-    /// resolution and VM ingress capacity. The message is dropped on `Err`;
-    /// after `Ok(())`, it is queued and cannot be recalled.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`SendError`] variants as [`Self::send_owned`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send_owned_blocking(
-        &self,
-        to: impl IntoNodeDest,
-        message: OwnedTerm,
-    ) -> Result<(), SendError> {
-        self.send_encoded_blocking(to.into_node_dest(), message.into_off_heap())
     }
 
     /// Selected blocking counterpart to [`Self::send_owned`].
@@ -3842,18 +2806,6 @@ impl Node {
             to.into_node_dest(),
             SelectedHostSendSource::from_typed(message),
         )
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn send_encoded_blocking(&self, to: NodeDest, term: OffHeapTerm) -> Result<(), SendError> {
-        crate::blocking::run(|| {
-            let dest = self
-                .resolve_dest_blocking(to, BlockingDeadline::new(Self::RESOLVE_TIMEOUT))
-                .map_err(send_resolution_error)?;
-            self.eval
-                .send_blocking(dest, term)
-                .map_err(send_dispatch_error)
-        })
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -3872,36 +2824,6 @@ impl Node {
         })
     }
 
-    /// Cast `msg` to `to` without waiting for a reply, awaiting ingress
-    /// capacity.
-    ///
-    /// DREAM sends the standard `{'$gen_cast', Msg}` envelope, so a gen_server
-    /// receives the decoded payload through `handle_cast`. Like [`Self::send`],
-    /// successful dispatch does not confirm that the destination is alive or
-    /// that it handled the message.
-    ///
-    /// Global and `via` destinations use the same five-second registry lookup
-    /// bound as [`Self::send`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`SendError`] variants as [`Self::send`]:
-    /// [`SendError::Resolve`], [`SendError::Destination`],
-    /// [`SendError::VmStopped`], and [`SendError::Transfer`] when `msg`
-    /// encodes an identity that cannot safely enter this VM.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping the returned future before the cast is accepted abandons the
-    /// operation. Once it returns `Ok(())`, the message is queued and cannot be
-    /// recalled.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn cast(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
-        let envelope = build_gen_cast_envelope(encode_owned_to_term(msg));
-        self.send_encoded(to.into_node_dest(), OffHeapTerm::detach(&envelope))
-            .await
-    }
-
     /// Selected counterpart to [`Self::cast`] retaining a typed gen-cast
     /// envelope until scheduler-local plan preparation.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -3914,26 +2836,6 @@ impl Node {
             SelectedHostSendSource::from_typed(SelectedGenCastEnvelope { request: msg }),
         )
         .await
-    }
-
-    /// Cast `msg` synchronously, waiting only for VM ingress capacity.
-    ///
-    /// Global and `via` names use the same five-second registry lookup bound as
-    /// [`Self::cast`]. That bound covers only `whereis_name/1`; after lookup,
-    /// this method waits normally for VM ingress capacity.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`SendError`] variants as [`Self::cast`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn cast_blocking(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
-        let envelope = build_gen_cast_envelope(encode_owned_to_term(msg));
-        self.send_encoded_blocking(to.into_node_dest(), OffHeapTerm::detach(&envelope))
     }
 
     /// Selected blocking counterpart to [`Self::cast`].
@@ -4035,45 +2937,6 @@ impl Node {
         }
     }
 
-    /// Eval `module:whereis_name(Name)` and map its pid result by locality.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    async fn resolve_whereis(
-        &self,
-        module: Atom,
-        name: &OwnedTerm,
-        timeout: Duration,
-    ) -> Result<SendDest, ResolveDestError> {
-        let registry = module.clone();
-        let outcome = self
-            .eval_outcome_atoms(
-                module,
-                Atom::known("whereis_name"),
-                vec![name.clone().into_off_heap()],
-                timeout,
-            )
-            .await
-            .map_err(|source| {
-                if matches!(source, EvalError::VmStopped) {
-                    ResolveDestError::VmStopped
-                } else {
-                    ResolveDestError::Resolve(ResolveError::Eval {
-                        module: registry.clone(),
-                        source,
-                    })
-                }
-            })?;
-        match outcome.view() {
-            ReprView::Pid(pid) => Ok(pid_to_send_dest(
-                pid.clone(),
-                self.eval.vm_identity_domain(),
-            )),
-            _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
-                module: registry,
-                returned: OwnedTerm::from_raw(&outcome),
-            })),
-        }
-    }
-
     /// Eval `module:whereis_name(Name)` with one selected semantic name and
     /// decode its result without borrowing a process-resident term.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -4103,45 +2966,6 @@ impl Node {
                 }
             })?;
         selected_resolved_pid(registry, outcome, self.eval.vm_identity_domain())
-    }
-
-    /// Blocking counterpart to [`Self::resolve_whereis`], sharing the caller's
-    /// deadline instead of creating a second timeout window.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    fn resolve_whereis_blocking(
-        &self,
-        module: Atom,
-        name: &OwnedTerm,
-        deadline: BlockingDeadline,
-    ) -> Result<SendDest, ResolveDestError> {
-        let registry = module.clone();
-        let outcome = self
-            .eval_blocking_detached_atoms(
-                module,
-                Atom::known("whereis_name"),
-                vec![name.clone().into_off_heap()],
-                deadline,
-            )
-            .map_err(|source| {
-                if matches!(source, EvalError::VmStopped) {
-                    ResolveDestError::VmStopped
-                } else {
-                    ResolveDestError::Resolve(ResolveError::Eval {
-                        module: registry.clone(),
-                        source,
-                    })
-                }
-            })?;
-        match outcome.view() {
-            ReprView::Pid(pid) => Ok(pid_to_send_dest(
-                pid.clone(),
-                self.eval.vm_identity_domain(),
-            )),
-            _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
-                module: registry,
-                returned: OwnedTerm::from_raw(&outcome),
-            })),
-        }
     }
 
     /// Selected blocking counterpart to [`Self::resolve_whereis`], sharing
@@ -4414,18 +3238,7 @@ impl Node {
         };
         match ack {
             InitAck::Ready => Ok(receipt),
-            InitAck::Failed {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                reason,
-                cleanup,
-            } => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    if let Some(cleanup) = cleanup {
-                        cleanup.wait_blocking();
-                    }
-                    Err(SpawnError::InitFailed { reason })
-                }
+            InitAck::Failed { cleanup } => {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
@@ -4716,18 +3529,7 @@ impl Node {
         };
         match ack {
             InitAck::Ready => Ok(receipt),
-            InitAck::Failed {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                reason,
-                cleanup,
-            } => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    if let Some(cleanup) = cleanup {
-                        cleanup.wait().await;
-                    }
-                    Err(SpawnError::InitFailed { reason })
-                }
+            InitAck::Failed { cleanup } => {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
@@ -4768,18 +3570,7 @@ impl Node {
         };
         match ack {
             InitAck::Ready => Ok(receipt),
-            InitAck::Failed {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                reason,
-                cleanup,
-            } => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    if let Some(cleanup) = cleanup {
-                        cleanup.wait_blocking();
-                    }
-                    Err(SpawnError::InitFailed { reason })
-                }
+            InitAck::Failed { cleanup } => {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
@@ -5107,25 +3898,7 @@ pub(crate) fn map_spawn_error(error: ChildSpawnError) -> SpawnError {
         }
         Err(error) => error,
     };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    return match error.downcast::<GenServerError<dreamvm_node_substrate::SubstrateError>>() {
-        Ok(error) => match *error {
-            GenServerError::InitFailed { reason } => {
-                let reason = dreamvm_etf::etf_to_dream_unindexed(&reason)
-                    .expect("gen_server startup reasons are representable DREAM terms");
-                SpawnError::InitFailed {
-                    reason: OwnedTerm::from_raw(&reason),
-                }
-            }
-            GenServerError::Substrate(
-                dreamvm_node_substrate::SubstrateError::ProcessLimitReached,
-            ) => SpawnError::ProcessLimitReached,
-            other => SpawnError::Other {
-                source: Box::new(other),
-            },
-        },
-        Err(source) => SpawnError::Other { source },
-    };
+
     #[cfg(feature = "term-heap-kernel-migration")]
     SpawnError::Other { source: error }
 }
@@ -5432,12 +4205,6 @@ fn send_resolution_error(error: ResolveDestError) -> SendError {
 fn send_dispatch_error(error: EvalDispatchError) -> SendError {
     match error {
         EvalDispatchError::SchedulerGone | EvalDispatchError::Full => SendError::VmStopped,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        EvalDispatchError::Unavailable => SendError::VmStopped,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        EvalDispatchError::Transfer(TermTransferError::DestinationTerminal) => SendError::VmStopped,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        EvalDispatchError::Transfer(error) => SendError::Transfer(error),
     }
 }
 
@@ -5595,8 +4362,6 @@ pub enum SendError {
     /// The process handle belongs to another VM, or the blocking path was
     /// given a destination that requires asynchronous resolution.
     Destination(NodeDestError),
-    /// The message carries an identity that cannot safely enter this VM.
-    Transfer(TermTransferError),
 }
 
 impl std::fmt::Display for SendError {
@@ -5605,7 +4370,6 @@ impl std::fmt::Display for SendError {
             Self::VmStopped => f.write_str("VM stopped before send was queued"),
             Self::Resolve(error) => write!(f, "send destination resolution failed: {error}"),
             Self::Destination(error) => write!(f, "send destination invalid: {error}"),
-            Self::Transfer(error) => write!(f, "send term transfer failed: {error}"),
         }
     }
 }
@@ -5615,7 +4379,6 @@ impl std::error::Error for SendError {
         match self {
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
-            Self::Transfer(error) => Some(error),
             Self::VmStopped => None,
         }
     }
@@ -5643,22 +4406,6 @@ fn name_to_send_dest(
     } else {
         SendDest::RemoteName { node, name }
     }
-}
-
-/// Build the OTP 24+ alias-form `'$gen_call'` envelope:
-/// `{'$gen_call', {From, [alias | Ref]}, Req}`. The caller detaches the complete
-/// envelope once for its hop to the scheduler thread. `From` is the synthetic
-/// off-VM caller pid; the `[alias | Ref]` tag carries the reply route (the same
-/// `Ref` the caller registered as a channel alias).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn build_gen_call_envelope(caller: &DreamPid, alias: &DreamRef, req: Term) -> Term {
-    let gen_call = Term::atom_indexed(AtomIndex::pack(Atom::known("$gen_call"), 0, 0));
-    let alias_tag = Term::cons(
-        Term::atom_indexed(AtomIndex::pack(Atom::known("alias"), 0, 0)),
-        Term::reference(alias.clone()),
-    );
-    let from = Term::tuple(vec![Term::pid(caller.clone()), alias_tag]);
-    Term::tuple(vec![gen_call, from, req])
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5780,26 +4527,6 @@ fn build_selected_gen_call_envelope<T: Encode + Send + 'static>(
         request,
     };
     Ok(OffVmCallSource::new(source))
-}
-
-/// Build the standard `{'$gen_cast', Msg}` envelope. The caller detaches the
-/// complete envelope once before it crosses the scheduler ingress boundary.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn build_gen_cast_envelope(msg: Term) -> Term {
-    Term::tuple2(
-        Term::atom_indexed(AtomIndex::pack(Atom::known("$gen_cast"), 0, 0)),
-        msg,
-    )
-}
-
-/// Decode a `{Tag, Reply}` gen_call reply into `T`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn decode_call_reply<T: Decode>(msg: &Term) -> Result<T, CallError> {
-    let reply = match msg.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
-        _ => return Err(CallError::InvalidReply(OwnedTerm::from_raw(msg))),
-    };
-    T::decode(TermRef::new(&reply)).map_err(CallError::Decode)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5970,28 +4697,6 @@ fn validate_mfa_arity(target: &Mfa, argument_count: usize) -> Result<(), EvalErr
     }
 }
 
-/// Is `t` the atom `name`?
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn is_atom(t: &Term, name: &str) -> bool {
-    matches!(t.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == name)
-}
-
-/// Walk a proper list into its elements. An improper tail (or a non-list) ends
-/// the walk: callers here are reading OTP-produced lists, so a malformed tail
-/// means the reply was not the shape we asked for, and the caller's own
-/// `{Tag, ..}` check is what reports that.
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn cons_iter(list: &Term) -> Vec<Term> {
-    let mut out = Vec::new();
-    let mut cur = list.clone();
-    while let dreamvm_term::ReprView::Cons(head, tail) = cur.view() {
-        out.push(head.clone());
-        let next = tail.clone();
-        cur = next;
-    }
-    out
-}
-
 #[cfg(feature = "beam")]
 #[derive(Clone, Copy)]
 enum CompileStage {
@@ -6020,137 +4725,6 @@ impl CompileStage {
             Self::Load => ("erlang", "load_module"),
         }
     }
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn compile_list(items: Vec<Term>) -> Term {
-    items
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn compile_source_chars(source: &str) -> Term {
-    // erl_scan:string/1 accepts an Erlang string: a list of codepoints.
-    compile_list(source.chars().map(|ch| Term::int(ch as i64)).collect())
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn compile_tagged_value(reply: &Term, tag: &str, index: usize) -> Option<Term> {
-    reply
-        .as_tuple()
-        .filter(|elements| elements.first().is_some_and(|head| is_atom(head, tag)))
-        .and_then(|elements| elements.get(index).cloned())
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn compile_protocol_error(stage: &'static str, reply: &Term) -> CompileError {
-    CompileError::Protocol {
-        stage,
-        reply: OwnedTerm::from_raw(reply),
-    }
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn compile_scan_result(reply: &Term) -> Result<Term, CompileError> {
-    if let Some(tokens) = compile_tagged_value(reply, "ok", 1) {
-        return Ok(tokens);
-    }
-    if compile_tagged_value(reply, "error", 1).is_some() {
-        return Err(CompileError::Scan {
-            reply: OwnedTerm::from_raw(reply),
-        });
-    }
-    Err(compile_protocol_error("erl_scan:string/1", reply))
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn compile_parse_result(reply: &Term) -> Result<Term, CompileError> {
-    if let Some(form) = compile_tagged_value(reply, "ok", 1) {
-        return Ok(form);
-    }
-    if compile_tagged_value(reply, "error", 1).is_some() {
-        return Err(CompileError::Parse {
-            reply: OwnedTerm::from_raw(reply),
-        });
-    }
-    Err(compile_protocol_error("erl_parse:parse_form/1", reply))
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn compile_form_tokens(tokens: &Term) -> Vec<Term> {
-    let mut forms = Vec::new();
-    let mut current = Vec::new();
-    for token in cons_iter(tokens) {
-        let is_dot = token
-            .as_tuple()
-            .and_then(|elements| elements.first().cloned())
-            .is_some_and(|head| is_atom(&head, "dot"));
-        current.push(token);
-        if is_dot {
-            forms.push(compile_list(std::mem::take(&mut current)));
-        }
-    }
-    // `erl_scan:string/1` accepts a final token sequence without a terminating
-    // dot. It is still a source form, and `erl_parse:parse_form/1` must see it
-    // so callers receive OTP's structured syntax error. Silently discarding
-    // it would compile and load the valid prefix of an invalid source string.
-    if !current.is_empty() {
-        forms.push(compile_list(current));
-    }
-    forms
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn compile_forms_args(forms: Vec<Term>) -> Vec<Term> {
-    let options = compile_list(vec![
-        Term::atom(Atom::known("binary")),
-        Term::atom(Atom::known("return_errors")),
-    ]);
-    vec![compile_list(forms), options]
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn compile_result(reply: &Term) -> Result<(Term, Term, Atom), CompileError> {
-    if let (Some(module), Some(beam)) = (
-        compile_tagged_value(reply, "ok", 1),
-        compile_tagged_value(reply, "ok", 2),
-    ) {
-        let ReprView::Atom(atom) = module.view() else {
-            return Err(compile_protocol_error("compile:forms/2", reply));
-        };
-        let name = atom.atom().clone();
-        return Ok((module, beam, name));
-    }
-
-    if let (Some(errors), Some(warnings)) = (
-        compile_tagged_value(reply, "error", 1),
-        compile_tagged_value(reply, "error", 2),
-    ) {
-        return Err(CompileError::Compiler {
-            errors: OwnedTerm::from_raw(&errors),
-            warnings: OwnedTerm::from_raw(&warnings),
-        });
-    }
-
-    Err(compile_protocol_error("compile:forms/2", reply))
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn validate_loaded_module(reply: &Term, expected: &Atom) -> Result<(), CompileError> {
-    if let Some(module) = compile_tagged_value(reply, "module", 1) {
-        if matches!(module.view(), ReprView::Atom(atom) if atom.atom() == expected) {
-            return Ok(());
-        }
-        return Err(compile_protocol_error("erlang:load_module/2", reply));
-    }
-    if compile_tagged_value(reply, "error", 1).is_some() {
-        return Err(CompileError::Load {
-            reply: OwnedTerm::from_raw(reply),
-        });
-    }
-    Err(compile_protocol_error("erlang:load_module/2", reply))
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -6459,27 +5033,6 @@ fn selected_validate_loaded_module(source: OwnedTerm, expected: &Atom) -> Result
     }
 }
 
-/// Blocking typed imports use the same isolated runner as
-/// [`Node::eval_blocking`].
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-impl BlockingImportHost for Node {
-    fn invoke_import(
-        &self,
-        reg: &BeamImportRegistration,
-        args: &[Term],
-        timeout: Duration,
-    ) -> Result<Term, ImportError> {
-        crate::blocking::run(|| {
-            // Detach the wrapper-built arg terms off-heap before handing them to the
-            // scheduler thread (the boundary-detach discipline).
-            let detached: Vec<OffHeapTerm> = args.iter().map(OffHeapTerm::detach).collect();
-            let deadline = BlockingDeadline::new(timeout);
-            self.eval_blocking_detached_terms(reg.module, reg.function, detached, deadline)
-                .map_err(|error| eval_error_to_import(error, reg))
-        })
-    }
-}
-
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl BlockingImportHost for Node {
     fn invoke_import(
@@ -6493,32 +5046,6 @@ impl BlockingImportHost for Node {
             self.eval_blocking_owned_terms(reg.module, reg.function, args, deadline)
                 .map_err(|error| eval_error_to_import(error, reg))
         })
-    }
-}
-
-/// Asynchronous typed imports use the same timeout and cancellation contract
-/// as [`Node::eval`].
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-impl AsyncImportHost for Node {
-    fn invoke_import_async(
-        &self,
-        reg: &'static BeamImportRegistration,
-        args: Vec<OwnedTerm>,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_ {
-        let detached: Vec<OffHeapTerm> = args
-            .into_iter()
-            .map(|arg| {
-                let raw = arg.into_raw();
-                OffHeapTerm::detach(&raw)
-            })
-            .collect();
-        async move {
-            self.eval_outcome(reg.module, reg.function, detached, timeout)
-                .await
-                .map(|term| OwnedTerm::from_raw(&term))
-                .map_err(|error| eval_error_to_import(error, reg))
-        }
     }
 }
 
@@ -6559,17 +5086,6 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
     }
 }
 
-/// Encode each arg through the codec and DETACH it off-heap, so the resulting
-/// terms are heap-independent and safe to hand to the scheduler thread under the
-/// arena flip (the boundary-detach discipline; a no-op-shaped clone under the
-/// default build).
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn encode_args<A: Encode>(args: &[A]) -> Vec<OffHeapTerm> {
-    args.iter()
-        .map(|a| OffHeapTerm::detach(&encode_to_term(a)))
-        .collect()
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn encode_args<A>(args: &[A]) -> Vec<SelectedEncodeSource>
 where
@@ -6581,20 +5097,6 @@ where
         .collect()
 }
 
-/// Decode the internal eval wire: `{Ref, {return, Value}}` or
-/// `{Ref, {raise, Class, Reason, Stacktrace}}`.
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn completion_channel() -> (
-    CompletionSender,
-    tokio::sync::oneshot::Receiver<OffHeapTerm>,
-) {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let sender = CompletionSender::new(move |term| {
-        let _ = tx.send(term);
-    });
-    (sender, rx)
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn completion_channel() -> (
     CompletionSender,
@@ -6603,15 +5105,6 @@ fn completion_channel() -> (
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sender = CompletionSender::new_eval(move |completion| {
         let _ = tx.send(completion);
-    });
-    (sender, rx)
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn blocking_completion_channel() -> (CompletionSender, std::sync::mpsc::Receiver<OffHeapTerm>) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let sender = CompletionSender::new(move |term| {
-        let _ = tx.send(term);
     });
     (sender, rx)
 }
@@ -6628,8 +5121,6 @@ fn blocking_completion_channel() -> (
     (sender, rx)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type MonitoredCompletion = Result<OffHeapTerm, OffHeapTerm>;
 #[cfg(feature = "term-heap-kernel-migration")]
 type MonitoredCompletion = Result<OwnedTerm, OwnedTerm>;
 
@@ -6638,10 +5129,7 @@ fn monitored_completion_channel() -> (
     tokio::sync::oneshot::Receiver<MonitoredCompletion>,
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let sender = CompletionSender::new_monitored(move |completion| {
-        let _ = tx.send(completion);
-    });
+
     #[cfg(feature = "term-heap-kernel-migration")]
     let sender = CompletionSender::new_monitored_owned(move |completion| {
         let _ = tx.send(completion);
@@ -6654,53 +5142,12 @@ fn blocking_monitored_completion_channel() -> (
     std::sync::mpsc::Receiver<MonitoredCompletion>,
 ) {
     let (tx, rx) = std::sync::mpsc::channel();
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let sender = CompletionSender::new_monitored(move |completion| {
-        let _ = tx.send(completion);
-    });
+
     #[cfg(feature = "term-heap-kernel-migration")]
     let sender = CompletionSender::new_monitored_owned(move |completion| {
         let _ = tx.send(completion);
     });
     (sender, rx)
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
-    let ReprView::Tuple(outer) = reply.view() else {
-        return Err(invalid_eval_reply(reply));
-    };
-    if outer.len() != 2 {
-        return Err(invalid_eval_reply(reply));
-    }
-    let ReprView::Tuple(wire) = outer[1].view() else {
-        return Err(invalid_eval_reply(reply));
-    };
-    match wire {
-        [tag, value] if is_atom(tag, "return") => Ok(value.clone()),
-        [tag, class, reason, stacktrace] if is_atom(tag, "raise") => {
-            let class = match class.view() {
-                ReprView::Atom(atom) => match atom.atom().as_str() {
-                    "error" => ExceptionClass::Error,
-                    "exit" => ExceptionClass::Exit,
-                    "throw" => ExceptionClass::Throw,
-                    _ => return Err(invalid_eval_reply(reply)),
-                },
-                _ => return Err(invalid_eval_reply(reply)),
-            };
-            Err(EvalError::Raised(BeamException {
-                class,
-                reason: OwnedTerm::from_raw(reason),
-                stacktrace: OwnedTerm::from_raw(stacktrace),
-            }))
-        }
-        _ => Err(invalid_eval_reply(reply)),
-    }
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn invalid_eval_reply(reply: &Term) -> EvalError {
-    EvalError::InvalidReply(OwnedTerm::from_raw(reply))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6792,46 +5239,6 @@ mod error_contract_tests {
                 SpawnError::InitInterrupted
             ));
         }
-    }
-
-    #[test]
-    fn malformed_call_reply_retains_the_complete_term() {
-        let malformed = Term::tuple(vec![Term::int(41)]);
-
-        let error = decode_call_reply::<i64>(&malformed).expect_err("one-tuple is not a reply");
-        let CallError::InvalidReply(returned) = error else {
-            panic!("expected an invalid-reply error");
-        };
-
-        assert_eq!(returned, OwnedTerm::from_raw(&malformed));
-    }
-
-    #[cfg(feature = "beam")]
-    #[test]
-    fn malformed_eval_and_import_replies_retain_the_complete_term() {
-        let malformed = Term::atom(Atom::known("unexpected_reply"));
-        let error = outcome_of(&malformed).expect_err("an atom is not an eval envelope");
-        let EvalError::InvalidReply(returned) = error else {
-            panic!("expected an invalid eval reply");
-        };
-        assert_eq!(returned, OwnedTerm::from_raw(&malformed));
-
-        let registration = BeamImportRegistration {
-            module: "sample",
-            function: "run",
-            arity: 0,
-            inline: false,
-        };
-        let error = eval_error_to_import(EvalError::InvalidReply(returned.clone()), &registration);
-        let ImportError::InvalidReply(import_reply) = error else {
-            panic!("expected an invalid import reply");
-        };
-        assert_eq!(import_reply, returned);
-
-        assert!(matches!(
-            eval_error_to_import(EvalError::VmStopped, &registration),
-            ImportError::VmStopped
-        ));
     }
 }
 
@@ -6932,8 +5339,6 @@ mod detached_reply_tests {
     use dreamvm_node_substrate::{EvalHandle, EvalPending, HostOp, LiveNodeIdentity, QueryHandle};
     use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    type TestIngress = tokio::sync::mpsc::Sender<HostOp>;
     #[cfg(feature = "term-heap-kernel-migration")]
     type TestIngress = dreamvm_node_substrate::SelectedBoundedHostOpSender;
 
@@ -6963,8 +5368,7 @@ mod detached_reply_tests {
         let (cleanup, _cleanup_rx) = std::sync::mpsc::channel();
         let live_node = LiveNodeIdentity::from_domain(domain.clone());
         let notify = Arc::new(tokio::sync::Notify::new());
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let (ingress, cleanup) = (raw_ingress, cleanup);
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let (ingress, cleanup, child_gate) = {
             let gate = dreamvm_node_substrate::SelectedIngressGate::new();
@@ -7007,6 +5411,95 @@ mod detached_reply_tests {
         (node, ingress, ingress_rx, domain, scope, target)
     }
 
+    use core::convert::Infallible;
+    use dreamvm_gc::{ProcessHeap, Rootset};
+    use dreamvm_messaging::{SelectedDeliveryProgress, SelectedDeliverySession};
+    use dreamvm_nif::OwnedDecodeCapacityRequest;
+    use dreamvm_term::{
+        AtomIndex, PreparedTermBuildPlan, SchedulerTermLease, TermBuildRootMap, TermDomainOwner,
+        VmIdentityRuntimeOwner, atom_registry,
+    };
+
+    struct OwnedFixture {
+        _runtime: VmIdentityRuntimeOwner,
+        _owner: TermDomainOwner,
+        _lease: SchedulerTermLease,
+    }
+
+    fn materialize(
+        domain: VmIdentityDomain,
+        plan: PreparedTermBuildPlan,
+    ) -> (OwnedTerm, OwnedFixture) {
+        let runtime = VmIdentityRuntimeOwner::new(domain);
+        let (owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let commit = heap
+            .with_term_scope(|mut scope| {
+                scope
+                    .prepare_term_build(
+                        &lease,
+                        plan,
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                            .unwrap(),
+                        |atom| Ok::<AtomIndex, Infallible>(atom_registry::intern_atom(&atom)),
+                        |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                    )
+                    .unwrap()
+                    .build()
+            })
+            .unwrap();
+        let mut output = heap.with_term_scope(|scope| scope.nil());
+        commit.into_parts().0.publish_into(&mut output);
+        let owned = heap
+            .with_term_scope(|mut scope| scope.detach_owned_term(&lease, output))
+            .unwrap();
+        drop(heap);
+        (
+            owned,
+            OwnedFixture {
+                _runtime: runtime,
+                _owner: owner,
+                _lease: lease,
+            },
+        )
+    }
+
+    fn drive<T: Decode>(mut session: SelectedDeliverySession<T>) -> Delivery<T> {
+        loop {
+            match session.resume(2) {
+                SelectedDeliveryProgress::Pending {
+                    session: pending, ..
+                } => session = pending,
+                SelectedDeliveryProgress::NeedCapacity {
+                    session: pending,
+                    request: OwnedDecodeCapacityRequest::CursorWork(required),
+                    ..
+                } => session = pending.reserve_cursor_capacity(required),
+                SelectedDeliveryProgress::NeedCapacity {
+                    session: pending, ..
+                } => session = pending,
+                SelectedDeliveryProgress::Ready {
+                    delivery,
+                    retired_source,
+                    ..
+                } => {
+                    drop(retired_source);
+                    return delivery;
+                }
+                progress @ SelectedDeliveryProgress::RoleSelectionFailed { .. } => {
+                    match progress.retry_role_selection() {
+                        SelectedDeliveryProgress::Ready { delivery, .. } => return delivery,
+                        SelectedDeliveryProgress::RoleSelectionFailed { failure, .. } => {
+                            panic!("role selection rejected: {:?}", failure.rejection)
+                        }
+                        _ => unreachable!("role retry terminal"),
+                    }
+                }
+                SelectedDeliveryProgress::Failed { .. } => panic!("delivery decode failed"),
+            }
+        }
+    }
+
     fn reply_to(
         scope: Option<&ReplyScope>,
         identity_domain: &VmIdentityDomain,
@@ -7016,17 +5509,25 @@ mod detached_reply_tests {
         let reference = identity_domain
             .mint_ref([tag, 0, 0])
             .expect("valid reply ref");
-        let from = Term::tuple2(Term::pid(target.clone()), Term::reference(reference));
-        let envelope = Term::tuple3(Term::atom(Atom::known("$gen_call")), from, Term::int(0));
-        let delivery = match scope {
-            Some(scope) => {
-                classify_scoped::<i64>(OwnedTerm::from_raw(&envelope), KernelMask::EMPTY, scope)
+        let plan = PreparedTermBuildPlan::build(0, {
+            let target = target.clone();
+            move |builder, roots| {
+                assert!(roots.is_empty());
+                let name = builder.atom(Atom::known("$gen_call"))?;
+                let caller = builder.pid(target)?;
+                let reference = builder.reference(reference)?;
+                let from = builder.tuple(&[caller, reference])?;
+                let request = builder.small(0)?;
+                let envelope = builder.tuple(&[name, from, request])?;
+                builder.select_result(envelope)
             }
-            None => dreamvm_messaging::classify::<i64>(
-                OwnedTerm::from_raw(&envelope),
-                KernelMask::EMPTY,
-            ),
-        };
+        })
+        .expect("canonical call plan");
+        let (envelope, _fixture) = materialize(identity_domain.clone(), plan);
+        let delivery = drive(match scope {
+            Some(scope) => classify_scoped::<i64>(envelope, KernelMask::EMPTY, scope),
+            None => dreamvm_messaging::classify::<i64>(envelope, KernelMask::EMPTY),
+        });
         let Delivery::Call { from, .. } = delivery else {
             panic!("valid gen-call envelope must classify as a call");
         };
