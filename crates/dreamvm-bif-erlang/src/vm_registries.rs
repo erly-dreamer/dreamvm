@@ -1716,7 +1716,7 @@ mod selected_system_flag_tests {
         let flags = SystemFlagState::new(VmIdentityDomain::new());
         let refused = flags.commit_cpu_topology_after(OwnedTerm::portable_nil(), |prior| {
             assert_eq!(
-                prior.as_atom().expect("default topology atom").as_str(),
+                prior.as_portable_atom().expect("default topology atom").as_str(),
                 "undefined"
             );
             Err::<(), _>("terminal refusal")
@@ -1726,7 +1726,7 @@ mod selected_system_flag_tests {
             .commit_cpu_topology_after(OwnedTerm::portable_nil(), |prior| {
                 Ok::<_, core::convert::Infallible>(
                     prior
-                        .as_atom()
+                        .as_portable_atom()
                         .expect("retained topology atom")
                         .as_str()
                         .to_owned(),
@@ -1736,7 +1736,7 @@ mod selected_system_flag_tests {
         assert_eq!(prior_name, "undefined");
         assert_eq!(
             displaced
-                .as_atom()
+                .as_portable_atom()
                 .expect("displaced topology atom")
                 .as_str(),
             "undefined"

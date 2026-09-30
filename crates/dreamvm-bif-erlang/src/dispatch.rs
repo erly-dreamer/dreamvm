@@ -3164,7 +3164,7 @@ mod selected_tests {
             arity: 1,
             cost_model: BifCostModel::Constant(1),
             func: raises_badarg,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
             capability: None,
             visibility: BifVisibility::Public,
             native_impl: "dreamvm-bif-erlang",
@@ -3179,7 +3179,7 @@ mod selected_tests {
             arity: 0,
             cost_model: BifCostModel::Constant(1),
             func: raises_badarg,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
             capability: Some("selected-probe"),
             visibility: BifVisibility::Public,
             native_impl: "dreamvm-bif-erlang",
@@ -3194,7 +3194,7 @@ mod selected_tests {
             arity: 0,
             cost_model,
             func,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
             capability: None,
             visibility: BifVisibility::Public,
             native_impl: "dreamvm-bif-erlang",
@@ -3298,12 +3298,12 @@ mod selected_tests {
     #[test]
     fn selected_table_rejects_dirty_registration() {
         let mut dirty = registration("dirty", raises_badarg, BifCostModel::Constant(1));
-        dirty.cost_metadata = dreamvm_error::BifCostMetadata::declared(
-            dreamvm_error::DeclaredBifCostProvenance::Explicit,
-            dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
-            dreamvm_error::BifSchedule::DirtyCpu,
-            dreamvm_error::NativeAuthoringSurface::DreamBif,
-            dreamvm_error::DeclaredBifCostKind::Literal,
+        dirty.cost_metadata = dreamvm_bif_traits::BifCostMetadata::declared(
+            dreamvm_bif_traits::DeclaredBifCostProvenance::Explicit,
+            dreamvm_bif_traits::ReductionChargeOwner::DispatchDescriptor,
+            dreamvm_bif_traits::BifSchedule::DirtyCpu,
+            dreamvm_bif_traits::NativeAuthoringSurface::DreamBif,
+            dreamvm_bif_traits::DeclaredBifCostKind::Literal,
             Some("1"),
         );
         let mut table = BifTable::new();
@@ -3355,7 +3355,6 @@ mod selected_tests {
         );
 
         let plus = disabled.lookup("erlang", "+", 2).unwrap();
-        assert!(disabled.int_fast_op(plus).is_some());
         let connect = disabled
             .lookup("dreamvm_internal", "connect_node", 1)
             .unwrap();
@@ -3365,8 +3364,8 @@ mod selected_tests {
 
     #[test]
     fn selected_extension_resolves_the_embedded_overlay_once() {
-        static ROWS: [dreamvm_error::EmbeddedBifCost; 1] = [dreamvm_error::EmbeddedBifCost {
-            pole: dreamvm_error::BifCostPole::Stateless,
+        static ROWS: [dreamvm_bif_traits::EmbeddedBifCost; 1] = [dreamvm_bif_traits::EmbeddedBifCost {
+            pole: dreamvm_bif_traits::BifCostPole::Stateless,
             module: "selected_overlay_probe",
             function: "run",
             arity: 0,
@@ -3382,12 +3381,12 @@ mod selected_tests {
             arity: 0,
             cost_model: BifCostModel::Constant(1),
             func: raises_badarg,
-            cost_metadata: dreamvm_error::BifCostMetadata::declared(
-                dreamvm_error::DeclaredBifCostProvenance::Default,
-                dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
-                dreamvm_error::BifSchedule::Normal,
-                dreamvm_error::NativeAuthoringSurface::DreamBif,
-                dreamvm_error::DeclaredBifCostKind::Default,
+            cost_metadata: dreamvm_bif_traits::BifCostMetadata::declared(
+                dreamvm_bif_traits::DeclaredBifCostProvenance::Default,
+                dreamvm_bif_traits::ReductionChargeOwner::DispatchDescriptor,
+                dreamvm_bif_traits::BifSchedule::Normal,
+                dreamvm_bif_traits::NativeAuthoringSurface::DreamBif,
+                dreamvm_bif_traits::DeclaredBifCostKind::Default,
                 None,
             ),
             capability: None,

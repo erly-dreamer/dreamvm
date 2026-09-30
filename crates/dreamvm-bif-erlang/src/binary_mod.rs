@@ -217,7 +217,7 @@ mod selected_longest_common_tests {
         }
     }
 
-    fn continuation(direction: CommonDirection, lengths: &[usize]) -> LongestCommonContinuation {
+    fn make_continuation(direction: CommonDirection, lengths: &[usize]) -> LongestCommonContinuation {
         LongestCommonContinuation {
             direction,
             list: root(lengths.len()),
@@ -244,7 +244,7 @@ mod selected_longest_common_tests {
             returned: false,
             available: true,
         };
-        let mut continuation = continuation(CommonDirection::Prefix, &[64, 64]);
+        let mut continuation = make_continuation(CommonDirection::Prefix, &[64, 64]);
         let mut context = YieldingResumeContext::new(&mut destination);
         assert!(matches!(
             continuation.resume(&mut context).unwrap(),
@@ -285,7 +285,7 @@ mod selected_longest_common_tests {
             returned: false,
             available: true,
         };
-        let mut continuation = continuation(CommonDirection::Suffix, &[65, 65]);
+        let mut continuation = make_continuation(CommonDirection::Suffix, &[65, 65]);
         let mut context = YieldingResumeContext::new(&mut destination);
         assert!(matches!(
             continuation.resume(&mut context).unwrap(),
@@ -297,7 +297,7 @@ mod selected_longest_common_tests {
         destination.binaries = vec![vec![b'x'; 64], vec![b'x'; 65]];
         destination.returned = false;
         destination.visits = 0;
-        let mut continuation = continuation(CommonDirection::Prefix, &[64, 65]);
+        let mut continuation = make_continuation(CommonDirection::Prefix, &[64, 65]);
         let mut context = YieldingResumeContext::new(&mut destination);
         assert!(matches!(
             continuation.resume(&mut context).unwrap(),
@@ -315,7 +315,7 @@ mod selected_longest_common_tests {
             returned: false,
             available: true,
         };
-        let mut continuation = continuation(CommonDirection::Prefix, &[5_057, 5_057]);
+        let mut continuation = make_continuation(CommonDirection::Prefix, &[5_057, 5_057]);
         let mut context = YieldingResumeContext::new(&mut destination);
         assert!(matches!(
             continuation.resume(&mut context).unwrap(),
@@ -339,7 +339,7 @@ mod selected_longest_common_tests {
             returned: false,
             available: false,
         };
-        let mut continuation = continuation(CommonDirection::Prefix, &[64, 64]);
+        let mut continuation = make_continuation(CommonDirection::Prefix, &[64, 64]);
         let mut context = YieldingResumeContext::new(&mut destination);
         assert!(matches!(
             continuation.resume(&mut context),
@@ -2673,7 +2673,7 @@ mod selected_binary_join_tests {
                 .flatten()
         }
 
-        fn continuation(&self) -> BinaryJoinContinuation {
+        fn make_continuation(&self) -> BinaryJoinContinuation {
             BinaryJoinContinuation {
                 list: root(0, 1),
                 separator: root(1, 1),
@@ -2923,7 +2923,7 @@ mod selected_binary_join_tests {
     #[test]
     fn selected_join_preserves_empty_single_and_multi_shapes() {
         let mut empty = Destination::new([], b",".to_vec());
-        let mut continuation = empty.continuation();
+        let mut continuation = empty.make_continuation();
         let (step, terminal) = resume(&mut continuation, &mut empty);
         assert_complete(step, 0);
         assert_eq!(terminal, YieldingResumeTerminal::Returned);
@@ -2931,7 +2931,7 @@ mod selected_binary_join_tests {
         assert!(empty.observed.is_empty());
 
         let mut single = Destination::new([b"alone".to_vec()], b",".to_vec());
-        let mut continuation = single.continuation();
+        let mut continuation = single.make_continuation();
         let (step, terminal) = resume(&mut continuation, &mut single);
         assert_complete(step, 0);
         assert_eq!(terminal, YieldingResumeTerminal::Returned);
@@ -2942,7 +2942,7 @@ mod selected_binary_join_tests {
         assert!(!single.returned_build);
 
         let mut multi = Destination::new([b"a".to_vec(), Vec::new(), b"c".to_vec()], b",".to_vec());
-        let mut continuation = multi.continuation();
+        let mut continuation = multi.make_continuation();
         let (step, terminal) = resume(&mut continuation, &mut multi);
         assert_complete(step, 1);
         assert_eq!(terminal, YieldingResumeTerminal::Returned);
@@ -2960,7 +2960,7 @@ mod selected_binary_join_tests {
             std::iter::repeat_with(Vec::new).take(part_count),
             Vec::new(),
         );
-        let mut continuation = destination.continuation();
+        let mut continuation = destination.make_continuation();
         let (step, terminal) = resume(&mut continuation, &mut destination);
         assert_yielded(step, JOIN_REDUCTIONS_PER_SLICE as u32);
         assert_eq!(terminal, YieldingResumeTerminal::Active);
@@ -2978,7 +2978,7 @@ mod selected_binary_join_tests {
     fn selected_join_late_improper_tail_keeps_work_and_raises_badarg() {
         let mut destination = Destination::new([b"a".to_vec(), b"b".to_vec()], b",".to_vec());
         destination.improper_tail = true;
-        let mut continuation = destination.continuation();
+        let mut continuation = destination.make_continuation();
         let (step, terminal) = resume(&mut continuation, &mut destination);
         assert_complete(step, 1);
         assert_eq!(terminal, YieldingResumeTerminal::Raised);
@@ -2991,7 +2991,7 @@ mod selected_binary_join_tests {
     fn selected_join_rejection_never_advances_or_publishes() {
         let mut destination = Destination::new([b"a".to_vec(), b"b".to_vec()], b",".to_vec());
         destination.windows_available = false;
-        let mut continuation = destination.continuation();
+        let mut continuation = destination.make_continuation();
         let mut context = YieldingResumeContext::new(&mut destination);
         assert!(matches!(
             continuation.resume(&mut context),
@@ -3027,7 +3027,7 @@ mod selected_binary_join_tests {
     fn selected_join_retries_each_terminal_without_losing_its_source() {
         let mut multi = Destination::new([b"a".to_vec(), b"b".to_vec()], b",".to_vec());
         multi.refuse_term_once = true;
-        let mut continuation = multi.continuation();
+        let mut continuation = multi.make_continuation();
         let mut context = YieldingResumeContext::new(&mut multi);
         assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
@@ -3044,7 +3044,7 @@ mod selected_binary_join_tests {
 
         let mut single = Destination::new([b"only".to_vec()], b",".to_vec());
         single.refuse_root_once = true;
-        let mut continuation = single.continuation();
+        let mut continuation = single.make_continuation();
         let mut context = YieldingResumeContext::new(&mut single);
         assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
@@ -3060,7 +3060,7 @@ mod selected_binary_join_tests {
         let mut invalid = Destination::new([b"good".to_vec(), b"bad".to_vec()], b",".to_vec());
         invalid.invalid_head_at = Some(1);
         invalid.refuse_badarg_once = true;
-        let mut continuation = invalid.continuation();
+        let mut continuation = invalid.make_continuation();
         let mut context = YieldingResumeContext::new(&mut invalid);
         assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
@@ -3079,7 +3079,7 @@ mod selected_binary_join_tests {
     fn selected_join_retries_binary_projection_after_popping_a_head() {
         let mut destination = Destination::new([b"a".to_vec(), b"b".to_vec()], b",".to_vec());
         destination.refuse_binary_len_at = Some(1);
-        let mut continuation = destination.continuation();
+        let mut continuation = destination.make_continuation();
         let mut context = YieldingResumeContext::new(&mut destination);
         assert_yielded(
             continuation.resume(&mut context).expect("refusal yields"),
@@ -3099,7 +3099,7 @@ mod selected_binary_join_tests {
     fn selected_join_retries_a_refused_binary_window_without_copying_twice() {
         let mut destination = Destination::new([b"a".to_vec(), b"b".to_vec()], b",".to_vec());
         destination.refuse_window_once = true;
-        let mut continuation = destination.continuation();
+        let mut continuation = destination.make_continuation();
         let mut context = YieldingResumeContext::new(&mut destination);
         assert_yielded(continuation.resume(&mut context).expect("refusal yields"), 1);
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
@@ -3115,7 +3115,7 @@ mod selected_binary_join_tests {
     fn selected_join_copies_the_return_plan_with_a_bounded_slice() {
         let large = vec![b'a'; JOIN_UNITS_PER_SLICE + 1];
         let mut destination = Destination::new([large, b"b".to_vec()], Vec::new());
-        let mut continuation = destination.continuation();
+        let mut continuation = destination.make_continuation();
         let (step, terminal) = resume(&mut continuation, &mut destination);
         assert_yielded(step, JOIN_REDUCTIONS_PER_SLICE as u32);
         assert_eq!(terminal, YieldingResumeTerminal::Active);

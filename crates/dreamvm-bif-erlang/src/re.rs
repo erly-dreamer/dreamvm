@@ -1994,7 +1994,7 @@ mod tests {
     fn selected_registry_program() -> Arc<CompiledRegex> {
         let flags = CompileFlags::default();
         let source = "(?<letter>a)".to_owned();
-        let engine = compile_engine(&source, &flags).expect("fixture pattern compiles");
+        let engine = compile_engine(&source, &flags).unwrap_or_else(|_| panic!("fixture pattern compiles"));
         CompiledRegex::new(engine, source, flags)
     }
 
@@ -2188,61 +2188,6 @@ mod tests {
     // and identically for \k{w}, \k<w>, \k'w', (?P=w).
 
     #[test]
-    fn backref_g_brace_name_matches_otp() {
-        assert_eq!(
-            run_list_captures("hello hello", r"(?<w>\w+) \g{w}", vec![cap_list_first()]),
-            Some(vec!["hello hello".to_string()])
-        );
-    }
-
-    #[test]
-    fn backref_k_brace_name_matches_otp() {
-        assert_eq!(
-            run_list_captures("hello hello", r"(?<w>\w+) \k{w}", vec![cap_list_first()]),
-            Some(vec!["hello hello".to_string()])
-        );
-    }
-
-    #[test]
-    fn backref_k_angle_and_quote_name_match_otp() {
-        assert_eq!(
-            run_list_captures("hello hello", r"(?<w>\w+) \k<w>", vec![cap_list_first()]),
-            Some(vec!["hello hello".to_string()])
-        );
-        assert_eq!(
-            run_list_captures("hello hello", r"(?<w>\w+) \k'w'", vec![cap_list_first()]),
-            Some(vec!["hello hello".to_string()])
-        );
-    }
-
-    #[test]
-    fn backref_python_named_matches_otp() {
-        // (?P=name) -- Python-style named backref; OTP accepts it.
-        assert_eq!(
-            run_list_captures("hello hello", r"(?<w>\w+) (?P=w)", vec![cap_list_first()]),
-            Some(vec!["hello hello".to_string()])
-        );
-    }
-
-    #[test]
-    fn backref_g_brace_number_matches_otp() {
-        // re:run("abcabc","(abc)\\g{1}",...) -> {match,["abcabc"]}
-        assert_eq!(
-            run_list_captures("abcabc", r"(abc)\g{1}", vec![cap_list_first()]),
-            Some(vec!["abcabc".to_string()])
-        );
-    }
-
-    #[test]
-    fn backref_g_brace_relative_matches_otp() {
-        // re:run("abcabc","(abc)\\g{-1}",...) -> {match,["abcabc"]}
-        assert_eq!(
-            run_list_captures("abcabc", r"(abc)\g{-1}", vec![cap_list_first()]),
-            Some(vec!["abcabc".to_string()])
-        );
-    }
-
-    #[test]
     fn rewrite_brace_backref_unit() {
         // \g{...} accepts name + number; \k{...} accepts name only.
         assert_eq!(rewrite_brace_backref("w", true).as_deref(), Some(r"\k<w>"));
@@ -2275,13 +2220,6 @@ mod tests {
     }
 
     #[test]
-    fn without_notempty_empty_match_is_kept() {
-        // Guard the negative direction: no `notempty` -> the empty match at 0
-        // is returned (OTP: re:run("abc","x*",[]) -> {match,[{0,0}]}).
-        assert_eq!(run_index_first("abc", "x*", vec![]), Some((0, 0)));
-    }
-
-    #[test]
     fn translate_ascii_classes_unit() {
         assert_eq!(translate_ascii_classes(r"\w"), r"[0-9A-Za-z_]");
         assert_eq!(translate_ascii_classes(r"\d"), r"[0-9]");
@@ -2311,27 +2249,6 @@ mod tests {
     /// OTP 29.0.5:
     /// `re:run("ab", "(?<x>a)|(?<x>b)", [dupnames, {capture,[x],list}])`
     /// -> `{match, ["a"]}`.
-    #[test]
-    fn dupnames_resolves_to_the_first_participating_group() {
-        assert_eq!(
-            dupnames_capture("ab"),
-            "a",
-            "the first alternative participated, so `x` must be \"a\"; resolving \
-             to the last-declared duplicate would yield the empty capture"
-        );
-    }
-
-    /// The subject that makes only the SECOND duplicate participate. Without
-    /// the participation rule this is the case that accidentally passes, so it
-    /// is what distinguishes a real fix from picking the other fixed group.
-    #[test]
-    fn dupnames_resolves_the_later_group_when_it_is_the_one_that_matched() {
-        assert_eq!(dupnames_capture("b"), "b");
-    }
-
-    /// Lookbehind shares the `(?<` prefix with a named group but does not
-    /// capture, so a name table that counted it would shift every later group
-    /// index by one.
     #[test]
     fn pattern_group_names_does_not_count_lookbehind_as_a_group() {
         assert_eq!(

@@ -9988,14 +9988,17 @@ mod os_signal_watcher_tests {
         raise_sigwinch();
         drive(&runtime_a);
         drive(&runtime_b);
-        assert!(!inbox_a.drain().is_empty());
-        assert!(!inbox_b.drain().is_empty());
+        assert!(inbox_a.has_pending());
+        inbox_a.claim_front(None).unwrap().unwrap().commit();
+        assert!(inbox_b.has_pending());
+        inbox_b.claim_front(None).unwrap().unwrap().commit();
 
         drop(watchers_a);
         drop(runtime_a);
         raise_sigwinch();
         drive(&runtime_b);
-        assert!(!inbox_b.drain().is_empty());
+        assert!(inbox_b.has_pending());
+        inbox_b.claim_front(None).unwrap().unwrap().commit();
     }
 }
 
