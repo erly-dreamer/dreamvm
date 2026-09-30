@@ -30,7 +30,6 @@ term-heap-kernel-migration = [
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-logging/term-heap-kernel-migration",
     "dreamvm-node/term-heap-kernel-migration",
-    "dreamvm-persistent-term/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
 ]

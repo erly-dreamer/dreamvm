@@ -27,6 +27,9 @@ project an independently owned `OwnedTerm` after releasing it. Snapshot and
 `info/0` cursors likewise retain one coherent version for bounded work.
 Separate VM identity domains cannot share table publication.
 
+Every Cargo composition uses this table authority. The crate has no heap
+migration feature or alternate callback and Store implementation.
+
 The interpreter owns the resident request holder and complete process root
 inventory. It detaches only the key for `get/1`, `get/2`, and `erase/1`, leaving
 the `get/2` default in the caller heap. Writes detach key and value together.
