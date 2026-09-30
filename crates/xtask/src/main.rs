@@ -23,8 +23,8 @@
 //! - `native-text-corpus`: traverse a canonical boot plus named BEAM
 //!   population through the real text-artifact diagnostic and emit a
 //!   deterministic self-hashed budget packet.
-//! - `capture-native-code`: compile one exact raw-BEAM entry through matched
-//!   static and live Cranelift producers and persist their strict diagnostics.
+//! - `capture-native-code`: lower one exact raw-BEAM entry through offline
+//!   Cranelift object emission and persist strict diagnostic evidence.
 //! - `inspect-native-code`: render one exact native diagnostic definition
 //!   and disassemble its captured x86_64 GNU/Linux machine bytes.
 //! - `check-layers`      : enforce the layered-architecture rule (ADR 0001).
@@ -504,7 +504,7 @@ fn usage() {
     eprintln!("  check-sdk-consumer compile and run external Rust SDK consumers");
     eprintln!("  boot-aot-inventory project one exact boot module population offline");
     eprintln!("  native-text-corpus emit one exact native text budget corpus packet");
-    eprintln!("  capture-native-code capture matched static and live native diagnostics");
+    eprintln!("  capture-native-code capture offline object native diagnostics");
     eprintln!("  inspect-native-code inspect one exact native diagnostic definition");
     eprintln!("  check-rustler-oracle validate the Rustler NIF oracle on stock BEAM");
     eprintln!("  check-layers      enforce the layered-architecture rule");

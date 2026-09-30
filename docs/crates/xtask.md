@@ -314,32 +314,16 @@ Reporting + lifecycle:
   for one exact duplicate artifact fail closed. The packet has canonical input
   and content hashes and grants no object, map, address, owner, store, binding,
   publication, or invocation capability.
-- `capture-native-code`: load one exact raw `.beam`, take only the
-  `RuntimeIdentity` from a strict reference artifact manifest, and construct a
-  fresh static key with the current compiler and target policy. The first
-  command accepts only an exact Entry label. It compiles that function through
-  both the static object and finalized live JIT producers. When both tiers
-  admit the definition, it requires their source identity, definition, MFA
-  navigation, backend family, comparison key, recipe, source table, semantic
-  decisions, canonical completed CLIF, and Cranelift version to match. When
-  static admission rejects an external BIF call but live JIT admits its caller,
-  it instead requires one exact static rejection and one live definition for
-  the same raw source, Entry, MFA, backend, comparison key, and helper ABI. The
-  certificate names the external call's BEAM offset and MFA, live dispatch-slot
-  lowering, interpreter trampoline fallback, and static-table BIF dispatch.
-  It separately projects helper catalog identities
-  and their source sites, and requires the static, live, and comparison-key
-  helper ABI fingerprints to agree. Its stdout certificate reports the shared
-  CLIF hash for matched definitions or the live CLIF hash for a boundary route,
-  source and decision counts, and each helper ordinal with its BEAM or synthetic
-  attribution before persisting both strict records through
-  `NativeDiagnosticDirectory`. The reference helper and BIF ABI fingerprints
-  must match the inventories linked into xtask before compilation. The output
-  path must be absent or empty before compilation. Producer policy, placement,
-  and final bytes remain deliberately tier-specific. Each record publication
-  is atomic, but the two publications are not one filesystem transaction. An
-  I/O failure may leave the first complete record, so retry into another empty
-  directory after resolving the failure.
+- `capture-native-code`: load one exact raw `.beam`, retain the `RuntimeIdentity`
+  from a strict reference artifact manifest, and construct a fresh static key
+  with the current compiler and target policy. An exact Entry label selects
+  offline object lowering and its diagnostic definition or typed rejection.
+  Any emitted object is validated against its manifest before its record is
+  persisted through `NativeDiagnosticDirectory`. Reference helper and BIF ABI
+  fingerprints must match the inventories linked into xtask. The output must
+  be absent or empty. The tool constructs no live compiler, dispatch table,
+  activated runtime binding, or callable entry.
+
 - `inspect-native-code`: decode exactly one strict native diagnostic record
   and select one definition by exact entry label, role, and artifact or
   comparison digest when the record carries one. It renders producer and
@@ -577,10 +561,10 @@ baseline without measuring anything more.
   focused test over a real captured log pins all three, including that the
   earlier PASS survives a later group's skip.
 - `prune-worktrees` never deletes the worktree it runs from.
-- `capture-native-code` refuses a populated output directory, non-Entry roots,
-  missing or multiply observed records, and any mismatch in either the shared
-  definition contract or the exact static-rejection/live-definition route
-  before it persists either side of the pair.
+- `capture-native-code` refuses populated output directories, non-Entry roots,
+  missing functions, and stale helper or BIF fingerprints. Existing real BEAM
+  fixture coverage verifies strict offline object diagnostic capture.
+
 - `boot-aot-inventory` refuses a transcript whose successful load boundaries
   differ or repeat, runtime archives that drift from the reference identity,
   and every missing, ambiguous, or name-drifted published BEAM entry. Its
