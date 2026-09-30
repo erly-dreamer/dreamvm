@@ -33843,7 +33843,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
             }, Some(dreamvm_process::SelectedProcessBifEffect::RustlerCall(_)))
                 if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_rustler_call(task, heap_scope, call);
+                return self.settle_running_selected_rustler_call(task, heap_scope, process_table, port_table, call);
             }
             (ResidentStatelessBifInvocation::Synchronous {
                 terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
@@ -37356,6 +37356,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
         use crate::root_inventory::{RunningResidentRustlerCallDetachFailure as Failure,
@@ -37400,7 +37402,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 })
                         })).unwrap_or(dreamvm_bif_traits::NifCallOutcome::Panicked);
                         dreamvm_interp::ResidentRustlerCallCompletion { invocation, outcome }
-                    }).map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                    });
+                let worker = match worker {
+                    Ok(worker) => worker,
+                    Err(_) => {
+                        task.interp.retire_unadmitted_resident_rustler_call(&call, generation)?;
+                        return self.settle_running_direct_process_bif(
+                            task, heap_scope, process_table, port_table, call,
+                            dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                                terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                                    spec: dreamvm_error::ExceptionSpec::SystemLimit,
+                                    value: None,
+                                },
+                                retained_pins: Vec::new(),
+                            },
+                            None,
+                        );
+                    }
+                };
                 task.interp.install_resident_rustler_call_worker(&call, generation, receipt)?;
                 let future = Box::pin(async move {
                     let completion = worker.await;

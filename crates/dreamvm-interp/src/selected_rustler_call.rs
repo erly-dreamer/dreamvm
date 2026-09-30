@@ -415,6 +415,23 @@ pub struct ResidentRustlerCallCompletion {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Retire an exact call whose worker admission fails before the body runs.
+    #[doc(hidden)]
+    pub fn retire_unadmitted_resident_rustler_call(
+        &mut self,
+        call: &ResidentProcessBifCall,
+        generation: core::num::NonZeroU64,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self.resident_rustler_call_mut(call)?;
+        if holder.generation != generation
+            || !matches!(holder.stage, ResidentRustlerCallStage::CallbackRunning)
+        { return Err(ResidentStatelessBifFailure::StaleRequest); }
+        // Authored arguments remain in the existing execution root inventory
+        // until the catchable exception terminal is admitted.
+        drop(self.resident_rustler_call.take());
+        Ok(())
+    }
+
     /// Retain the sole worker receipt before its future parks this call.
     #[doc(hidden)]
     pub fn install_resident_rustler_call_worker(
