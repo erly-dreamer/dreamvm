@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::MailboxAwait;
-use dreamvm_error::{Class as ExceptionClass, Exception};
+use dreamvm_error::Class as ExceptionClass;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     ResumeContext, ResumeContextTerminal, ResumeDestination, ResumeDisposition, ResumeFailure,
@@ -42,9 +44,9 @@ use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery};
 #[cfg(test)]
 use dreamvm_term::VmIdentityDomain;
-use dreamvm_term::{
-    AtomIndex, OffHeapTerm, Pid as DreamPid, Port as DreamPort, Ref as DreamRef, ReprView, Term,
-};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Port as DreamPort, Ref as DreamRef};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection};
 #[cfg(test)]
@@ -57,7 +59,8 @@ use super::helpers::term_to_exit_reason_sched;
 use super::helpers::{
     apply_nodedown_to_kernel, apply_nodeup_to_subscribers, forward_node_event_to_net_kernel,
 };
-use super::helpers::{build_busy_port_monitor_msg, collect_list_terms};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use super::helpers::collect_list_terms;
 use crate::{NoprocReply, Scheduler, Task};
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -16813,17 +16816,6 @@ impl Scheduler {
         }
     }
 
-    /// Intern an atom name into an atom `Term`. Helper for building delivery
-    /// message tuples.
-    fn intern_atom(&self, name: &str) -> Term {
-        Term::atom_indexed(
-            self.env
-                .atom_table
-                .intern(name)
-                .expect("atom table cap exceeded"),
-        )
-    }
-
     /// Convert a [`PortMessage`] into its BEAM mailbox term.
     ///
     /// OTP shapes (`erts/emulator/beam/io.c` `deliver_read_message`):
@@ -17550,60 +17542,7 @@ impl Scheduler {
         self.drain_resident_signal_wakeups();
     }
 
-    /// Build the OTP `undef` exit reason for an MFA-not-found spawn child:
-    /// `{undef, [{M, F, Args, []}]}`.
-    ///
-    /// The child runs `erts_internal:spawn_init({M,F,A})` -> `apply(M, F, A)`;
-    /// an absent `M:F/arity` raises `undef` whose single stacktrace frame is
-    /// `{M, F, Args, []}` -- the actual argument list (not the arity) in the
-    /// third slot and the location info `[]` in the fourth. Verified live
-    /// against OTP 29.0.5 for `spawn_monitor`, `spawn(M,F,A)`, and
-    /// `spawn_request`; OTP source `beam_common.c` `EXC_UNDEF` /
-    /// `erts_internal.erl:1011`.
-    fn build_undef_reason(
-        &self,
-        module: &AtomIndex,
-        function: &AtomIndex,
-        args: &[dreamvm_term::Term],
-    ) -> dreamvm_term::Term {
-        let (reason, stacktrace) = self.build_undef_exception(module, function, args);
-        dreamvm_term::Term::tuple(vec![reason, stacktrace])
-    }
 
-    /// Build the raw reason and stacktrace of `error:undef` separately. Eval's
-    /// typed wire preserves this split; process exit reasons join them through
-    /// [`Self::build_undef_reason`].
-    fn build_undef_exception(
-        &self,
-        module: &AtomIndex,
-        function: &AtomIndex,
-        args: &[dreamvm_term::Term],
-    ) -> (dreamvm_term::Term, dreamvm_term::Term) {
-        // Proper list of the argument terms (right fold over cons, nil tail).
-        let args_list = args
-            .iter()
-            .rev()
-            .cloned()
-            .fold(dreamvm_term::Term::nil(), |tail, head| {
-                dreamvm_term::Term::cons(head, tail)
-            });
-        // The stacktrace frame {M, F, Args, []}.
-        let frame = dreamvm_term::Term::tuple(vec![
-            dreamvm_term::Term::atom_indexed(module.clone()),
-            dreamvm_term::Term::atom_indexed(function.clone()),
-            args_list,
-            dreamvm_term::Term::nil(),
-        ]);
-        // The stacktrace [{M, F, Args, []}].
-        let stacktrace = dreamvm_term::Term::cons(frame, dreamvm_term::Term::nil());
-        let undef = dreamvm_term::Term::atom_indexed(
-            self.env
-                .atom_table
-                .intern("undef")
-                .expect("atom table cap exceeded"),
-        );
-        (undef, stacktrace)
-    }
 }
 
 /// Unwrap a mailbox-await `{ok, Msg}` result to the bare `Msg`.
@@ -17653,60 +17592,6 @@ fn is_gen_call_down(msg: &Term) -> bool {
             if elems.len() == 5
                 && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")
     )
-}
-
-/// Arm a freshly connected socket's parked active-mode reader when `result` is
-/// `{ok, Socket}`.
-///
-/// `gen_tcp:connect` defaults to `{active, true}`, but the connect trap runs on
-/// a Tokio worker without the VM's socket-delivery registry installed. It parks
-/// the requested mode on the socket instead. Trap resolution calls this helper
-/// on the scheduler thread, where the registry is installed, so the appropriate
-/// TCP reader can be armed. Other result shapes are harmless no-ops.
-fn arm_connect_active_if_pending(result: &Term) {
-    // Match `{ok, Socket}`; the Socket is the connected-socket resource term.
-    let ReprView::Tuple(elems) = result.view() else {
-        return;
-    };
-    if elems.len() != 2 {
-        return;
-    }
-    let ReprView::Atom(tag) = elems[0].view() else {
-        return;
-    };
-    if tag.atom().as_str() != "ok" {
-        return;
-    }
-    // The inet registry ignores a foreign resource term.
-    dreamvm_bif_inet::arm_pending_connect_active(&elems[1]);
-}
-
-/// Build the `Reply` term for a `ram_file_drv` `{Port, {data, Reply}}` message.
-///
-/// The reply head bytes are always list elements (`ram_file.erl`'s
-/// `get_response/1` matches `[Response | Rest]`). When the port is in binary
-/// mode and the reply carries a data tail, that tail is delivered as the binary
-/// improper-list tail (`[h0, h1, .. | <<tail>>]`), matching OTP's
-/// `driver_output_binary` on a binary-mode port (probed: `[2,0,0,0,4 |
-/// <<"abcd">>]`). In list mode the tail bytes are appended as ordinary list
-/// integers, yielding a proper list.
-fn ram_reply_payload(reply: &dreamvm_port::RamReply, binary_mode: bool) -> Term {
-    // The improper tail: a binary in binary mode, the byte list in list mode,
-    // or nil when there is no data tail.
-    let tail = match &reply.binary_tail {
-        Some(bytes) if binary_mode => Term::binary(bytes.clone()),
-        Some(bytes) => bytes
-            .iter()
-            .rev()
-            .fold(Term::nil(), |acc, &b| Term::cons(Term::from(b as i64), acc)),
-        None => Term::nil(),
-    };
-    // Prepend the head bytes (always list integers) onto the tail.
-    reply
-        .head
-        .iter()
-        .rev()
-        .fold(tail, |acc, &b| Term::cons(Term::from(b as i64), acc))
 }
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]

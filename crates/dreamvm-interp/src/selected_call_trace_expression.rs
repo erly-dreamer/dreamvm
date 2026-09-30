@@ -699,6 +699,20 @@ impl Expression {
                     "false"
                 })));
             }
+            Op::Call(Call::SelfPid | Call::Caller | Call::ProcessDump)
+                if frame.gathered.is_empty() =>
+            {
+                let role = match frame.opcode {
+                    Op::Call(Call::SelfPid) => SelectedTraceInputRole::SelfPid,
+                    Op::Call(Call::Caller) => SelectedTraceInputRole::CallerMfa,
+                    Op::Call(Call::ProcessDump) => SelectedTraceInputRole::ProcessDump,
+                    _ => unreachable!("virtual call metadata selected its exact role"),
+                };
+                self.build = Some(OwnedBuild {
+                    sources: Vec::new(),
+                    plan: virtual_plan(role, context)?,
+                });
+            }
             Op::Call(Call::ReturnTrace) if frame.gathered.is_empty() => {
                 self.return_trace = true;
                 self.returned = Some(OwnedTerm::portable_atom(Atom::known("true")));

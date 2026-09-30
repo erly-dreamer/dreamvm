@@ -34,6 +34,7 @@ use dreamvm_nif::OwnedTerm;
 use dreamvm_process::ExitReason;
 #[cfg(test)]
 use dreamvm_process::ProcessStatus;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 

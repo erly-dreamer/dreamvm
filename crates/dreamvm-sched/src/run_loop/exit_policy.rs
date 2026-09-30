@@ -1144,7 +1144,13 @@ impl Scheduler {
 
         // Isolated scheduler tests and deliberately minimal runtimes may have
         // no application controller. Preserve their bounded direct fallback.
-        let masters = self.running_application_masters();
+        let masters = match self.running_application_masters() {
+            Ok(masters) => masters,
+            Err(error) => {
+                tracing::warn!(?error, "application master teardown observation is unavailable");
+                return;
+            }
+        };
         if masters.is_empty() {
             return;
         }

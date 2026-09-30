@@ -443,6 +443,7 @@ pub use table::{
     PreparedSelectedDistDemonitorAdmission, PreparedSelectedDistLinkAdmission,
     PreparedSelectedDistMonitorAdmission, PreparedSelectedDistSpawnLateReply,
     PreparedSelectedDistSpawnReply, PreparedSelectedDistUnlinkAdmission, PreparedSelectedOwnerExit,
+    SelectedPreparedExitTrace,
     ResidentPostleaseReconcileCause, SelectedDistSpawnReplyAdmission, SelectedExitTraceRequest,
     SelectedFiberEvalFreshRootAuthority, SelectedFiberResolverFreshRootAuthority,
     SelectedInboundAliasExitTarget, SelectedMonitoredChannelAliasAdmissionFailure,
@@ -459,3 +460,7 @@ pub use signal_queue::ProcessBooleanQuery;
 
 mod scheduler_bindings;
 pub use scheduler_bindings::{SchedulerBindings, PreparedSchedulerBinding, SchedulerBindingFailure};
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use inbox::RetiredSelectedSystemTaskRequest;

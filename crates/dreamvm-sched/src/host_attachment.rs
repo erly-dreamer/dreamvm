@@ -8,7 +8,9 @@ use dreamvm_rust_process::{DriveOutcome, DriveRustProcess, ExitDisposition};
 use dreamvm_rust_process::{
     RustHostFatalExit, SelectedNativeReceiveTrace, SelectedRustProcessDriveStop,
 };
-use dreamvm_term::{Pid, Term, VmIdentityDomain};
+use dreamvm_term::{Pid, VmIdentityDomain};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 type HostStoredExitReason = dreamvm_term::OwnedTerm;

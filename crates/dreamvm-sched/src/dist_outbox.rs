@@ -22,7 +22,9 @@ use dreamvm_process::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
-use dreamvm_term::{Ref as DreamRef, Term};
+use dreamvm_term::Ref as DreamRef;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
 
 use crate::ProcessKernel;
 

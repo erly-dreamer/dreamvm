@@ -246,6 +246,9 @@ mod selected_receive_trace_match;
 mod selected_call_trace;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_config_fd;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use selected_config_fd::{InitConfigFdSourceAction, InitConfigFdStatus};
 
 /// Cache host facts needed by `erlang:system_info/1` before BEAM work starts.
 #[doc(hidden)]
@@ -413,6 +416,7 @@ enum ResidentRecordFieldSource {
 /// What the interpreter's intercept call-entry seam needs about a call,
 /// captured before an intercept body can overwrite the argument registers or
 /// advance the instruction pointer.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct InterceptCallEntry {
     /// The argument registers as they stood at the call site.
     args: SmallVec<[Term; 4]>,
@@ -6243,6 +6247,7 @@ struct SelectedCallTracePrimitive {
     next: usize,
     invoked: bool,
     once_plan: Option<PreparedTermBuildPlan>,
+    control_word_result: Option<u32>,
     result: Option<SelectedCallTraceSource>,
 }
 
@@ -9673,7 +9678,18 @@ enum ResidentMapUpdateSelectedRoute {
 
 /// Complete resident authority for one selected map update.
 #[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResidentMapUpdateCompletion {
+    Opcode,
+    InitConfigFd {
+        generation: core::num::NonZeroU64,
+        imported: bool,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 struct ResidentMapUpdateHolder {
+    completion: ResidentMapUpdateCompletion,
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     next_ip: usize,
@@ -28331,6 +28347,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 snapshot,
                 detach: None,
                 sources: None,
+                import: None,
+                map: None,
+                lookup: None,
+                result: None,
+                map_ready: false,
+                map_install: None,
+                system_limit: false,
             });
         }
         result
@@ -28448,7 +28471,396 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err((ResidentStatelessBifFailure::StaleRequest, cohort));
         }
-        call.sources = Some(cohort);
+        let mut sources = cohort.into_terms();
+        let key = sources.next().expect("the configuration cohort retains its key");
+        let value = if call.set {
+            Some(sources.next().expect("the setter cohort retains its value"))
+        } else {
+            None
+        };
+        assert!(sources.next().is_none());
+        call.sources = Some(selected_config_fd::ConfigFdSources { key, value });
+        Ok(())
+    }
+
+    /// Start the updated-map detach while its exact map result stays inventoried.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn start_init_config_fd_result_detach(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>, ResidentStatelessBifFailure> {
+        let map = self.resident_map_update.as_ref().ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if map.completion != (ResidentMapUpdateCompletion::InitConfigFd { generation: target.generation, imported: true })
+            || map.stage != ResidentMapUpdateStage::PointsComplete || !map.result_initialized
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let result = map.result;
+        let call = self.config_fd_call_mut(target)?;
+        if !call.set || !call.map_ready || call.detach.is_some() || call.result.is_some() || call.sources.is_none() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        match scope.start_owned_term_cohort_detach(lease, &[result]) {
+            Ok(detach) => { call.detach = Some(detach); Ok(Ok(())) }
+            Err(failure) => Ok(Err(failure)),
+        }
+    }
+
+    /// Retain the updated canonical map before acquiring cache publication credit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_init_config_fd_result_detach(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<(), (ResidentStatelessBifFailure, dreamvm_term::OwnedTermCohort)> {
+        let call = match self.config_fd_call_mut(target) {
+            Ok(call) => call,
+            Err(failure) => return Err((failure, cohort)),
+        };
+        if !call.set || !call.map_ready || call.detach.is_some() || call.result.is_some() || cohort.len() != 1 {
+            return Err((ResidentStatelessBifFailure::StaleRequest, cohort));
+        }
+        let mut roles = cohort.into_terms();
+        call.result = Some(roles.next().expect("the updated-map cohort retains its sole role"));
+        assert!(roles.next().is_none());
+        Ok(())
+    }
+
+    /// Advance the retained canonical configuration source recipe.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn advance_init_config_fd_source(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<InitConfigFdSourceAction, ResidentStatelessBifFailure> {
+        self.config_fd_call_mut(target)?.advance_source()
+    }
+
+    /// Observe the next closed configuration operation without lending sources.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn init_config_fd_status(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<InitConfigFdStatus, ResidentStatelessBifFailure> {
+        Ok(self.config_fd_call_mut(target)?.status())
+    }
+
+    /// Retain resource refusal for the ordinary selected exception terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn init_config_fd_system_limit(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.config_fd_call_mut(target)?.system_limit = true;
+        Ok(())
+    }
+
+    /// Restart only pure destination planning after artifact import refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retry_init_config_fd_artifact(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.config_fd_call_mut(target)?.restart_artifact_plan()
+    }
+
+    /// Retain one imported launch value without compiling its source again.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn complete_init_config_fd_artifact(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        value: OwnedTerm,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.config_fd_call_mut(target)?.complete_artifact(value)
+    }
+
+    /// Restore the exact launch-map roles and plan after prepublication refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_init_config_fd_launch_map(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        plan: PreparedTermBuildPlan,
+        values: Vec<OwnedTerm>,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.config_fd_call_mut(target)?.restore_launch_map(plan, values)
+    }
+
+    /// Retain the canonical launch-map result before caller publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn complete_init_config_fd_launch_map(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        map: OwnedTerm,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.config_fd_call_mut(target)?.complete_launch_map(map)
+    }
+
+    /// Charge actual configuration source work through the process cost policy.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn charge_init_config_fd_work(&mut self, work: usize) {
+        self.charge_raw_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+    }
+
+    /// Resolve one arbitrary key through the existing canonical map lookup.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn advance_init_config_fd_lookup(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(bool, usize), (ResidentStatelessBifFailure, usize)> {
+        self.config_fd_call_mut(target)
+            .map_err(|failure| (failure, 0))?
+            .advance_lookup(lease)
+    }
+
+    /// Observe the immutable return source before any cache lock is acquired.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn init_config_fd_return_source(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<OwnedTerm, ResidentStatelessBifFailure> {
+        let call = self.config_fd_call_mut(target)?;
+        if call.result.is_none() || call.set && !call.map_ready {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(if call.set {
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("ok"))
+        } else {
+            call.result.as_ref().expect("the lookup retains its result").clone()
+        })
+    }
+
+    /// Publish the prepared terminal and canonical cache under one version credit.
+    ///
+    /// A stale snapshot publishes neither. Authored sources survive the retry.
+    /// Displaced owners retire only after releasing the cache write lock.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_init_config_fd(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        terminal: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(bool, bool), ResidentStatelessBifFailure> {
+        use selected_config_fd::ConfigFdCacheFailure as CacheFailure;
+        let call = self.config_fd_call_mut(target)?;
+        if call.detach.is_some() || call.result.is_none() || call.set && !call.map_ready {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let init = Arc::clone(&call.init);
+        let domain = call.domain.clone();
+        let version = call.snapshot.version();
+        let mutating = call.set || call.snapshot.is_launch();
+        let map = if call.set { call.result.as_ref() } else { call.map.as_ref() }
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?.clone();
+        let classify = |failure| match failure {
+            CacheFailure::Capacity => ResidentStatelessBifFailure::HolderAllocation,
+            CacheFailure::ForeignVm => ResidentStatelessBifFailure::ForeignOperand,
+        };
+        let mut cache = init.config_descriptors.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let displaced = match cache.publication_credit(version, &domain, mutating).map_err(classify)? {
+            Some(credit) => {
+                // The exclusive process borrow preserves the validated holder
+                // throughout credit, terminal assignment, and cache publication.
+                let holder = self.resident_stateless_bif.as_mut().expect("the credited cache retains its caller");
+                terminal.publish_into(&mut holder.result);
+                holder.terminal = Some(ResidentStatelessBifTerminal::Return);
+                Some(credit.publish(map))
+            }
+            None => None,
+        };
+        drop(cache);
+        let Some(displaced) = displaced else {
+            let snapshot = init.config_descriptors.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .snapshot(&domain).map_err(classify)?;
+            let call = self.config_fd_call_mut(target)?;
+            call.snapshot = snapshot;
+            call.map = None;
+            call.lookup = None;
+            call.result = None;
+            call.import = None;
+            call.map_ready = false;
+            call.map_install = None;
+            self.resident_map_update = None;
+            return Ok((false, false));
+        };
+        self.resident_map_update = None;
+        let retirement_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))).is_err();
+        Ok((true, retirement_incident))
+    }
+
+    /// Reserve one configuration association in the existing map transaction.
+    /// Imported roots have purpose roles, never fabricated opcode coordinates.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_init_config_fd_map(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<MapUpdateSettlementRequest, MapUpdateSettlementFailure> {
+        fn boxed<T, const N: usize>(values: [T; N]) -> Result<Box<[T]>, MapUpdateSettlementFailure> {
+            let mut retained = Vec::new();
+            retained.try_reserve_exact(N).map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            if retained.capacity() != N {
+                return Err(MapUpdateSettlementFailure::Allocation);
+            }
+            retained.extend(values);
+            Ok(retained.into_boxed_slice())
+        }
+        let stateless = self.resident_stateless_bif.as_ref().ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        let call = stateless.config_fd.as_ref().ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        if stateless.generation != target.generation || stateless.terminal.is_some() || !call.set {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        if let Some(holder) = self.resident_map_update.as_ref() {
+            if !matches!(holder.completion, ResidentMapUpdateCompletion::InitConfigFd { generation, .. } if generation == target.generation)
+                || holder.resume_ip != self.ip
+                || !holder.owner.same_dispatch_owner(&stateless.owner)
+            {
+                return Err(MapUpdateSettlementFailure::StaleRequest);
+            }
+            return Ok(MapUpdateSettlementRequest {
+                generation: holder.generation,
+                resume_ip: holder.resume_ip,
+                live: holder.live,
+                y_extent: holder.y_extent,
+                owner: holder.owner.shared(),
+                _thread_bound: core::marker::PhantomData,
+            });
+        }
+        let map = call.map.as_ref().ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        let sources = call.sources.as_ref().ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        let value = sources.value.as_ref().ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(3).map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+        owned.extend([map.clone(), sources.key.clone(), value.clone()]);
+        let plan = PreparedTermBuildPlan::build(3, |builder, roots| {
+            let map = builder.existing(roots.get(0).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+            let key = builder.existing(roots.get(1).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+            let value = builder.existing(roots.get(2).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+            let triple = builder.tuple(&[map, key, value])?;
+            builder.select_result(triple)
+        }).map_err(|failure| match failure {
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity => MapUpdateSettlementFailure::Allocation,
+            _ => MapUpdateSettlementFailure::InvalidInstruction,
+        })?;
+        let owner = stateless.owner.shared();
+        let resume_ip = stateless.resume_ip;
+        let generation = self.next_map_update_generation.ok_or(MapUpdateSettlementFailure::Allocation)?;
+        let prior = self.resident_process_word(Register::X(0)).map_err(|_| MapUpdateSettlementFailure::RootInventory)?;
+        let roots = boxed([self.nil_word, self.nil_word, self.nil_word, prior])?;
+        let pairs = boxed([(ResidentMapUpdateOperandLocus::Resident(1), ResidentMapUpdateOperandLocus::Resident(2))])?;
+        let pair_order = boxed([0usize])?;
+        let pair_scratch = boxed([0usize])?;
+        let dst = self.reserve_operand_destination(Register::X(0)).map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+        self.resident_map_update = Some(ResidentMapUpdateHolder {
+            completion: ResidentMapUpdateCompletion::InitConfigFd { generation: target.generation, imported: false },
+            generation,
+            resume_ip,
+            next_ip: resume_ip,
+            bif_tail: false,
+            owner: owner.shared(),
+            operation: ResidentMapUpdateOperation::Assoc,
+            fail: Label::NO_FAIL,
+            fail_ip: None,
+            destination: Register::X(0),
+            dst,
+            live: self.x_regs.len(),
+            y_extent: self.y_top,
+            source: ResidentMapUpdateOperandLocus::Resident(0),
+            resolved_source_role: Some(0),
+            pairs,
+            resident_coordinates: Box::new([]),
+            activated_values: Box::new([]),
+            resolved_activated_roles: Box::new([]),
+            destination_root_ordinal: 3,
+            roots,
+            semantic_roots: Vec::new(),
+            semantic_root_prefix: 0,
+            semantic_root_admission: None,
+            result: self.nil_word,
+            result_initialized: false,
+            pair_order,
+            pair_scratch,
+            selections: Vec::new(),
+            semantic_plan: None,
+            source_kind: None,
+            candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+            resident_candidate_root: None,
+            flat_promotion_hashes: Vec::new(),
+            flat_promotion_roles: Vec::new(),
+            flat_promotion_order: Vec::new(),
+            current_result_semantic_ordinal: None,
+            stage: ResidentMapUpdateStage::ClassifySource,
+        });
+        self.next_map_update_generation = generation.get().checked_add(1).and_then(core::num::NonZeroU64::new);
+        self.config_fd_call_mut(target).map_err(|_| MapUpdateSettlementFailure::StaleRequest)?.map_install = Some((owned, plan));
+        Ok(MapUpdateSettlementRequest {
+            generation,
+            resume_ip,
+            live: self.x_regs.len(),
+            y_extent: self.y_top,
+            owner,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Withdraw the exact map-source roles once for destination installation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_init_config_fd_map_source(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<Option<(Vec<OwnedTerm>, PreparedTermBuildPlan)>, ResidentStatelessBifFailure> {
+        Ok(self.config_fd_call_mut(target)?.map_install.take())
+    }
+
+    /// Restore a source-bearing map import receipt before publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_init_config_fd_map_source(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let call = self.config_fd_call_mut(target)?;
+        if call.map_install.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        call.map_install = Some((owned, plan));
+        Ok(())
+    }
+
+    /// Install only a scope-validated built triple into its inventoried roles.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_init_config_fd_map_source(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        built: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self.resident_map_update.as_mut().ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.completion != (ResidentMapUpdateCompletion::InitConfigFd { generation: target.generation, imported: false })
+            || holder.stage != ResidentMapUpdateStage::ClassifySource
+            || holder.roots.len() != 4
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        scope.unpack_built_tuple_into_slice(built, &mut holder.roots[..3]).map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+        holder.completion = ResidentMapUpdateCompletion::InitConfigFd { generation: target.generation, imported: true };
         Ok(())
     }
 
@@ -33143,6 +33555,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 || !holder.owner.same_dispatch_owner(&request.owner)
                 || self.ip != request.resume_ip
                 || holder.semantic_root_admission.is_some()
+                || matches!(holder.completion, ResidentMapUpdateCompletion::InitConfigFd { imported: false, .. })
             {
                 return Err(MapUpdateSettlementFailure::StaleRequest);
             }
@@ -34643,6 +35056,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let bif_tail = holder.bif_tail;
         if bif_tail && (self.direct_tail_return_pending || self.direct_tail_return_after_yielding) {
             return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        if let ResidentMapUpdateCompletion::InitConfigFd { generation, imported } = holder.completion {
+            let stateless = self.resident_stateless_bif.as_mut().ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+            let call = stateless.config_fd.as_mut().ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+            if !imported || generation != stateless.generation || !call.set || stateless.terminal.is_some() {
+                return Err(MapUpdateSettlementFailure::StaleRequest);
+            }
+            call.map_ready = true;
+            return Ok(());
         }
         *self.prepared_operand_destination_slot(destination) = result;
         self.ip = next_ip;
@@ -36253,6 +36675,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             next: 0,
             invoked: false,
             once_plan: None,
+            control_word_result: None,
             result: None,
         });
         Ok(true)
@@ -36299,6 +36722,133 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         );
         primitive.next += 1;
         Ok(())
+    }
+
+    /// Inspect the validated primitive operator at the current trace boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_primitive_opcode(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<dreamvm_ets::SelectedTraceCallOpcode, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        self.selected_call_trace
+            .as_ref()
+            .and_then(|holder| holder.primitive.as_ref())
+            .map(|primitive| primitive.opcode)
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)
+    }
+
+    /// Validate the existing token component catalog against trace operands.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_seq_trace_operation(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<
+        Result<dreamvm_process::process_bif::SelectedSeqTraceOperation, ExceptionSpec>,
+        SelectedCallTraceEmissionFailure,
+    > {
+        self.validate_selected_call_trace_source(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_ref()
+            .and_then(|holder| holder.primitive.as_ref())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        let backend = ResidentStatelessBifTermBackend {
+            arguments: &primitive.arguments,
+            scope: std::cell::RefCell::new(scope),
+        };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+        Ok(dreamvm_bif_erlang::seq_trace::selected_seq_trace_operation(
+            args, true,
+        ))
+    }
+
+    /// Mark a special operation once before its owner can commit an effect.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn begin_selected_call_trace_special(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if primitive.invoked || primitive.next != primitive.arguments.len() {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        primitive.invoked = true;
+        Ok(())
+    }
+
+    /// Validate the TCW scalar through its exact inventoried operand seat.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_call_trace_control_word_value(
+        &self,
+        request: &SelectedCallTraceSourceRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<Option<u32>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let word = *self
+            .selected_call_trace
+            .as_ref()
+            .and_then(|holder| holder.primitive.as_ref())
+            .and_then(|primitive| primitive.arguments.first())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        scope
+            .with_term_ref(word, |value| value.integer_sign_magnitude())
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)?
+            .map(|value| match value {
+                dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(value) => {
+                    u32::try_from(value).ok()
+                }
+                _ => None,
+            })
+            .map_err(|_| SelectedCallTraceEmissionFailure::Publication)
+    }
+
+    /// Publish the prior TCW using scalar-only work under the owning VM lock.
+    /// Operand owners retire only after this callback returns and unlocks.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_selected_call_trace_control_word_result(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+        prior: u32,
+    ) -> Result<(), SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        let primitive = self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        if !primitive.invoked || primitive.control_word_result.is_some() {
+            return Err(SelectedCallTraceEmissionFailure::StaleRequest);
+        }
+        primitive.control_word_result = Some(prior);
+        Ok(())
+    }
+
+    /// Consume the retained scalar terminal outside the owner lock.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_call_trace_control_word_result(
+        &mut self,
+        request: &SelectedCallTraceSourceRequest,
+    ) -> Result<Option<u32>, SelectedCallTraceEmissionFailure> {
+        self.validate_selected_call_trace_source(request)?;
+        Ok(self
+            .selected_call_trace
+            .as_mut()
+            .and_then(|holder| holder.primitive.as_mut())
+            .and_then(|primitive| primitive.control_word_result.take()))
     }
 
     /// Invoke the existing selected primitive exactly once over inventoried seats.
@@ -38039,6 +38589,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || holder.once_terminal.is_some()
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+
+        if matches!(holder.target, ResidentBifTarget::InitConfigFd { .. }) {
+            if !holder.config_fd.as_ref().is_some_and(|call| call.system_limit) {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+            return Ok(ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::Exception {
+                    spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                    value: None,
+                },
+                retained_pins: Vec::new(),
+            });
         }
 
         if matches!(
@@ -52518,6 +53081,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .next_map_update_generation
                 .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
             self.process.resident_map_update = Some(ResidentMapUpdateHolder {
+                completion: ResidentMapUpdateCompletion::Opcode,
                 generation,
                 resume_ip,
                 next_ip,
@@ -61809,7 +62373,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         _dest_arity: u32,
         arity: u32,
         is_tail: bool,
-        _entry: &mut Option<InterceptCallEntry>,
         dispatch_site: DispatchSite,
     ) -> Option<Result<DispatchStep, InterpError>> {
         if module_name != "erlang" || !matches!((func_name, arity), ("send", 2 | 3) | ("!", 2)) {
@@ -61922,9 +62485,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if function == "send" && arity == 2 {
                         self.trace_selected_send_roles(dispatch_site.trace_label());
                     }
-                    Err(self.process.request_bif_badarg_materialization("erlang", function, arity as usize)
+                    Err(self
+                        .process
+                        .request_bif_badarg_materialization("erlang", function, arity as usize)
                         .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
-                },
+                }
                 SelectedSendDesignator::InvalidTraceable => self.selected_process_send_opcode(
                     Some(SelectedSendTarget::InvalidTraceable {
                         role: SelectedSendAuthoredTargetRole::TargetArgument,
@@ -64798,13 +65363,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         arity: u32,
         is_tail: bool,
-        entry: &mut Option<InterceptCallEntry>,
     ) -> Option<Result<DispatchStep, InterpError>> {
         debug_assert_eq!(
             native_entry_intercept_kind(module_name, func_name, arity),
             Some(NativeEntryInterceptKind::Apply3),
         );
-        self.commit_intercept_call_event(entry, module_name, func_name, arity);
 
         let apply_m = *self.process.x_regs.first()?;
         let apply_f = *self.process.x_regs.get(1)?;
@@ -65162,13 +65725,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         arity: u32,
         is_tail: bool,
-        entry: &mut Option<InterceptCallEntry>,
     ) -> Option<Result<DispatchStep, InterpError>> {
         debug_assert_eq!(
             native_entry_intercept_kind(module_name, func_name, arity),
             Some(NativeEntryInterceptKind::Apply2),
         );
-        self.commit_intercept_call_event(entry, module_name, func_name, arity);
         let apply_fun = *self.process.x_regs.first()?;
         let apply_arguments = *self.process.x_regs.get(1)?;
         let terms = self.proc_ctx.as_ref()?.term_context?;
@@ -67184,10 +67745,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// [`Self::module_may_intercept`]. Returns `None` when no arm claimed the
     /// call, in which case the funnel continues to the static BIF table.
     ///
-    /// `entry` is the caller's pre-chain trace snapshot, threaded in for the
-    /// arms that must deliver their own `call` event before their body delivers
-    /// anything -- see [`Self::commit_intercept_call_event`]. Every other arm
-    /// leaves it alone and the funnel's closing seam emits.
+    /// Selected call preflight completes matching and tracer publication
+    /// before this chain can invoke an intercept body.
     fn run_intercept_chain(
         &mut self,
         module_name: &str,
@@ -67195,7 +67754,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dest_arity: u32,
         arity: u32,
         site: DispatchSite,
-        entry: &mut Option<InterceptCallEntry>,
+        #[cfg(not(feature = "term-heap-kernel-migration"))] entry: &mut Option<InterceptCallEntry>,
     ) -> Option<MfaDispatchOutcome> {
         use MfaDispatchOutcome::Handled;
         let is_tail = site.is_tail();
@@ -67223,12 +67782,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if let Some(intercept) = native_entry_intercept_kind(module_name, func_name, arity) {
             let result = match intercept {
-                NativeEntryInterceptKind::Apply2 => {
-                    self.try_intercept_apply2(module_name, func_name, arity, is_tail, entry)
-                }
-                NativeEntryInterceptKind::Apply3 => {
-                    self.try_intercept_apply3(module_name, func_name, arity, is_tail, entry)
-                }
+                NativeEntryInterceptKind::Apply2 => self.try_intercept_apply2(
+                    module_name,
+                    func_name,
+                    arity,
+                    is_tail,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    entry,
+                ),
+                NativeEntryInterceptKind::Apply3 => self.try_intercept_apply3(
+                    module_name,
+                    func_name,
+                    arity,
+                    is_tail,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    entry,
+                ),
             };
             return Some(Handled(result.expect(
                 "the native-entry intercept authority selects a claiming body",
@@ -67318,7 +67887,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Some(Handled(res));
         }
         if let Some(res) =
-            self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail, entry, site)
+            self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail, site)
         {
             return Some(Handled(res));
         }
@@ -67572,14 +68141,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 self.intercept_entry_snapshot(arg_count, is_tail)
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
-            let mut entry = None;
             let outcome = self.run_intercept_chain(
                 module_name,
                 func_name,
                 dest_arity,
                 arity,
                 site,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 &mut entry,
             );
             if let Some(outcome) = outcome {
@@ -68467,6 +69035,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// interval; it just does not deliver the event twice.
     ///
     /// A no-op when no trace session was live at the call (`entry` is `None`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn commit_intercept_call_event(
         &mut self,
         entry: &mut Option<InterceptCallEntry>,
@@ -68474,11 +69043,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func_name: &str,
         arity: u32,
     ) {
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let _ = (entry, module_name, func_name, arity);
-            return;
-        }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
             let Some(entry) = entry.as_mut() else {
@@ -87268,6 +87832,7 @@ mod tests {
         let pair_count = pairs.len();
         let activated_count = activated_values.len();
         process.resident_map_update = Some(ResidentMapUpdateHolder {
+            completion: ResidentMapUpdateCompletion::Opcode,
             generation,
             resume_ip: 0,
             next_ip: 1,

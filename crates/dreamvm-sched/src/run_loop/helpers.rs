@@ -10,7 +10,9 @@ use dreamvm_process::{DistMonitorTarget, ExitReason, MonitorNodesOpts, MonitorOb
 use dreamvm_resources::{DistMonitorObject, DistMonitorRecipient};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Chain B: emit exit trace event before resident retirement
@@ -751,53 +753,6 @@ pub(super) fn check_long_msgq_edges(
     Ok(())
 }
 
-/// Build `{monitor, SusPid, busy_port|busy_dist_port, Port}` for the busy-port
-/// back-pressure signals.
-///
-/// The `busy_port` arm is live: `run_one` drains
-/// `PortTable::take_busy_suspends()` each slot and, when `system_monitor` has
-/// the `busy_port` flag, calls this helper to build the message for every
-/// sender that suspended on a busy port and delivers it to the monitor process
-/// -- matching OTP's `erts_suspend` -> `monitor_busy_port` trigger
-/// (`erl_process.c:9396`). The `busy_dist_port` arm (`dist = true`) is not yet
-/// wired: DREAM has no distribution-port output-queue back-pressure,
-/// so nothing fires it. The option (`busy_port` / `busy_dist_port`) is parsed
-/// and round-tripped by `system_monitor/2` so a `.beam` that sets it does not
-/// badarg; the snapshot flags (`busy_port` / `busy_dist_port`) gate this helper.
-///
-/// `dist` selects the tag: `false` -> `busy_port`, `true` -> `busy_dist_port`.
-///
-/// OTP: `monitor_busy_port` / `monitor_busy_dist_port`
-/// (`erl_trace.c:1928-1953`) -> `monitor_generic(p, am_busy_port|
-/// am_busy_dist_port, spec)` -> `TUPLE4(am_monitor, p->common.id, tag, Port)`.
-///
-/// # Panics
-///
-/// Panics if interning `tag` (`"busy_port"`/`"busy_dist_port"`) or
-/// `"monitor"` fails. Both are short fixed ASCII literals well under the
-/// 255-character cap, so the only reachable cause is `atom_table` already
-/// sitting at its configured cap; `"monitor"` in particular backs every
-/// `system_monitor` message this module builds (see
-/// `check_long_msgq`), so it is ordinarily resident long before a
-/// `busy_port` suspend can fire.
-pub fn build_busy_port_monitor_msg(
-    sus_pid: &DreamPid,
-    port: Term,
-    dist: bool,
-    atom_table: &AtomTable,
-) -> Term {
-    let tag = if dist { "busy_dist_port" } else { "busy_port" };
-    let tag_atom = atom_table.intern(tag).expect("atom table cap");
-    let mon_atom = atom_table.intern("monitor").expect("atom table cap");
-    let pid_term = Term::pid(sus_pid.clone());
-    Term::tuple(vec![
-        Term::atom_indexed(mon_atom),
-        pid_term,
-        Term::atom_indexed(tag_atom),
-        port,
-    ])
-}
-
 /// Build `{'DOWN', Ref, port, Object, Reason}` for a `port` monitor whose
 /// monitored port terminated.
 ///
@@ -837,6 +792,7 @@ pub(super) fn build_port_monitor_down_msg(
 ///
 /// Used by `apply_dist_events` SpawnRequest arm to extract the arg list
 /// from the `DistEvent::SpawnRequest::args` field.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn collect_list_terms(term: &Term) -> Vec<Term> {
     let mut out = Vec::new();
     let mut cur = term;

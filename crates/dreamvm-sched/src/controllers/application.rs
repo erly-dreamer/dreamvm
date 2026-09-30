@@ -5,7 +5,8 @@
 //! controller consumes during boot.
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_term::{AtomIndex, Term};
+use dreamvm_term::AtomIndex;
+use erly_etf::Term;
 
 /// The parsed contents of an OTP `.app` resource.
 #[derive(Debug, Clone, Default)]
@@ -71,111 +72,98 @@ pub enum AppKeysLoadError {
     NotOnPath(String),
 }
 
-/// Build the `{application, Name, Properties}` descriptor accepted by
-/// `application_controller:start/1`.
+/// Build the external boot descriptor accepted by `application_controller:start/1`.
 ///
-/// The property list matches `systools_make:pack_app/1`. The `mod` and
-/// `start_phases` properties are omitted when the application does not define
-/// them, matching OTP's `behave/1` filter.
+/// Environment values and callback arguments remain external-format artifacts
+/// until the selected boot executor imports them into its process heap. The
+/// property list follows OTP's `systools_make:pack_app/1`; absent `mod` and
+/// `start_phases` properties are omitted.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if interning any atom this function builds fails: the fixed
-/// property-name and `"application"`/`"infinity"` literals, `name`, every
-/// entry of `keys.modules`/`registered`/`dependencies`/
-/// `optional_applications`/`included_applications`, and every start-phase
-/// name in `keys.start_phases`. Every one of those strings can originate
-/// from a parsed `.app` resource ([`load_app_keys_from_bytes`]) or from a
-/// caller-built [`AppKeys`], so a name longer than 255 characters
-/// (`dreamvm_atom_table::AtomTableError::NameTooLong`) or an atom table
-/// already at its configured cap
-/// (`dreamvm_atom_table::AtomTableError::CapExceeded`) both reach this
-/// panic rather than a typed error -- a hostile or malformed `.app` file can
-/// crash the VM here instead of failing packing gracefully.
-pub fn pack_app_descriptor_term(name: &str, keys: &AppKeys, atoms: &AtomTable) -> Term {
-    // NOTE: `name` here ranges over caller- and `.app`-sourced strings (see
-    // this function's `# Panics`); an intern failure (name too long, or the
-    // atom table at cap) panics instead of returning a typed error.
-    let atom = |name: &str| {
-        Term::atom_indexed(atoms.intern(name).expect("application descriptor atom cap"))
+/// Returns [`AppKeysLoadError::Term`] if an authored name cannot be admitted
+/// to the VM's atom table. No intermediate owning VM term is constructed.
+pub fn pack_app_descriptor_etf(
+    name: &str,
+    keys: &AppKeys,
+    atoms: &AtomTable,
+) -> Result<Term, AppKeysLoadError> {
+    let atom = |name: &str| -> Result<Term, AppKeysLoadError> {
+        atoms
+            .intern(name)
+            .map(|atom| Term::Atom(atom.atom().clone()))
+            .map_err(|error| AppKeysLoadError::Term(error.to_string()))
     };
-    let atom_list = |items: &[String]| list(items.iter().map(|item| atom(item)).collect());
-    let pair = |key: &str, value: Term| Term::tuple2(atom(key), value);
-    let limit = |value| match value {
-        MaxLimit::Limit(value) => Term::from(value as i64),
-        MaxLimit::Infinity => atom("infinity"),
+    let atom_list = |items: &[String]| -> Result<Term, AppKeysLoadError> {
+        items
+            .iter()
+            .map(|item| atom(item))
+            .collect::<Result<Vec<_>, _>>()
+            .map(list)
     };
-
+    let pair = |key: &str, value: Term| -> Result<Term, AppKeysLoadError> {
+        Ok(Term::Tuple(vec![atom(key)?, value]))
+    };
+    let limit = |value| -> Result<Term, AppKeysLoadError> {
+        match value {
+            MaxLimit::Limit(value) => Ok(Term::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Positive,
+                digits: value.to_le_bytes().to_vec(),
+            })),
+            MaxLimit::Infinity => atom("infinity"),
+        }
+    };
     let mut properties = vec![
         pair(
             "description",
             charlist(keys.description.as_deref().unwrap_or_default()),
-        ),
-        pair("vsn", charlist(keys.vsn.as_deref().unwrap_or_default())),
-        pair("id", charlist(keys.id.as_deref().unwrap_or_default())),
-        pair("modules", atom_list(&keys.modules)),
-        pair("registered", atom_list(&keys.registered)),
-        pair("applications", atom_list(&keys.dependencies)),
+        )?,
+        pair("vsn", charlist(keys.vsn.as_deref().unwrap_or_default()))?,
+        pair("id", charlist(keys.id.as_deref().unwrap_or_default()))?,
+        pair("modules", atom_list(&keys.modules)?)?,
+        pair("registered", atom_list(&keys.registered)?)?,
+        pair("applications", atom_list(&keys.dependencies)?)?,
         pair(
             "optional_applications",
-            atom_list(&keys.optional_applications),
-        ),
+            atom_list(&keys.optional_applications)?,
+        )?,
         pair(
             "included_applications",
-            atom_list(&keys.included_applications),
-        ),
+            atom_list(&keys.included_applications)?,
+        )?,
         pair(
             "env",
             list(
                 keys.env
                     .iter()
-                    .map(|(key, value)| Term::tuple2(key.clone(), value.clone()))
+                    .map(|(key, value)| Term::Tuple(vec![key.clone(), value.clone()]))
                     .collect(),
             ),
-        ),
-        pair("maxT", limit(keys.max_t)),
-        pair("maxP", limit(keys.max_p)),
+        )?,
+        pair("maxT", limit(keys.max_t)?)?,
+        pair("maxP", limit(keys.max_p)?)?,
     ];
-
     if let Some(phases) = &keys.start_phases {
-        properties.push(pair(
-            "start_phases",
-            list(
-                phases
-                    .iter()
-                    .map(|(phase, args)| Term::tuple2(atom(phase), args.clone()))
-                    .collect(),
-            ),
-        ));
+        let phases = phases
+            .iter()
+            .map(|(phase, args)| Ok(Term::Tuple(vec![atom(phase)?, args.clone()])))
+            .collect::<Result<Vec<_>, AppKeysLoadError>>()?;
+        properties.push(pair("start_phases", list(phases))?);
     }
     if let Some(callback) = &keys.callback {
         properties.push(pair(
             "mod",
-            Term::tuple2(
-                Term::atom_indexed(callback.module.clone()),
+            Term::Tuple(vec![
+                Term::Atom(callback.module.atom().clone()),
                 callback.start_args.clone(),
-            ),
-        ));
+            ]),
+        )?);
     }
-
-    Term::tuple(vec![atom("application"), atom(name), list(properties)])
-}
-
-/// Build the ETF form of [`pack_app_descriptor_term`].
-///
-/// # Panics
-///
-/// Inherits every panic condition of [`pack_app_descriptor_term`] (atom
-/// interning on caller- or `.app`-sourced strings). Additionally panics if
-/// the built descriptor contains a shape [`dreamvm_etf::dream_to_etf`]
-/// cannot serialise -- in practice a `Repr::Resource` or other internal-only
-/// leaf reached through `keys.env`'s values or `keys.callback`'s
-/// `start_args`, both caller-supplied `Term`s that an `AppKeys` built by
-/// hand (rather than via [`load_app_keys_from_bytes`]) could populate with
-/// an unencodable term.
-pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys, atoms: &AtomTable) -> erly_etf::Term {
-    dreamvm_etf::dream_to_etf(&pack_app_descriptor_term(name, keys, atoms))
-        .expect("application descriptors contain only ETF-encodable terms")
+    Ok(Term::Tuple(vec![
+        atom("application")?,
+        atom(name)?,
+        list(properties),
+    ]))
 }
 
 /// Parse an OTP `.app` or `.app.src` source byte stream.
@@ -186,9 +174,8 @@ pub fn pack_app_descriptor_etf(name: &str, keys: &AppKeys, atoms: &AtomTable) ->
 /// resource, wrapping whatever [`erly_app_resource::from_source_bytes`]
 /// reports. Returns [`AppKeysLoadError::Term`] when an environment key, an
 /// environment value, or the `mod` callback's start argument cannot be
-/// interned or converted -- an atom-table failure from
-/// [`AtomTable::intern`] or an [`dreamvm_etf::EtfError`] from
-/// [`dreamvm_etf::etf_to_dream`], both stringified into the variant.
+/// admitted to the atom table. Parsed values remain external artifacts until
+/// the boot executor imports them with the complete process root inventory.
 pub fn load_app_keys_from_bytes(
     bytes: &[u8],
     atoms: &AtomTable,
@@ -206,13 +193,14 @@ pub fn load_app_keys_from_bytes(
         .env
         .iter()
         .map(|(key, value)| {
-            let key = Term::atom_indexed(
+            let key = Term::Atom(
                 atoms
                     .intern(key.as_str())
-                    .map_err(|error| AppKeysLoadError::Term(error.to_string()))?,
+                    .map_err(|error| AppKeysLoadError::Term(error.to_string()))?
+                    .atom()
+                    .clone(),
             );
-            let value = dreamvm_etf::etf_to_dream(value, atoms)
-                .map_err(|error| AppKeysLoadError::Term(error.to_string()))?;
+            let value = value.clone();
             Ok((key, value))
         })
         .collect::<Result<Vec<_>, AppKeysLoadError>>()?;
@@ -224,8 +212,7 @@ pub fn load_app_keys_from_bytes(
             let module = atoms
                 .intern(callback.module.as_str())
                 .map_err(|error| AppKeysLoadError::Term(error.to_string()))?;
-            let start_args = dreamvm_etf::etf_to_dream(&callback.args, atoms)
-                .map_err(|error| AppKeysLoadError::Term(error.to_string()))?;
+            let start_args = callback.args.clone();
             Ok(AppCallback { module, start_args })
         })
         .transpose()?;
@@ -289,22 +276,21 @@ fn charlist(value: &str) -> Term {
     list(
         value
             .chars()
-            .map(|character| Term::int(character as i64))
+            .map(|character| Term::Integer(character as i32))
             .collect(),
     )
 }
 
-fn list(items: Vec<Term>) -> Term {
-    items
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+fn list(elements: Vec<Term>) -> Term {
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::ReprView;
 
     #[test]
     fn packed_descriptor_uses_the_otp_application_shape() {
@@ -315,37 +301,43 @@ mod tests {
             ..AppKeys::default()
         };
 
-        let packed = pack_app_descriptor_term("sample", &keys, &atoms);
-        let ReprView::Tuple(elements) = packed.view() else {
+        let packed = pack_app_descriptor_etf("sample", &keys, &atoms).unwrap();
+        let Term::Tuple(elements) = &packed else {
             panic!("descriptor must be a tuple");
         };
         assert_eq!(elements.len(), 3);
-        assert!(
-            matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "application")
-        );
-        assert!(
-            matches!(elements[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == "sample")
-        );
-        assert!(matches!(elements[2].view(), ReprView::Cons(_, _)));
+        assert!(matches!(&elements[0], Term::Atom(atom) if atom.as_str() == "application"));
+        assert!(matches!(&elements[1], Term::Atom(atom) if atom.as_str() == "sample"));
+        assert!(matches!(&elements[2], Term::List { .. }));
     }
 
     #[test]
     fn packed_descriptor_omits_absent_callback_and_start_phases() {
         let atoms = AtomTable::default();
-        let packed = pack_app_descriptor_term("sample", &AppKeys::default(), &atoms);
-        let ReprView::Tuple(elements) = packed.view() else {
+        let packed = pack_app_descriptor_etf("sample", &AppKeys::default(), &atoms).unwrap();
+        let Term::Tuple(elements) = &packed else {
             panic!("descriptor must be a tuple");
         };
-        let mut properties = &elements[2];
-        let mut names = Vec::new();
-        while let ReprView::Cons(property, tail) = properties.view() {
-            if let ReprView::Tuple(fields) = property.view()
-                && let ReprView::Atom(name) = fields[0].view()
-            {
-                names.push(name.atom().as_str());
-            }
-            properties = tail;
-        }
+        let Term::List {
+            elements: properties,
+            tail,
+        } = &elements[2]
+        else {
+            panic!("properties must be a proper list");
+        };
+        assert!(matches!(tail.as_ref(), Term::Nil));
+        let names: Vec<_> = properties
+            .iter()
+            .map(|property| {
+                let Term::Tuple(fields) = property else {
+                    panic!("property pair");
+                };
+                let Term::Atom(name) = &fields[0] else {
+                    panic!("property name");
+                };
+                name.as_str()
+            })
+            .collect();
         assert!(!names.contains(&"start_phases"));
         assert!(!names.contains(&"mod"));
     }

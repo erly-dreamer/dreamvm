@@ -64,16 +64,16 @@ pub fn register_fiber_bif(bif_table: &mut BifTable) {
         arity: 1,
         cost_model: dreamvm_bif_traits::BifCostModel::Constant(0),
         func: dreamvm_fiber::fiber_bootstrap as BifFn,
-        cost_metadata: dreamvm_error::BifCostMetadata::declared(
-            dreamvm_error::DeclaredBifCostProvenance::Explicit,
-            dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
-            dreamvm_error::BifSchedule::Normal,
-            dreamvm_error::NativeAuthoringSurface::DreamBif,
-            dreamvm_error::DeclaredBifCostKind::Literal,
+        cost_metadata: dreamvm_bif_traits::BifCostMetadata::declared(
+            dreamvm_bif_traits::DeclaredBifCostProvenance::Explicit,
+            dreamvm_bif_traits::ReductionChargeOwner::DispatchDescriptor,
+            dreamvm_bif_traits::BifSchedule::Normal,
+            dreamvm_bif_traits::NativeAuthoringSurface::DreamBif,
+            dreamvm_bif_traits::DeclaredBifCostKind::Literal,
             Some("0"),
         ),
         capability: None,
-        visibility: dreamvm_error::BifVisibility::Public,
+        visibility: dreamvm_bif_traits::BifVisibility::Public,
         native_impl: env!("CARGO_PKG_NAME"),
         origin: module_path!(),
     }));

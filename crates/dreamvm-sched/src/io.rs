@@ -1215,26 +1215,6 @@ pub enum FiberResolvedOperation {
     },
 }
 
-/// The follow-on payload carried by [`ApplyResultRoute::ModuleTraceEnabled`]:
-/// everything needed to spawn `Module:trace/5` once `enabled/3` returns
-/// `trace`. Terms are detached so the payload is `Send`, preserves exact VM
-/// provenance and opaque resources, and survives the slots between the enabled
-/// spawn and its resolution.
-pub struct ModuleTracePayload {
-    /// The tracer module (implements `enabled/3` + `trace/5`).
-    pub module: erly_symbols::Atom,
-    /// The traced process, needed to honor an `enabled/3` -> `remove` verdict.
-    pub tracee: DreamPid,
-    /// `TracerState` (`argv[1]`).
-    pub state: dreamvm_term::OffHeapTerm,
-    /// Trace tag (`argv[0]`).
-    pub tag: dreamvm_term::OffHeapTerm,
-    /// `TraceTerm` (`argv[3]` of `trace/5`).
-    pub term: dreamvm_term::OffHeapTerm,
-    /// `Opts` map (`argv[4]` of `trace/5`).
-    pub opts: dreamvm_term::OffHeapTerm,
-}
-
 /// An `init:stop`-requested halt draining toward quiescence.
 #[derive(Debug, Clone, Copy)]
 pub struct HaltDrain {

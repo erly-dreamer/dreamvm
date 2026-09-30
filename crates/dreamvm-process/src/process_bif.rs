@@ -946,6 +946,8 @@ pub enum SelectedProcessAliasOperation {
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]
 pub enum SelectedSeqTraceOperation {
+    /// Return the complete active token without changing it.
+    Snapshot,
     /// Replace one boolean flag and return its old value.
     SetFlag(crate::SeqTraceFlag, bool),
     /// Replace the arbitrary label from the direct call's retained argument.

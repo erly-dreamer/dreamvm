@@ -1928,6 +1928,7 @@ fn selected_trace_call_allowed_in_scope(
         || !matches!(
             opcode,
             SelectedTraceCallOpcode::Message
+                | SelectedTraceCallOpcode::SetTraceControlWord
                 | SelectedTraceCallOpcode::SetSequentialTraceToken
                 | SelectedTraceCallOpcode::GetSequentialTraceToken
                 | SelectedTraceCallOpcode::ReturnTrace

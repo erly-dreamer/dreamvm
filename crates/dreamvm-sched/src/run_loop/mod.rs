@@ -45,7 +45,9 @@ use dreamvm_resources::cross_sched::{
     MigrationOverrideReservationError, PreparedMigrationOverride,
 };
 use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, socket_delivery};
-use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{BuiltTerm, OwnedTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -604,7 +606,7 @@ struct BeamSlotDriver<'slot> {
     deleted_modules_scratch: &'slot mut Vec<AtomIndex>,
     sched_profile_active: &'slot mut bool,
     #[cfg(feature = "term-heap-kernel-migration")]
-    pending_profile_events: &'slot mut crate::beam::PendingSelectedSystemProfiles,
+    pending_profile_events: &'slot mut crate::PendingSelectedSystemProfiles,
     #[cfg(feature = "test-observability")]
     gc_root_observation: &'slot mut crate::gc_root_observation::RunningProcessGcRootCounters,
     #[cfg(feature = "test-observability")]

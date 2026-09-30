@@ -34,7 +34,9 @@ use dreamvm_process::TrapFuture;
 use dreamvm_term::OwnedTerm;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::ReprView;
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term};
 use erly_symbols::Atom;
 use futures_util::task::{ArcWake, waker_ref};
 
@@ -373,7 +375,6 @@ impl SchedulerCodeService {
             .await;
             match received {
                 Some(reply) => {
-                    dreamvm_error::extra_reductions::charge_extra_reductions(reply.reductions);
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     {
                         reply
@@ -383,7 +384,8 @@ impl SchedulerCodeService {
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
                     {
-                        reply.completion
+                        let TrapCompletion::Resume(recipe) = reply.completion;
+                        TrapCompletion::Resume(dreamvm_error::resume::with_reductions(recipe, reply.reductions))
                     }
                 }
                 None => {

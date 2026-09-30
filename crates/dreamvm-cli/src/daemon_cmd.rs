@@ -9328,7 +9328,8 @@ fn run_start_apps(
     } else {
         match kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms) {
             Ok(keys) => {
-                let packed = pack_app_descriptor_etf("kernel", &keys, &atoms);
+                let packed = pack_app_descriptor_etf("kernel", &keys, &atoms)
+                    .map_err(|error| DaemonError::load(error.to_string()))?;
                 instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
                     name: Atom::from_utf8(b"application_controller").expect("static atom"),
                     module: Atom::from_utf8(b"application_controller").expect("static atom"),

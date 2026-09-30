@@ -29,6 +29,18 @@ pub(super) enum ConfigFdSnapshot {
     },
 }
 
+impl ConfigFdSnapshot {
+    pub(super) fn version(&self) -> u64 {
+        match self {
+            Self::Launch { version, .. } | Self::Canonical { version, .. } => *version,
+        }
+    }
+
+    pub(super) fn is_launch(&self) -> bool {
+        matches!(self, Self::Launch { .. })
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum ConfigFdCacheFailure {
     Capacity,
@@ -44,10 +56,413 @@ pub(super) struct ConfigFdCall {
     pub(super) set: bool,
     pub(super) snapshot: ConfigFdSnapshot,
     pub(super) detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
-    pub(super) sources: Option<dreamvm_term::OwnedTermCohort>,
+    pub(super) sources: Option<ConfigFdSources>,
+    pub(super) import: Option<ConfigFdImport>,
+    pub(super) map: Option<OwnedTerm>,
+    pub(super) lookup: Option<dreamvm_term::OwnedTermExactCompareWorkspace>,
+    pub(super) result: Option<OwnedTerm>,
+    pub(super) map_ready: bool,
+    pub(super) map_install: Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)>,
+    pub(super) system_limit: bool,
+}
+
+pub(super) struct ConfigFdSources {
+    pub(super) key: OwnedTerm,
+    pub(super) value: Option<OwnedTerm>,
+}
+
+pub(super) enum ConfigFdImport {
+    Artifacts {
+        next: usize,
+        recipe: Option<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+        session: Option<dreamvm_etf::SelectedEtfPlanSession>,
+        values: Vec<OwnedTerm>,
+    },
+    Map {
+        next: usize,
+        session: dreamvm_term::SelectedTermBuildSession,
+        values: Vec<OwnedTerm>,
+    },
+    PreparedMap {
+        plan: Option<dreamvm_term::PreparedTermBuildPlan>,
+        values: Vec<OwnedTerm>,
+    },
+}
+
+/// One rootless source action for an init configuration cache call.
+#[doc(hidden)]
+pub enum InitConfigFdSourceAction {
+    /// The retained recipe needs another bounded planning slice.
+    Service { work_charged: usize },
+    /// Import one retained ETF recipe without replaying compilation.
+    Artifact {
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        work_charged: usize,
+    },
+    /// Install the scalar-key launch map over these exact immutable roles.
+    LaunchMap {
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        values: Vec<OwnedTerm>,
+        work_charged: usize,
+    },
+    /// The call now retains its exact canonical map snapshot.
+    Ready,
+}
+
+/// The next existing owner operation required by a retained configuration call.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub enum InitConfigFdStatus {
+    Detach,
+    Source,
+    Lookup,
+    Map,
+    UpdatedMapDetach,
+    Publish,
+    SystemLimit,
 }
 
 impl ConfigFdCall {
+    pub(super) fn status(&self) -> InitConfigFdStatus {
+        if self.system_limit { InitConfigFdStatus::SystemLimit }
+        else if self.sources.is_none() { InitConfigFdStatus::Detach }
+        else if self.map.is_none() { InitConfigFdStatus::Source }
+        else if self.set && !self.map_ready { InitConfigFdStatus::Map }
+        else if self.set && self.result.is_none() { InitConfigFdStatus::UpdatedMapDetach }
+        else if !self.set && self.result.is_none() { InitConfigFdStatus::Lookup }
+        else { InitConfigFdStatus::Publish }
+    }
+}
+
+fn plan_failure(
+    failure: dreamvm_term::RegionSetTermBuildRejection,
+) -> super::ResidentStatelessBifFailure {
+    match failure {
+        dreamvm_term::RegionSetTermBuildRejection::Allocation
+        | dreamvm_term::RegionSetTermBuildRejection::Capacity => {
+            super::ResidentStatelessBifFailure::HolderAllocation
+        }
+        _ => super::ResidentStatelessBifFailure::Dispatch,
+    }
+}
+
+impl ConfigFdCall {
+    pub(super) fn advance_lookup(
+        &mut self,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(bool, usize), (super::ResidentStatelessBifFailure, usize)> {
+        use super::ResidentStatelessBifFailure as Failure;
+        use dreamvm_term::OwnedTermExactCompareProgress as Progress;
+        if self.set || self.detach.is_some() {
+            return Err((Failure::StaleRequest, 0));
+        }
+        if self.result.is_some() {
+            return Ok((true, 0));
+        }
+        if self.lookup.is_none() {
+            let map = self.map.as_ref().ok_or((Failure::StaleRequest, 0))?;
+            let sources = self.sources.as_ref().ok_or((Failure::StaleRequest, 0))?;
+            self.lookup = Some(
+                dreamvm_term::OwnedTermExactCompareWorkspace::for_map_lookup(
+                    map.clone(),
+                    sources.key.clone(),
+                    Default::default(),
+                ),
+            );
+        }
+        let lookup = self
+            .lookup
+            .as_mut()
+            .expect("the lookup retains its exact sources");
+        let progress = lookup.resume_map_lookup(64).map_err(|failure| {
+            (
+                if failure.is_storage_refusal() {
+                    Failure::HolderAllocation
+                } else {
+                    Failure::Dispatch
+                },
+                failure.work_charged,
+            )
+        })?;
+        match progress {
+            Progress::Pending { work_charged } => Ok((false, work_charged)),
+            Progress::Ready { work_charged, .. } => {
+                let value = lookup.finish_map_lookup(lease).map_err(|failure| {
+                    (
+                        if failure.is_storage_refusal() {
+                            Failure::HolderAllocation
+                        } else {
+                            Failure::Dispatch
+                        },
+                        work_charged,
+                    )
+                })?;
+                self.result = Some(value.unwrap_or_else(|| {
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("none"))
+                }));
+                self.lookup = None;
+                Ok((true, work_charged))
+            }
+        }
+    }
+
+    pub(super) fn restart_artifact_plan(
+        &mut self,
+    ) -> Result<(), super::ResidentStatelessBifFailure> {
+        let Some(ConfigFdImport::Artifacts {
+            recipe, session, ..
+        }) = self.import.as_mut()
+        else {
+            return Err(super::ResidentStatelessBifFailure::StaleRequest);
+        };
+        if recipe.is_none() {
+            return Err(super::ResidentStatelessBifFailure::StaleRequest);
+        }
+        *session = None;
+        Ok(())
+    }
+
+    pub(super) fn complete_artifact(
+        &mut self,
+        value: OwnedTerm,
+    ) -> Result<(), super::ResidentStatelessBifFailure> {
+        let Some(ConfigFdImport::Artifacts {
+            next,
+            recipe,
+            session,
+            values,
+        }) = self.import.as_mut()
+        else {
+            return Err(super::ResidentStatelessBifFailure::StaleRequest);
+        };
+        if recipe.is_none()
+            || session.is_none()
+            || values.len() != *next
+            || values.len() == values.capacity()
+        {
+            return Err(super::ResidentStatelessBifFailure::StaleRequest);
+        }
+        values.push(value);
+        *next = next
+            .checked_add(1)
+            .ok_or(super::ResidentStatelessBifFailure::HolderAllocation)?;
+        *recipe = None;
+        *session = None;
+        Ok(())
+    }
+
+    pub(super) fn complete_launch_map(
+        &mut self,
+        map: OwnedTerm,
+    ) -> Result<(), super::ResidentStatelessBifFailure> {
+        let Some(ConfigFdImport::PreparedMap { plan, values }) = self.import.as_ref() else {
+            return Err(super::ResidentStatelessBifFailure::StaleRequest);
+        };
+        if plan.is_some() || !values.is_empty() || self.map.is_some() {
+            return Err(super::ResidentStatelessBifFailure::StaleRequest);
+        }
+        self.map = Some(map);
+        self.import = None;
+        Ok(())
+    }
+
+    pub(super) fn restore_launch_map(
+        &mut self,
+        source_plan: dreamvm_term::PreparedTermBuildPlan,
+        source_values: Vec<OwnedTerm>,
+    ) -> Result<(), super::ResidentStatelessBifFailure> {
+        let Some(ConfigFdImport::PreparedMap { plan, values }) = self.import.as_mut() else {
+            return Err(super::ResidentStatelessBifFailure::StaleRequest);
+        };
+        if plan.is_some() || !values.is_empty() {
+            return Err(super::ResidentStatelessBifFailure::StaleRequest);
+        }
+        *plan = Some(source_plan);
+        *values = source_values;
+        Ok(())
+    }
+
+    pub(super) fn advance_source(
+        &mut self,
+    ) -> Result<InitConfigFdSourceAction, super::ResidentStatelessBifFailure> {
+        use dreamvm_term::{SelectedTermBuildProgress as Progress, SelectedTermBuildStep as Step};
+
+        if self.sources.is_none() || self.detach.is_some() {
+            return Err(super::ResidentStatelessBifFailure::StaleRequest);
+        }
+        if self.map.is_some() {
+            return Ok(InitConfigFdSourceAction::Ready);
+        }
+        let entries = match &self.snapshot {
+            ConfigFdSnapshot::Canonical { map, .. } => {
+                self.map = Some(map.clone());
+                return Ok(InitConfigFdSourceAction::Ready);
+            }
+            ConfigFdSnapshot::Launch { entries, .. } => entries,
+        };
+        if self.import.is_none() {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(entries.len())
+                .map_err(|_| super::ResidentStatelessBifFailure::HolderAllocation)?;
+            self.import = Some(ConfigFdImport::Artifacts {
+                next: 0,
+                recipe: None,
+                session: None,
+                values,
+            });
+        }
+        if let Some(ConfigFdImport::Artifacts { next, values, .. }) = self.import.as_mut()
+            && *next == entries.len()
+        {
+            let values = core::mem::take(values);
+            self.import = Some(ConfigFdImport::Map {
+                next: 0,
+                session: dreamvm_term::SelectedTermBuildSession::with_source_root_count(
+                    values.len(),
+                ),
+                values,
+            });
+        }
+        match self
+            .import
+            .as_mut()
+            .expect("source preparation retains its stage")
+        {
+            ConfigFdImport::Artifacts {
+                next,
+                recipe,
+                session,
+                ..
+            } => {
+                let mut work = 0usize;
+                if recipe.is_none() {
+                    let compiled =
+                        dreamvm_etf::SelectedEtfTermBuildRecipe::from_structurally_validated(
+                            entries
+                                .get(*next)
+                                .ok_or(super::ResidentStatelessBifFailure::Dispatch)?
+                                .1
+                                .as_ref(),
+                            &self.domain,
+                            dreamvm_etf::SelectedEtfTermBuildLimits::new(usize::MAX, usize::MAX),
+                        )
+                        .map_err(|failure| match failure {
+                            dreamvm_etf::SelectedEtfTermBuildRecipeFailure::Capacity => {
+                                super::ResidentStatelessBifFailure::HolderAllocation
+                            }
+                            _ => super::ResidentStatelessBifFailure::ForeignOperand,
+                        })?;
+                    work = compiled
+                        .compilation_work()
+                        .map_err(|_| super::ResidentStatelessBifFailure::HolderAllocation)?;
+                    *session = Some(compiled.start_plan_session());
+                    *recipe = Some(compiled);
+                }
+                let recipe = recipe
+                    .as_ref()
+                    .expect("artifact retains its compiled recipe");
+                let session = session.get_or_insert_with(|| recipe.start_plan_session());
+                let (plan, charged) = recipe
+                    .resume_plan_session(session, 64)
+                    .map_err(plan_failure)?;
+                work = work
+                    .checked_add(charged)
+                    .ok_or(super::ResidentStatelessBifFailure::HolderAllocation)?;
+                Ok(match plan {
+                    Some(plan) => InitConfigFdSourceAction::Artifact {
+                        plan,
+                        work_charged: work,
+                    },
+                    None => InitConfigFdSourceAction::Service { work_charged: work },
+                })
+            }
+            ConfigFdImport::Map {
+                next,
+                session,
+                values,
+            } => {
+                let child_count = entries
+                    .len()
+                    .checked_mul(2)
+                    .ok_or(super::ResidentStatelessBifFailure::HolderAllocation)?;
+                if *next < child_count {
+                    let pair = *next / 2;
+                    let work = if *next % 2 == 0 {
+                        match session
+                            .apply_bounded(Step::Small(i64::from(entries[pair].0)), 64)
+                            .map_err(plan_failure)?
+                        {
+                            Progress::Pending { work } => {
+                                return Ok(InitConfigFdSourceAction::Service {
+                                    work_charged: work,
+                                });
+                            }
+                            Progress::Complete { work } => work,
+                        }
+                    } else {
+                        session
+                            .apply_existing_source_root(pair)
+                            .map_err(plan_failure)?;
+                        1
+                    };
+                    *next += 1;
+                    return Ok(InitConfigFdSourceAction::Service { work_charged: work });
+                }
+                if *next == child_count {
+                    let progress = session
+                        .apply_bounded(
+                            Step::Map {
+                                pair_count: entries.len(),
+                                budget: dreamvm_term::CanonicalMapBuildBudget::new(
+                                    usize::MAX,
+                                    usize::MAX,
+                                    usize::MAX,
+                                    usize::MAX,
+                                ),
+                            },
+                            64,
+                        )
+                        .map_err(plan_failure)?;
+                    return Ok(match progress {
+                        Progress::Pending { work } => {
+                            InitConfigFdSourceAction::Service { work_charged: work }
+                        }
+                        Progress::Complete { work } => {
+                            *next = next
+                                .checked_add(1)
+                                .ok_or(super::ResidentStatelessBifFailure::HolderAllocation)?;
+                            InitConfigFdSourceAction::Service { work_charged: work }
+                        }
+                    });
+                }
+                let (plan, work) = session.finish_bounded(64).map_err(plan_failure)?;
+                let Some(plan) = plan else {
+                    return Ok(InitConfigFdSourceAction::Service { work_charged: work });
+                };
+                let values = core::mem::take(values);
+                self.import = Some(ConfigFdImport::PreparedMap {
+                    plan: None,
+                    values: Vec::new(),
+                });
+                Ok(InitConfigFdSourceAction::LaunchMap {
+                    plan,
+                    values,
+                    work_charged: work,
+                })
+            }
+            ConfigFdImport::PreparedMap { plan, values } => {
+                Ok(InitConfigFdSourceAction::LaunchMap {
+                    plan: plan
+                        .take()
+                        .ok_or(super::ResidentStatelessBifFailure::StaleRequest)?,
+                    values: core::mem::take(values),
+                    work_charged: 0,
+                })
+            }
+        }
+    }
+
     pub(super) fn root_count(&self) -> usize {
         self.detach.as_ref().map_or(0, |detach| detach.root_count())
     }
@@ -84,11 +499,16 @@ impl ConfigFdCache {
         let ConfigFdCacheState::Launch(entries) = &mut self.state else {
             panic!("configuration artifacts are seeded before VM cache publication");
         };
+        let next_version = self
+            .version
+            .checked_add(1)
+            .expect("configuration launch version remains representable");
         entries.extend(
             descriptors
                 .into_iter()
                 .map(|(id, term)| (id, Arc::new(term))),
         );
+        self.version = next_version;
     }
 
     pub(super) fn snapshot(
@@ -126,6 +546,7 @@ impl ConfigFdCache {
         &mut self,
         version: u64,
         domain: &VmIdentityDomain,
+        mutating: bool,
     ) -> Result<Option<ConfigFdPublicationCredit<'_>>, ConfigFdCacheFailure> {
         if let ConfigFdCacheState::Canonical { domain: owner, .. } = &self.state {
             if !owner.same_vm(domain) {
@@ -135,10 +556,13 @@ impl ConfigFdCache {
         if self.version != version {
             return Ok(None);
         }
-        let next_version = self
-            .version
-            .checked_add(1)
-            .ok_or(ConfigFdCacheFailure::Capacity)?;
+        let next_version = if mutating {
+            self.version
+                .checked_add(1)
+                .ok_or(ConfigFdCacheFailure::Capacity)?
+        } else {
+            self.version
+        };
         Ok(Some(ConfigFdPublicationCredit {
             cache: self,
             next_version,

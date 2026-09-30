@@ -75,8 +75,10 @@ fn selected_projection<T>(
     })
 }
 
+/// Validate one token component operation through its exact lexical arguments.
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_operation(
+#[doc(hidden)]
+pub fn selected_seq_trace_operation(
     args: dreamvm_bif_traits::BifArgs<'_>,
     write: bool,
 ) -> Result<
@@ -140,7 +142,7 @@ fn selected_token_call<'call>(
     process: &mut dreamvm_process::ProcessBifContext<'_>,
     write: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let operation = match selected_operation(args, write) {
+    let operation = match selected_seq_trace_operation(args, write) {
         Ok(operation) => operation,
         Err(exception) => {
             return call

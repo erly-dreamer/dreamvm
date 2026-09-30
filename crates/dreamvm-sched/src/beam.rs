@@ -30,20 +30,9 @@ pub mod trap_result_observation;
 #[cfg(feature = "test-observability")]
 pub mod work_observation;
 
-/// Test-only re-exports of internal helpers that integration tests pin against
-/// OTP-probed shapes. Not part of the stable public API; `#[doc(hidden)]`.
-///
-/// `build_busy_port_monitor_msg_for_test` exposes the `busy_port` and
-/// `busy_dist_port` message builder so tests can assert the OTP-compatible
-/// shape without arranging a live back-pressure trigger.
-#[doc(hidden)]
-pub mod test_support {
-    pub use crate::run_loop::helpers::build_busy_port_monitor_msg as build_busy_port_monitor_msg_for_test;
-}
-
 pub use controllers::application::{
     AppCallback, AppKeys, AppKeysLoadError, MaxLimit, kernel_app_keys_from_code_path,
-    load_app_keys_from_bytes, pack_app_descriptor_etf, pack_app_descriptor_term,
+    load_app_keys_from_bytes, pack_app_descriptor_etf,
 };
 pub use controllers::boot_executor::{
     BootExecError, BootExecutor, BootWaiter, DEFAULT_APPLY_SLOT_BUDGET, ensure_prim_loader_config,
@@ -159,7 +148,9 @@ use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use dreamvm_term::OwnedTerm;
 #[cfg(test)]
 use dreamvm_term::VmWireIdentity;
-use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
 use erly_symbols::Mfa;
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
@@ -1875,7 +1866,6 @@ impl Scheduler {
         // through this Scheduler's view rather than a process-wide static
         // (the prior shape leaked exports across Scheduler instances).
         state.set_export_lookup(Arc::clone(&export_lookup));
-        state.set_trace_match_spec_validator(dreamvm_ets::validate_trace_match_spec);
         // OTP ordinary `receive` tracing fires when a message becomes visible
         // in the receiver's mailbox. The resident owner owns that visibility
         // point; trace term construction and routing remain in bif-erlang.
@@ -2223,9 +2213,6 @@ impl Scheduler {
         state.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.kernel.state().export_lookup() {
             state.set_export_lookup(Arc::clone(lookup));
-        }
-        if let Some(validator) = self.kernel.state().trace_match_spec_validator() {
-            state.set_trace_match_spec_validator(validator);
         }
         if let Some(barrier) = self.kernel.state().trace_code_barrier() {
             state.set_trace_code_barrier(barrier);

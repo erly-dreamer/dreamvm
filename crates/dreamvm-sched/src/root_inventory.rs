@@ -4588,6 +4588,7 @@ impl<'roots> RunningRootInventory<'roots> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
         target: dreamvm_interp::PreparedResidentStatelessBifTarget,
+        updated_map: bool,
     ) -> Result<
         RunningResidentConfigFdDetachOutcome,
         RunningResidentConfigFdDetachFailure,
@@ -4618,8 +4619,12 @@ impl<'roots> RunningRootInventory<'roots> {
             .init_config_fd_detach_installed(target)
             .map_err(RunningResidentConfigFdDetachFailure::Request)?
         {
-            interp
-                .start_init_config_fd_detach(target, heap_scope, term_lease)
+            let start = if updated_map {
+                interp.start_init_config_fd_result_detach(target, heap_scope, term_lease)
+            } else {
+                interp.start_init_config_fd_detach(target, heap_scope, term_lease)
+            };
+            start
                 .map_err(RunningResidentConfigFdDetachFailure::Request)?
                 .map_err(
                     |failure| RunningResidentConfigFdDetachFailure::Source {
@@ -4731,9 +4736,12 @@ impl<'roots> RunningRootInventory<'roots> {
                             work_charged: charged(work_charged),
                         },
                     )?;
-                if let Err((failure, cohort)) =
+                let finish = if updated_map {
+                    interp.finish_init_config_fd_result_detach(target, cohort)
+                } else {
                     interp.finish_init_config_fd_detach(target, cohort)
-                {
+                };
+                if let Err((failure, cohort)) = finish {
                     drop(cohort);
                     return Err(RunningResidentConfigFdDetachFailure::Request(failure));
                 }
