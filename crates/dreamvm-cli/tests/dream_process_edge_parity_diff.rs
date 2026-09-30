@@ -551,6 +551,75 @@ main(_) ->
     erlang:cancel_timer(Timer2),
     io:format("read_timer_async|~p~n", [AsyncRead]),
 
+    MonitorTag = #{nested => [make_ref(), {tag, [1,2,3]}]},
+    TaggedDown = fun(MonitorTarget, ExpectedObject) ->
+        TaggedRef = monitor(process, MonitorTarget, [{tag, discarded}, {tag, MonitorTag}]),
+        receive
+            {MonitorTag, TaggedRef, process, TaggedObject, TaggedReason} ->
+                {TaggedObject =:= ExpectedObject, TaggedReason}
+        after 2000 -> timeout
+        end
+    end,
+    io:format("monitor_options_tag|~0p~n", [{
+        TaggedDown(Target2, Target2), TaggedDown(Stale, Stale),
+        TaggedDown(Remote, Remote),
+        TaggedDown(edge_missing_tagged_monitor, {edge_missing_tagged_monitor, node()})}]),
+    MonitorAlias = fun(Mode) ->
+        AliasTarget = spawn(fun() -> receive after infinity -> ok end end),
+        AliasMonitor = monitor(process, AliasTarget, [{alias, explicit_unalias},
+                                                     {alias, Mode}]),
+        AliasMonitor ! {alias_reply, Mode},
+        AliasDelivered = receive {alias_reply, Mode} -> true after 2000 -> timeout end,
+        exit(AliasTarget, kill),
+        false = is_process_alive(AliasTarget),
+        AliasDown = case Mode of
+            reply_demonitor -> receive {'DOWN', AliasMonitor, _, _, _} -> unexpected_down
+                              after 0 -> none end;
+            _ -> receive {'DOWN', AliasMonitor, process, AliasTarget, killed} -> killed
+                 after 2000 -> timeout end
+        end,
+        {AliasDelivered, AliasDown, unalias(AliasMonitor), demonitor(AliasMonitor, [info])}
+    end,
+    io:format("monitor_options_alias|~0p~n", [{
+        MonitorAlias(demonitor), MonitorAlias(reply_demonitor),
+        MonitorAlias(explicit_unalias)}]),
+    PriorityMarker = make_ref(),
+    self() ! {ordinary_monitor_marker, PriorityMarker},
+    PriorityMonitor = monitor(process, Target2, [priority, {tag, PriorityMarker}]),
+    %% Priority orders messages already received. Ensure the asynchronous DOWN
+    %% is in the mailbox before competing with the earlier ordinary message.
+    WaitPriority = fun Loop(0) -> timeout;
+                       Loop(Attempts) ->
+                           {messages, PriorityMessages} = process_info(self(), messages),
+                           case lists:any(fun
+                               ({Tag, Ref, process, _, noproc}) ->
+                                   Tag =:= PriorityMarker andalso Ref =:= PriorityMonitor;
+                               (_) -> false
+                           end, PriorityMessages) of
+                               true -> ready;
+                               false -> Loop(Attempts - 1)
+                           end
+                   end,
+    ready = WaitPriority(1000),
+    PriorityFirst = receive
+        {PriorityMarker, PriorityMonitor, process, Target2, noproc} -> priority;
+        {ordinary_monitor_marker, PriorityMarker} -> ordinary
+    after 2000 -> timeout end,
+    PrioritySecond = receive
+        {PriorityMarker, PriorityMonitor, process, Target2, noproc} -> priority;
+        {ordinary_monitor_marker, PriorityMarker} -> ordinary
+    after 2000 -> timeout end,
+    io:format("monitor_options_priority|~0p~n", [{PriorityFirst, PrioritySecond}]),
+    BadMonitorOptions = fun(Options) ->
+        try monitor(process, self(), Options) of _ -> unexpected_success
+        catch error:badarg -> badarg end
+    end,
+    TaggedSelf = monitor(process, self(), [{tag, MonitorTag}]),
+    io:format("monitor_options_validation|~0p~n", [{
+        is_reference(TaggedSelf), demonitor(TaggedSelf, [info]),
+        BadMonitorOptions([priority | improper]), BadMonitorOptions([unknown]),
+        BadMonitorOptions([{alias, unknown}]), BadMonitorOptions([{tag}])}]),
+
     BadBump = fun(Value) ->
         try erlang:bump_reductions(Value) of Result -> Result
         catch error:badarg -> badarg end
@@ -623,6 +692,10 @@ adarg,none,erl_erts_errors},{badarg,none,erl_erts_errors}]]}",
             "timer_late_name|{true,true}",
             "timer_option_split|{badarg,ok}",
             "read_timer_async|true",
+            "monitor_options_tag|{{true,noproc},{true,noproc},{true,noconnection},{true,noproc}}",
+            "monitor_options_alias|{{true,killed,false,false},{true,none,false,false},{true,killed,true,false}}",
+            "monitor_options_priority|{priority,ordinary}",
+            "monitor_options_validation|{true,false,badarg,badarg,badarg,badarg}",
             "bump_reductions|{true,true,badarg,badarg}",
         ],
         "sanity: pinned OTP process-edge baseline changed:\n{otp:#?}"

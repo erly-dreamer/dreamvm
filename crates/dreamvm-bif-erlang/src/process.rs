@@ -1665,7 +1665,7 @@ fn selected_relationship<'call>(
     let (target, priority) = match priority {
         Err(error) => (Err(error), false),
         Ok(priority) => {
-            let target = args.with_term_ref(0, |value| value.as_pid())
+            let target = args.with_term_ref(0, |value| value.with_pid(Clone::clone))
                 .map_err(crate::arith::selected_access_exception)
                 .and_then(|target| target.map_err(crate::arith::selected_projection_exception))
                 .and_then(|target| target.ok_or(ExceptionSpec::Badarg));
@@ -2461,7 +2461,7 @@ fn selected_exit_signal_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpec
     let mut priority = false;
     let mut failure = None;
     let end = args.with_term_ref(2, |options| {
-        options.visit_list(|item| match item {
+        options.visit_list(usize::MAX, |item| match item {
             TermRefListItem::Element(option) => match option.as_atom() {
                 Ok(Some(atom)) if atom.as_str() == "priority" => {
                     priority = true;
@@ -2521,7 +2521,8 @@ fn selected_exit_signal<'call>(
                 .map(Target::Pid).ok_or(ExceptionSpec::RustPanic),
             LexicalTermClass::Reference => value.with_ordinary_ref(Clone::clone)
                 .map_err(crate::arith::selected_projection_exception)?
-                .map(Target::Alias).ok_or(ExceptionSpec::RustPanic),
+                .map_or(Ok(Target::Noop), |reference| Ok(Target::Alias(reference))),
+            LexicalTermClass::Resource => Ok(Target::Noop),
             LexicalTermClass::Port => value.as_port()
                 .map_err(crate::arith::selected_projection_exception)?
                 .filter(|port| process.accepts_exit_port(port))
@@ -2657,7 +2658,15 @@ fn bif_monitor_2_selected<'call>(
     selected_monitor(caller, call, args, process, false)
 }
 
-/// Monitor a process with priority, alias, and unrestricted custom tag options.
+/// Monitor a process with priority, alias, and custom tag options.
+///
+/// For example, `monitor(process, Pid, [{tag, {request, Id}}, priority])`
+/// delivers `{{request, Id}, Ref, process, Pid, Reason}`. Tags may be any
+/// Erlang term, and the final `{tag, Term}` or `{alias, Mode}` option wins.
+/// Alias modes are `demonitor`, `reply_demonitor`, and `explicit_unalias`.
+/// A reply alias withdraws the monitor after its first delivered reply;
+/// an explicit alias survives DOWN until `unalias/1`. Invalid options raise
+/// `badarg`. This selected producer implements process targets.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erlang", name = "monitor", arity = 3, cost = 3, wants_process = true)]
 fn bif_monitor_3_selected<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>) -> dreamvm_bif_traits::NativeOutcome<'call> {
@@ -2808,358 +2817,6 @@ pub fn setup_remote_name_monitor(
     Ok(())
 }
 
-/// Shared `monitor/2,3` setup. `tag` is the OTP 24+ `{tag, T}` custom DOWN tag
-/// (already off-heap-detached by the caller); `None` -> the default `'DOWN'`.
-///
-/// The tag is registered in `ProcessTable::monitor_tags` IMMEDIATELY after the
-/// monitor ref is minted, BEFORE any setup branch can fire -- so a synchronous
-/// `noproc` DOWN (dead pid, or an unregistered local name) carries the custom
-/// tag too, matching OTP. (OTP threads the tag onto the monitor data before
-/// `erts_monitor_create`, so `make_down_message` reads it on every DOWN,
-/// including the immediate `before_alive` one;
-/// `erts/emulator/beam/bif.c::erts_monitor` / `erl_proc_sig_queue.c`.)
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn monitor_setup(
-    caller: &Pid,
-    monitor_type: Term,
-    target: Term,
-    tag: Option<Term>,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Supported types: `process` (full), `time_offset` (benign stub).
-    // OTP also supports `port` (deferred -- requires PortTable wiring).
-    //
-    // `monitor(time_offset, clock_service)`: OTP delivers a CHANGE message
-    // when the time offset changes. DREAM reports `multi_time_warp` (matching
-    // OTP's default), under which the offset MAY change but in DREAM never
-    // does (it is fixed at boot), so the monitor is benign and never fires.
-    // Return a fresh reference so OTel / telemetry's monitor-then-demonitor
-    // pattern works.
-    if is_atom_named(&monitor_type, "time_offset") {
-        if !is_atom_named(&target, "clock_service") {
-            return Err(Exception::badarg_no_interner());
-        }
-        let mref = fresh_ref(table);
-        return Ok(Term::reference(mref));
-    }
-    if !is_atom_named(&monitor_type, "process") {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // Target can be a Pid, a registered atom name, or a `{Name, Node}`
-    // tuple. OTP `bif.c` `erts_monitor` resolves the atom-name form via
-    // `erts_whereis_name_to_id`; if no live process is registered, the
-    // monitor is set up against an *unresolved name* and an immediate
-    // `noproc` DOWN is delivered (mirroring the dead-pid path).
-    //
-    // For DREAM at v0.5: resolve the atom-name to a pid via the process
-    // table's name registry; on miss, fabricate a dead-pid path and
-    // deliver the immediate DOWN with the *atom name* as the target so
-    // the DOWN message's third element is the atom (OTP shape:
-    // `{'DOWN', Ref, process, Name | Pid, Reason}`). `init:run_on_load_
-    // handlers/0` exercises this path via `monitor(process,
-    // init__boot__on_load_handler)` -- the on-load handler proc isn't
-    // started in DREAM's boot, so the monitor returns a ref and an
-    // immediate `noproc` DOWN, which init's `receive` matches as
-    // success ("there is no on_load handler process").
-    let mref = fresh_ref(table);
-    let term_ref = Term::reference(mref.clone());
-    let caller_erl = local_pid_key(caller, table)?;
-
-    // Register the custom DOWN tag BEFORE any setup branch runs. The dead-pid
-    // and unregistered-name branches fire an immediate `noproc` DOWN inline; if
-    // the tag were stored only after `monitor_setup` returns (the old
-    // `monitor/3` ordering), those immediate DOWNs would have already been
-    // built with the default `'DOWN'` tag. The tag is already off-heap
-    // (detached by `bif_monitor_3`), so storing it here shares no collectable
-    // arena with the monitoring process.
-    if let Some(tag_off) = tag {
-        table.insert_monitor_tag(mref.clone(), dreamvm_term::OffHeapTerm::detach(&tag_off));
-    }
-
-    // `monitor_name` is `Some(Name)` when the monitor is created by a
-    // registered name (the bare-atom or local `{Name, Node}` form). OTP keeps
-    // the name on the monitor data (`ERTS_ML_FLG_NAME`); the DOWN message's
-    // object field is then ALWAYS `{Name, node()}` regardless of whether the
-    // name resolved to a live pid (`make_down_message`,
-    // `erl_proc_sig_queue.c:4946-4959`). A pid-target monitor carries no name
-    // and reports the raw pid. This distinction is observable: a name monitor
-    // that fires on the target's *normal* exit still reports `{Name, Node}`,
-    // not the pid.
-    let mut monitor_name: Option<dreamvm_term::AtomIndex> = None;
-    let resolved: Result<Pid, Term> = match target.view() {
-        ReprView::Pid(p) => Ok(p.clone()),
-        ReprView::Atom(name) => {
-            monitor_name = Some(name.clone());
-            match table.whereis_name(name) {
-                Some(RegName::Pid(p)) => Ok(p),
-                // Unregistered name or registered to a non-process target:
-                // OTP delivers immediate DOWN with `{Name, node()}`.
-                _ => Err(target.clone()),
-            }
-        }
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            // `{Name, Node}` form.
-            //
-            // Local-node optimisation (OTP `bif.c` `erts_monitor` -- if the
-            // node equals the local node, resolve the atom name locally and
-            // set up a normal process monitor): when `Node` is the local
-            // node atom, look up `Name` in the registry and treat the miss
-            // path exactly like the bare-atom noproc case.
-            //
-            // Remote-node form: OTP sets up a `ERTS_MON_TYPE_DIST_PROC` origin
-            // monitor keyed by the spawn ref, routes a `DOP_MONITOR_P` with the
-            // *name atom* as the watched term, and (auto-connecting first if
-            // necessary) lets the dist machinery deliver the DOWN -- on the
-            // remote target's exit, or `noconnection` on connection failure.
-            // The DOWN object is always `{Name, Node}` (`ERTS_ML_FLG_NAME`),
-            // never a pid. We queue a name-target `PendingDistMonitor`; the
-            // daemon flushes it as a name-target `DOP_MONITOR_P`.
-            //
-            // OTP source: `erts/emulator/beam/bif.c` `monitor_2` --
-            // `{Name, Node}` with `Node == node()` resolves via
-            // `erts_whereis_name_to_id`; remote takes the `is_external` /
-            // `erts_monitor_dist` path (`erts_dsig_send_monitor`, watched =
-            // the registered name).
-            let ReprView::Atom(name_idx) = elems[0].view() else {
-                return Err(Exception::badarg_no_interner());
-            };
-            let ReprView::Atom(node_idx) = elems[1].view() else {
-                return Err(Exception::badarg_no_interner());
-            };
-            // `Node` is local exactly when it equals `node()` -- OTP's
-            // `dep == erts_this_dist_entry` test, and nothing else.
-            //
-            // `nonode@nohost` is NOT a permanent alias for the local node: it
-            // is `erts_this_dist_entry->sysname` only while the node is not
-            // alive. Once `net_kernel` starts, `erts_find_or_insert_dist_entry`
-            // hands back a SEPARATE, never-connectable dist entry for it, and
-            // `erts_dsig_prepare`'s NOT_CONNECTED arm resolves the monitor with
-            // an immediate `noconnection` DOWN. Treating it as local on a live
-            // node resolved `{Name, 'nonode@nohost'}` against the local
-            // registry instead, so a monitor on a LIVE registered name never
-            // fired -- and `gen_server:multi_call/3` (default `infinity`
-            // timeout, no timer) blocked forever in `mc_recv/5` waiting for a
-            // DOWN that `erlang:send/3` had already declined to make
-            // unnecessary. `global:trans/4` reaches that through
-            // `set_lock_on_nodes`.
-            //
-            // The tuple form's `badarg` guard in `setup_remote_name_monitor`
-            // carries the matching `am_Noname` exemption, so the
-            // pre-distribution case stays local rather than raising.
-            let is_local = table.is_local_node(node_idx.atom());
-            if !is_local {
-                // The cross-node `{Name, Node}` setup is shared with the native
-                // `Env::monitor_name` verb (v0.8 C6) via `setup_remote_name_monitor`
-                // so a native process monitors a remote registered name through the
-                // exact same queueing + bookkeeping + auto-connect this BIF uses.
-                setup_remote_name_monitor(table, caller, name_idx, node_idx, &mref)?;
-                return Ok(term_ref);
-            }
-            // Local: resolve the name the same way as the bare-atom path.
-            monitor_name = Some(name_idx.clone());
-            match table.whereis_name(name_idx) {
-                Some(RegName::Pid(p)) => Ok(p),
-                _ => Err(Term::atom_indexed(name_idx.clone())),
-            }
-        }
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    match resolved {
-        Ok(target) => {
-            let is_remote = target.local_parts(table.identity_domain()).is_none();
-            let target_erl = target.clone();
-            // Remote-pid path: if target is on a different node, do not
-            // check the local resident Store: the target is not registered
-            // there. Firing an immediate `noproc` DOWN for a live remote
-            // pid because it is absent from local residency breaks pg.erl's
-            // monitor-based remote-peer tracking: pg monitors the remote
-            // scope-process pid, and an immediate noproc DOWN causes pg to
-            // tear down the remote entry immediately after setting it up,
-            // creating an add/remove cycle that keeps the pg ETS table in a
-            // perpetual 1-pid (local-only) state and prevents cross-node
-            // PubSub broadcasts.
-            //
-            // OTP source: `erts_proc_sig_send_monitor` (`erl_proc_sig_queue.c`)
-            // -- for a remote pid it routes the monitor signal to the dist
-            // channel (`erts_dist_seq_send`), never through the local lookup
-            // path. The immediate `noproc` DOWN fires ONLY when the pid is
-            // provably local AND dead.
-            //
-            // v0.5 limitation: DREAM does not yet implement the dist monitor
-            // signal (`DEMONITOR_P` / `MONITOR_P_EXIT` dist ops); the monitor
-            // reference is returned but the DOWN never fires on remote-process
-            // death or connection drop. For pg.erl this is acceptable: pg's
-            // monitor is purely for cleanup on node failure, which is already
-            // handled by `nodedown`. A stale remote entry causes no harm at
-            // v0.5 scale; the cleanup gap is a known deferred item.
-            if is_remote {
-                // `local_parts` rejects a source-erased pid from another
-                // creation, but OTP still resolves its node atom through the
-                // local distribution entry. If that atom equals `node()`, the
-                // pid is a stale local incarnation, not a remote target.
-                // `bif.c::monitor`'s `dep == erts_this_dist_entry` arm sends an
-                // immediate `noproc` DOWN and never prepares a distribution
-                // signal. This also covers `nonode@nohost` while it is the
-                // current node; once a named incarnation is live that sentinel
-                // is a distinct remote entry because it no longer equals
-                // `node()`.
-                if table.is_local_node(&target.node_atom()) {
-                    deliver_immediate_down(caller, &mref, &target, "noproc", table);
-                    return Ok(term_ref);
-                }
-                // Unlike `{Name, RemoteNode}`, an external pid remains a valid
-                // monitor target before distribution starts. OTP installs the
-                // origin monitor, then `erts_dsig_prepare`'s NOT_ALIVE arm
-                // resolves it immediately with `noconnection`. Do the same
-                // without leaving pending-dist or outgoing-monitor state.
-                //
-                // OTP: `bif.c::monitor` sends the external-pid form through
-                // `erts_dsig_prepare`; the tuple form has a separate unnamed-
-                // node `badarg` guard before that path.
-                if !crate::lifecycle::is_alive_override() {
-                    deliver_immediate_down(caller, &mref, &target, "noconnection", table);
-                    return Ok(term_ref);
-                }
-                // Remote pid: queue an outbound DOP_MONITOR_P. The daemon
-                // drains the queue between BEAM batches via
-                // `DreamNode::send_monitor_p`, which both emits the wire
-                // frame and records the local-origin monitor in the
-                // connection's `local_monitors` table -- so a later
-                // DOP_MONITOR_P_EXIT or nodedown can resolve the ref back
-                // to this watcher and deliver the DOWN.
-                //
-                // ALSO record the ref in the caller's `monitors_out`. The
-                // ProcessTable-side record is what `erlang:demonitor/{1,2}`
-                // looks up to find the target pid; without it, the BIF
-                // would treat a remote-ref demonitor as a no-op (ref not
-                // found, monitor already cancelled). The local record is
-                // independent of the connection-side `local_monitors`
-                // (which the dist substrate maintains for inbound
-                // DOP_MONITOR_P_EXIT routing).
-                //
-                // OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_
-                // monitor` (`{DOP_MONITOR_P, Local pid, Remote pid, Ref}`).
-                NodeName::parse(target_erl.node_atom().as_str())
-                    .map_err(|_| Exception::badarg_no_interner())?;
-                table.queue_dist_monitor(dreamvm_process::PendingDistMonitor {
-                    watcher: caller.clone(),
-                    target: dreamvm_process::DistMonitorTarget::Pid(target_erl.clone()),
-                    ref_: mref.clone(),
-                });
-                table.record_outgoing_monitor(
-                    &caller_erl,
-                    mref.clone(),
-                    OutgoingMonitorTarget::Pid(target.clone()),
-                );
-                // Auto-connect: monitoring a REMOTE PID on a not-yet-connected
-                // node TRIGGERS the connection in OTP, exactly as the
-                // `{Name, Node}` form above does (`erts_monitor` ->
-                // `erts_dsig_prepare` initiates setup for either monitor target
-                // shape). The `{Name, Node}` path already enqueues the dial; the
-                // raw remote-PID path did not, so a `gen:call`/`gen_server:call`
-                // to a remote PID -- which `gen.erl::do_call/4` opens with
-                // `erlang:monitor(process, Pid)` BEFORE the request send -- never
-                // dialled the peer, and the call stalled to its timeout. This is
-                // the leg the default-dist `peer:start/0` handshake rides:
-                // `gen_server:call(OriginProcess, {starting, node()})` (and the
-                // `monitor(process, OriginProcess)` in peer's origin-link process)
-                // both reference the origin by raw PID. Enqueue the dial for the
-                // daemon serve loop (it dials BEFORE flushing this
-                // `PendingDistMonitor`, so the monitor rides a live link) and mark
-                // the node pending so the subsequent `[noconnect]` request send
-                // BUFFERS onto the forming connection rather than dropping.
-                if !crate::lifecycle::is_node_connected_bif(target_erl.node_atom().as_str()) {
-                    crate::lifecycle::enqueue_auto_connect(target_erl.node_atom().as_str());
-                }
-            } else if table.route_sibling_monitor(
-                target.clone(),
-                caller.clone(),
-                mref.clone(),
-                monitor_name.clone(),
-            ) {
-                // The target is a live same-node PID absent from this table.
-                // One exact route observation selects its stable producer and
-                // accompanies the wake, independent of a stale pure-home answer.
-                // Record the watcher's outgoing half here; owner drain records
-                // the target's incoming half or emits one immediate noproc DOWN
-                // when close won producer admission.
-                let outgoing = if let Some(name) = &monitor_name {
-                    OutgoingMonitorTarget::Name {
-                        name: name.clone(),
-                        node: AtomIndex::pack(table.local_node(), 0, 0),
-                        resolved_local_pid: Some(target.clone()),
-                    }
-                } else {
-                    OutgoingMonitorTarget::Pid(target.clone())
-                };
-                table.record_outgoing_monitor(&caller_erl, mref.clone(), outgoing);
-            } else if !table.is_alive(&target) || {
-                if let Some(name) = &monitor_name {
-                    table.monitor_with_registered_name(caller, &target, mref.clone(), name.clone())
-                } else {
-                    table.monitor(caller, &target, mref.clone())
-                }
-            }
-            .is_none()
-            {
-                // Local target is dead: deliver immediate DOWN with reason
-                // `noproc`. OTP: `erl_proc_sig_queue.c` -- when the target
-                // does not exist, `erts_proc_sig_send_monitor` detects dead
-                // pid and sends DOWN immediately.
-                deliver_immediate_down(caller, &mref, &target, "noproc", table);
-            } else {
-                // The complete owner operation records the target's incoming
-                // relationship and the watcher's creation-time pid or
-                // `{Name, Node}` target together. That makes
-                // `process_info(Pid, monitors)` name-shaped without a later
-                // watcher-side overwrite.
-                //
-                // OTP 29.0.5 probe:
-                //   erlang:monitor(process, init),
-                //   erlang:process_info(self(), monitors)
-                //   -> {monitors,[{process,{init,nonode@nohost}}]}
-                // Setting up a monitor therefore needs no further signal
-                // delivery to the target and must not wake it.
-                //
-                // OTP `erts_proc_sig_send_monitor` routes the monitor signal
-                // into the target's signal queue, but a monitor signal does not
-                // make a `waiting` process runnable: it adds no message its
-                // `receive` could match. A previously-redundant
-                // `Signal::Monitor` push here flipped the target `Waiting ->
-                // Runnable`, which for a *hibernating* target (DREAM folds
-                // hibernate into `Waiting`) resumed its hibernation MFA and ran
-                // it to completion. The diameter peer keepalive process
-                // (`diameter_traffic:init/1`, which `proc_lib:hibernate`s on
-                // `erlang:exit({shutdown, TPid})`) was killed the instant a
-                // request handler monitored it, collapsing every
-                // `diameter:call` into a ~3 ms "timeout" + failover. Dropping
-                // the redundant push keeps the target hibernated, exactly as C
-                // BEAM does, and the already-recorded `monitors_in` entry still
-                // fires the DOWN on the target's real exit.
-            }
-        }
-        Err(name_target) => {
-            // Name target that did not resolve to a live pid. OTP delivers an
-            // immediate `noproc` DOWN whose object is `{Name, node()}` (the
-            // name form), built by `deliver_immediate_named_down`. A non-name
-            // miss (cannot occur on this arm today -- every Err carries a name)
-            // would fall back to the bare term.
-            match &monitor_name {
-                Some(name_idx) => {
-                    table.deliver_immediate_named_down(&caller_erl, &mref, name_idx, "noproc");
-                }
-                None => {
-                    deliver_immediate_down_term(caller, &mref, &name_target, "noproc", table);
-                }
-            }
-        }
-    }
-
-    Ok(term_ref)
-}
-
 /// Release protocol-owned routing state after a native mailbox await resolves.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn cleanup_mailbox_await(
@@ -3193,115 +2850,6 @@ pub fn cleanup_mailbox_await(
     }
 }
 
-// ---------------------------------------------------------------------------
-// erlang:monitor/3
-// ---------------------------------------------------------------------------
-
-/// `erlang:monitor/3` -- place a monitor with options.
-///
-/// OTP 25+ 3-arg form: `monitor(Type, Target, Opts)`.
-/// Options: `{alias, demonitor}`, `{alias, reply_demonitor}`,
-/// `{alias, explicit_unalias}`, `{tag, Term}`, and `priority`.
-///
-/// When `{alias, ...}` is present, the returned monitor ref is registered
-/// in `ProcessTable::alias_table` pointing to the caller. Sending a message
-/// to the ref (via `!` or `erlang:send/2`) delivers it to the caller's
-/// mailbox -- this is how `gen_server:call/2,3` works in OTP 24+ via
-/// `do_call/4` which uses `{alias, demonitor}`.
-///
-/// The `demonitor` sub-option deactivates the alias when the monitor fires.
-/// `reply_demonitor` auto-deactivates -- and auto-removes the monitor -- on
-/// whichever comes first: the FIRST message delivered via the alias, or the
-/// monitor's DOWN. The reply-triggered half is wired at receiver-side
-/// alias-message conversion (`drain_signals`' `Signal::AliasMsg` arm in
-/// `dreamvm-interp`), reading the [`dreamvm_process::AliasMonitorMode`] recorded
-/// below; the DOWN-triggered half is shared with `demonitor`.
-///
-/// The `tag` option customises the DOWN message tag. DREAM retains it off-heap
-/// until the monitor fires or is removed.
-///
-/// OTP source: `erts/emulator/beam/bif.c` -- `monitor_3` calls `erts_monitor`.
-/// Alias registration: `erl_proc_sig_queue.c` `erts_proc_sig_send_monitor`
-/// with `ERTS_ML_FLG_ALIAS` flag; `erts_monitor_tree_insert`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "monitor",
-    arity = 3,
-    cost = 3,
-    wants_process = true
-)]
-fn bif_monitor_3(
-    caller: &Pid,
-    monitor_type: Term,
-    target: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Parse options.
-    let options = parse_monitor_opts(&opts)?;
-
-    // OTP 24+ `{tag, T}`: detach the custom DOWN tag off-heap (it is retained
-    // until the monitor fires/demonitors, so it must not share the monitoring
-    // process's collectable arena) and hand it to `monitor_setup`, which
-    // registers it in `ProcessTable::monitor_tags` BEFORE any setup branch
-    // runs. Registering it up front is load-bearing: the dead-pid and
-    // unregistered-name branches fire an immediate `noproc` DOWN inline, and
-    // OTP carries the custom tag on that immediate DOWN too -- so the tag must
-    // be in place before the DOWN is built, not after `monitor_setup` returns.
-    let tag = options.tag.map(|t| {
-        let tag_off = t.copy_into(&mut Arena::off_heap());
-        tag_off.debug_assert_off_heap("erlang:monitor/3 tag");
-        tag_off
-    });
-
-    // Shared monitor setup (mints the ref, registers the tag, wires the
-    // monitor / fires any immediate DOWN).
-    let result = monitor_setup(caller, monitor_type, target, tag, table)?;
-
-    if options.priority {
-        // EEP-76: mark the freshly-wired monitor priority so its DOWN is
-        // delivered ahead of ordinary messages (receiver-side, per OTP's
-        // `ERTS_ML_FLG_PRIO_ML` on the observer's own monitor half). For a
-        // live target the DOWN fires later on exit and honours the mark; an
-        // immediate `noproc` DOWN (dead target) already fired inline above.
-        if let ReprView::Ref(r) = result.view() {
-            let caller_erl = local_pid_key(caller, table)?;
-            table.mark_monitor_priority(&caller_erl, r);
-        }
-    }
-
-    if let Some(mode) = options.alias {
-        // Register the returned ref as an alias pointing to the caller.
-        // Sending to this ref (via erlang:send or !) will deliver to the
-        // caller's mailbox. This is how gen_server:call works in OTP 24+
-        // (`do_call/4` uses `{alias, demonitor}` and sends `[alias|Mref]`
-        // as the reply tag; the actual message is delivered to `Mref` alias).
-        if let ReprView::Ref(r) = result.view() {
-            let caller_erl = local_pid_key(caller, table)?;
-            let alias_ref = r.clone();
-            assert!(
-                table.insert_alias(alias_ref.clone(), caller.clone()),
-                "monitor aliases must share the caller's VM identity domain"
-            );
-            // Record the deactivate-on-DOWN mark for a demonitor-class alias
-            // (`demonitor` / `reply_demonitor`), keyed by its deactivation mode.
-            // When the monitor fires its DOWN the signal drain consults this and
-            // removes the alias, matching OTP (`erl_proc_sig_queue.c:6458-6484`);
-            // a `reply_demonitor` alias additionally deactivates on its first
-            // delivered message (read at receiver-side conversion). An
-            // `explicit_unalias` alias is NOT marked -- it survives the DOWN until
-            // an explicit `unalias/1`.
-            if let Some(persisted) = mode.persisted_mode() {
-                table.record_alias_monitor_mode(&caller_erl, alias_ref, persisted);
-            }
-        }
-    }
-
-    Ok(result)
-}
-
 /// The `{alias, Mode}` sub-option of `erlang:monitor/3` (OTP 24+).
 ///
 /// Mirrors OTP's `ERTS_ML_STATE_ALIAS_MASK` states (`erl_monitor_link.h:488-495`,
@@ -3331,23 +2879,6 @@ enum AliasMode {
     ReplyDemonitor,
 }
 
-impl AliasMode {
-    /// The persisted demonitor-class mode recorded in the observer's
-    /// `alias_monitors_out`, or `None` for `explicit_unalias`.
-    ///
-    /// `demonitor` and `reply_demonitor` deactivate the alias when the monitor
-    /// fires its DOWN and so are recorded (with the mode the receive-side
-    /// once-deactivation reads); `explicit_unalias` does not and is not recorded
-    /// (`erl_proc_sig_queue.c:6458-6484`).
-    fn persisted_mode(self) -> Option<dreamvm_process::AliasMonitorMode> {
-        match self {
-            AliasMode::Demonitor => Some(dreamvm_process::AliasMonitorMode::Demonitor),
-            AliasMode::ReplyDemonitor => Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor),
-            AliasMode::ExplicitUnalias => None,
-        }
-    }
-}
-
 /// Parsed monitor options.
 struct MonitorOpts {
     /// The `{alias, Mode}` sub-option, if present (OTP 24+). `Some(mode)` -> the
@@ -3361,31 +2892,10 @@ struct MonitorOpts {
     priority: bool,
 }
 
-/// Parse the options list from `erlang:monitor/3`.
+/// Parse retained legacy spawn-request monitor options.
 ///
-/// Accepted option shapes:
-/// - `{alias, explicit_unalias | demonitor | reply_demonitor}`: registers the
-///   returned monitor ref as an alias in `alias_table`. The sub-option value
-///   ([`AliasMode`]) controls deactivation: `demonitor` and `reply_demonitor`
-///   deactivate the alias when the monitor fires its DOWN; `explicit_unalias`
-///   keeps it active until `unalias/1`. An unrecognised sub-option value is
-///   `badarg` (OTP `bif.c:730`). `reply_demonitor` additionally deactivates the
-///   alias and auto-removes the monitor on the first message delivered via the
-///   alias (wired at receiver-side conversion in `dreamvm-interp`).
-/// - `{tag, T}`: customises the DOWN message's first element (OTP 24+). The
-///   tag is recorded in `ProcessTable::monitor_tags` by `monitor_setup` and
-///   used by every DOWN-build site -- the live-exit DOWN AND the immediate
-///   `noproc` DOWN (dead pid / unregistered name). Any term is a valid tag.
-/// - `priority` (bare atom): accepted and silently ignored. OTP sets the
-///   `ERTS_ML_FLG_PRIO_ML` emulator flag, causing the monitor DOWN signal to
-///   be delivered to the front of the receiver's signal queue (priority
-///   message ordering). DREAM has no priority monitor scheduling at v0.6; the
-///   option is accepted for BEAM compatibility without functional effect.
-///   Used by `global:insert_lock/4` (OTP 25+) to ensure lock cleanup reaches
-///   the global name server promptly.
-///   OTP source: `erts/emulator/beam/bif.c::erts_monitor_opts` line 680
-///   (`case am_priority`).
-#[inline]
+/// Selected public monitor calls use the lexical parser shared with spawn.
+/// This owning-term parser remains for the raw spawn-request consumer.
 fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
     if let Some(result) = parse_monitor_opts_alias_demonitor(opts) {
         return Ok(result);
@@ -5543,7 +5053,7 @@ fn bif_processes_selected<'call>(
         Ok(pids) => pids,
         Err(_) => return selected_process_observation_raise(call, ExceptionSpec::SystemLimit),
     };
-    call.charge_extra_reductions(pids.len());
+    call.charge_extra_reductions(u32::try_from(pids.len()).unwrap_or(u32::MAX));
     match call.return_built(args, &[], move |builder| {
         let mut list = builder.nil()?;
         for pid in pids.into_iter().rev() {
@@ -7072,7 +6582,7 @@ fn selected_suspension_trap<'call>(wait: dreamvm_resources::ProcessSuspensionWai
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_suspension<'call>(caller: &Pid, call: &mut NativeCall<'call>, args: BifArgs<'call>, process: &mut ProcessBifContext<'_>, internal: bool, resume: bool) -> dreamvm_bif_traits::NativeOutcome<'call> {
     if process.current_pid() != Some(caller) { return selected_process_observation_raise(call, ExceptionSpec::RustPanic); }
-    let target = match args.with_term_ref(0, |term| term.as_pid()) {
+    let target = match args.with_term_ref(0, |term| term.with_pid(Clone::clone)) {
         Ok(Ok(Some(target))) if target != *caller && process.is_local_pid(&target) => target,
         Ok(Ok(_)) => return if internal { selected_suspension_return_atom(call, args, "badarg") } else { selected_process_observation_raise(call, ExceptionSpec::Badarg) },
         _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
@@ -7138,61 +6648,6 @@ fn is_atom_named(term: &Term, name: &str) -> bool {
 /// Returns `true` if an `AtomIndex` refers to the atom with the given name.
 fn is_atom_named_idx(a: &dreamvm_term::AtomIndex, name: &str) -> bool {
     a.atom().as_str() == name
-}
-
-// ---------------------------------------------------------------------------
-// Monitor helpers
-// ---------------------------------------------------------------------------
-
-/// Deliver an immediate DOWN into the caller's mailbox.
-///
-/// Used when monitoring a dead process. OTP delivers DOWN with reason
-/// `noproc` immediately when the target PID is not found.
-///
-/// OTP: `erl_proc_sig_queue.c::erts_proc_sig_send_monitor_down_before_alive`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn deliver_immediate_down(
-    caller: &Pid,
-    mref: &Ref,
-    dead_pid: &Pid,
-    reason: &str,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) {
-    deliver_immediate_down_term(caller, mref, &Term::pid(dead_pid.clone()), reason, table);
-}
-
-/// Generalized immediate-DOWN delivery: the target may be a Pid OR a
-/// bare atom (the unregistered-name `monitor(process, AtomName)` shape).
-/// OTP's `{'DOWN', Ref, process, Target, Reason}` carries the target in
-/// the same shape the monitor was placed against -- a pid stays a pid,
-/// an atom name stays an atom -- so the receiving process can pattern-
-/// match the original target without round-tripping through the registry.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn deliver_immediate_down_term(
-    caller: &Pid,
-    mref: &Ref,
-    target: &Term,
-    reason: &str,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) {
-    let Some(_) = caller.local_parts(table.identity_domain()) else {
-        return;
-    };
-    let caller_erl = caller.clone();
-    // OTP 24+ `{tag, T}`: an immediate `noproc` DOWN (dead pid / unregistered
-    // name) carries the monitor's custom first-element tag too, not just the
-    // DOWNs fired on a later exit. `monitor_setup` registered the tag in
-    // `monitor_tags` before this fires; consume it here (one-shot, mirroring
-    // the live-exit DOWN path in `ProcessTable::exit_process`).
-    let reason_atom =
-        erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("reason atom must parse");
-    table.deliver_immediate_process_down(
-        &caller_erl,
-        mref,
-        target.clone(),
-        dreamvm_term::AtomIndex::pack(reason_atom, 0, 0),
-        cached_atom!("DOWN"),
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -10678,69 +10133,7 @@ mod tests {
     // erlang:monitor/2
     // -----------------------------------------------------------------------
 
-    /// A source-erased pid with this node's atom but a different creation is a
-    /// stale local incarnation. OTP's `dep == erts_this_dist_entry` monitor arm
-    /// resolves it immediately as `noproc`, including the monitor/3 custom tag,
-    /// without publishing any distribution or outgoing-monitor state.
-    #[test]
-    fn monitor_external_pid_with_live_local_name_finishes_without_distribution_state() {
-        let _guard = CurrentVmGuard::unnamed();
-        crate::lifecycle::set_is_alive_override(true);
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_named_table_with_creation("monitor_self@localhost", 4);
-        let caller = pt.spawn(SpawnOpts::default());
-        let (id, serial) = caller
-            .local_parts(pt.identity_domain())
-            .expect("spawned caller is local");
-        let stale = external_pid(ErlPid::new(
-            pt.local_node(),
-            id,
-            serial,
-            caller.creation().wrapping_add(1),
-        ));
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let tag_key = Term::atom_indexed(at.intern("tag").unwrap());
-        let tag_value = Term::atom_indexed(at.intern("stale_down").unwrap());
-        let options = Term::cons(Term::tuple(vec![tag_key, tag_value]), Term::nil());
 
-        let result = bif_monitor_3_inner(
-            &caller,
-            process_atom,
-            Term::pid(stale.clone()),
-            options,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("a stale same-name external pid remains a valid monitor target");
-        let ReprView::Ref(monitor_ref) = result.view() else {
-            panic!("monitor/3 must return a reference, got {result:?}");
-        };
-
-        let messages = pt.get(&caller).expect("caller exists").inbox.peek_all();
-        assert_eq!(messages.len(), 1, "monitor must resolve immediately");
-        let ReprView::Tuple(elements) = messages[0].view() else {
-            panic!("DOWN must be a tuple, got {:?}", messages[0]);
-        };
-        assert_eq!(elements.len(), 5);
-        assert!(is_atom_named(&elements[0], "stale_down"));
-        assert_eq!(elements[1], Term::reference(monitor_ref.clone()));
-        assert!(is_atom_named(&elements[2], "process"));
-        assert_eq!(elements[3], Term::pid(stale));
-        assert!(is_atom_named(&elements[4], "noproc"));
-        assert!(pt.take_pending_dist_monitors().is_empty());
-        assert!(pt.monitor_tags.is_empty());
-        assert!(
-            pt.get(&caller)
-                .and_then(|process| process.rare_opt())
-                .is_none_or(|rare| !rare.monitors_out.contains_key(monitor_ref)),
-            "the terminal monitor must not leave outgoing bookkeeping"
-        );
-        let vm = crate::vm_registries::current_vm().expect("test VM is installed");
-        assert_eq!(vm.connect_state.depth(), 0);
-        assert!(
-            !vm.connect_state
-                .is_pending(&erly_symbols::NodeName::parse("monitor_self@localhost").unwrap())
-        );
-    }
 
     /// Extract the object (4th element) of the single `{'DOWN', Ref, process,
     /// Object, Reason}` message in a process's mailbox.
@@ -11594,195 +10987,17 @@ mod tests {
         assert!(!parsed.priority);
     }
 
-    /// `monitor/3` with `{alias, demonitor}` registers the returned ref as an alias.
-    #[test]
-    fn monitor_3_with_alias_option_registers_alias() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
 
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(target_erl.clone());
 
-        // Build opts: [{alias, demonitor}]
-        let alias_atom = Term::atom_indexed(at.intern("alias").unwrap());
-        let demonitor_atom = Term::atom_indexed(at.intern("demonitor").unwrap());
-        let alias_tuple = Term::tuple(vec![alias_atom, demonitor_atom]);
-        let opts = Term::cons(alias_tuple, Term::nil());
 
-        let mref_term = bif_monitor_3_inner(
-            &caller,
-            process_atom,
-            target_term,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
 
-        let monitor_ref = match mref_term.view() {
-            ReprView::Ref(r) => r.clone(),
-            other => panic!("monitor/3 must return a Ref, got {other:?}"),
-        };
-        // The ref must appear in alias_table pointing to the caller.
-        let owner = pt.resolve_alias(&monitor_ref);
-        assert_eq!(
-            owner,
-            Some(caller_erl),
-            "monitor/3 {{alias,...}} must register ref in alias_table"
-        );
-        // #173: `demonitor` is a deactivate-on-DOWN mode, so the ref must carry the
-        // mark that tells the DOWN drain to remove the alias.
-        assert!(
-            pt.get(&caller)
-                .unwrap()
-                .rare_opt()
-                .is_some_and(|r| r.alias_monitors_out.contains_key(&monitor_ref)),
-            "monitor/3 {{alias, demonitor}} must mark the ref deactivate-on-DOWN"
-        );
-    }
 
-    /// Build a `monitor(process, Target, [{alias, Mode}])` opts list and return the
-    /// registered alias ref together with whether it carries the deactivate-on-DOWN
-    /// mark (`alias_monitors_out`). Shared by the per-mode #173 tests below.
-    #[cfg(test)]
-    fn alias_mode_probe(mode: &str) -> bool {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
 
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(target_erl);
 
-        let alias_atom = Term::atom_indexed(at.intern("alias").unwrap());
-        let mode_atom = Term::atom_indexed(at.intern(mode).unwrap());
-        let alias_tuple = Term::tuple(vec![alias_atom, mode_atom]);
-        let opts = Term::cons(alias_tuple, Term::nil());
 
-        let mref_term = bif_monitor_3_inner(
-            &caller,
-            process_atom,
-            target_term,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let monitor_ref = match mref_term.view() {
-            ReprView::Ref(r) => r.clone(),
-            other => panic!("monitor/3 must return a Ref, got {other:?}"),
-        };
-        // Every mode registers the alias.
-        assert_eq!(
-            pt.resolve_alias(&monitor_ref),
-            Some(caller_erl),
-            "monitor/3 {{alias, {mode}}} must register the ref in alias_table"
-        );
-        pt.get(&caller)
-            .unwrap()
-            .rare_opt()
-            .is_some_and(|r| r.alias_monitors_out.contains_key(&monitor_ref))
-    }
 
-    /// #173: `{alias, reply_demonitor}` (ERTS_ML_STATE_ALIAS_ONCE) deactivates the
-    /// alias on DOWN, so it carries the demonitor-class mark -- recorded with mode
-    /// `ReplyDemonitor` so the receiver-side conversion can additionally
-    /// deactivate + auto-demonitor on the first delivered message (covered by
-    /// `reply_demonitor_first_reply_deactivates_alias_and_demonitors` in
-    /// `dreamvm-interp`). OTP `erl_proc_sig_queue.c:6476` folds ONCE in with
-    /// DEMONITOR on the DOWN side.
-    #[test]
-    fn monitor_3_reply_demonitor_alias_is_marked_deactivate_on_down() {
-        assert!(
-            alias_mode_probe("reply_demonitor"),
-            "{{alias, reply_demonitor}} must be marked deactivate-on-DOWN"
-        );
-    }
 
-    /// #173 control: `{alias, explicit_unalias}` (ERTS_ML_STATE_ALIAS_UNALIAS)
-    /// SURVIVES the DOWN, so it is NOT marked. OTP `erl_proc_sig_queue.c:6459`
-    /// replaces the monitor with a standalone alias monitor.
-    #[test]
-    fn monitor_3_explicit_unalias_alias_is_not_marked_deactivate_on_down() {
-        assert!(
-            !alias_mode_probe("explicit_unalias"),
-            "{{alias, explicit_unalias}} must NOT be marked deactivate-on-DOWN (survives)"
-        );
-    }
 
-    /// #173: an unrecognised `{alias, Mode}` sub-option is `badarg`, matching OTP's
-    /// default arm (`bif.c:730`).
-    #[test]
-    fn monitor_3_unknown_alias_mode_is_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl;
-
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(target_erl);
-
-        let alias_atom = Term::atom_indexed(at.intern("alias").unwrap());
-        let bogus_atom = Term::atom_indexed(at.intern("spanish_inquisition").unwrap());
-        let alias_tuple = Term::tuple(vec![alias_atom, bogus_atom]);
-        let opts = Term::cons(alias_tuple, Term::nil());
-
-        let res = bif_monitor_3_inner(
-            &caller,
-            process_atom,
-            target_term,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        assert!(
-            res.is_err(),
-            "monitor/3 with an unrecognised {{alias, Mode}} must be badarg; got {res:?}"
-        );
-    }
-
-    /// `monitor/3` with `[priority]` bare-atom option is accepted without error.
-    ///
-    /// OTP's `global:insert_lock/4` calls `erlang:monitor(process, Pid, [priority])`
-    /// to get priority delivery of DOWN signals.  The bare atom `priority` must be
-    /// accepted and silently ignored (DREAM has no priority monitor scheduling).
-    ///
-    /// OTP source: `erts/emulator/beam/bif.c::erts_monitor_opts` line 680.
-    #[test]
-    fn monitor_3_priority_bare_atom_option_accepted() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl;
-
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let target_term = Term::pid(target_erl);
-
-        // Build opts: [priority]
-        let priority_atom = Term::atom_indexed(at.intern("priority").unwrap());
-        let opts = Term::cons(priority_atom, Term::nil());
-
-        let result = bif_monitor_3_inner(
-            &caller,
-            process_atom,
-            target_term,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        assert!(
-            result.is_ok(),
-            "monitor/3 with [priority] must not raise badarg; got {:?}",
-            result.err()
-        );
-        // Must return a Ref.
-        match result.unwrap().view() {
-            ReprView::Ref(_) => {}
-            other => panic!("monitor/3 [priority] must return a Ref, got {other:?}"),
-        }
-    }
 
     /// Extract the first element (the tag) of the sole DOWN message in a
     /// process's mailbox.
@@ -11797,119 +11012,9 @@ mod tests {
         elems[0].clone()
     }
 
-    /// `monitor/3` with `{tag, T}` on an already-DEAD local pid: the immediate
-    /// `noproc` DOWN must carry the custom tag as its first element, not the
-    /// default `'DOWN'`. (Differentially verified against OTP 29.0.5:
-    /// `monitor(process, DeadPid, [{tag, deadtag}])` yields
-    /// `{deadtag, Ref, process, DeadPid, noproc}`.)
-    ///
-    /// Failing-first proof of the immediate-DOWN tag-ordering fix: the tag is
-    /// now registered in `monitor_tags` BEFORE the immediate DOWN fires, so the
-    /// dead-pid path picks it up. The pre-fix code registered the tag only
-    /// after `monitor_setup` returned, so this immediate DOWN was always
-    /// `'DOWN'`.
-    ///
-    /// OTP: `make_down_message` reads the monitor's tag on every DOWN, incl.
-    /// the `before_alive` immediate one (`erl_proc_sig_queue.c`).
-    #[test]
-    fn monitor_3_tag_on_dead_pid_immediate_down() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        // Dead PID: same node, id never registered.
-        let dead_erl = ErlPid::new(
-            caller_erl.node_atom(),
-            caller_erl.id() + 10_000,
-            caller_erl.serial(),
-            caller_erl.creation(),
-        );
-        let dead_term = Term::pid(internal_pid(dead_erl));
 
-        // opts: [{tag, deadtag}]
-        let tag_key = Term::atom_indexed(at.intern("tag").unwrap());
-        let tag_val = Term::atom_indexed(at.intern("deadtag").unwrap());
-        let opts = Term::cons(Term::tuple(vec![tag_key, tag_val]), Term::nil());
 
-        bif_monitor_3_inner(
-            &caller,
-            process_atom,
-            dead_term,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
 
-        let tag = sole_down_tag(&pt, &caller_erl);
-        assert!(
-            is_atom_named(&tag, "deadtag"),
-            "immediate noproc DOWN for a dead pid must carry the custom tag \
-             `deadtag`, not the default `'DOWN'`; got {tag:?}"
-        );
-    }
-
-    /// `monitor/3` with `{tag, T}` on an UNREGISTERED name: the immediate
-    /// `noproc` DOWN must carry the custom tag AND the `{Name, node()}` object.
-    /// (Differentially verified against OTP 29.0.5:
-    /// `monitor(process, never_reg, [{tag, t2}])` yields
-    /// `{t2, Ref, process, {never_reg, node()}, noproc}`.)
-    ///
-    /// This exercises the combined custom-tag + name-object immediate-DOWN
-    /// path (`ProcessTable::deliver_immediate_named_down`).
-    #[test]
-    fn monitor_3_tag_on_unregistered_name_immediate_down() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
-        let no_such = Term::atom_indexed(at.intern("never_reg_name").unwrap());
-
-        // opts: [{tag, t2}]
-        let tag_key = Term::atom_indexed(at.intern("tag").unwrap());
-        let tag_val = Term::atom_indexed(at.intern("t2").unwrap());
-        let opts = Term::cons(Term::tuple(vec![tag_key, tag_val]), Term::nil());
-
-        bif_monitor_3_inner(
-            &caller,
-            process_atom,
-            no_such,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        // The sole DOWN message: first element is the custom tag, fourth is
-        // still the `{Name, node()}` object (the name override is not lost when
-        // a custom tag is present). Extracted inline because `sole_down_object`
-        // asserts the default `'DOWN'` first element, which a tagged DOWN does
-        // not carry.
-        let proc = pt.get(&caller_erl).expect("caller exists");
-        let msgs = proc.inbox.peek_all();
-        assert_eq!(msgs.len(), 1, "expected exactly one DOWN message");
-        let ReprView::Tuple(elems) = msgs[0].view() else {
-            panic!("DOWN message must be a tuple, got {:?}", msgs[0]);
-        };
-        assert_eq!(elems.len(), 5, "DOWN tuple must be a 5-tuple");
-        assert!(
-            is_atom_named(&elems[0], "t2"),
-            "immediate noproc DOWN for an unregistered name must carry the \
-             custom tag `t2`; got {:?}",
-            elems[0]
-        );
-        let ReprView::Tuple(parts) = elems[3].view() else {
-            panic!(
-                "name-monitor DOWN object must be a tuple, got {:?}",
-                elems[3]
-            );
-        };
-        assert_eq!(parts.len(), 2, "object must be a {{Name, Node}} 2-tuple");
-        assert!(
-            is_atom_named(&parts[0], "never_reg_name"),
-            "first element of the object must be the name atom"
-        );
-    }
 
     // -----------------------------------------------------------------------
     // erts_internal:processes_next/1

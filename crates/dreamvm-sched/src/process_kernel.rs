@@ -2124,10 +2124,7 @@ enum PreparedSelectedCallerRelationship {
     Link {
         target: DreamPid,
         priority: bool,
-        delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
-        distribution: Option<dreamvm_process::PreparedSelectedDistLinkAdmission>,
-        fallback: dreamvm_process::PreparedResidentSignalDelivery,
-        inheritance: Option<Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>>,
+        route: PreparedSelectedCallerLinkRoute,
     },
     Unlink {
         target: DreamPid,
@@ -2136,6 +2133,17 @@ enum PreparedSelectedCallerRelationship {
         distribution: Option<dreamvm_process::PreparedSelectedDistUnlinkAdmission>,
     },
     Remove { target: DreamPid },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum PreparedSelectedCallerLinkRoute {
+    Local {
+        delivery: dreamvm_process::PreparedResidentSignalDelivery,
+        fallback: dreamvm_process::PreparedResidentSignalDelivery,
+        inheritance: Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
+    },
+    Remote(dreamvm_process::PreparedSelectedDistLinkAdmission),
+    Immediate(dreamvm_process::PreparedResidentSignalDelivery),
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -8422,12 +8430,12 @@ pub(crate) enum SelectedInboundExitRoleBuildFailure {
 
 /// Receiver-qualified target class for one selected inbound exit.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SelectedInboundExitTargetKind {
     /// A pid target or a registered name already resolved to one pid.
     Process,
     /// A process alias resolved together with its receiver-side EEP-76 gate.
-    Alias { priority: bool },
+    Alias { alias: DreamRef, priority: bool },
 }
 
 /// Result of one selected inbound pid-targeted `EXIT` or `EXIT2` publication.
@@ -29697,6 +29705,288 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
+    /// Admit one direct BEAM exit without advancing a sequential token.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_direct_exit(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        target: dreamvm_process::process_bif::SelectedProcessExitTarget,
+        exit2: bool,
+        priority: bool,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::process_bif::SelectedProcessExitTarget as Target;
+        enum Destination {
+            Noop,
+            Local {
+                route: dreamvm_process::PreparedResidentDeliveryRoute,
+                alias: Option<DreamRef>,
+                self_target: bool,
+                roots: Vec<OwnedTerm>,
+            },
+            Remote(dreamvm_process::PreparedOwnedDistExitAdmission),
+        }
+        let sender = self.process().pid.clone();
+        let local = match &target {
+            Target::Pid(pid) if pid.local_parts(self.context.state.identity_domain()).is_some() => {
+                Some((pid.clone(), None))
+            }
+            Target::Alias(alias) if alias.local_parts(self.context.state.identity_domain()).is_some() => {
+                self.context.state.resolve_selected_inbound_alias_exit(alias, priority)
+                    .map(|target| (target.into_parts().0, Some(alias.clone())))
+            }
+            _ => None,
+        };
+        let destination = if let Some((pid, alias)) = local {
+            match self.context.state.prepare_resident_delivery_route(&pid)
+                .map_err(|_| Failure::TerminalInstall)? {
+                Some(route) => {
+                    let mut roots = Vec::new();
+                    roots.try_reserve_exact(1).map_err(|_| Failure::TerminalInstall)?;
+                    Destination::Local { route, alias, self_target: pid == sender, roots }
+                }
+                None => Destination::Noop,
+            }
+        } else {
+            let remote = match target {
+                Target::Pid(pid) if pid.local_parts(self.context.state.identity_domain()).is_none() => {
+                    Some((pid.node_atom().clone(), dreamvm_process::DistExitTarget::Pid(pid), false))
+                }
+                Target::Alias(alias) if alias.local_parts(self.context.state.identity_domain()).is_none() => {
+                    Some((alias.node_atom().clone(), dreamvm_process::DistExitTarget::Alias(alias), priority))
+                }
+                Target::Port(port) => {
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                    let reason = self.with_running_root_inventory(task, x_extent, y_extent, plan,
+                        |lease, inventory| inventory.detach_direct_process_bif_argument(heap_scope, lease, &call, 1))
+                        .map_err(|_| Failure::RootInventory)??;
+                    return self.settle_running_selected_direct_port_exit(task, heap_scope, port_table, call, port, reason);
+                }
+                _ => None,
+            };
+            if let Some((node, target, wire_priority)) = remote {
+                if !self.context.state.has_distribution_identity() || self.context.state.is_local_node(&node) {
+                    Destination::Noop
+                } else if let Ok(node) = erly_symbols::NodeName::parse(node.as_str()) {
+                    Destination::Remote(self.context.state_mut()
+                        .prepare_owned_dist_exit(node, sender.clone(), target, wire_priority)
+                        .map_err(|_| Failure::TerminalInstall)?)
+                } else {
+                    // An external identity with an unconnectable node remains
+                    // a successful send to an absent destination in OTP.
+                    Destination::Noop
+                }
+            } else { Destination::Noop }
+        };
+        let result = self.context.state.atom_table().intern("true")
+            .map_err(|_| Failure::TerminalInstall)?;
+        task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &result)?;
+        let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
+        if matches!(destination, Destination::Noop) {
+            task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &result)?;
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
+        }
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let reason = self.with_running_root_inventory(task, x_extent, y_extent, plan,
+            |lease, inventory| inventory.detach_direct_process_bif_argument(heap_scope, lease, &call, 1))
+            .map_err(|_| Failure::RootInventory)??;
+        enum Receipt {
+            Local(dreamvm_process::PreparedResidentSignalDelivery, bool),
+            Remote(dreamvm_process::PreparedOwnedDistExitAdmission, dreamvm_process::ResidentOwnedSendPayload),
+        }
+        let receipt = match destination {
+            Destination::Local { route, alias, self_target, roots } => {
+                let recipe = if let Some(alias) = alias {
+                    let kind = match reason.as_portable_atom().map(|atom| atom.as_str()) {
+                        Some("normal") => dreamvm_process::SelectedInboundDistExitReasonKind::Normal,
+                        Some("kill") => dreamvm_process::SelectedInboundDistExitReasonKind::Kill,
+                        _ => dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+                    };
+                    let mut roots = roots;
+                    if kind == dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal {
+                        roots.push(reason);
+                    } else if let Some(incident) = retire_selected_send_values(reason) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        return Err(Failure::TerminalInstall);
+                    }
+                    dreamvm_process::ResidentSignalPublicationRecipe::selected_local_alias_exit(
+                        sender, alias, kind, roots, priority)
+                        .expect("an admitted alias exit binds its exact reason role")
+                } else {
+                    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        dreamvm_process::ResidentOwnedSendPayload::from_owned_message(reason)
+                            .into_exit_signal_with_storage(sender, exit2 && self_target, roots)
+                    }));
+                    match built {
+                        Ok(recipe) => recipe,
+                        Err(incident) => {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            return Err(Failure::TerminalInstall);
+                        }
+                    }
+                };
+                match route.prepare_signal_recipe_recover(recipe) {
+                    Ok(delivery) => Receipt::Local(delivery, self_target),
+                    Err(rejected) => {
+                        if let Some(incident) = retire_selected_send_values(rejected) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return Err(Failure::TerminalInstall);
+                    }
+                }
+            }
+            Destination::Remote(admission) => Receipt::Remote(admission,
+                dreamvm_process::ResidentOwnedSendPayload::from_owned_message(reason)),
+            Destination::Noop => unreachable!("only admitted destinations detach a reason"),
+        };
+        if let Err(failure) = task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &result) {
+            if let Some(incident) = retire_selected_send_values(receipt) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return Err(failure);
+        }
+        match receipt {
+            Receipt::Local(delivery, self_target) => {
+                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery) {
+                    retain_first_panic(Err(incident), &mut containment.terminal.holder_drop_panic);
+                }
+                if self_target { self.context.residents.request_self_signal_drain(); }
+            }
+            Receipt::Remote(admission, payload) => self.context.state_mut().commit_owned_dist_exit(admission, payload),
+        }
+        Ok(if containment.terminal.holder_drop_panic.is_some() {
+            RunningSelectedProcessBifSettlement::PostpublicationIncident(containment)
+        } else { RunningSelectedProcessBifSettlement::Continue })
+    }
+
+    /// Admit the complete caller relationship without publishing a signal.
+    /// The caller retains any source-session write guard through publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_running_selected_relationship(
+        &mut self,
+        target: Result<DreamPid, dreamvm_bif_traits::ExceptionSpec>,
+        priority: bool,
+        unlink: bool,
+        sessions: Option<&dreamvm_trace::registry::SessionMap>,
+    ) -> Result<PreparedSelectedCallerRelationship, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::{PendingDistLink, PendingDistUnlink};
+        use PreparedSelectedCallerRelationship as Prepared;
+        let target = match target {
+            Ok(target) => target,
+            Err(spec) => return Ok(Prepared::Exception(spec)),
+        };
+        let observer = self.process().pid.clone();
+        if observer == target {
+            return Ok(Prepared::Noop);
+        }
+        let (linked, unlinking) = self.process().selected_process_link_state(&target);
+        if unlink && (!linked || unlinking) {
+            return Ok(Prepared::Noop);
+        }
+        if !unlink && linked && !unlinking {
+            self.process_mut().try_reserve_selected_process_link_change(&target, priority)
+                .map_err(|_| Failure::TerminalInstall)?;
+            return Ok(Prepared::Priority { target, priority });
+        }
+        let exact_local = target.local_parts(self.identity_domain()).is_some();
+        let stale_local = !exact_local && self.context.state.is_local_node(target.node_atom());
+        if unlink {
+            if stale_local || (!exact_local && !self.context.state.has_distribution_identity()) {
+                return Ok(Prepared::Remove { target });
+            }
+            let route = if exact_local {
+                match self.context.state.prepare_resident_delivery_route(&target)
+                    .map_err(|_| Failure::TerminalInstall)? {
+                    Some(route) => Some(route),
+                    None => return Ok(Prepared::Remove { target }),
+                }
+            } else { None };
+            self.process_mut().try_reserve_selected_process_unlink()
+                .map_err(|_| Failure::TerminalInstall)?;
+            let id = self.process().next_unlink_id();
+            let (delivery, distribution) = match route {
+                Some(route) => (Some(route.prepare_dist_unlink(observer, id)
+                    .map_err(|_| Failure::TerminalInstall)?), None),
+                None => {
+                    let target_node = erly_symbols::NodeName::parse(target.node_atom().as_str())
+                        .map_err(|_| Failure::TerminalInstall)?;
+                    let admission = self.context.state.prepare_selected_dist_unlink(PendingDistUnlink {
+                        target_node, id, local: observer, remote: target.clone(),
+                    }).map_err(|_| Failure::TerminalInstall)?;
+                    (None, Some(admission))
+                }
+            };
+            return Ok(Prepared::Unlink { target, id, delivery, distribution });
+        }
+        let route = if exact_local {
+            self.context.state.prepare_resident_delivery_route(&target)
+                .map_err(|_| Failure::TerminalInstall)?
+        } else { None };
+        if (stale_local || (exact_local && route.is_none())) && !self.process().flags.trap_exit {
+            return Ok(Prepared::Exception(dreamvm_bif_traits::ExceptionSpec::ErrorName("noproc")));
+        }
+        self.process_mut().try_reserve_selected_process_link_change(&target, priority)
+            .map_err(|_| Failure::TerminalInstall)?;
+        if let Some(route) = route {
+            if dreamvm_process::ResidentOwner::home_is_local(&self.context, &target) {
+                let reserved = self.context.write_process(&target, |process| {
+                    process.map(|process| process.try_reserve_selected_process_link())
+                });
+                if reserved.is_some_and(|reservation| reservation.is_err()) {
+                    return Err(Failure::TerminalInstall);
+                }
+            }
+            let inheritance = sessions.map(|sessions| sessions.prepare_selected_link_trace_source(&observer))
+                .transpose().map_err(|_| Failure::TerminalInstall)?;
+            let delivery = match inheritance.as_ref() {
+                Some(inheritance) => route.prepare_selected_traced_link(observer.clone(),
+                    inheritance.try_clone().map_err(|_| Failure::TerminalInstall)?)
+                    .map_err(|_| Failure::TerminalInstall)?,
+                None => route.prepare_dist_link(observer.clone()).map_err(|_| Failure::TerminalInstall)?,
+            };
+            let fallback = self.prepare_running_selected_link_failure(&observer, &target, "noproc")?;
+            return Ok(Prepared::Link { target, priority, route: PreparedSelectedCallerLinkRoute::Local {
+                delivery, fallback, inheritance,
+            }});
+        }
+        if stale_local || exact_local || !self.context.state.has_distribution_identity() {
+            let reason = if stale_local || exact_local { "noproc" } else { "noconnection" };
+            let delivery = self.prepare_running_selected_link_failure(&observer, &target, reason)?;
+            return Ok(Prepared::Link { target, priority,
+                route: PreparedSelectedCallerLinkRoute::Immediate(delivery) });
+        }
+        let target_node = erly_symbols::NodeName::parse(target.node_atom().as_str())
+            .map_err(|_| Failure::TerminalInstall)?;
+        let admission = self.context.state.prepare_selected_dist_link(PendingDistLink {
+            target_node, local: observer, remote: target.clone(),
+        }).map_err(|_| Failure::TerminalInstall)?;
+        Ok(Prepared::Link { target, priority, route: PreparedSelectedCallerLinkRoute::Remote(admission) })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_running_selected_link_failure(
+        &mut self,
+        observer: &DreamPid,
+        target: &DreamPid,
+        reason: &'static str,
+    ) -> Result<dreamvm_process::PreparedResidentSignalDelivery, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let mut roots = Vec::new();
+        roots.try_reserve_exact(1).map_err(|_| Failure::TerminalInstall)?;
+        roots.push(OwnedTerm::portable_atom(erly_symbols::Atom::known(reason)));
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_link_failure(target.clone(), roots)
+            .map_err(|_| Failure::TerminalInstall)?;
+        let route = self.context.state.prepare_resident_delivery_route(observer)
+            .map_err(|_| Failure::TerminalInstall)?.ok_or(Failure::Dispatch)?;
+        route.prepare_signal_recipe(recipe).map_err(|_| Failure::TerminalInstall)
+    }
+
     /// Adjudicate once under the sole registry lock. All process routes and
     /// rootless port holders exist before the canonical mutation commits.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -29965,6 +30255,232 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Ok(()) => RunningResidentMaterialization::Installed,
             Err(failure) => RunningResidentMaterialization::Fatal(failure),
         }
+    }
+
+    /// Install the prior token value before replacing the active label.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_seq_trace(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        operation: dreamvm_process::process_bif::SelectedSeqTraceOperation,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::process_bif::{
+            SelectedSeqTraceItem as Item, SelectedSeqTraceOperation as Operation,
+        };
+        fn bool_value<'build>(
+            builder: &mut dreamvm_term::TermBuilder<'build>,
+            value: bool,
+        ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+            builder.atom(erly_symbols::Atom::known(if value {
+                "true"
+            } else {
+                "false"
+            }))
+        }
+        let snapshot = self
+            .process()
+            .selected_seq_trace_snapshot(heap_scope)
+            .map_err(|_| Failure::TerminalInstall)?;
+        if matches!(operation, Operation::Info(Item::Spawn)) && snapshot.is_some() {
+            return self.settle_running_direct_process_bif(
+                task,
+                heap_scope,
+                process_table,
+                port_table,
+                call,
+                dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                    terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                        spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
+                        value: None,
+                    },
+                    retained_pins: Vec::new(),
+                },
+                None,
+            );
+        }
+        let writes_token = matches!(
+            operation,
+            Operation::SetFlag(..) | Operation::SetLabel { .. } | Operation::SetSerial { .. }
+        );
+        let mut replacement = if writes_token {
+            let default = self
+                .process_mut()
+                .prepare_selected_seq_trace_default()
+                .map_err(|_| Failure::TerminalInstall)?;
+            Some(
+                snapshot
+                    .as_ref()
+                    .map_or(default, |(_, metadata)| metadata.clone()),
+            )
+        } else {
+            None
+        };
+        let prior_metadata = replacement
+            .clone()
+            .or_else(|| snapshot.as_ref().map(|(_, metadata)| metadata.clone()));
+        if let Some(metadata) = replacement.as_mut() {
+            match operation {
+                Operation::SetFlag(flag, value) => metadata.selected_replace_flag(flag, value),
+                Operation::SetSerial { previous, current } => {
+                    metadata.selected_replace_serial(previous, current)
+                }
+                _ => {}
+            }
+        }
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(2)
+            .map_err(|_| Failure::TerminalInstall)?;
+        let label_index = snapshot.map(|(label, _)| {
+            pins.push(label);
+            0
+        });
+        let new_label_index = if let Operation::SetLabel { value_argument } = operation {
+            let pin =
+                task.interp
+                    .pin_direct_process_bif_argument(&call, heap_scope, value_argument)?;
+            let index = pins.len();
+            pins.push(pin);
+            Some(index)
+        } else {
+            label_index
+        };
+        let owner = self.process().pid.clone();
+        let present = label_index.is_some();
+        let plan = PreparedTermBuildPlan::build(pins.len(), move |builder, roots| {
+            let flag_name = |flag| match flag {
+                dreamvm_process::SeqTraceFlag::Send => "send",
+                dreamvm_process::SeqTraceFlag::Receive => "receive",
+                dreamvm_process::SeqTraceFlag::Print => "print",
+                dreamvm_process::SeqTraceFlag::Timestamp => "timestamp",
+                dreamvm_process::SeqTraceFlag::MonotonicTimestamp => "monotonic_timestamp",
+                dreamvm_process::SeqTraceFlag::StrictMonotonicTimestamp => {
+                    "strict_monotonic_timestamp"
+                }
+            };
+            let serial_pair = prior_metadata
+                .as_ref()
+                .map_or((0, 0), |metadata| metadata.selected_serial_pair());
+            let prior = match operation {
+                Operation::SetFlag(flag, _) => bool_value(
+                    builder,
+                    prior_metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.selected_flag(flag)),
+                )?,
+                Operation::SetLabel { .. } => match label_index {
+                    Some(index) => builder.existing(
+                        roots
+                            .get(index)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?,
+                    None => builder.small(0)?,
+                },
+                Operation::SetSerial { .. } => {
+                    let previous = builder.signed_integer(serial_pair.0)?;
+                    let current = builder.signed_integer(serial_pair.1)?;
+                    builder.tuple(&[previous, current])?
+                }
+                Operation::Clear => match (&prior_metadata, label_index) {
+                    (Some(metadata), Some(index)) => {
+                        let flags = builder.small(metadata.selected_flag_bits())?;
+                        let label = builder.existing(
+                            roots
+                                .get(index)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        let serial = builder.signed_integer(serial_pair.1)?;
+                        let sender = builder.pid(metadata.selected_sender(&owner))?;
+                        let previous = builder.signed_integer(serial_pair.0)?;
+                        builder.tuple(&[flags, label, serial, sender, previous])?
+                    }
+                    _ => builder.nil()?,
+                },
+                Operation::Info(item) => match item {
+                    Item::Flag(flag) => {
+                        let key = builder.atom(erly_symbols::Atom::known(flag_name(flag)))?;
+                        let value = bool_value(
+                            builder,
+                            prior_metadata
+                                .as_ref()
+                                .is_some_and(|metadata| metadata.selected_flag(flag)),
+                        )?;
+                        builder.tuple(&[key, value])?
+                    }
+                    Item::Spawn => {
+                        let key = builder.atom(erly_symbols::Atom::known("spawn"))?;
+                        let value = bool_value(builder, false)?;
+                        builder.tuple(&[key, value])?
+                    }
+                    Item::Label if present => {
+                        let key = builder.atom(erly_symbols::Atom::known("label"))?;
+                        let value = builder.existing(
+                            roots
+                                .get(label_index.unwrap())
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        builder.tuple(&[key, value])?
+                    }
+                    Item::Serial if present => {
+                        let key = builder.atom(erly_symbols::Atom::known("serial"))?;
+                        let previous = builder.signed_integer(serial_pair.0)?;
+                        let current = builder.signed_integer(serial_pair.1)?;
+                        let value = builder.tuple(&[previous, current])?;
+                        builder.tuple(&[key, value])?
+                    }
+                    Item::Label | Item::Serial => builder.nil()?,
+                },
+            };
+            let result = if writes_token {
+                let label = match new_label_index {
+                    Some(index) => builder.existing(
+                        roots
+                            .get(index)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?,
+                    None => builder.small(0)?,
+                };
+                builder.tuple(&[prior, label])?
+            } else {
+                prior
+            };
+            builder.select_result(result)
+        })
+        .map_err(|_| Failure::TerminalInstall)?;
+        let built = self.build_running_resident_stateless_term(task, heap_scope, plan, pins)?;
+        let result = if let Some(metadata) = replacement {
+            let [prior, label] = heap_scope
+                .split_built_pair(built.built)
+                .map_err(|_| Failure::TerminalInstall)?;
+            task.interp
+                .finish_direct_process_bif_return_build(call, prior)?;
+            self.process_mut().commit_selected_seq_trace_token(
+                label,
+                metadata,
+                heap_scope.nil(),
+                matches!(operation, Operation::SetSerial { .. }),
+            );
+            Ok(())
+        } else {
+            task.interp
+                .finish_direct_process_bif_return_build(call, built.built)
+                .map(|()| {
+                    if matches!(operation, Operation::Clear) {
+                        self.process_mut().clear_selected_seq_trace_token();
+                    }
+                })
+        };
+        report_running_resident_stateless_build_retirement(
+            built.retirement_incident,
+            "sequential-token-terminal",
+        );
+        result?;
+        Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
     /// Admit the exact previous flag value before publishing its replacement.
@@ -30458,9 +30974,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
                     retained_pins,
                 },
+                Some(dreamvm_process::SelectedProcessBifEffect::ExitSignal { target, exit2, priority }),
+            ) if atom.as_str() == "true" && retained_pins.is_empty() => {
+                return self.settle_running_selected_direct_exit(task, heap_scope, port_table, call, target, exit2, priority);
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
                 Some(dreamvm_process::SelectedProcessBifEffect::Alias(operation)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
                 return self.settle_running_selected_alias(task, heap_scope, call, operation);
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::SeqTrace(operation)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_seq_trace(task, heap_scope, process_table, port_table, call, operation);
             }
             (
                 ResidentStatelessBifInvocation::Synchronous {
@@ -33074,6 +33607,190 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         })
     }
 
+    /// Finish a direct process-BIF port exit using the canonical borrowed close.
+    ///
+    /// Prevalidate the runtime handle, exact Boolean terminal, link delivery,
+    /// and containment before publishing the return and closing the port.
+    /// The close receipt borrows the sole table until its allocation-free commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_direct_port_exit(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        port: dreamvm_term::Port,
+        reason: dreamvm_term::OwnedTerm,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle,
+            Err(_) => {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))) {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+        };
+        let admission = (|| {
+            let atom = self.context.state.arc_atom_table().intern("true")
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            task.interp.prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
+            let containment = self.prepare_running_process_bif_postpublication_containment()?;
+            Ok::<_, ResidentStatelessBifFailure>((atom, containment))
+        })();
+        let (atom, mut containment) = match admission {
+            Ok(admission) => admission,
+            Err(failure) => {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))) {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(failure);
+            }
+        };
+        let prepared = match dreamvm_port::prepare_port_exit_owned(port.clone(), reason, port_table)
+        {
+            Ok(prepared) => prepared,
+            Err(rejection) => {
+                let (error, source) = rejection.into_parts();
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+                {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                return Err(match error {
+                    dreamvm_port::PortIdentityError::Storage => {
+                        ResidentStatelessBifFailure::TerminalInstall
+                    }
+                    dreamvm_port::PortIdentityError::NonLocalPid
+                    | dreamvm_port::PortIdentityError::NonLocalPort
+                    | dreamvm_port::PortIdentityError::NonLocalRef => {
+                        ResidentStatelessBifFailure::Dispatch
+                    }
+                });
+            }
+        };
+        let (prepared, delivery) = match prepared {
+            dreamvm_port::SelectedPortExitPreparation::Missing(source) => {
+                if let Err(failure) = task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &atom) {
+                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))) {
+                        crate::host_attachment::retire_panic_contained(payload);
+                    }
+                    return Err(failure);
+                }
+                retain_first_panic(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
+                    &mut containment.terminal.holder_drop_panic,
+                );
+                if containment.terminal.holder_drop_panic.is_some() {
+                    return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(
+                        containment,
+                    ));
+                }
+                return Ok(RunningSelectedProcessBifSettlement::Continue);
+            }
+            dreamvm_port::SelectedPortExitPreparation::Live(prepared) => {
+                let caller = self.process().pid.clone();
+                let delivery = match prepared.prepare_link_exit() {
+                    None => Ok(None),
+                    Some(dreamvm_port::PreparedPortLinkExit::Normal { owner, from }) => {
+                        match self.context.state.prepare_resident_port_exit(
+                            owner,
+                            &caller,
+                            from,
+                            dreamvm_process::PreparedResidentPortExitReason::Normal,
+                        ) {
+                            dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
+                                Ok(Some(delivery))
+                            }
+                            dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
+                            dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
+                        }
+                    }
+                    Some(dreamvm_port::PreparedPortLinkExit::Abnormal {
+                        owner,
+                        from,
+                        reason,
+                    }) => match self.context.state.prepare_resident_port_exit(
+                        owner,
+                        &caller,
+                        from,
+                        dreamvm_process::PreparedResidentPortExitReason::Abnormal(reason),
+                    ) {
+                        dreamvm_process::PreparedResidentPortExit::Ready(delivery) => {
+                            Ok(Some(delivery))
+                        }
+                        dreamvm_process::PreparedResidentPortExit::Missing => Ok(None),
+                        dreamvm_process::PreparedResidentPortExit::Retry => Err(()),
+                    },
+                };
+                let delivery = match delivery {
+                    Ok(delivery) => delivery,
+                    Err(()) => {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(prepared)
+                            }))
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                };
+                (prepared, delivery)
+            }
+        };
+        if let Err(failure) = task.interp.finish_direct_process_bif_return_atom(heap_scope, call, &atom) {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop((prepared, delivery)))) {
+                crate::host_attachment::retire_panic_contained(payload);
+            }
+            return Err(failure);
+        }
+        let committed = prepared.commit(&handle);
+        let profiled = committed.profile_captured();
+        let _ = self.services.unregister_port(&port);
+        if let Some(delivery) = delivery {
+            let publication =
+                dreamvm_process::commit_prepared_resident_port_exit(&mut self.context, delivery);
+            match publication {
+                Ok(commit) if commit.must_drain_self() => {
+                    self.context.residents.request_self_signal_drain();
+                }
+                Ok(_) => {}
+                Err(payload) => {
+                    retain_first_panic(Err(payload), &mut containment.terminal.holder_drop_panic)
+                }
+            }
+        }
+        let (closed, reason, replaced_reason) = committed.into_parts();
+        let (_closed_port, _owner, port_data) = closed.into_parts();
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data))),
+            &mut containment.terminal.holder_drop_panic,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason))),
+            &mut containment.terminal.holder_drop_panic,
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(replaced_reason))),
+            &mut containment.terminal.holder_drop_panic,
+        );
+        if containment.terminal.holder_drop_panic.is_some() {
+            return Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(
+                containment,
+            ));
+        }
+        Ok(if profiled {
+            RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                resume_ip: task.interp.ip,
+            }
+        } else {
+            RunningSelectedProcessBifSettlement::Continue
+        })
+    }
+
     /// Settle one selected explicit port exit after its reason is detached.
     ///
     /// Every destination route, close cohort, terminal word, and owner-exit
@@ -33711,7 +34428,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_process::SelectedProcessBifEffect::Yield
             | dreamvm_process::SelectedProcessBifEffect::SelfGc { .. }
             | dreamvm_process::SelectedProcessBifEffect::ProcessFlag(_)
-            | dreamvm_process::SelectedProcessBifEffect::SystemFlag(_) => {
+            | dreamvm_process::SelectedProcessBifEffect::SystemFlag(_)
+            | dreamvm_process::SelectedProcessBifEffect::SeqTrace(_) => {
                 // The direct settlement path extracts this rootless effect
                 // before any publication preparation.
                 Err(ResidentStatelessBifFailure::Dispatch)
@@ -34400,6 +35118,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // preparation. A mismatched pair fails closed without reviving
                 // the retired direct-delivery path.
                 drop(ticket);
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
+            dreamvm_process::SelectedProcessBifEffect::ExitSignal { .. } => {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
             dreamvm_process::SelectedProcessBifEffect::Alias(_) => {
@@ -42024,7 +42745,7 @@ impl ProcessKernel {
         }
         let recipe = match if priority {
             debug_assert!(!link_exit, "a priority alias exit is direct");
-            dreamvm_process::ResidentSignalPublicationRecipe::selected_local_alias_exit(
+            dreamvm_process::ResidentSignalPublicationRecipe::selected_local_priority_exit(
                 from.clone(),
                 reason_kind,
                 roots,
@@ -42603,10 +43324,11 @@ impl ProcessKernel {
                     link_exit,
                 )
             }
-            SelectedInboundExitTargetKind::Alias { priority } => {
+            SelectedInboundExitTargetKind::Alias { alias, priority } => {
                 debug_assert!(!link_exit, "an ALTACT alias exit is direct");
                 dreamvm_process::ResidentSignalPublicationRecipe::selected_inbound_dist_alias_exit(
                     from.clone(),
+                    alias,
                     reason_kind,
                     roots,
                     trace,
@@ -56730,11 +57452,18 @@ impl ProcessKernel {
                 alias_priority,
                 ..
             } => {
-                let source_is_valid = match origin {
-                    dreamvm_process::ResidentSignalExitOrigin::LocalSource => {
+                let source_is_valid = match &origin {
+                    dreamvm_process::ResidentSignalExitOrigin::LocalSource
+                    | dreamvm_process::ResidentSignalExitOrigin::LocalAlias(_) => {
                         from.local_parts(self.state().identity_domain()).is_some()
                     }
-                    dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundDistribution => true,
+                    dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundDistribution
+                    | dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundAlias(_) => true,
+                    dreamvm_process::ResidentSignalExitOrigin::SelectedLinkFailure => {
+                        link_exit && self.with_resident(pid, |process| {
+                            process.selected_process_link_state(&from) == (true, false)
+                        }).unwrap_or(false)
+                    }
                 };
                 if !source_is_valid {
                     let _ = self.with_resident_mut(pid, |process| {
@@ -56742,6 +57471,22 @@ impl ProcessKernel {
                     });
                     return SelectedSignalFoldService::Progressed;
                 }
+                let alias_priority = match &origin {
+                    dreamvm_process::ResidentSignalExitOrigin::LocalAlias(alias)
+                    | dreamvm_process::ResidentSignalExitOrigin::ValidatedInboundAlias(alias) => {
+                        let target = self.state().resolve_selected_inbound_alias_exit(alias, alias_priority);
+                        let Some((owner, priority)) = target.map(|target| target.into_parts())
+                            .filter(|(owner, _)| owner == pid) else {
+                            let _ = self.with_resident_mut(pid, |process| {
+                                process.take_discarded_resident_signal_fold(request)
+                            });
+                            return SelectedSignalFoldService::Progressed;
+                        };
+                        let _ = owner;
+                        priority
+                    }
+                    _ => alias_priority,
+                };
                 let Some((trap_exit, active_link, link_priority)) =
                     self.with_resident(pid, |process| {
                         let active_link = if link_exit {
@@ -57432,18 +58177,23 @@ impl ProcessKernel {
                 }
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            if self
-                .with_resident(pid, |process| {
-                    process.inbox.next_signal_selected_link_source()
-                })
-                .flatten()
-                .is_some()
-                && self
-                    .with_resident_mut(pid, |process| {
-                        process.try_reserve_selected_process_link()
-                    })
-                    .is_none_or(|reservation| reservation.is_err())
+            let link_snapshot = match self.with_resident(pid, |process| {
+                process.inbox.next_signal_selected_link_source()
+            }) {
+                Some(Ok(snapshot)) => snapshot,
+                Some(Err(_)) => break,
+                None => None,
+            };
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if link_snapshot.is_some()
+                && self.with_resident_mut(pid, |process| {
+                    process.try_reserve_selected_process_link()
+                }).is_none_or(|reservation| reservation.is_err())
             {
+                break;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            if link_snapshot.as_ref().is_some_and(|(_, inheritance)| inheritance.is_some()) {
                 break;
             }
             // Keep the unlink front and its correlation intact until its
@@ -57474,10 +58224,6 @@ impl ProcessKernel {
             } else {
                 None
             };
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-            let link_snapshot = self.with_resident(pid, |process| {
-                process.inbox.next_signal_selected_link_source()
-            }).flatten();
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             let unlink_snapshot = self.with_resident(pid, |process| {
                 process.inbox.next_signal_selected_unlink_source()

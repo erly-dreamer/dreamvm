@@ -321,9 +321,24 @@ a nonconnectable name resolves with `noconnection`, rather than becoming a
 resolve with `noconnection`. The lexical reference terminal and every required
 origin, target, DOWN, distribution, and connect seat precede visible setup.
 The inverse raw `monitor/2` callback and its direct unit tests are deleted.
-This cut covers process targets; `monitor/3`, port monitors, and time-offset
-monitors retain their own existing boundaries. OTP authority is
-`erts/emulator/beam/bif.c::monitor`.
+The selected `monitor/3` producer shares this process target authority and the
+lexical spawn-monitor option parser. A proper list accepts `priority`,
+`{alias, demonitor | reply_demonitor | explicit_unalias}`, and `{tag, Term}`.
+Priority is additive; the final alias mode and final tag win. Only that tag
+is detached under the caller's full root inventory into the existing retained
+monitor tag map. Alias, priority, and tag storage are admitted before the
+reference terminal and relationship publication, so immediate DOWN signals
+observe the same options as later target exit. Alias withdrawal and first
+reply semantics use the existing canonical alias registry and receiver fold.
+Self targets return a reference without a monitor relationship or retained
+tag. The replaced raw monitor setup, immediate builders, and direct callback
+tests are deleted. The real process-edge fixture covers rich tags, immediate
+objects, alias modes, priority ordering, and option refusal.
+
+This cut covers process targets. Port and time-offset monitors are not
+implemented by this selected process authority; a time-offset request fails
+explicitly rather than returning an untracked reference. OTP authority is
+`erts/emulator/beam/bif.c::monitor` and `erts_monitor_opts`.
 
 Selected `suspend_process/1`, `resume_process/1`, and the internal two-argument
 suspend wrapper stage dedicated ordered process controls. The caller owns a
@@ -1526,6 +1541,28 @@ N)` accepts `1..=min(dirty_cpu_schedulers, schedulers_online)`, returns the
 prior count, and changes the value read by `system_info`; normal-scheduler
 online changes apply OTP's proportional adjustment. These transitions do not
 claim or alter a dirty execution topology.
+
+Selected `exit/2,3` and `exit_signal/2,3` producers validate priority options
+before the lexical target, then stage one direct-exit settlement. PID and
+alias delivery, distribution queue admission, and borrowed port close use
+the existing owner and signal services. The reason detaches under the full
+running root inventory. Direct BEAM exits carry no sequential token, matching
+`bif.c::send_exit_signal_bif`. An alias remains authored until the ordered
+receiver fold rechecks its lifetime and priority gate. Alias kills stay in
+that ordered lane so they cannot bypass withdrawal through the direct-kill
+shortcut. Caller self-drain preserves the `exit/2` suicide behavior; missing
+local ports and dead destinations still return `true`. The inverse exit
+callbacks and their consumers remain pending deletion and the scheduler join
+still requires compile and real-BEAM validation before acceptance.
+
+The selected `seq_trace/2` and `seq_trace_info/1` providers read and replace the
+current process's canonical token through a purpose-specific owner settlement.
+Arbitrary labels stay in the existing heap owner. Prior-value and replacement
+label publication share one term build; the prior terminal installs before the
+token changes. Invalid input does not materialize a token. Serial setters use
+OTP's signed sixty-bit small range, and independently enabled timestamp flags
+remain independent in token reads and the unchanged wire tuple. Clearing the
+whole token preserves its stamped full unsigned process counters.
 
 The selected `system_flag/2` provider validates lexical values and sends one
 rootless `SelectedSystemFlag` request to the active scheduler. The canonical

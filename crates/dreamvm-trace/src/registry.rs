@@ -992,7 +992,7 @@ pub struct SelectedLinkTraceInheritance {
     changes: Vec<SelectedLinkTraceChange>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SelectedLinkTraceChange {
     session_id: u64,
     flags_on: u32,
@@ -1000,6 +1000,17 @@ struct SelectedLinkTraceChange {
     association: SelectedTraceeAssociation,
     registration_order: u64,
     session_handle: Option<Arc<SelectedTraceSessionHandle>>,
+}
+
+impl SelectedLinkTraceInheritance {
+    /// Clone admitted session metadata only after its exact storage exists.
+    pub fn try_clone(&self) -> Result<Self, SelectedTraceePublicationRejection> {
+        let mut changes = Vec::new();
+        changes.try_reserve_exact(self.changes.len())
+            .map_err(|_| SelectedTraceePublicationRejection::Allocation)?;
+        changes.extend(self.changes.iter().cloned());
+        Ok(Self { changes })
+    }
 }
 
 /// Allocation-complete target inheritance retained under the registry guard.

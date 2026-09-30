@@ -238,6 +238,87 @@ pub(crate) const fn seq_trace_serial_from_counter(counter: u64) -> i64 {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSeqTraceMetadata {
+    pub(crate) fn selected_default(
+        generation: crate::SeqTraceGenerationStamp,
+        sender: dreamvm_term::Pid,
+        last_count: u64,
+    ) -> Self {
+        Self {
+            generation: Some(generation),
+            serial_prev: seq_trace_serial_from_counter(last_count),
+            serial_curr: 0,
+            send: false,
+            recv: false,
+            print: false,
+            timestamp: false,
+            monotonic_timestamp: false,
+            strict_monotonic_timestamp: false,
+            sender: Some(sender),
+        }
+    }
+
+    /// Read one validated sequential-token flag.
+    #[doc(hidden)]
+    pub fn selected_flag(&self, flag: crate::SeqTraceFlag) -> bool {
+        match flag {
+            crate::SeqTraceFlag::Send => self.send,
+            crate::SeqTraceFlag::Receive => self.recv,
+            crate::SeqTraceFlag::Print => self.print,
+            crate::SeqTraceFlag::Timestamp => self.timestamp,
+            crate::SeqTraceFlag::MonotonicTimestamp => self.monotonic_timestamp,
+            crate::SeqTraceFlag::StrictMonotonicTimestamp => self.strict_monotonic_timestamp,
+        }
+    }
+
+    /// Replace one validated flag on an unpublished metadata snapshot.
+    #[doc(hidden)]
+    pub fn selected_replace_flag(&mut self, flag: crate::SeqTraceFlag, value: bool) {
+        match flag {
+            crate::SeqTraceFlag::Send => self.send = value,
+            crate::SeqTraceFlag::Receive => self.recv = value,
+            crate::SeqTraceFlag::Print => self.print = value,
+            crate::SeqTraceFlag::Timestamp => self.timestamp = value,
+            crate::SeqTraceFlag::MonotonicTimestamp => self.monotonic_timestamp = value,
+            crate::SeqTraceFlag::StrictMonotonicTimestamp => {
+                self.strict_monotonic_timestamp = value
+            }
+        }
+    }
+
+    /// Preserve every independently selected flag in the whole token tuple.
+    #[doc(hidden)]
+    pub fn selected_flag_bits(&self) -> i64 {
+        (if self.send { 1 } else { 0 })
+            | (if self.recv { 2 } else { 0 })
+            | (if self.print { 4 } else { 0 })
+            | (if self.timestamp { 8 } else { 0 })
+            | (if self.strict_monotonic_timestamp {
+                16
+            } else {
+                0
+            })
+            | (if self.monotonic_timestamp { 32 } else { 0 })
+    }
+
+    /// Read the exact signed token serials.
+    #[doc(hidden)]
+    pub fn selected_serial_pair(&self) -> (i64, i64) {
+        (self.serial_prev, self.serial_curr)
+    }
+
+    /// Replace the direct call's validated signed sixty-bit serials.
+    #[doc(hidden)]
+    pub fn selected_replace_serial(&mut self, previous: i64, current: i64) {
+        self.serial_prev = previous;
+        self.serial_curr = current;
+    }
+
+    /// Read the token sender, using the exact current owner for a fresh token.
+    #[doc(hidden)]
+    pub fn selected_sender(&self, owner: &dreamvm_term::Pid) -> dreamvm_term::Pid {
+        self.sender.clone().unwrap_or_else(|| owner.clone())
+    }
+
     pub(crate) fn generation_stamp(&self) -> Option<crate::seq_trace_generation::SeqTraceGenerationStamp> {
         self.generation.clone()
     }
@@ -312,15 +393,9 @@ impl ResidentSeqTraceMetadata {
     }
 
     fn into_wire_parts(self, owner: dreamvm_term::Pid) -> (i64, i64, dreamvm_term::Pid, i64) {
-        let ts_bits = if self.timestamp {
-            0x08
-        } else if self.strict_monotonic_timestamp {
-            0x10
-        } else if self.monotonic_timestamp {
-            0x20
-        } else {
-            0
-        };
+        let ts_bits = (if self.timestamp { 0x08 } else { 0 })
+            | (if self.strict_monotonic_timestamp { 0x10 } else { 0 })
+            | (if self.monotonic_timestamp { 0x20 } else { 0 });
         let flags = (if self.send { 0x01 } else { 0 })
             | (if self.recv { 0x02 } else { 0 })
             | (if self.print { 0x04 } else { 0 })
@@ -334,15 +409,9 @@ impl ResidentSeqTraceMetadata {
     }
 
     fn into_receive_event_parts(self) -> (i64, i64, Option<dreamvm_term::Pid>, i64) {
-        let ts_bits = if self.timestamp {
-            0x08
-        } else if self.strict_monotonic_timestamp {
-            0x10
-        } else if self.monotonic_timestamp {
-            0x20
-        } else {
-            0
-        };
+        let ts_bits = (if self.timestamp { 0x08 } else { 0 })
+            | (if self.strict_monotonic_timestamp { 0x10 } else { 0 })
+            | (if self.monotonic_timestamp { 0x20 } else { 0 });
         let flags = (if self.send { 0x01 } else { 0 })
             | (if self.recv { 0x02 } else { 0 })
             | (if self.print { 0x04 } else { 0 })
@@ -671,6 +740,16 @@ pub struct ResidentSeqTraceToken {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSeqTraceToken {
+    pub(crate) fn selected_from_built(
+        label: dreamvm_gc::ProcessBuiltTerm,
+        metadata: ResidentSeqTraceMetadata,
+        owner_nil: ExecutionWord,
+    ) -> Self {
+        let mut token = Self { label: owner_nil, metadata };
+        label.publish_into(&mut token.label);
+        token
+    }
+
     pub(crate) fn is_current(&self) -> bool { self.metadata.is_current() }
 
     pub(crate) fn prepared_for_send(
@@ -3624,6 +3703,24 @@ impl ResidentSignalPublicationRecipe {
         )
     }
 
+    /// Bind a failed selected link to its exact caller-owned relationship.
+    /// The destination fold validates the active link before accepting the
+    /// synthetic source, including an external-shaped stale or disconnected PID.
+    #[doc(hidden)]
+    pub fn selected_link_failure(
+        from: dreamvm_term::Pid,
+        roots: Vec<OwnedTerm>,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::selected_exact_exit(
+            from,
+            SelectedInboundDistExitReasonKind::Abnormal,
+            roots,
+            None,
+            true,
+            ResidentSignalExitOrigin::SelectedLinkFailure,
+        )
+    }
+
     /// Bind one selected inbound `EXIT` or `EXIT2` from canonical owned roles.
     ///
     /// Roles are ordered as an abnormal reason first and a sequence-trace
@@ -3652,12 +3749,13 @@ impl ResidentSignalPublicationRecipe {
 
     /// Bind one selected ALTACT process-alias exit from canonical owned roles.
     ///
-    /// Alias resolution has already snapshotted both the process owner and the
-    /// receiver-side EEP-76 gate. The recipe remains a direct exit and differs
-    /// from a pid-targeted direct exit only in that qualified priority bit.
+    /// Initial resolution selects the receiver route. The authored alias stays
+    /// in the recipe so its lifetime and EEP-76 priority gate are requalified
+    /// at the ordered receiver fold, matching OTP's `handle_exit_signal`.
     #[doc(hidden)]
     pub fn selected_inbound_dist_alias_exit(
         from: dreamvm_term::Pid,
+        alias: Ref,
         reason: SelectedInboundDistExitReasonKind,
         roots: Vec<OwnedTerm>,
         trace: Option<InboxSeqTraceTokenMetadata>,
@@ -3666,21 +3764,23 @@ impl ResidentSignalPublicationRecipe {
         let mut recipe = Self::selected_inbound_dist_exit(from, reason, roots, trace, false)?;
         let ResidentSignalRecipeKind::Exit {
             priority: recipe_priority,
+            origin,
             ..
         } = &mut recipe.kind
         else {
             unreachable!("an inbound exit constructor always binds an exit recipe")
         };
         *recipe_priority = priority;
+        *origin = ResidentSignalExitOrigin::ValidatedInboundAlias(alias);
         Ok(recipe)
     }
 
-    /// Bind one selected VM-local process-alias exit from canonical roles.
+    /// Bind a selected local direct exit with prequalified priority.
     ///
-    /// Alias resolution has already qualified the receiver-side priority bit,
-    /// while the later destination fold still validates the local source PID.
+    /// This scalar cross-scheduler envelope has already resolved its target;
+    /// authored aliases use `selected_local_alias_exit` instead.
     #[doc(hidden)]
-    pub fn selected_local_alias_exit(
+    pub fn selected_local_priority_exit(
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
         roots: Vec<OwnedTerm>,
@@ -3696,6 +3796,26 @@ impl ResidentSignalPublicationRecipe {
             unreachable!("a local alias-exit constructor always binds an exit recipe")
         };
         *recipe_priority = priority;
+        Ok(recipe)
+    }
+
+    /// Bind an authored local alias to its exact exit recipe.
+    ///
+    /// The receiver requalifies alias lifetime and priority at the ordered
+    /// signal fold, as OTP does in `handle_exit_signal`.
+    #[doc(hidden)]
+    pub fn selected_local_alias_exit(
+        from: dreamvm_term::Pid,
+        alias: Ref,
+        reason: SelectedInboundDistExitReasonKind,
+        roots: Vec<OwnedTerm>,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let mut recipe = Self::selected_local_priority_exit(from, reason, roots, None, priority)?;
+        let ResidentSignalRecipeKind::Exit { origin, .. } = &mut recipe.kind else {
+            unreachable!("an alias exit constructor always binds an exit recipe")
+        };
+        *origin = ResidentSignalExitOrigin::LocalAlias(alias);
         Ok(recipe)
     }
 
@@ -3941,6 +4061,12 @@ impl ResidentSignalPublicationRecipe {
     }
 
     fn is_high_priority(&self) -> bool {
+        if matches!(&self.kind, ResidentSignalRecipeKind::Exit {
+            origin: ResidentSignalExitOrigin::LocalAlias(_)
+                | ResidentSignalExitOrigin::ValidatedInboundAlias(_), ..
+        }) {
+            return false;
+        }
         matches!(
             &self.kind,
             ResidentSignalRecipeKind::Exit {
@@ -7185,7 +7311,7 @@ enum StagedSignalKind {
     },
     Link {
         from: dreamvm_term::Pid,
-        trace_inheritance: Option<Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>>,
+        trace_inheritance: Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
     },
     Unlink {
         from: dreamvm_term::Pid,
@@ -7270,7 +7396,7 @@ impl StagedSignalKind {
             }
             Self::Link { from, trace_inheritance } => {
                 let _: &dreamvm_term::Pid = from;
-                let _: &Option<Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>> = trace_inheritance;
+                let _: &Option<dreamvm_trace::registry::SelectedLinkTraceInheritance> = trace_inheritance;
             }
             Self::Unlink { from, id } | Self::UnlinkAck { from, id } => {
                 let _: &dreamvm_term::Pid = from;
@@ -10446,6 +10572,10 @@ impl Inbox {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn seq_trace_generation_stamp(&self) -> Option<crate::SeqTraceGenerationStamp> {
+        self.seq_trace_generation.as_ref().map(crate::SeqTraceResetGeneration::stamp)
+    }
+
     pub(crate) fn bind_seq_trace_generation(&mut self, service: crate::SeqTraceResetGeneration) {
         assert!(self.seq_trace_generation.as_ref().is_none_or(|existing| existing.same_service(&service)),
             "an inbox binds only its exact VM generation service");
@@ -13154,24 +13284,28 @@ impl Inbox {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[must_use]
     #[doc(hidden)]
-    pub fn next_signal_selected_link_source(&self) -> Option<(
+    pub fn next_signal_selected_link_source(&self) -> Result<Option<(
         dreamvm_term::Pid,
-        Option<Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>>,
-    )> {
+        Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
+    )>, dreamvm_trace::registry::SelectedTraceePublicationRejection> {
         if !self.high_prio.is_empty() || self.signal_count == 0 {
-            return None;
+            return Ok(None);
         }
-        self.entries.iter().skip(self.signal_floor).find_map(|entry| {
+        let signal = self.entries.iter().skip(self.signal_floor).find_map(|entry| {
             match entry {
-                InboxEntry::Signal(signal) => Some(match &**signal {
-                    Signal::Link { from, trace_inheritance } => {
-                        Some((from.clone(), trace_inheritance.clone()))
-                    }
-                    _ => None,
-                }),
+                InboxEntry::Signal(signal) => Some(&**signal),
                 InboxEntry::Message { .. } => None,
             }
-        }).flatten()
+        });
+        match signal {
+            Some(Signal::Link { from, trace_inheritance }) => Ok(Some((
+                from.clone(),
+                trace_inheritance.as_ref().map(
+                    dreamvm_trace::registry::SelectedLinkTraceInheritance::try_clone,
+                ).transpose()?,
+            ))),
+            _ => Ok(None),
+        }
     }
 
     /// Snapshot an unlink's exact acknowledgement identity before mutation.
@@ -14065,8 +14199,10 @@ mod migration_tests {
     fn selected_alias_exit_is_direct_and_retains_qualified_priority() {
         let domain = dreamvm_term::VmIdentityDomain::new();
         let source = domain.mint_pid(50, 0).expect("source fixture pid");
+        let alias = domain.mint_ref([51, 0, 0]).expect("fixture alias");
         let recipe = ResidentSignalPublicationRecipe::selected_inbound_dist_alias_exit(
             source,
+            alias.clone(),
             SelectedInboundDistExitReasonKind::Normal,
             Vec::new(),
             None,
@@ -14078,14 +14214,34 @@ mod migration_tests {
             link_exit,
             priority,
             normal_kills,
+            origin,
             ..
         } = recipe.kind
         else {
             panic!("the purpose constructor must bind one exit recipe")
         };
+        assert_eq!(origin, ResidentSignalExitOrigin::ValidatedInboundAlias(alias));
         assert!(!link_exit, "an ALTACT alias exit is direct");
         assert!(priority, "the qualified EEP-76 bit is retained");
         assert!(!normal_kills, "a remote direct exit is not self-exit");
+    }
+
+    #[test]
+    fn alias_kill_keeps_its_receiver_qualification_in_the_ordered_lane() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let source = domain.mint_pid(52, 0).expect("source fixture");
+        let alias = domain.mint_ref([53, 0, 0]).expect("alias fixture");
+        let recipe = ResidentSignalPublicationRecipe::selected_local_alias_exit(
+            source.clone(), alias.clone(), SelectedInboundDistExitReasonKind::Kill,
+            Vec::new(), true,
+        ).expect("a kill has no reason root");
+        assert!(!recipe.is_high_priority());
+        let signal = Signal::Exit {
+            from: source, origin: ResidentSignalExitOrigin::LocalAlias(alias),
+            reason: ExitReason::Kill, link_exit: false, normal_kills: false,
+            trace_token: None, priority: true,
+        };
+        assert!(!is_high_priority(&signal));
     }
 
     fn system_task_reply_batch(

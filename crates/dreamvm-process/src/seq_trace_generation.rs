@@ -61,6 +61,10 @@ impl SeqTraceGenerationStamp {
         self.service.0.load(Ordering::Acquire) == self.observed
     }
 
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.observed == other.observed && self.service.same_service(&other.service)
+    }
+
     pub(crate) fn belongs_to(&self, service: &SeqTraceResetGeneration) -> bool {
         self.service.same_service(service)
     }

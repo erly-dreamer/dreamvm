@@ -5840,6 +5840,106 @@ impl Process {
         Ok(output)
     }
 
+    /// Pin the current token label and copy its scalar metadata under this heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_seq_trace_snapshot(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<
+        Option<(
+            dreamvm_term::RegionSetPinnedTerm,
+            crate::inbox::ResidentSeqTraceMetadata,
+        )>,
+        (),
+    > {
+        let Some(token) = self
+            .flags
+            .seq_trace_token
+            .as_ref()
+            .filter(|token| token.is_current())
+        else {
+            return Ok(None);
+        };
+        let (label, metadata) = token.fanout_parts();
+        let label = scope
+            .with_term_ref(label, |value| {
+                dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+            })
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        Ok(Some((label, metadata)))
+    }
+
+    /// Admit the cold counter holder and prepare a fresh exact-VM token snapshot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_seq_trace_default(
+        &mut self,
+    ) -> Result<crate::inbox::ResidentSeqTraceMetadata, ()> {
+        let generation = self.inbox.seq_trace_generation_stamp().ok_or(())?;
+        if self.rare.is_none() {
+            self.rare =
+                Some(ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?);
+        }
+        let last_count = self
+            .rare_opt()
+            .filter(|rare| {
+                rare.seq_trace_counter_generation
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.same_generation(&generation))
+            })
+            .map_or(0, |rare| rare.seq_trace_lastcnt);
+        Ok(crate::inbox::ResidentSeqTraceMetadata::selected_default(
+            generation,
+            self.pid.clone(),
+            last_count,
+        ))
+    }
+
+    /// Publish a built label after its exact prior-value terminal is installed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_seq_trace_token(
+        &mut self,
+        label: dreamvm_gc::ProcessBuiltTerm,
+        metadata: crate::inbox::ResidentSeqTraceMetadata,
+        owner_nil: ExecutionWord,
+        replace_counters: bool,
+    ) {
+        if !metadata.is_current() {
+            self.retire_stale_seq_trace_state();
+            return;
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("the selected token setter admitted cold state");
+        if replace_counters {
+            let (previous, current) = metadata.selected_serial_pair();
+            rare.seq_trace_lastcnt = crate::inbox::seq_trace_counter_from_serial(previous);
+            rare.seq_trace_clock = crate::inbox::seq_trace_counter_from_serial(current);
+        } else if rare
+            .seq_trace_counter_generation
+            .as_ref()
+            .is_none_or(|stamp| !stamp.is_current())
+        {
+            rare.seq_trace_clock = 0;
+            rare.seq_trace_lastcnt = 0;
+        }
+        rare.seq_trace_counter_generation = metadata.generation_stamp();
+        self.flags.seq_trace_token = Some(ResidentSeqTraceToken::selected_from_built(
+            label, metadata, owner_nil,
+        ));
+    }
+
+    /// Clear only the active token, preserving the stamped process counters.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn clear_selected_seq_trace_token(&mut self) {
+        self.flags.seq_trace_token = None;
+    }
+
     /// Snapshot one selected send token without committing its clock.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn prepare_resident_seq_trace_for_bounded_send(
@@ -6262,7 +6362,7 @@ impl Process {
                 priority,
             } => ResidentSignalFoldSnapshot::Exit {
                 from: from.clone(),
-                origin: *origin,
+                origin: origin.clone(),
                 reason: match reason {
                     ExitReason::Normal => ResidentSignalFoldReason::Normal,
                     ExitReason::SystemLimit => ResidentSignalFoldReason::SystemLimit,

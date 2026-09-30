@@ -406,6 +406,89 @@ const PROBE_BODY: &str = r#"
     Pr("after_reset_label", seq_trace:get_token(label)),
     Pr("after_reset_token", seq_trace:get_token()),
 
+    %% Signed serials use OTP's sixty-bit small-integer projection, while
+    %% the process counter retains its full unsigned value.
+    erlang:seq_trace(serial, {-1, -1}),
+    self() ! st_negative_serial,
+    StNegative = erlang:seq_trace_info(serial),
+    receive st_negative_serial -> ok end,
+    erlang:seq_trace(sequential_trace_token, []),
+    erlang:seq_trace(serial, {0, (1 bsl 59) - 1}),
+    self() ! st_boundary_serial,
+    StBoundary = erlang:seq_trace_info(serial),
+    receive st_boundary_serial -> ok end,
+    erlang:seq_trace(sequential_trace_token, []),
+    StWideRejected = case catch erlang:seq_trace(serial, {0, 1 bsl 59}) of
+                         {'EXIT', {badarg, _}} -> true;
+                         _ -> false
+                     end,
+    erlang:seq_trace(serial, {3, 9}),
+    erlang:seq_trace(sequential_trace_token, []),
+    erlang:seq_trace(label, retained_counter),
+    StRetained = erlang:seq_trace_info(serial),
+    erlang:seq_trace(sequential_trace_token, []),
+    io:format("st_signed_serial=~w~n", [{StNegative, StBoundary, StWideRejected, StRetained}]),
+
+    erlang:seq_trace(timestamp, true),
+    erlang:seq_trace(monotonic_timestamp, true),
+    erlang:seq_trace(strict_monotonic_timestamp, true),
+    StTimestampFlags = {erlang:seq_trace_info(timestamp),
+                        erlang:seq_trace_info(monotonic_timestamp),
+                        erlang:seq_trace_info(strict_monotonic_timestamp)},
+    StWholeFlags = erlang:seq_trace(sequential_trace_token, []),
+    Pr("st_independent_timestamps", {element(1, StWholeFlags),
+                                     StTimestampFlags =:= {{timestamp, true},
+                                       {monotonic_timestamp, true},
+                                       {strict_monotonic_timestamp, true}}}),
+    StGraphLabel = {label_graph, #{bytes => <<7,8>>}, [self()]},
+    erlang:seq_trace(label, StGraphLabel),
+    StGraphRead = erlang:seq_trace_info(label) =:= {label, StGraphLabel},
+    StGraphClear = erlang:seq_trace(sequential_trace_token, []),
+    Pr("st_arbitrary_label", {StGraphRead, element(2, StGraphClear) =:= StGraphLabel}),
+
+    %% Target-owned process_info reads preserve the worker's token, so the
+    %% reset row cannot pass merely because a tokenless user request clears it.
+    StParent = self(),
+    StWorkers = [spawn(fun() ->
+                          erlang:seq_trace(label, {before_reset, I}),
+                          StParent ! {st_worker_ready, self()},
+                          receive
+                              {st_fresh, FreshLabel} ->
+                                  erlang:seq_trace(label, FreshLabel),
+                                  StParent ! {st_worker_fresh, self()},
+                                  receive st_stop -> ok end
+                          end
+                      end) || I <- lists:seq(1, 4)],
+    StWaitReady = fun F(0) -> ok;
+                      F(N) -> receive {st_worker_ready, _} -> F(N - 1) end
+                 end,
+    StWaitReady(4),
+    StBeforeReset = lists:all(fun(P) ->
+                                case process_info(P, sequential_trace_token) of
+                                    {sequential_trace_token, {_, {before_reset, _}, _, _, _}} -> true;
+                                    _ -> false
+                                end
+                             end, StWorkers),
+    StReset = erlang:system_flag(reset_seq_trace, true),
+    StAfterReset = lists:all(fun(P) ->
+                               process_info(P, sequential_trace_token) =:=
+                                 {sequential_trace_token, []}
+                            end, StWorkers),
+    [P ! {st_fresh, fresh_after_reset} || P <- StWorkers],
+    StWaitFresh = fun F(0) -> ok;
+                      F(N) -> receive {st_worker_fresh, _} -> F(N - 1) end
+                 end,
+    StWaitFresh(4),
+    StAfterFresh = lists:all(fun(P) ->
+                               case process_info(P, sequential_trace_token) of
+                                   {sequential_trace_token, {_, fresh_after_reset, _, _, _}} -> true;
+                                   _ -> false
+                               end
+                            end, StWorkers),
+    erlang:seq_trace(sequential_trace_token, []),
+    [P ! st_stop || P <- StWorkers],
+    Pr("st_vm_reset_workers", {StBeforeReset, StReset, StAfterReset, StAfterFresh}),
+
     %% ===== system tracer get/set =====
     Pr("st_sys_tracer_init", seq_trace:get_system_tracer()),
     StPrev = seq_trace:set_system_tracer(self()),
@@ -548,6 +631,10 @@ fn dream_trace_observability_matches_otp() {
         otp.contains("sp_close_returns={true,true,true,true}\nsp_close_edges={[active,inactive],[active,inactive],[active,inactive]}\n"),
         "OTP sanity: direct, bang, and signal port close each enter one driver callback; got:\n{otp}"
     );
+    assert!(otp.contains("st_independent_timestamps={56,true}\n"));
+    assert!(otp.contains("st_arbitrary_label={true,true}\n"));
+    assert!(otp.contains("st_vm_reset_workers={true,true,true,true}\n"));
+    assert!(otp.contains("st_signed_serial={{serial,{-1,0}},{serial,{0,-576460752303423488}},true,{serial,{3,0}}}\n"));
     assert!(
         otp.contains("reset_trace_ret=true\n"),
         "OTP sanity: seq_trace:reset_trace/0 returns true; got:\n{otp}"

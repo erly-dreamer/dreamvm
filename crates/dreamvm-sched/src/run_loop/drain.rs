@@ -11059,7 +11059,7 @@ impl Scheduler {
                     from,
                     envelope.clone(),
                     false,
-                    crate::process_kernel::SelectedInboundExitTargetKind::Alias { priority },
+                    crate::process_kernel::SelectedInboundExitTargetKind::Alias { alias: alias.clone(), priority },
                 ) {
                     crate::process_kernel::SelectedInboundExitPublication::Settled {
                         retirement_incident,

@@ -3449,13 +3449,13 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
-    /// Bind one allocation-complete inbound distribution unlink signal.
+    /// Bind one allocation-complete link with its canonical session snapshot.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn prepare_selected_traced_link(
         self,
         from: Pid,
-        inheritance: Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
+        inheritance: dreamvm_trace::registry::SelectedLinkTraceInheritance,
     ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
         let batch = match crate::inbox::PreparedResidentSignalBatch::try_identity(
             crate::Signal::link_with_trace(from, inheritance),

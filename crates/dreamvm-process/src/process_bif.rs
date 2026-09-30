@@ -353,6 +353,8 @@ pub enum SelectedProcessBifEffect {
     ProcessFlag(SelectedProcessFlag),
     /// Apply one VM system flag after its exact prior value is installed.
     SystemFlag(SelectedSystemFlag),
+    /// Read or replace the caller's canonical sequential-trace token.
+    SeqTrace(SelectedSeqTraceOperation),
     /// Publish or deactivate one process alias after its exact return installs.
     Alias(SelectedProcessAliasOperation),
     /// Observe an authored link before validating or publishing its relationship.
@@ -591,6 +593,8 @@ pub struct SelectedProcessMonitorOptions {
 /// Identity-only destination of a direct BEAM exit signal.
 #[doc(hidden)]
 pub enum SelectedProcessExitTarget {
+    /// A magic reference that cannot identify an active process alias.
+    Noop,
     /// Process identity, including remote or stale incarnations.
     Pid(Pid),
     /// Process alias identity, resolved again at its destination owner.
@@ -653,6 +657,36 @@ pub enum SelectedProcessAliasOperation {
     Remove {
         reference: Option<dreamvm_term::Ref>,
     },
+}
+
+/// Purpose-specific operation on the caller's existing sequential token.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedSeqTraceOperation {
+    /// Replace one boolean flag and return its old value.
+    SetFlag(crate::SeqTraceFlag, bool),
+    /// Replace the arbitrary label from the direct call's retained argument.
+    SetLabel { value_argument: usize },
+    /// Replace the two validated signed sixty-bit token serials.
+    SetSerial { previous: i64, current: i64 },
+    /// Clear the active token and return its prior whole tuple.
+    Clear,
+    /// Read one validated component without materializing a token.
+    Info(SelectedSeqTraceItem),
+}
+
+/// Component accepted by the sequential-token read surface.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedSeqTraceItem {
+    /// One boolean token flag.
+    Flag(crate::SeqTraceFlag),
+    /// Arbitrary current label.
+    Label,
+    /// Previous and current serial pair.
+    Serial,
+    /// OTP answers false only while no token exists.
+    Spawn,
 }
 
 /// Validated scalar or lexical-role request for one VM-wide system flag.
@@ -1458,6 +1492,16 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Stage one validated operation on the caller's sequential token.
+    #[doc(hidden)]
+    pub fn select_seq_trace(&mut self, operation: SelectedSeqTraceOperation) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::SeqTrace(operation));
+        Ok(())
+    }
+
     /// Bind only the exact calling VM's existing trace query authority.
     #[doc(hidden)]
     #[must_use]
@@ -1871,6 +1915,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::SystemFlag(_)
+                    | SelectedProcessBifEffect::SeqTrace(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)
                     | SelectedProcessBifEffect::Alias(_)

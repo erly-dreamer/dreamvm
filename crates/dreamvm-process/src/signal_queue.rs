@@ -179,13 +179,19 @@ impl SystemTaskKind {
 /// source against the connection before publication and retains that distinct
 /// qualification here, so the later owner-local fold does not mistake a
 /// legitimate external PID for an unvalidated local source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentSignalExitOrigin {
     /// A VM-local producer whose source PID must validate against this VM.
     LocalSource,
+    /// A failed selected link whose source must match an exact active caller link.
+    SelectedLinkFailure,
     /// An external source already validated by distribution ingress.
     ValidatedInboundDistribution,
+    /// A local sender retaining the alias for receiver-side qualification.
+    LocalAlias(Ref),
+    /// Distribution ingress retaining the authored alias until handling.
+    ValidatedInboundAlias(Ref),
 }
 
 /// A typed process signal queued for preemptive delivery.
@@ -336,7 +342,7 @@ pub enum Signal {
         from: Pid,
         /// Session-scoped trace changes applied immediately before this link.
         #[cfg(feature = "term-heap-kernel-migration")]
-        trace_inheritance: Option<std::sync::Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>>,
+        trace_inheritance: Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
     },
 
     /// An unlink request: `from` is requesting the link be removed.
@@ -596,7 +602,7 @@ impl Signal {
     #[doc(hidden)]
     pub fn link_with_trace(
         from: Pid,
-        trace_inheritance: std::sync::Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
+        trace_inheritance: dreamvm_trace::registry::SelectedLinkTraceInheritance,
     ) -> Self {
         Self::Link { from, trace_inheritance: Some(trace_inheritance) }
     }
@@ -653,7 +659,7 @@ impl Signal {
             }
             Self::Link { from, trace_inheritance } => {
                 let _: &Pid = from;
-                let _: &Option<std::sync::Arc<dreamvm_trace::registry::SelectedLinkTraceInheritance>> = trace_inheritance;
+                let _: &Option<dreamvm_trace::registry::SelectedLinkTraceInheritance> = trace_inheritance;
             }
             Self::Unlink { from, id } | Self::UnlinkAck { from, id } => {
                 let _: &Pid = from;
@@ -1061,6 +1067,14 @@ pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
 /// A link-propagated kill (`link_exit = true`) is a trappable abnormal exit
 /// and follows the normal FIFO path.
 pub(crate) fn is_high_priority(signal: &Signal) -> bool {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    if matches!(signal, Signal::Exit {
+        origin: ResidentSignalExitOrigin::LocalAlias(_)
+            | ResidentSignalExitOrigin::ValidatedInboundAlias(_), ..
+    }) {
+        // Alias lifetime must be qualified at its ordered receiver fold.
+        return false;
+    }
     matches!(
         signal,
         Signal::Exit {
