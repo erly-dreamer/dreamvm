@@ -1564,6 +1564,7 @@ fn expand_decode(
             }
             Data::Struct(data) => selected_decode_map_struct_impl(
                 ident,
+                &input.vis,
                 &data.fields,
                 quote!(#impl_generics),
                 quote!(#ty_generics),
@@ -1572,6 +1573,7 @@ fn expand_decode(
             Data::Enum(data) => selected_decode_enum_impl(
                 data,
                 ident,
+                &input.vis,
                 quote!(#impl_generics),
                 quote!(#ty_generics),
                 quote!(#where_clause),
@@ -1607,6 +1609,7 @@ fn expand_decode(
 fn selected_decode_enum_impl(
     data: &syn::DataEnum,
     ident: &Ident,
+    visibility: &Visibility,
     impl_generics: TokenStream2,
     ty_generics: TokenStream2,
     where_clause: TokenStream2,
@@ -1787,7 +1790,8 @@ fn selected_decode_enum_impl(
     }
 
     Ok(quote! {
-        enum #state_ident #impl_generics #where_clause {
+        #[doc(hidden)]
+        #visibility enum #state_ident #impl_generics #where_clause {
             Ready(::core::option::Option<#ident #ty_generics>),
             #(#state_variants)*
         }
@@ -1942,6 +1946,7 @@ fn selected_decode_tuple_struct_impl(
 
 fn selected_decode_map_struct_impl(
     ident: &Ident,
+    visibility: &Visibility,
     fields: &Fields,
     impl_generics: TokenStream2,
     ty_generics: TokenStream2,
@@ -2107,7 +2112,8 @@ fn selected_decode_map_struct_impl(
     };
 
     Ok(quote! {
-        struct #state_ident #impl_generics #where_clause {
+        #[doc(hidden)]
+        #visibility struct #state_ident #impl_generics #where_clause {
             node: dreamvm_nif::SelectedNodeId,
             pair_count: usize,
             pair_index: usize,

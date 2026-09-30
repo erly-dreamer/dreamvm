@@ -10,6 +10,10 @@ resource types, BEAM module imports, and application-environment accessors that
 Nothing here executes in the VM. The crate produces tokens; the generated code
 runs in the consumer.
 
+Bounded decoder state has the derived type's visibility so public protocol
+types expose a valid associated state through `Decode`. The generated state
+stays hidden from the named application surface.
+
 ## Scope
 
 Derive macros, each with a `Native*` twin:
