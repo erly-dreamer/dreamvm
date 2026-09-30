@@ -145,6 +145,17 @@ pub(crate) fn run_selected_positioned(
         ),
     };
 
+    let guard = handle
+        .file_ref()
+        .lock()
+        .expect("PrimFileHandle mutex poisoned in positioned worker");
+    if matches!(
+        request,
+        SelectedPositionedRequest::PwriteOne { .. } | SelectedPositionedRequest::PwriteMany { .. }
+    ) {
+        handle.wipe_positioned_read_buffer();
+    }
+
     if let Some(terminal) = leading_terminal {
         return match terminal {
             SelectedListTerminal::Badarg => {
@@ -157,10 +168,6 @@ pub(crate) fn run_selected_positioned(
         return SelectedPositionedTerminal::Reply(reply);
     }
 
-    let guard = handle
-        .file_ref()
-        .lock()
-        .expect("PrimFileHandle mutex poisoned in positioned worker");
     let Some(file) = guard.as_ref() else {
         let reply = match request {
             SelectedPositionedRequest::PwriteMany { .. } => FileReply::tuple([

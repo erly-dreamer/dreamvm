@@ -58,8 +58,25 @@ main([Dir]) ->
     emit(closed_pread, call(fun() -> prim_file:pread(Fd, [{0, 1}]) end)),
     emit(closed_pwrite, call(fun() -> prim_file:pwrite(Fd, [{0, <<"x">>}]) end)),
     emit(final_file, call(fun() -> file:read_file(Path) end)),
+    ok = file:write_file(Path, <<"abcdef">>),
+    emit(cached_pwrite,
+         {cached_write(Path, scalar), cached_write(Path, bad_scalar),
+          cached_write(Path, empty), cached_write(Path, bad_list)}),
     file:delete(Path),
     halt(0).
+
+cached_write(Path, Mode) ->
+    {ok, Fd} = file:open(Path, [raw, binary, read, write, {read_ahead, 2}]),
+    {ok, <<"ab">>} = prim_file:read(Fd, 2),
+    Write = case Mode of
+        scalar -> call(fun() -> prim_file:pwrite(Fd, 0, <<"a">>) end);
+        bad_scalar -> call(fun() -> prim_file:pwrite(Fd, 0, [256]) end);
+        empty -> call(fun() -> prim_file:pwrite(Fd, []) end);
+        bad_list -> call(fun() -> prim_file:pwrite(Fd, [{0, [256]}]) end)
+    end,
+    Read = prim_file:read(Fd, 2),
+    ok = prim_file:close(Fd),
+    {Write, Read}.
 
 call(Fun) ->
     try Fun() of
@@ -90,7 +107,7 @@ fn prim_file_pread_pwrite_matches_otp() {
 
     assert_eq!(
         expected.len(),
-        29,
+        30,
         "OTP positioned-I/O oracle incomplete:\n{otp}"
     );
     assert_result_lines_match(&actual, &expected, &dream, "prim_file positioned I/O");

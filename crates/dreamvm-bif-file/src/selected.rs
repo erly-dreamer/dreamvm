@@ -1461,21 +1461,16 @@ fn descriptor(
         return Ok(Err(SelectedHandleFailure::FunctionClause));
     }
     let tag = context.retain_tuple_element(root, 0)?;
-    let module = context.retain_tuple_element(root, 1)?;
     let data = context.retain_tuple_element(root, 2)?;
     let valid = context
         .atom_identity(tag)?
-        .is_some_and(|atom| atom.as_str() == "file_descriptor")
-        && context
-            .atom_identity(module)?
-            .is_some_and(|atom| atom.as_str() == "prim_file");
+        .is_some_and(|atom| atom.as_str() == "file_descriptor");
     let reference = if valid {
         context.resource_ref(data)?
     } else {
         None
     };
     context.release_root(tag)?;
-    context.release_root(module)?;
     context.release_root(data)?;
     context.release_root(root)?;
     let Some(reference) = reference else {
@@ -1772,16 +1767,6 @@ impl PositionedContinuation {
                     && let Some(step) = self.parse_pwrite_list(context)?
                 {
                     return Ok(step);
-                }
-                if self.pwrite_pairs.is_empty()
-                    && let Some(terminal) = self.list_terminal
-                {
-                    return match terminal {
-                        SelectedListTerminal::Badarg => {
-                            finish_reply(context, FileReply::error(Atom::known("badarg")))
-                        }
-                        SelectedListTerminal::FunctionClause => finish_function_clause(context),
-                    };
                 }
                 let pairs = std::mem::take(&mut self.pwrite_pairs);
                 let terminal = self.list_terminal.take();

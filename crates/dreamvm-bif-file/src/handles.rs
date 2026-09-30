@@ -69,7 +69,7 @@ use dreamvm_term::{ErasedResource, Pid, RegionSetNumber, ResourceRef};
 
 /// A DREAM-native file handle wrapping a `std::fs::File`.
 ///
-/// Stored as `Repr::Resource` inside the `data` field of a DREAM
+/// Stored as a resident resource inside the `data` field of a DREAM
 /// `#file_descriptor{module=prim_file}` tuple.
 pub(crate) struct PrimFileHandle {
     state: Arc<PrimFileState>,
@@ -132,6 +132,16 @@ impl PrimFileHandle {
     /// sendfile task without duplicating the extraction/downcast logic.
     pub(crate) fn file_ref(&self) -> &PendingCloseMutex {
         &self.state.file
+    }
+
+    /// OTP positioned writes wipe cached reads without rewinding the file.
+    /// Call only while holding the descriptor lock, preserving lock order.
+    pub(crate) fn wipe_positioned_read_buffer(&self) {
+        self.read_state
+            .lock()
+            .expect("PrimFileHandle read buffer mutex poisoned")
+            .buffer
+            .clear();
     }
 
     /// Report whether sequential reads are admitted by OTP's descriptor map.
