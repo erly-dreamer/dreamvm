@@ -421,6 +421,19 @@ impl RuntimeHostEffects {
         }
     }
 
+    pub(crate) fn capture_hosted_callback_effects(
+        &self,
+        pid: dreamvm_term::Pid,
+    ) -> Option<dreamvm_node_substrate::ResidentHostEffects> {
+        match self {
+            Self::Trusted(sender) => {
+                dreamvm_node_substrate::ResidentHostEffects::try_bind_current(sender.clone(), pid).ok()
+            }
+            Self::Resident(effects) if effects.pid() == &pid => Some(effects.clone()),
+            Self::Resident(_) => None,
+        }
+    }
+
     pub(crate) fn send_selected_host_source(
         &self,
         subject: dreamvm_term::Pid,

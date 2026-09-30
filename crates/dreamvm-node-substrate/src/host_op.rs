@@ -2666,6 +2666,12 @@ pub enum ResidentHostOp {
         /// Optional acknowledgement.
         ack: Option<ProcessEffectAck>,
     },
+    /// Cancel a timer from the exact deferred hosted termination callback.
+    #[doc(hidden)]
+    HostedCallbackCancelNativeTimer {
+        /// Timer reference retained by the terminating service.
+        ref_: Ref,
+    },
     /// Cancel a substrate timer owned by this resident.
     CancelSubstrateTimer {
         /// Timer reference.
@@ -2787,6 +2793,9 @@ impl ResidentHostOp {
                 ack,
             },
 
+            Self::HostedCallbackCancelNativeTimer { .. } => {
+                panic!("a hosted callback timer cancel requires its retained close")
+            }
             Self::CancelNativeTimer { ack, .. } => {
                 if let Some(ack) = ack {
                     ack.complete(Err(ProcessEffectError::EncodingUnavailable));
@@ -2872,7 +2881,7 @@ impl ResidentHostOp {
             | Self::CommitNativeTimer { .. }
             | Self::CancelNativeTimer { ack: None, .. } => {}
 
-            Self::CompleteHostedExitOwned => {}
+            Self::HostedCallbackCancelNativeTimer { .. } | Self::CompleteHostedExitOwned => {}
 
             Self::BeginHostedExitSource { source, ack } => {
                 if let Some(ack) = ack {
@@ -3183,6 +3192,27 @@ impl ResidentHostEffects {
                         unreachable!("the selected timer access lane returns its exact operation")
                     }
                 }
+                HostOpSendError
+            })
+    }
+
+    /// Queue a cancellation for this generation's deferred termination callback.
+    ///
+    /// The scheduler accepts this purpose only beside its retained close claim.
+    /// Ordinary resident effects continue to require a live directory route.
+    #[doc(hidden)]
+    pub fn cancel_hosted_callback_timer(&self, ref_: Ref) -> Result<(), HostOpSendError> {
+        self.sender
+            .send_recover(HostOp::Resident {
+                subject: self.pid.clone(),
+                generation: self.generation,
+                op: ResidentHostOp::HostedCallbackCancelNativeTimer { ref_ },
+            })
+            .map_err(|rejected| {
+                let HostOp::Resident { op, .. } = rejected.into_op() else {
+                    unreachable!("callback cancellation retains its resident envelope")
+                };
+                op.reject_process_gone();
                 HostOpSendError
             })
     }

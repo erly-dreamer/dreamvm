@@ -1340,6 +1340,21 @@ impl HostAttachmentStore {
         Ok(())
     }
 
+    /// Validate a callback effect against the exact parked host close.
+    pub(crate) fn terminal_callback_matches(
+        &self,
+        prepared: &PreparedHostTerminalAttachment,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+    ) -> bool {
+        prepared.pid == *pid
+            && prepared.directory == directory
+            && self.entries.iter().any(|entry| {
+                Self::entry_matches(entry, pid, prepared.key)
+                    && matches!(entry.phase, HostAttachmentPhase::Closing { .. })
+            })
+    }
+
     /// Whether one prepared live host is owned by its callback-requested exit
     /// producer rather than by a scheduler callback.
 

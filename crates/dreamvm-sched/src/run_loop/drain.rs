@@ -3815,6 +3815,10 @@ impl Scheduler {
                             .commit_selected_native_timer(subject, generation, ref_);
                         return;
                     }
+                    dreamvm_node_substrate::ResidentHostOp::HostedCallbackCancelNativeTimer { ref_ } => {
+                        self.kernel.cancel_hosted_callback_timer(subject, generation, ref_);
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer { ref_, ack } => {
                         self.kernel
                             .access_selected_native_timer(subject, generation, ref_, true, ack);

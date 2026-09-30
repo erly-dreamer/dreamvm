@@ -92,6 +92,7 @@ pub use erly_genserver_core::{CastReply, InfoReply};
 pub struct ServiceContext<'a> {
     host_op_tx: &'a RuntimeHostEffects,
     service_pid: &'a dreamvm_term::Pid,
+    terminal_effects: Option<&'a dreamvm_node_substrate::ResidentHostEffects>,
     _callback_scope: PhantomData<Rc<()>>,
 }
 
@@ -107,12 +108,19 @@ impl<'a> ServiceContext<'a> {
     fn new(router: &'a TypedReplyRouter) -> Self {
         Self {
             host_op_tx: &router.host_op_tx,
+            terminal_effects: None,
             service_pid: router
                 .service_pid
                 .as_ref()
                 .expect("typed callback context is bound before callbacks run"),
             _callback_scope: PhantomData,
         }
+    }
+
+    fn terminal(router: &'a TypedReplyRouter) -> Self {
+        let mut context = Self::new(router);
+        context.terminal_effects = router.terminal_effects.as_ref();
+        context
     }
 
     /// This service's BEAM pid.
@@ -284,6 +292,11 @@ impl<'a> ServiceContext<'a> {
     /// Returns [`ProcessEffectError::VmStopped`] after the VM closes its
     /// effect lane.
     pub fn cancel_timer(&mut self, timer: &DreamRef) -> Result<(), ProcessEffectError> {
+        if let Some(effects) = self.terminal_effects {
+            return effects
+                .cancel_hosted_callback_timer(timer.clone())
+                .map_err(|_| ProcessEffectError::VmStopped);
+        }
 
         self.host_op_tx
             .send_selected_native_timer_access(self.service_pid.clone(), timer.clone(), true, None)
@@ -501,6 +514,7 @@ struct TypedReplyRouter {
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     service_pid: Option<dreamvm_term::Pid>,
+    terminal_effects: Option<dreamvm_node_substrate::ResidentHostEffects>,
     /// Kept by the service state and its short-lived reply contexts. Deferred
     /// tasks hold only receivers, so dropping the service closes the channel
     /// and cancels every outstanding reply future even on a borrowed runtime.
@@ -516,6 +530,7 @@ impl TypedReplyRouter {
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
             service_pid: None,
+            terminal_effects: None,
             lifetime,
         }
     }
@@ -528,6 +543,7 @@ impl TypedReplyRouter {
             pid_gen: resident.pid_generator(),
             atom_table: resident.atom_table(),
             service_pid: None,
+            terminal_effects: None,
             lifetime,
         }
     }
@@ -1041,6 +1057,10 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
     type State = TypedState<T>;
 
     fn bind_pid(state: &mut Self::State, pid: &DreamPid) {
+        state.reply_router.terminal_effects = state
+            .reply_router
+            .host_op_tx
+            .capture_hosted_callback_effects(pid.clone());
         state.reply_router.service_pid = Some(pid.clone());
     }
 
@@ -1097,7 +1117,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
         reason: OwnedTerm,
         state: Self::State,
     ) {
-        let mut context = ServiceContext::new(&state.reply_router);
+        let mut context = ServiceContext::terminal(&state.reply_router);
         state.service.terminate(reason, &mut context);
     }
 

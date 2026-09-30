@@ -1349,7 +1349,7 @@ fn owned_binary_keeps_one_arc_backing_across_the_typed_call_path() {
     sched
         .host_op_sender()
         .send_selected_host_source(
-            caller.clone(),
+            pid.clone(),
             dreamvm_node_substrate::SendDest::LocalPid(pid),
             source,
         )

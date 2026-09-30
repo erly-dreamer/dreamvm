@@ -54368,6 +54368,40 @@ impl ProcessKernel {
             }
             return;
         }
+        self.access_selected_native_timer_admitted(owner, generation, timer_ref, cancel, ack);
+    }
+
+    /// Consume one timer cancellation beside the exact deferred close.
+    pub(crate) fn cancel_hosted_callback_timer(
+        &mut self,
+        owner: DreamPid,
+        generation: DirectoryGeneration,
+        timer_ref: DreamRef,
+    ) {
+        let Ok(Some(claim)) = claim_deferred_selected_owner_exit(&mut self.residents, &owner) else {
+            return;
+        };
+        let prepared = claim.prepared.as_ref().expect("a callback claim retains its close");
+        let PreparedTerminalAttachment::RustHost(host) = &prepared.prepared.attachment else {
+            return;
+        };
+        if !self.host_attachments.terminal_callback_matches(host, &owner, generation) {
+            return;
+        }
+        // Restoring the same close cannot admit a new generation. This lane
+        // remains on its owner thread through the timer operation below.
+        drop(claim);
+        self.access_selected_native_timer_admitted(owner, generation, timer_ref, true, None);
+    }
+
+    fn access_selected_native_timer_admitted(
+        &mut self,
+        owner: DreamPid,
+        generation: DirectoryGeneration,
+        timer_ref: DreamRef,
+        cancel: bool,
+        ack: Option<ProcessEffectAck>,
+    ) {
         let prepared_index = self
             .prepared_selected_native_timers
             .iter()
