@@ -12655,12 +12655,22 @@ mod tests {
         );
     }
 
+    fn selected_bounded_test_send(sched: &Scheduler, pid: &DreamPid, value: i64) -> dreamvm_node_substrate::HostOp {
+        let generation = sched.kernel.state().pid_directory_handle()
+            .directory_generation(pid).expect("the admitted sender has an exact directory generation");
+        dreamvm_node_substrate::HostOp::Resident {
+            subject: pid.clone(),
+            generation,
+            op: dreamvm_node_substrate::ResidentHostOp::SendSource {
+                dest: dreamvm_node_substrate::SendDest::LocalPid(pid.clone()),
+                source: dreamvm_node_substrate::SelectedHostSendSource::from_typed(value),
+            },
+        }
+    }
+
     /// Bounded external ingress executes through the ordinary scheduler pass.
     #[test]
     fn external_ingress_lane_drains_and_executes() {
-        use dreamvm_node_substrate::{HostOp, SendDest};
-        use dreamvm_term::Term as DreamTerm;
-
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
 
@@ -12668,11 +12678,7 @@ mod tests {
         // bounded producer half. `try_send` is under-capacity here, so it never
         // blocks the test thread.
         let tx = sched.host_op_bounded_sender();
-        tx.try_send(HostOp::Send {
-            from: pid.clone(),
-            dest: SendDest::LocalPid(pid.clone()),
-            msg: off(DreamTerm::int(42)),
-        })
+        tx.try_send(selected_bounded_test_send(&sched, &pid, 42))
         .expect("under-capacity send must not block");
 
         let _ = sched.run_one();
@@ -12684,6 +12690,8 @@ mod tests {
             1,
             "an op on the bounded external-ingress lane must drain + deliver like a first-party op"
         );
+        assert_eq!(sched.test_take_mailbox_message(&pid).unwrap()
+            .expect("the bounded payload arrives").as_portable_small(), Some(42));
     }
 
     /// Both `HostOp` lanes drain in a single `run_one` once external ingress is
@@ -12691,8 +12699,7 @@ mod tests {
     /// land after one pass, so neither lane starves the other.
     #[test]
     fn both_host_op_lanes_drain_in_one_pass() {
-        use dreamvm_node_substrate::{HostOp, SendDest};
-        use dreamvm_term::Term as DreamTerm;
+        use dreamvm_node_substrate::{SelectedHostSendSource, SendDest};
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let pid = spawn_waiting_pid(&mut sched);
@@ -12702,18 +12709,11 @@ mod tests {
         let first_party = sched.host_op_sender();
 
         first_party
-            .send(HostOp::Send {
-                from: pid.clone(),
-                dest: SendDest::LocalPid(pid.clone()),
-                msg: off(DreamTerm::int(1)),
-            })
-            .expect("scheduler holds the first-party receiver");
+            .send_selected_host_source(pid.clone(), SendDest::LocalPid(pid.clone()),
+                SelectedHostSendSource::from_typed(1_i64))
+            .unwrap_or_else(|_| panic!("the exact resident generation accepts its first-party send"));
         bounded
-            .try_send(HostOp::Send {
-                from: pid.clone(),
-                dest: SendDest::LocalPid(pid.clone()),
-                msg: off(DreamTerm::int(2)),
-            })
+            .try_send(selected_bounded_test_send(&sched, &pid, 2))
             .expect("under-capacity send must not block");
 
         let _ = sched.run_one();
@@ -12725,6 +12725,12 @@ mod tests {
             2,
             "one drain pass must service both the first-party and the external lane"
         );
+        let mut values = Vec::new();
+        while let Some(message) = sched.test_take_mailbox_message(&pid).unwrap() {
+            values.push(message.as_portable_small().expect("the payload is an immediate integer"));
+        }
+        values.sort_unstable();
+        assert_eq!(values, vec![1, 2], "each lane delivers its distinct payload exactly once");
     }
 
     /// The bounded external-ingress lane is capped at `EXTERNAL_INGRESS_BOUND`
@@ -12740,8 +12746,6 @@ mod tests {
     #[test]
     fn bounded_lane_is_capped_per_drain_pass() {
         use crate::process_kernel::EXTERNAL_INGRESS_BOUND;
-        use dreamvm_node_substrate::{HostOp, SendDest};
-        use dreamvm_term::Term as DreamTerm;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
 
@@ -12756,11 +12760,7 @@ mod tests {
         // Stuff cap + overflow ops onto the bounded lane.
         let overflow = 2usize;
         for n in 0..(EXTERNAL_INGRESS_BOUND + overflow) {
-            tx.try_send(HostOp::Send {
-                from: pid.clone(),
-                dest: SendDest::LocalPid(pid.clone()),
-                msg: off(DreamTerm::int(n as i64)),
-            })
+            tx.try_send(selected_bounded_test_send(&sched, &pid, n as i64))
             .expect("widened test buffer holds the whole burst");
         }
 
@@ -12791,8 +12791,6 @@ mod tests {
     /// the bound" a single extra op; the drain under test is the real one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn external_ingress_awaits_until_drained() {
-        use dreamvm_node_substrate::{HostOp, SendDest};
-        use dreamvm_term::Term as DreamTerm;
         use tokio::sync::mpsc::error::TrySendError;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
@@ -12802,11 +12800,7 @@ mod tests {
 
         let pid = spawn_waiting_pid(&mut sched);
 
-        let op = |n: i64| HostOp::Send {
-            from: pid.clone(),
-            dest: SendDest::LocalPid(pid.clone()),
-            msg: off(DreamTerm::int(n)),
-        };
+        let op = |n: i64| selected_bounded_test_send(&sched, &pid, n);
 
         // Fill the single buffer slot.
         tx.send(op(1)).await.expect("first send fits the buffer");
@@ -12849,6 +12843,12 @@ mod tests {
             2,
             "both accepted external-ingress ops must be delivered once drained"
         );
+        assert_eq!(sched.test_take_mailbox_message(&pid).unwrap()
+            .expect("the first accepted op arrives").as_portable_small(), Some(1));
+        assert_eq!(sched.test_take_mailbox_message(&pid).unwrap()
+            .expect("the resumed producer's op arrives").as_portable_small(), Some(3));
+        assert!(sched.test_take_mailbox_message(&pid).unwrap().is_none(),
+            "the rejected op cannot arrive");
     }
 
     fn publish_native_test_message(scheduler: &mut Scheduler, target: &DreamPid, value: i64) {
