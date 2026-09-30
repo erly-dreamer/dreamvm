@@ -15,11 +15,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall,
-    NativeCallBackend, NativeCallBackendRejection, NativeCallBrand, RegionTermRefPairVisitor,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallBackend,
+    NativeCallBackendRejection, NativeCallBrand, RegionTermRefPairVisitor,
     RegionTermRefVisitor, TermScope, TermScopeBackend,
 };
-use dreamvm_bif_traits::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::{GcRequest, ProcessBifContext, ProcessTable, ResidentOps, SpawnOpts};
 #[cfg(feature = "test-observability")]
@@ -33,6 +32,7 @@ const PEER_FIXTURE: &str = "selected_call_trace_peer";
 const EXPECTED: &str = "all_call_entries_before_body";
 
 fn selected_target_bif_table() -> BifTable {
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     for (module, function, arity) in [
@@ -62,50 +62,6 @@ fn selected_target_bif_table() -> BifTable {
     table
 }
 
-fn source_detach_bif_table() -> BifTable {
-    fn unexpected_fixture_bif<'call>(
-        call: &mut NativeCall<'call>,
-        _args: BifArgs<'call>,
-    ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-        call.raise(ExceptionSpec::Badarg)
-            .expect("the fixture-only selected terminal installs")
-    }
-
-    let mut table = selected_target_bif_table();
-    let missing = dreamvm_bif_erlang::CANONICAL_BIFS
-        .iter()
-        .copied()
-        .filter(|&(module, function, arity)| {
-            if matches!(
-                (module, function, arity),
-                ("erlang", "spawn", 3)
-                    | ("erlang", "monitor", 2)
-                    | ("erlang", "trace", 3)
-                    | ("erlang", "trace_pattern", 3)
-            ) {
-                return false;
-            }
-            let module = Atom::from_utf8(module.as_bytes()).expect("canonical module atom");
-            let function = Atom::from_utf8(function.as_bytes()).expect("canonical function atom");
-            table.resolve_bif(&module, &function, arity).is_none()
-        })
-        .map(|(module, function, arity)| BifRegistration {
-            module,
-            function,
-            arity,
-            cost_model: BifCostModel::Constant(1),
-            func: unexpected_fixture_bif,
-            cost_metadata: dreamvm_bif_traits::BifCostMetadata::legacy(),
-            capability: None,
-            visibility: BifVisibility::Public,
-            native_impl: env!("CARGO_PKG_NAME"),
-            origin: module_path!(),
-        })
-        .collect::<Vec<_>>();
-    table.extend_entries(missing);
-    table
-}
-
 fn function_body<'module>(
     module: &'module DreamModule,
     name: &str,
@@ -126,7 +82,7 @@ fn configured_source_detach_dream() -> (
     Scheduler,
     Arc<dreamvm_code_server::ActivatedExecutionModule>,
 ) {
-    let table = source_detach_bif_table();
+    let table = selected_target_bif_table();
     let self_gc_index = table
         .resolve_process_bif_index(
             &Atom::known("erts_internal"),
@@ -200,7 +156,13 @@ fn configured_source_detach_dream() -> (
         2,
         "the selected source oracle has only its self-GC marker and trace_pattern/3",
     );
+    let lists_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
+        .expect("parse pinned OTP lists fixture");
+    let lists = lower(&lists_repr, &table).expect("lower pinned OTP lists fixture");
     let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    scheduler
+        .activate_portable_module(Arc::new(lists))
+        .expect("activate pinned OTP lists dependency");
     scheduler
         .activate_portable_module(Arc::new(peer))
         .expect("activate exact selected call-trace peer owner");
@@ -221,7 +183,13 @@ fn configured_runtime_module() -> (
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse selected call-trace fixture");
     let module: DreamModule = lower(&repr, &target_table).expect("lower fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), source_detach_bif_table());
+    let lists_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
+        .expect("parse pinned OTP lists fixture");
+    let lists = lower(&lists_repr, &target_table).expect("lower pinned OTP lists fixture");
+    let mut scheduler = Scheduler::new(AtomTable::default(), target_table);
+    scheduler
+        .activate_portable_module(Arc::new(lists))
+        .expect("activate pinned OTP lists dependency");
     scheduler
         .activate_portable_module(Arc::new(peer))
         .expect("activate exact selected call-trace peer owner");
