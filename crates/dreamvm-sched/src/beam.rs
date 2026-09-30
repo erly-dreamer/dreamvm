@@ -6675,38 +6675,67 @@ mod tests {
     /// PendingSpawn, not Taskless, so frame work must remain parked.
     #[test]
     fn wake_for_signal_preserves_pending_spawn_introspection() {
-        use dreamvm_resources::cross_sched::{IntrospectItems, ResidentIntrospectReplyAck, ResidentIntrospectResult};
+        use dreamvm_resources::cross_sched::{
+            IntrospectItems, ResidentIntrospectReplyAck, ResidentIntrospectResult,
+        };
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
             .expect("real factorial fixture");
-        let module_ir = dreamvm_ir::lower(&repr, &BifTable::new()).expect("lower factorial fixture");
-        sched.activate_portable_module(Arc::new(module_ir)).expect("activate factorial");
+        let module_ir =
+            dreamvm_ir::lower(&repr, &BifTable::new()).expect("lower factorial fixture");
+        sched
+            .activate_portable_module(Arc::new(module_ir))
+            .expect("activate factorial");
         let module = sched.atom_table().intern("factorial").unwrap();
         let function = sched.atom_table().intern("fact").unwrap();
-        let child = sched.test_admit_pending_beam(
-            SpawnOpts::default(), dreamvm_process::SpawnIntent::Mfa {
-                module, function, args: vec![OwnedTerm::portable_small(0).unwrap()],
-            },
-        ).expect("pending BEAM child admission");
+        let child = sched
+            .test_admit_pending_beam(
+                SpawnOpts::default(),
+                dreamvm_process::SpawnIntent::Mfa {
+                    module,
+                    function,
+                    args: vec![OwnedTerm::portable_small(0).unwrap()],
+                },
+            )
+            .expect("pending BEAM child admission");
         let requester = sched.test_admit_resident(SpawnOpts::default());
         let (ack, mut wait) = ResidentIntrospectReplyAck::channel();
-        let reply = sched.kernel.state().prepare_resident_delivery_route(&requester)
-            .expect("requester route").expect("live requester")
-            .prepare_introspect_reply(ack).expect("prepared reply fence");
+        let reply = sched
+            .kernel
+            .state()
+            .prepare_resident_delivery_route(&requester)
+            .expect("requester route")
+            .expect("live requester")
+            .prepare_introspect_reply(ack)
+            .expect("prepared reply fence");
         assert!(sched.test_with_resident_ops(|residents| {
-            residents.push_pending_introspect(&child, dreamvm_process::PendingIntrospect {
-                items: IntrospectItems::CurrentFunction, reply, observed_status: None,
-            })
+            residents.push_pending_introspect(
+                &child,
+                dreamvm_process::PendingIntrospect {
+                    items: IntrospectItems::CurrentFunction,
+                    reply,
+                    observed_status: None,
+                },
+            )
         }));
         sched.wake_for_signal(child.clone());
         let mut context = Context::from_waker(Waker::noop());
-        assert!(matches!(std::pin::Pin::new(&mut wait).poll(&mut context), Poll::Pending),
-            "PendingSpawn wake cannot publish a frameless result");
-        assert!(sched.test_with_resident(&child, |process| !process.pending_introspect_is_empty())
-            .unwrap_or(false), "pending child retains its frame request");
+        assert!(
+            matches!(
+                std::pin::Pin::new(&mut wait).poll(&mut context),
+                Poll::Pending
+            ),
+            "PendingSpawn wake cannot publish a frameless result"
+        );
+        assert!(
+            sched
+                .test_with_resident(&child, |process| !process.pending_introspect_is_empty())
+                .unwrap_or(false),
+            "pending child retains its frame request"
+        );
         let mut snapshot = None;
         for _ in 0..16 {
             let _ = sched.run_one();
@@ -6719,8 +6748,10 @@ mod tests {
             panic!("activated task must publish a frame snapshot");
         };
         let snapshot = snapshot.into_owned().unwrap();
-        use dreamvm_term::{OwnedTermBoundedVisitEvent as Event, OwnedTermBoundedVisitor,
-            OwnedTermVisitCursor, OwnedTermVisitCursorProgress};
+        use dreamvm_term::{
+            OwnedTermBoundedVisitEvent as Event, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
+            OwnedTermVisitCursorProgress,
+        };
         struct Frame(usize);
         impl OwnedTermBoundedVisitor for Frame {
             type Error = core::convert::Infallible;
@@ -6734,7 +6765,10 @@ mod tests {
                     (5, Event::Small(1)) => true,
                     _ => false,
                 };
-                assert!(correct, "current_function must contain the exact factorial:fact/1 frame");
+                assert!(
+                    correct,
+                    "current_function must contain the exact factorial:fact/1 frame"
+                );
                 self.0 += 1;
                 Ok(())
             }
@@ -6742,10 +6776,15 @@ mod tests {
         let mut cursor = OwnedTermVisitCursor::new(snapshot);
         let mut frame = Frame(0);
         loop {
-            match cursor.resume(&mut frame, 1).unwrap_or_else(|_| panic!("frame snapshot projection")) {
+            match cursor
+                .resume(&mut frame, 1)
+                .unwrap_or_else(|_| panic!("frame snapshot projection"))
+            {
                 OwnedTermVisitCursorProgress::Pending { .. } => {}
                 OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
-                    cursor.reserve_work_capacity(required).unwrap_or_else(|_| panic!("frame cursor capacity"));
+                    cursor
+                        .reserve_work_capacity(required)
+                        .unwrap_or_else(|_| panic!("frame cursor capacity"));
                 }
                 OwnedTermVisitCursorProgress::Ready { .. } => break,
             }
@@ -7332,7 +7371,10 @@ mod tests {
         struct IdleHost;
 
         impl dreamvm_rust_process::RustProcess for IdleHost {
-            fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            fn handle_message_owned(
+                &mut self,
+                _msg: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
                 Vec::new()
             }
         }
@@ -7551,7 +7593,10 @@ mod tests {
 
         struct Idle;
         impl RustProcess for Idle {
-            fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+            fn handle_message_owned(
+                &mut self,
+                _msg: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
                 Vec::new()
             }
         }
@@ -7712,7 +7757,10 @@ mod tests {
     struct PanickingRustHost;
 
     impl dreamvm_rust_process::RustProcess for PanickingRustHost {
-        fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        fn handle_message_owned(
+            &mut self,
+            _msg: dreamvm_term::OwnedTerm,
+        ) -> Vec<dreamvm_term::OwnedTerm> {
             panic!("scheduler-driven Rust host failed")
         }
     }
@@ -7732,7 +7780,7 @@ mod tests {
         let (down_tx, down_rx) = mpsc::channel();
         let resource =
             Resource::new_owned(PortOwnerProbe(down_tx), &owner).expect("track native host owner");
-        sched.test_with_resident_ops(|residents| residents.send(&pid, Term::from(1_i64)));
+        publish_native_test_message(&mut sched, &pid, 1);
 
         let _ = sched.run_one();
 
@@ -12736,8 +12784,23 @@ mod tests {
         );
     }
 
+    fn publish_native_test_message(scheduler: &mut Scheduler, target: &DreamPid, value: i64) {
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(value)?;
+            builder.select_result(value)
+        })
+        .expect("the native fixture prepares its immediate message");
+        assert!(
+            scheduler
+                .kernel
+                .publish_selected_message_build_plan(target, plan, true)
+                .expect("the selected native mailbox publication succeeds")
+                .is_some()
+        );
+    }
+
     /// An installed supervised host has its resident mailbox flushed
-    /// through `handle_message` once per `run_one`.
+    /// through `handle_message_owned` once per `run_one`.
     ///
     /// This is the generic seam the `file_server_2` boot relies on: without the
     /// per-slot `drive_rust_hosts`, a `'$gen_call'` envelope a caller enqueued
@@ -12757,7 +12820,10 @@ mod tests {
             observed_pid: Arc<Mutex<Option<dreamvm_term::Pid>>>,
         }
         impl RustProcess for Recorder {
-            fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+            fn handle_message_owned(
+                &mut self,
+                _msg: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
                 self.seen.fetch_add(1, Ordering::SeqCst);
                 *self.observed_pid.lock().expect("pid observation lock") =
                     dreamvm_resources::async_bif::current_pid();
@@ -12784,17 +12850,15 @@ mod tests {
 
         // Enqueue two messages into the host's mailbox (what a caller's send
         // does after resolving the host's registered name).
-        sched.test_with_resident_ops(|residents| {
-            assert!(residents.send(&host_pid, dreamvm_term::Term::int(1)));
-            assert!(residents.send(&host_pid, dreamvm_term::Term::int(2)));
-        });
+        publish_native_test_message(&mut sched, &host_pid, 1);
+        publish_native_test_message(&mut sched, &host_pid, 2);
 
         let _ = sched.run_one();
 
         assert_eq!(
             seen.load(Ordering::SeqCst),
             2,
-            "drive_rust_hosts must flush all queued mailbox messages through handle_message"
+            "drive_rust_hosts must flush all queued mailbox messages through handle_message_owned"
         );
         assert_eq!(
             observed_pid.lock().expect("pid observation lock").as_ref(),
@@ -12824,7 +12888,10 @@ mod tests {
         /// Consumes each message; the reduction cost is one-per-message.
         struct Sink;
         impl RustProcess for Sink {
-            fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+            fn handle_message_owned(
+                &mut self,
+                _msg: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
                 Vec::new()
             }
         }
@@ -12837,11 +12904,9 @@ mod tests {
             )
             .expect("test process capacity");
 
-        sched.test_with_resident_ops(|residents| {
-            for n in 0..3 {
-                assert!(residents.send(&host_pid, dreamvm_term::Term::int(n)));
-            }
-        });
+        for n in 0..3 {
+            publish_native_test_message(&mut sched, &host_pid, n);
+        }
 
         let _ = sched.run_one();
 
@@ -12882,13 +12947,19 @@ mod tests {
 
         struct Alpha;
         impl RustProcess for Alpha {
-            fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+            fn handle_message_owned(
+                &mut self,
+                _msg: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
                 Vec::new()
             }
         }
         struct Beta;
         impl RustProcess for Beta {
-            fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+            fn handle_message_owned(
+                &mut self,
+                _msg: dreamvm_term::OwnedTerm,
+            ) -> Vec<dreamvm_term::OwnedTerm> {
                 Vec::new()
             }
         }
@@ -12908,11 +12979,9 @@ mod tests {
             .expect("test process capacity");
 
         // Alpha gets one message, Beta gets two.
-        sched.test_with_resident_ops(|residents| {
-            assert!(residents.send(&alpha_pid, dreamvm_term::Term::int(1)));
-            assert!(residents.send(&beta_pid, dreamvm_term::Term::int(1)));
-            assert!(residents.send(&beta_pid, dreamvm_term::Term::int(2)));
-        });
+        publish_native_test_message(&mut sched, &alpha_pid, 1);
+        publish_native_test_message(&mut sched, &beta_pid, 1);
+        publish_native_test_message(&mut sched, &beta_pid, 2);
 
         let _ = sched.run_one();
 

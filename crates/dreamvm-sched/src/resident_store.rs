@@ -10367,15 +10367,15 @@ mod tests {
             .store
             .nominate_pending_service(&pid, 3, 30)
             .expect("taskless Service nomination");
+        let owner_exit = fixture.store
+            .prepare_pending_pid(&pid, PendingResidentKind::OwnerExit)
+            .expect("owner-exit capacity was reserved at admission");
         let mut lease = fixture
             .store
             .lease_pid(&pid)
             .expect("coherent suspended resident")
             .expect("suspended resident remains live");
         lease.process_mut().status = ProcessStatus::Suspended;
-        let owner_exit = lease
-            .prepare_pending_pid(&pid, PendingResidentKind::OwnerExit)
-            .expect("owner-exit capacity was reserved at admission");
         lease.commit_pending(owner_exit);
         lease.finish_parked();
 
