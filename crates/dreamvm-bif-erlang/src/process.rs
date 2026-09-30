@@ -297,6 +297,54 @@ fn bif_self_selected<'call>(
     }
 }
 
+/// Report the running interpreter's compiled build capabilities.
+///
+/// For example, `erlang:system_info(debug_compiled)` reports whether runtime
+/// invariant assertions are compiled into the interpreter, including custom
+/// Cargo profiles that configure assertions independently of optimization.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "system_info", arity = 1, cost = 1, wants_process = true)]
+fn bif_system_info_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_process::process_bif::SelectedSystemInfoBuildQuery as Query;
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    let query = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(key))) => match key.as_str() {
+            "build_type" => Query::BuildType,
+            "emu_type" => Query::EmulatorType,
+            "emu_flavor" => Query::EmulatorFlavor,
+            "debug_compiled" => Query::DebugCompiled,
+            "lock_checking" => Query::LockChecking,
+            // The generic and VM-owned reader is unfinished. This producer is
+            // extended in place when that authority is closed; no raw fallback.
+            _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        },
+        Ok(Ok(None)) => {
+            let exception = match args.with_term_ref(0, |value| value.tuple_arity()) {
+                Ok(Ok(Some(_))) => ExceptionSpec::RustPanic,
+                Ok(Ok(None)) => ExceptionSpec::Badarg,
+                _ => ExceptionSpec::RustPanic,
+            };
+            return selected_process_observation_raise(call, exception);
+        }
+        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let outcome = call.return_atom(args, Atom::known("ok")).unwrap_or_else(|_| {
+        selected_process_observation_raise(call, ExceptionSpec::SystemLimit)
+    });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process.select_system_info_build(query)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
+
 // ---------------------------------------------------------------------------
 // erlang:node/0
 // ---------------------------------------------------------------------------

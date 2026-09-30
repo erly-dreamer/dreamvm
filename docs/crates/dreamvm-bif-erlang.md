@@ -36,6 +36,21 @@ heap. The list includes sibling-owned processes and has unspecified order.
 The owning-Term callback is absent. OTP `bif.c::processes_0` delegates to the
 node-wide process table under the same contract.
 
+The selected `system_info/1` producer admits the static build-capability keys
+`build_type`, `emu_type`, `emu_flavor`, `debug_compiled`, and `lock_checking`.
+A closed rootless query effect reaches the running interpreter owner, which
+prepares and installs the exact atom result in the caller before advancing.
+Build assertions are read from the interpreter crate, including custom Cargo
+profiles. The replaced owning-Term match arms and direct tests are absent;
+the existing canonical emulator CLI probe exercises all these keys through
+real BEAM execution. OTP `erl_bif_info.c::system_info_1` defines their meaning.
+
+The generic and VM-owned `system_info/1` reader remains unfinished in the
+selected composition. Its valid atom and tuple query forms fail explicitly
+until the same producer is extended to close that reader. This bounded static
+family is not evidence of complete `system_info/1` compatibility, and has no
+raw fallback or alternative information store.
+
 ## Dispatch model
 
 There are three execution shapes:
@@ -1572,6 +1587,14 @@ token changes. Invalid input does not materialize a token. Serial setters use
 OTP's signed sixty-bit small range, and independently enabled timestamp flags
 remain independent in token reads and the unchanged wire tuple. Clearing the
 whole token preserves its stamped full unsigned process counters.
+Selected `seq_trace_print/{1,2}` advances that same prepared token authority
+whenever an active token satisfies the optional exact arbitrary-label match.
+Its true return and counter advance do not depend on the print flag or tracer
+presence. A disabled print flag suppresses output only. Message and label
+detach through one existing ordered cohort under the complete running root
+inventory. The existing sequential event recipe carries a closed receive or
+print target, uses nil for print, and retains its exact reset stamp through
+retry and final publication. No alternate token or renderer is introduced.
 
 The selected `system_flag/2` provider validates lexical values and sends one
 rootless `SelectedSystemFlag` request to the active scheduler. The canonical

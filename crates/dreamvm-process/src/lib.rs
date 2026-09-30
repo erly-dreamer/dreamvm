@@ -303,7 +303,7 @@ pub use process::{ProcessHeapObservation, ProcessRareState};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use process::{
-    ResidentIoReply, SelectedPendingReceiveTrace, SelectedPendingSystemTask,
+    PreparedResidentSeqTraceSend, ResidentIoReply, SelectedPendingReceiveTrace, SelectedPendingSystemTask,
     SelectedProcessInfoSeqTraceSnapshot, SelectedTasklessIntrospectSourcePartition,
 };
 #[cfg(feature = "term-heap-kernel-migration")]

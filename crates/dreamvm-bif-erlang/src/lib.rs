@@ -218,6 +218,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
         seq_trace::bif_seq_trace_2_selected_shim as *const (),
         seq_trace::bif_seq_trace_info_1_selected_shim as *const (),
+        seq_trace::bif_seq_trace_print_1_selected_shim as *const (),
+        seq_trace::bif_seq_trace_print_2_selected_shim as *const (),
         binary_mod::bif_binary_compile_pattern_1_selected_shim as *const (),
         process::bif_processes_iterator_0_selected_shim as *const (),
         binary_mod::bif_binary_copy_1_selected_shim as *const (),

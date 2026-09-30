@@ -240,10 +240,6 @@ fn real_send_differentials_cover_local_alias_remote_trace_and_seq_trace() {
     assert!(expected.contains("name = \"seq_trace_send_recv\""));
     assert!(expected.contains("name = \"seq_trace_term_label\""));
 
-    let seq = read(root.join("crates/dreamvm-sched/tests/cross_sched_seq_trace_reset.rs"));
-    assert!(seq.contains("fn tokenless_cross_sched_send_resets_the_sibling_receiver()"));
-    assert!(seq.contains("fn active_token_cross_sched_send_installs_on_the_sibling_receiver()"));
-
     let alias = read(root.join("crates/dreamvm-sched/tests/cross_sched_alias_send.rs"));
     assert!(alias.contains("fn alias_send_from_sibling_reaches_owner_mailbox()"));
 

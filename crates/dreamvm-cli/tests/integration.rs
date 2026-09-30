@@ -1185,13 +1185,17 @@ fn namespaced_erl_accepts_its_canonical_emulator_selection() {
             "smp",
             "-noshell",
             "-eval",
-            "io:format(\"emu=~p~n\", [{erlang:system_info(emu_type), erlang:system_info(emu_flavor)}]), halt().",
+            "io:format(\"emu=~p~n\", [{erlang:system_info(emu_type), erlang:system_info(emu_flavor)}]), io:format(\"build=~p~n\", [{erlang:system_info(build_type), erlang:system_info(debug_compiled), erlang:system_info(lock_checking)}]), halt().",
         ])
         .timeout(std::time::Duration::from_secs(60))
         .assert()
         .success()
         .stdout(predicate::str::contains(format!(
             "emu={{{emu_type},emu}}"
+        )))
+        .stdout(predicate::str::contains(format!(
+            "build={{{emu_type},{},false}}",
+            if emu_type == "debug" { "true" } else { "false" },
         )))
         .stderr(predicate::str::is_empty());
 }

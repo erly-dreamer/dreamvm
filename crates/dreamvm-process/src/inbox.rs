@@ -1493,16 +1493,22 @@ pub struct ResidentExitTraceRecipe {
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
 
-/// Destination-built sequential-trace receive event.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResidentSeqTraceEventTarget {
+    Receive(dreamvm_term::Pid),
+    Print,
+}
+
+/// Destination-built sequential-trace receive or print event.
 ///
-/// The removed native mailbox message and arbitrary token label remain two
-/// immutable named owners until the tracer scheduler installs the canonical
-/// `{seq_trace, Label, {receive, {Lastcnt, Serial}, Sender, Receiver, Msg}}`
-/// event, optionally followed by its timestamp. The recipe never retains a
-/// resident word or mailbox token.
+/// The arbitrary message and token label remain two immutable named owners
+/// until the tracer installs the canonical event. Receive events carry their
+/// destination PID; print events carry nil. Retries preserve the timestamp,
+/// serial metadata, and exact VM reset stamp without a resident word.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-#[must_use = "a sequential-trace receive recipe must prepare, stage, or retire"]
+#[must_use = "a sequential-trace event recipe must prepare, stage, or retire"]
 pub struct ResidentSeqTraceReceiveRecipe {
     generation: Option<crate::SeqTraceGenerationStamp>,
     message: OwnedTerm,
@@ -1510,7 +1516,7 @@ pub struct ResidentSeqTraceReceiveRecipe {
     last_count: i64,
     serial: i64,
     sender: Option<dreamvm_term::Pid>,
-    receiver: dreamvm_term::Pid,
+    receiver: ResidentSeqTraceEventTarget,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
 
@@ -2107,7 +2113,29 @@ impl ResidentSeqTraceReceiveRecipe {
             last_count,
             serial,
             sender,
-            receiver,
+            receiver: ResidentSeqTraceEventTarget::Receive(receiver),
+            timestamp,
+        }
+    }
+
+    /// Bind unrestricted message and label roots to a print event with nil receiver.
+    #[doc(hidden)]
+    pub fn new_print(
+        message: OwnedTerm,
+        label: OwnedTerm,
+        last_count: i64,
+        serial: i64,
+        sender: dreamvm_term::Pid,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            generation: None,
+            message,
+            label,
+            last_count,
+            serial,
+            sender: Some(sender),
+            receiver: ResidentSeqTraceEventTarget::Print,
             timestamp,
         }
     }
@@ -2121,7 +2149,7 @@ impl ResidentSeqTraceReceiveRecipe {
             i64,
             i64,
             Option<dreamvm_term::Pid>,
-            dreamvm_term::Pid,
+            ResidentSeqTraceEventTarget,
             dreamvm_trace::message::TraceTimestampSnapshot,
         ),
         ResidentSeqTraceReceivePlanPreparationFailure,
@@ -2142,7 +2170,10 @@ impl ResidentSeqTraceReceiveRecipe {
                     .get(1)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
-            let receive = builder.atom(erly_symbols::Atom::known("receive"))?;
+            let operation = builder.atom(erly_symbols::Atom::known(match &plan_receiver {
+                ResidentSeqTraceEventTarget::Receive(_) => "receive",
+                ResidentSeqTraceEventTarget::Print => "print",
+            }))?;
             let last_count = builder.signed_integer(last_count)?;
             let serial = builder.signed_integer(serial)?;
             let counters = builder.tuple(&[last_count, serial])?;
@@ -2150,13 +2181,16 @@ impl ResidentSeqTraceReceiveRecipe {
                 Some(sender) => builder.pid(sender)?,
                 None => builder.atom(erly_symbols::Atom::known("undefined"))?,
             };
-            let receiver = builder.pid(plan_receiver)?;
+            let receiver = match plan_receiver {
+                ResidentSeqTraceEventTarget::Receive(receiver) => builder.pid(receiver)?,
+                ResidentSeqTraceEventTarget::Print => builder.nil()?,
+            };
             let message = builder.existing(
                 roots
                     .get(0)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
-            let info = builder.tuple(&[receive, counters, sender, receiver, message])?;
+            let info = builder.tuple(&[operation, counters, sender, receiver, message])?;
             let event = match timestamp {
                 TraceTimestampSnapshot::None => builder.tuple(&[seq_trace, label, info])?,
                 TraceTimestampSnapshot::Now {
@@ -2213,7 +2247,7 @@ impl ResidentSeqTraceReceiveRecipe {
         last_count: i64,
         serial: i64,
         sender: Option<dreamvm_term::Pid>,
-        receiver: dreamvm_term::Pid,
+        receiver: ResidentSeqTraceEventTarget,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         let mut roots = roots.into_iter();
@@ -4813,7 +4847,7 @@ pub struct PrevalidatedResidentSeqTraceReceivePublication {
     last_count: i64,
     serial: i64,
     sender: Option<dreamvm_term::Pid>,
-    receiver: dreamvm_term::Pid,
+    receiver: ResidentSeqTraceEventTarget,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     output: ExecutionWord,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
@@ -14389,7 +14423,7 @@ mod migration_tests {
         assert_eq!(last_count, 37);
         assert_eq!(serial, 38);
         assert_eq!(observed_sender, Some(sender));
-        assert_eq!(observed_receiver, receiver);
+        assert_eq!(observed_receiver, ResidentSeqTraceEventTarget::Receive(receiver));
         assert_eq!(timestamp, TraceTimestampSnapshot::Monotonic(9));
     }
 

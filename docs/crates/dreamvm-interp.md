@@ -267,7 +267,13 @@ build. Rust's `debug_assertions` setting is DREAM's equivalent of ERTS DEBUG:
 it controls `system_info(debug_compiled)` and selects `debug` rather than `opt`
 for `build_type` and `emu_type`. Reading the capability itself remains correct
 for custom Cargo profiles that configure assertions independently of
-optimization.
+optimization. The selected ProcessBIF producer forwards these scalar queries
+through one rootless build-query effect. The running owner installs the atom
+under the exact call terminal; the old owning-Term build-capability arms are
+removed. `emu_flavor` reports `emu` for the running interpreter, and the
+canonical emulator CLI probe covers the complete static family. Generic and
+VM-owned system-info queries remain an explicit integration gap until their
+reader joins this same producer.
 
 VM-specific state must arrive through this context or an explicit `Arc`.
 Independent VMs must not discover one another through a process-global cache.

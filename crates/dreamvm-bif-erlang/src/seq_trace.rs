@@ -19,14 +19,17 @@
 //! the process counters. A later setter uses the retained last count when
 //! creating its new token.
 //!
+//! Print calls return true and advance an active token even with printing
+//! disabled or no system tracer. The print flag controls event emission.
+//! The two-argument form uses exact arbitrary-label equality; a mismatch
+//! returns false without advancing the counter.
+//!
 //! Message sends advance the unsigned process counter and expose its signed
 //! sixty-bit value in the token. A receiving process installs the message's
 //! token, including its arbitrary label. Distribution carries the standard
 //! `{Flags,Label,Serial,Sender,LastCnt}` tuple on the traced message opcodes;
 //! private reset stamps do not change that tuple.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{MsgToken, SeqTraceToken};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -40,9 +43,6 @@ use dreamvm_term::Pid;
 use dreamvm_term::{ReprView, Term};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_bif_macro::bif;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::vm_registries::VmRegistries;
@@ -68,7 +68,9 @@ fn selected_projection<T>(
     result: Result<T, dreamvm_term::RegionSetTermProjectionRejection>,
 ) -> Result<T, dreamvm_bif_traits::ExceptionSpec> {
     result.map_err(|error| match error {
-        dreamvm_term::RegionSetTermProjectionRejection::Allocation => dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+            dreamvm_bif_traits::ExceptionSpec::SystemLimit
+        }
         _ => dreamvm_bif_traits::ExceptionSpec::RustPanic,
     })
 }
@@ -88,8 +90,7 @@ fn selected_operation(
     let name = args
         .with_term_ref(0, |value| value.as_atom())
         .map_err(|_| ExceptionSpec::RustPanic)?;
-    let name = selected_projection(name)?
-        .ok_or(ExceptionSpec::Badarg)?;
+    let name = selected_projection(name)?.ok_or(ExceptionSpec::Badarg)?;
     if !write {
         return Ok(Operation::Info(match name.as_str() {
             "label" => Item::Label,
@@ -119,8 +120,7 @@ fn selected_operation(
             }
             name => {
                 let flag = selected_flag(name).ok_or(ExceptionSpec::Badarg)?;
-                let atom = selected_projection(value.as_atom())?
-                    .ok_or(ExceptionSpec::Badarg)?;
+                let atom = selected_projection(value.as_atom())?.ok_or(ExceptionSpec::Badarg)?;
                 let value = match atom.as_str() {
                     "true" => true,
                     "false" => false,
@@ -202,6 +202,74 @@ pub fn bif_seq_trace_info_1_selected<'call>(
     selected_token_call(call, args, process, false)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_print_call<'call>(
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+    matched: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let outcome = call
+        .return_atom(args, erly_symbols::Atom::known("ok"))
+        .unwrap_or_else(|_| {
+            call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+                .expect("print retains its exception seat")
+        });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_seq_trace(
+                dreamvm_process::process_bif::SelectedSeqTraceOperation::Print {
+                    match_label_argument: matched.then_some(0),
+                    message_argument: usize::from(matched),
+                },
+            )
+            .expect("one print operation per direct call");
+    }
+    outcome
+}
+
+/// Advance an active sequential token and print an arbitrary term.
+///
+/// Returns true whenever a token exists, even if its print flag is disabled
+/// or no system tracer is installed. Without a token, returns false.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "seq_trace_print",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_seq_trace_print_1_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_print_call(call, args, process, false)
+}
+
+/// Print only when the arbitrary label equals the current label with `=:=`.
+///
+/// A mismatch returns false and preserves the serial. A match advances the
+/// serial and returns true; the print flag controls event emission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "seq_trace_print",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_seq_trace_print_2_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_print_call(call, args, process, true)
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"))
@@ -212,131 +280,10 @@ fn nil() -> Term {
     Term::nil()
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn bool_term(b: bool) -> Term {
-    atom(if b { "true" } else { "false" })
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn local_pid_key(pid: &Pid, table: &dreamvm_process::ResidentOps<'_>) -> Option<Pid> {
-    pid.local_parts(table.identity_domain())?;
-    Some(pid.clone())
-}
-
 /// Encode a `serial` value as `{Prev, Curr}` tuple.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn serial_tuple(prev: i64, curr: i64) -> Term {
     Term::tuple(vec![Term::int(prev), Term::int(curr)])
-}
-
-/// `erlang:seq_trace_print/1(Term)` -- emit a print event with `Term` to
-/// the seq_trace destination. Returns `true` if any print was emitted,
-/// `false` if the calling process has no token or the print flag is off.
-///
-/// At v0.6 the destination wiring is not implemented; the return tracks
-/// whether the print *would* have fired (token set + print flag enabled).
-///
-/// OTP source: `bif.c::seq_trace_print_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "seq_trace_print",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_seq_trace_print_1(
-    caller: &Pid,
-    term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    Ok(bool_term(do_seq_trace_print(table, caller, None, term)))
-}
-
-/// `erlang:seq_trace_print/2(Label, Term)` -- only emit if the calling
-/// process's seq_trace label matches `Label`. Same fire-tracking semantics
-/// as `/1`.
-///
-/// OTP source: `bif.c::seq_trace_print_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "seq_trace_print",
-    arity = 2,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_seq_trace_print_2(
-    caller: &Pid,
-    label: Term,
-    term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // OTP `seq_trace_print_2` does NOT type-check the Label arg: it checks
-    // `have_no_seqtrace` first (-> false), then `EQ(Label, token_label)`. Any
-    // term is a valid Label and a mismatch is `false`, never badarg. The label
-    // is compared with `=:=`, which is exactly DREAM's `Term: Eq`.
-    Ok(bool_term(do_seq_trace_print(
-        table,
-        caller,
-        Some(label),
-        term,
-    )))
-}
-
-/// Shared body for `seq_trace_print/{1,2}`: advance the caller's serial, emit a
-/// PRINT event to the system seq tracer, and return whether the print fired.
-///
-/// `match_label` is `None` for the `/1` form (always fires when the token's
-/// `print` flag is set) and `Some(L)` for `/2` (fires only when the token's
-/// label equals `L`).
-///
-/// OTP source: `bif.c::seq_trace_print_1` / `seq_trace_print_2` -- both do
-/// `if (have_no_seqtrace(token)) return false;` then (for `/2`) the label
-/// check, then `seq_trace_update_serial(p)` + `seq_trace_output(token, Msg,
-/// SEQ_TRACE_PRINT, NIL, p)`, returning `true`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn do_seq_trace_print(
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    pid: &Pid,
-    match_label: Option<Term>,
-    msg: Term,
-) -> bool {
-    let Some(pid_key) = local_pid_key(pid, table) else {
-        return false;
-    };
-    // Snapshot whether the print would fire and advance the serial in one
-    // borrow, then emit with the (cloned) updated token.
-    let token = {
-        let Some(token) = table.seq_trace_token(&pid_key) else {
-            return false;
-        };
-        if !token.print {
-            return false;
-        }
-        // `/2`: fire only when the token's label is `=:=` the requested label
-        // (OTP's `EQ`); `Term: Eq` is `=:=`.
-        if let Some(want) = &match_label
-            && token.label != *want
-        {
-            return false;
-        }
-        // OTP: `seq_trace_update_serial(p)` runs before `seq_trace_output`.
-        // It also stamps the caller as the token's sender.
-        table
-            .advance_seq_trace_for_send(&pid_key)
-            .expect("the checked seq-trace token remains installed")
-    };
-    // OTP passes NIL as the receiver for a PRINT event.
-    emit_seq_trace_event(
-        table,
-        SeqTraceType::Print,
-        &token,
-        Term::pid(pid.clone()),
-        nil(),
-        msg,
-    );
-    true
 }
 
 // ===========================================================================
@@ -453,6 +400,40 @@ fn selected_timestamp_type(flags: i64) -> u32 {
     } else {
         0
     }
+}
+
+/// Select print output against the exact VM while preserving both arbitrary roots.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn prepare_selected_print_event(
+    sender: &Pid,
+    tracer: Pid,
+    message: OwnedTerm,
+    label: OwnedTerm,
+    metadata: &dreamvm_process::inbox::ResidentSeqTraceMetadata,
+    generation: Option<dreamvm_process::SeqTraceGenerationStamp>,
+) -> Option<(Pid, ResidentSeqTraceReceiveRecipe)> {
+    if generation.as_ref().is_some_and(|stamp| !stamp.is_current())
+        || !metadata.selected_flag(dreamvm_process::SeqTraceFlag::Print)
+    {
+        return None;
+    }
+    let (last_count, serial) = metadata.selected_serial_pair();
+    let timestamp = dreamvm_trace::message::snapshot_timestamp(selected_timestamp_type(
+        metadata.selected_flag_bits(),
+    ));
+    Some((
+        tracer,
+        ResidentSeqTraceReceiveRecipe::new_print(
+            message,
+            label,
+            last_count,
+            serial,
+            sender.clone(),
+            timestamp,
+        )
+        .with_generation(generation),
+    ))
 }
 
 /// Select one native receive event against an explicit VM and retain its two

@@ -5139,7 +5139,9 @@ pub(crate) struct PreparedResidentSeqTraceExit {
 
 /// One selected send token prepared without advancing process state.
 #[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) struct PreparedResidentSeqTraceSend {
+#[doc(hidden)]
+#[must_use = "a prepared token must commit or retire before its caller resumes"]
+pub struct PreparedResidentSeqTraceSend {
     token: ResidentSeqTraceToken,
     clock: u64,
 }
@@ -5149,6 +5151,18 @@ impl PreparedResidentSeqTraceSend {
     pub(crate) fn fanout_parts(&self) -> (ExecutionWord, crate::inbox::ResidentSeqTraceMetadata) {
         self.token.fanout_parts()
     }
+    /// Copy the prepared token's scalar metadata without exposing its label word.
+    #[doc(hidden)]
+    pub fn selected_metadata(&self) -> crate::inbox::ResidentSeqTraceMetadata {
+        self.token.fanout_parts().1
+    }
+
+    /// Retain the exact reset stamp through final trace-event publication.
+    #[doc(hidden)]
+    pub fn event_generation(&self) -> Option<crate::SeqTraceGenerationStamp> {
+        self.token.fanout_parts().1.generation_stamp()
+    }
+
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5971,6 +5985,34 @@ impl Process {
         self.rare_mut().seq_trace_counter_generation = prepared.token.fanout_parts().1.generation_stamp();
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
+    }
+
+    /// Prepare print serial state without advancing the caller's counters.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_seq_trace_print(&self) -> Option<PreparedResidentSeqTraceSend> {
+        self.prepare_resident_seq_trace_for_bounded_send()
+    }
+
+    /// Detach authored message and prepared label through one validated source cohort.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn detach_selected_seq_trace_print_roles(
+        &self,
+        prepared: &PreparedResidentSeqTraceSend,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        message: ExecutionWord,
+    ) -> Result<dreamvm_term::OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>
+    {
+        scope.detach_owned_term_cohort(lease, &[message, prepared.token.fanout_parts().0])
+    }
+
+    /// Commit the admitted print serial through the canonical send-token state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_seq_trace_print(&mut self, prepared: PreparedResidentSeqTraceSend) {
+        self.commit_resident_seq_trace_for_bounded_send(prepared);
     }
 
     /// Reserve one fresh process-owned bounded send-detach generation.

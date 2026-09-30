@@ -827,22 +827,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             }
         }
 
-        // `build_type` / `emu_type` -- the runtime build variant. A default
-        // build returns the atom `opt`; DEBUG/asan/valgrind/... builds return
-        // their respective tags. Rust's `debug_assertions` is DREAM's DEBUG
-        // instrumentation switch, including when a custom Cargo profile sets
-        // it independently of optimization. `crashdump_viewer` and recon read
-        // these keys for their build banners.
-        // OTP source: `erl_bif_info.c:2799-2822` (`am_build_type`/`am_emu_type`
-        // both map to `am_debug` under DEBUG and `am_opt` by default).
-        "build_type" | "emu_type" => Some(atom(compiled_emulator_type())),
-
-        // `emu_flavor` -- `jit` under BEAMASM, else `emu`. The shipped `dreamvm`
-        // binary runs the interpreter dispatch loop (the Cranelift JIT is an
-        // opt-in path, not the BEAMASM whole-module JIT), so `emu` is the
-        // faithful answer. OTP source: `erl_bif_info.c:2824-2831`.
-        "emu_flavor" => Some(atom("emu")),
-
         // `driver_version` -- the driver ABI version as a charlist
         // `"MAJOR.MINOR"`. OTP source: `erl_bif_info.c:3235-3241`.
         "driver_version" => Some(charlist_from_str(DRIVER_VERSION)),
@@ -1043,27 +1027,6 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // returns `true` when built with `--enable-lock-count`, otherwise `false`.
         // DREAM has no lock-level counters; return `false` (the "not compiled in" value).
         "lock_counting" => Some(atom("false")),
-
-        // `lock_checking` reports whether the runtime was built with the ERTS
-        // lock-order checker. DREAM has no corresponding instrumented build.
-        // OTP source: `erl_bif_info.c::system_info_1`, where this is true only
-        // under `ERTS_ENABLE_LOCK_CHECK`.
-        "lock_checking" => Some(atom("false")),
-
-        // `debug_compiled` reports whether runtime invariant instrumentation
-        // is compiled in. OTP gates this with DEBUG; DREAM gates the
-        // corresponding Rust assertions with `debug_assertions`. Cargo permits
-        // this setting independently of optimization. Query the capability
-        // itself instead of inferring it from a profile name.
-        //
-        // OTP suites use this as a capability guard. For example,
-        // `dets_SUITE:feasible/0` excludes timing-sensitive work when either
-        // this key or `lock_checking` is true.
-        "debug_compiled" => Some(atom(if cfg!(debug_assertions) {
-            "true"
-        } else {
-            "false"
-        })),
 
         // `microstate_accounting` -- thread-level microstate breakdown.
         // Not implemented. OTP returns `undefined` when msacc is disabled
@@ -3048,56 +3011,6 @@ mod tests {
                 _ => return None,
             }
         }
-    }
-
-    #[test]
-    fn build_type_matches_debug_instrumentation() {
-        // OTP erl_bif_info.c:2799-2822 reports `debug` under DEBUG and `opt`
-        // otherwise. DREAM's corresponding instrumentation switch is Rust's
-        // independently configurable `debug_assertions` capability.
-        let expected = super::compiled_emulator_type();
-        for key in ["build_type", "emu_type"] {
-            let t = si(key).unwrap_or_else(|| panic!("system_info({key}) must be Some"));
-            let ReprView::Atom(a) = t.view() else {
-                panic!("system_info({key}) must be an atom, got {t:?}");
-            };
-            assert_eq!(
-                a.atom().as_str(),
-                expected,
-                "system_info({key}) must describe this build's instrumentation"
-            );
-        }
-    }
-
-    #[test]
-    fn build_capability_guards_match_compiled_in_instrumentation() {
-        let expected_debug = if cfg!(debug_assertions) {
-            "true"
-        } else {
-            "false"
-        };
-        for (key, expected) in [
-            ("lock_checking", "false"),
-            ("debug_compiled", expected_debug),
-        ] {
-            let t = si(key).unwrap_or_else(|| panic!("system_info({key}) must be Some"));
-            let ReprView::Atom(a) = t.view() else {
-                panic!("system_info({key}) must be an atom, got {t:?}");
-            };
-            assert_eq!(a.atom().as_str(), expected);
-        }
-    }
-
-    #[test]
-    fn emu_flavor_is_atom_emu() {
-        // OTP erl_bif_info.c:2824-2831: `jit` under BEAMASM, else `emu`. The
-        // shipped `dreamvm` binary runs the interpreter loop (the Cranelift JIT
-        // is opt-in and not BEAMASM), so `emu` is the faithful answer.
-        let t = si("emu_flavor").expect("system_info(emu_flavor) must be Some");
-        let ReprView::Atom(a) = t.view() else {
-            panic!("system_info(emu_flavor) must be an atom, got {t:?}");
-        };
-        assert_eq!(a.atom().as_str(), "emu");
     }
 
     #[test]

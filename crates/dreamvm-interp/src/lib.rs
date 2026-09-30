@@ -14636,40 +14636,6 @@ fn dynamic_apply_undef_exception(
     }
 }
 
-/// Build the `error:badarg` exception OTP raises for `Dest ! Msg` (and
-/// `erlang:send/2,3`) when `Dest` is a bare atom with no registered process or
-/// port -- with the OTP top stack frame.
-///
-/// The `!` operator lowers to `erlang:send/2` semantics: OTP's `do_send`
-/// (`erts/emulator/beam/bif.c::do_send` -> `SEND_BADARG` at the
-/// `is_not_internal_pid/port` + unresolved-name branch) raises `badarg`, and
-/// `save_stacktrace` (`beam_common.c`) names the BIF MFA `{erlang,
-/// send, [Name, Msg], _}` as the top frame with `error_info` `#{module =>
-/// erl_erts_errors}` (the `erlang` module's `format_module`). The `!` opcode
-/// path and the `erlang:send/2,3` BIF path therefore MUST produce a
-/// byte-identical stacktrace.
-///
-/// This mirrors exactly what [`Interpreter::inject_erlang_bif_fault`] stamps
-/// onto a faulting `erlang:send/2` BIF call (synthetic `{erlang, send, Args}`
-/// frame + `erl_erts_errors` `error_info`), so neither path diverges. Verified
-/// differentially vs OTP 29.0.5:
-/// ```text
-/// catch (some_unregistered_atom ! hi) ->
-///   {error, badarg, [{erlang, send, [some_unregistered_atom, hi],
-///                     [{error_info, #{module => erl_erts_errors}}]}, ...]}
-/// ```
-fn send_badarg(to_term: &Term, msg_term: &Term) -> dreamvm_error::Exception {
-    let atom =
-        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
-    let args = Term::cons(to_term.clone(), Term::cons(msg_term.clone(), Term::nil()));
-    dreamvm_error::Exception::badarg_no_interner()
-        .with_synthetic_top_frame(atom("erlang"), atom("send"), args)
-        .with_top_frame_error_info(Term::map_from_pairs(vec![(
-            atom("module"),
-            atom("erl_erts_errors"),
-        )]))
-}
-
 /// Map a BIF's module name to the `format_module` OTP `save_stacktrace` stamps
 /// into the faulting BIF frame's `error_info` (`#{module => FormatModule}`).
 ///
@@ -18924,71 +18890,9 @@ fn charlist_from_str(s: &str) -> Term {
     acc
 }
 
-/// Render a recorded [`LoadedFilename`](dreamvm_code_server::LoadedFilename) as
-/// the OTP term `code:which/1` / `code:is_loaded/1` report.
-///
-/// A path becomes a charlist; an atom filename (e.g. the `cover` tool's
-/// `cover_compiled`) becomes that atom verbatim. OTP stores `File` unchanged in
-/// `?moddb` and surfaces it with its original term type
-/// (`code_server.erl`); preserving the atom is what lets
-/// `cover:modules/0` and `cover:is_compiled/1` recognise their compiled modules
-/// (they filter on `code:which(Module) =:= cover_compiled`).
-fn loaded_filename_to_term(filename: &dreamvm_code_server::LoadedFilename) -> Term {
-    match filename {
-        dreamvm_code_server::LoadedFilename::Path(p) => charlist_from_str(&p.to_string_lossy()),
-        dreamvm_code_server::LoadedFilename::IntegerList(items) => {
-            items.iter().rev().fold(Term::nil(), |tail, item| {
-                Term::cons(Term::bigint_or_int(item.clone()), tail)
-            })
-        }
-        dreamvm_code_server::LoadedFilename::Atom(a) => {
-            Term::atom(erly_symbols::Atom::from_utf8(a.as_bytes()).expect("recorded atom filename"))
-        }
-    }
-}
 
-/// Native implementation of `file:consult/1`.
-///
-/// `file.erl:consult/1` opens the file via `file:open/1` (local call within
-/// `file.erl`) then pipes it through `io:read/3`, both of which route through
-/// `file_server_2`. This native intercept bypasses that path: it reads the
-/// file bytes directly with `prim_file:read_file/1` and parses Erlang terms
-/// from the bytes using `erly_erl_term::parse_terms`.
-///
-/// ## Return value
-///
-/// - `{ok, [Term, ...]}` on success.
-/// - `{error, enoent}` when the file does not exist.
-/// - `{error, {parse_error, Reason}}` when the file exists but parsing fails.
-/// - `{error, Reason}` for other prim_file I/O errors (propagated verbatim).
-///
-/// ## OTP source
-///
-/// `true` if `t` is a `#file_descriptor{module = prim_file}` record: a 3-tuple
-/// `{file_descriptor, prim_file, _}`.
-///
-/// OTP's `file.erl` guards positioned I/O on `is_record(Fd, file_descriptor)`
-/// (a raw fd) vs `is_pid(Fd)` (the io-server device), then dispatches
-/// `Module:pread/pwrite` where `Module` is the fd's record module. DREAM's
-/// `prim_file` BIF only serves the `prim_file`-module fd: a binary raw open
-/// yields `{file_descriptor, prim_file, Resource}`, but a *list*-mode raw open
-/// yields `{file_descriptor, raw_file_io_list, {file_descriptor, prim_file, _}}`
-/// (the list wrapper that `binary_to_list`-converts the inner read). Handing the
-/// outer `raw_file_io_list` tuple to `prim_file:pread` wrongly yielded
-/// `{error, badarg}`; only the `prim_file` case may be intercepted -- every
-/// other module (and the pid / io-server case) falls through to interpreted
-/// `file.erl`, which dispatches `Module:pread` to unwrap the inner fd.
-/// OTP source: `lib/kernel/src/raw_file_io_list.erl` `pread/3` (`binary_to_list`
-/// of `?CALL_FD(PrivateFd, pread, ...)`).
-fn is_prim_file_descriptor_term(t: &Term) -> bool {
-    match t.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => {
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "file_descriptor")
-                && matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "prim_file")
-        }
-        _ => false,
-    }
-}
+
+
 
 /// `file.erl`: `consult/1` and `consult_stream/1`.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -19102,19 +19006,7 @@ fn shape_file_consult_result(read_result: Term, atom_table: &AtomTable) -> Term 
     Term::tuple(vec![atom("ok"), list])
 }
 
-/// Read a filename binary, string-shaped charlist, or atom into a Rust string.
-///
-/// OTP file names accept binaries as well as charlists. This matters for
-/// Elixir's `File` module, which normally passes UTF-8 binaries to `:file`.
-/// Invalid UTF-8 cannot name one of DREAM's normalized virtual archive paths,
-/// so it is left to the ordinary filesystem path instead.
-fn term_to_path_string(term: &Term) -> Option<String> {
-    match term.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
-        ReprView::Binary(_) | ReprView::Nil | ReprView::Cons(_, _) => term_to_string(term),
-        _ => None,
-    }
-}
+
 
 fn embedded_virtual_file_info(
     info: dreamvm_code_server::EmbeddedFileMetadata,
@@ -19133,46 +19025,9 @@ fn embedded_virtual_file_info(
     }
 }
 
-/// Whether a `file:open/2` / `prim_file:open/2` mode list is a pure read-open
-/// (no `write`/`append`/`exclusive`/`read_write`). Used to decide whether an
-/// embedded-OTP virtual path can be served from the read-only in-memory blob:
-/// a write-mode open of an embedded path is nonsensical and falls through to
-/// the normal (enoent) on-disk surface.
-fn open_modes_are_read_only(modes: &Term) -> bool {
-    let mut cur = modes.clone();
-    let mut saw_write = false;
-    while let ReprView::Cons(head, tail) = cur.view() {
-        if let ReprView::Atom(a) = head.view()
-            && matches!(
-                a.atom().as_str(),
-                "write" | "append" | "exclusive" | "read_write"
-            )
-        {
-            saw_write = true;
-        }
-        cur = tail.clone();
-    }
-    !saw_write
-}
 
-/// Is `term` a *bare filename* -- a plain `name_all()` that DREAM's
-/// path-to-path copy intercept may send to the dirty-I/O helper?
-///
-/// OTP's `file:copy/2,3` accepts each of Source/Destination as one of:
-/// a filename (`name_all()`: binary, charlist, atom, or deep iolist of
-/// these), an `io_device()` Pid, a `#file_descriptor{}` record, or a
-/// `{Filename, Modes}` tuple. The DREAM intercept only short-circuits the
-/// bare-filename -> bare-filename case; the Pid / fd / `{Name, Opts}` forms
-/// must fall through to `file.beam`, which opens the handles (applying the
-/// requested modes, e.g. `exclusive`) and drives the real copy loop.
-///
-/// OTP source: lib/kernel/src/file.erl `copy_int/3` clause set.
-fn is_bare_filename(term: &Term) -> bool {
-    matches!(
-        term.view(),
-        ReprView::Binary(_) | ReprView::Atom(_) | ReprView::Nil | ReprView::Cons(_, _)
-    )
-}
+
+
 
 /// Intercept a `code:Func/Arity` external call and route it into the
 /// scheduler-owned [`dreamvm_code_server::CodeServer`] + `CodePath` in `ctx`
@@ -39616,6 +39471,34 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
+    /// Detach print message and prepared label in their exact ordered source cohort.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn detach_direct_process_bif_seq_trace_print_roles(
+        &self,
+        call: &ResidentProcessBifCall,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        process: &dreamvm_process::Process,
+        prepared: &dreamvm_process::PreparedResidentSeqTraceSend,
+        argument: usize,
+    ) -> Result<(dreamvm_term::OwnedTerm, dreamvm_term::OwnedTerm), ResidentStatelessBifFailure>
+    {
+        let message = self.direct_process_bif_argument_word(call, argument)?;
+        let cohort = process
+            .detach_selected_seq_trace_print_roles(prepared, scope, lease, message)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let mut roles = cohort.into_terms();
+        let message = roles
+            .next()
+            .expect("print cohort retains its authored message");
+        let label = roles
+            .next()
+            .expect("print cohort retains its arbitrary label");
+        debug_assert!(roles.next().is_none());
+        Ok((message, label))
+    }
+
     /// Detach one tuple child from the direct call's existing X prefix.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -48425,9 +48308,9 @@ fn linked_resource_call_owner(
     module: &str,
 ) -> Option<&'static dreamvm_code_server::nif_interception::ModuleNifInterception> {
     let entry = process_bif_table.entry_view(idx)?;
-    if entry.pole != dreamvm_error::BifCostPole::Env
+    if entry.pole != dreamvm_bif_traits::BifCostPole::Env
         || entry.module != module
-        || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
+        || entry.cost_metadata.authoring_surface != dreamvm_bif_traits::NativeAuthoringSurface::Rustler
     {
         return None;
     }
@@ -48444,7 +48327,7 @@ fn linked_static_resource_call_owner(
 ) -> Option<&'static dreamvm_code_server::nif_interception::ModuleNifInterception> {
     let entry = bif_table.entry_view(bif)?;
     if entry.module != module
-        || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
+        || entry.cost_metadata.authoring_surface != dreamvm_bif_traits::NativeAuthoringSurface::Rustler
     {
         return None;
     }
@@ -48463,7 +48346,7 @@ fn process_bif_target_requires_wrapper(
         return false;
     };
     if entry.module != module
-        || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
+        || entry.cost_metadata.authoring_surface != dreamvm_bif_traits::NativeAuthoringSurface::Rustler
     {
         return false;
     }
@@ -48482,7 +48365,7 @@ fn static_bif_target_requires_wrapper(
         return false;
     };
     if entry.module != module
-        || entry.cost_metadata.authoring_surface != dreamvm_error::NativeAuthoringSurface::Rustler
+        || entry.cost_metadata.authoring_surface != dreamvm_bif_traits::NativeAuthoringSurface::Rustler
     {
         return false;
     }
@@ -65114,54 +64997,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     const PORT_OPERATION_REDUCTIONS: u32 = 40;
     /// OTP's `CONTEXT_REDS / 200` cost for connect and `badsig`.
     const PORT_CONNECT_REDUCTIONS: u32 = 20;
-
-    /// Additional reductions charged by OTP after a successful immediate port
-    /// operation. `CONTEXT_REDS` is 4,000; `erl_port.h` assigns one percent to
-    /// command, control, close, and info, and one half-percent to connect.
-    /// Failed lookups, rejected busy writes, and invalid requests do not reach
-    /// the corresponding `BUMP_REDS` call.
-    fn port_operation_reductions(
-        func_name: &str,
-        target_was_open: bool,
-        result: &Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception>,
-    ) -> u32 {
-        if !target_was_open {
-            return 0;
-        }
-
-        let returned_atom = |expected: &str| {
-            matches!(
-                result,
-                Ok(dreamvm_error::NativeOutcome::Return(term))
-                    if matches!(term.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected)
-            )
-        };
-
-        match func_name {
-            "port_command"
-                if returned_atom("true")
-                    || matches!(result, Ok(dreamvm_error::NativeOutcome::Trap(_))) =>
-            {
-                Self::PORT_OPERATION_REDUCTIONS
-            }
-            "port_control"
-                if matches!(result, Ok(dreamvm_error::NativeOutcome::Return(term))
-                    if !matches!(term.view(), ReprView::Atom(atom) if atom.atom().as_str() == "badarg")) =>
-            {
-                Self::PORT_OPERATION_REDUCTIONS
-            }
-            "port_close" if returned_atom("true") => Self::PORT_OPERATION_REDUCTIONS,
-            "port_connect" if returned_atom("true") => Self::PORT_CONNECT_REDUCTIONS,
-            "port_info"
-                if matches!(result, Ok(dreamvm_error::NativeOutcome::Return(term))
-                    if !matches!(term.view(), ReprView::Atom(atom)
-                        if matches!(atom.atom().as_str(), "undefined" | "badarg" | "badtype"))) =>
-            {
-                Self::PORT_OPERATION_REDUCTIONS
-            }
-            _ => 0,
-        }
-    }
 
     /// Parse and dispatch the public and internal port-command forms.
     ///
@@ -85379,76 +85214,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn port_operation_costs_only_charge_completed_live_work() {
-        let atom = |name: &str| {
-            Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("test atom"))
-        };
-        let returned = |term| Ok(NativeOutcome::Return(term));
 
-        let command_ok = returned(atom("true"));
-        assert_eq!(
-            Dispatcher::<LatencyPolicy>::port_operation_reductions(
-                "port_command",
-                true,
-                &command_ok,
-            ),
-            40,
-        );
 
-        let command_busy = returned(atom("false"));
-        assert_eq!(
-            Dispatcher::<LatencyPolicy>::port_operation_reductions(
-                "port_command",
-                true,
-                &command_busy,
-            ),
-            0,
-        );
 
-        let info = returned(Term::tuple(vec![atom("id"), Term::int(1)]));
-        assert_eq!(
-            Dispatcher::<LatencyPolicy>::port_operation_reductions("port_info", true, &info),
-            40,
-        );
-
-        let closed = returned(atom("undefined"));
-        assert_eq!(
-            Dispatcher::<LatencyPolicy>::port_operation_reductions("port_info", false, &closed,),
-            0,
-        );
-
-        let invalid_item = returned(atom("badarg"));
-        assert_eq!(
-            Dispatcher::<LatencyPolicy>::port_operation_reductions(
-                "port_info",
-                true,
-                &invalid_item,
-            ),
-            0,
-        );
-
-        let connected = returned(atom("true"));
-        assert_eq!(
-            Dispatcher::<LatencyPolicy>::port_operation_reductions(
-                "port_connect",
-                true,
-                &connected,
-            ),
-            20,
-        );
-    }
-
-    #[test]
-    fn filename_parser_accepts_utf8_binaries() {
-        let path = "/__dream_embedded_otp__/lib/sasl-4.4/ebin/sasl.app";
-
-        assert_eq!(
-            term_to_path_string(&Term::binary(path.as_bytes().to_vec())).as_deref(),
-            Some(path)
-        );
-        assert!(term_to_path_string(&Term::binary(vec![0xff])).is_none());
-    }
 
     #[test]
     fn term_to_string_validates_binary_before_allocating_output() {
@@ -86441,20 +86209,7 @@ mod tests {
         list
     }
 
-    #[test]
-    fn open_modes_read_only_classifies_read_vs_write() {
-        // Pure-read mode lists -> embedded blob serves them.
-        assert!(open_modes_are_read_only(&mode_list(&["read"])));
-        assert!(open_modes_are_read_only(&mode_list(&["read", "binary"])));
-        assert!(open_modes_are_read_only(&mode_list(&["binary", "raw"])));
-        assert!(open_modes_are_read_only(&Term::nil()), "[] is read-only");
-        // Any write intent -> NOT read-only (falls through to on-disk surface).
-        assert!(!open_modes_are_read_only(&mode_list(&["write"])));
-        assert!(!open_modes_are_read_only(&mode_list(&["read", "write"])));
-        assert!(!open_modes_are_read_only(&mode_list(&["append"])));
-        assert!(!open_modes_are_read_only(&mode_list(&["exclusive"])));
-        assert!(!open_modes_are_read_only(&mode_list(&["read_write"])));
-    }
+
 
     // -----------------------------------------------------------------------
     // is_prim_file_descriptor_term -- the predicate gating the file:pread /
@@ -86467,36 +86222,7 @@ mod tests {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
     }
 
-    #[test]
-    fn prim_file_descriptor_only_matches_prim_file_module() {
-        // `{file_descriptor, prim_file, Resource}` -> intercept.
-        let prim_fd = Term::tuple(vec![
-            atom_t("file_descriptor"),
-            atom_t("prim_file"),
-            atom_t("resource_placeholder"),
-        ]);
-        assert!(is_prim_file_descriptor_term(&prim_fd));
 
-        // `{file_descriptor, raw_file_io_list, Inner}` -> do NOT intercept; OTP
-        // dispatches `raw_file_io_list:pread` which binary_to_list-converts.
-        let list_fd = Term::tuple(vec![
-            atom_t("file_descriptor"),
-            atom_t("raw_file_io_list"),
-            prim_fd.clone(),
-        ]);
-        assert!(!is_prim_file_descriptor_term(&list_fd));
-
-        // A pid (io-server device) is not a record at all -> fall through.
-        // Use an atom stand-in for "not a tuple"; a real pid is equally rejected
-        // by the tuple-shape guard.
-        assert!(!is_prim_file_descriptor_term(&atom_t("some_pid")));
-
-        // Wrong tag / wrong arity are rejected.
-        let wrong_tag = Term::tuple(vec![atom_t("not_a_fd"), atom_t("prim_file"), atom_t("x")]);
-        assert!(!is_prim_file_descriptor_term(&wrong_tag));
-        let two_tuple = Term::tuple(vec![atom_t("file_descriptor"), atom_t("prim_file")]);
-        assert!(!is_prim_file_descriptor_term(&two_tuple));
-    }
 
     // -----------------------------------------------------------------------
     // init_get_argument_answer -- pure helper covering dispatch_init's
@@ -87516,7 +87242,7 @@ mod tests {
             dreamvm_error::DeclaredBifCostProvenance::Default,
             dreamvm_error::ReductionChargeOwner::DispatchDescriptorAndBody,
             dreamvm_error::BifSchedule::Normal,
-            dreamvm_error::NativeAuthoringSurface::Rustler,
+            dreamvm_bif_traits::NativeAuthoringSurface::Rustler,
             dreamvm_error::DeclaredBifCostKind::Default,
             None,
         )
@@ -88816,7 +88542,7 @@ mod tests {
                 .expect("cross registration metadata")
                 .cost_metadata
                 .authoring_surface,
-            dreamvm_error::NativeAuthoringSurface::Rustler,
+            dreamvm_bif_traits::NativeAuthoringSurface::Rustler,
         );
         assert_eq!(
             process_bif_table
@@ -88824,7 +88550,7 @@ mod tests {
                 .expect("DREAM registration metadata")
                 .cost_metadata
                 .authoring_surface,
-            dreamvm_error::NativeAuthoringSurface::DreamBif,
+            dreamvm_bif_traits::NativeAuthoringSurface::DreamBif,
         );
         assert_eq!(
             process_bif_table
@@ -88832,7 +88558,7 @@ mod tests {
                 .expect("mismatched registration metadata")
                 .cost_metadata
                 .authoring_surface,
-            dreamvm_error::NativeAuthoringSurface::Rustler,
+            dreamvm_bif_traits::NativeAuthoringSurface::Rustler,
         );
 
         let (current, current_info) =
@@ -102659,60 +102385,7 @@ mod tests {
     /// (`bif.c` / `beam_common.c`), so the synthesised frame is identical for
     /// both. Before the fix `op_send` raised a bare `badarg` whose top frame was
     /// the caller, with no `error_info` -- a silent divergence from C BEAM.
-    #[test]
-    fn send_op_unregistered_name_synthesises_erlang_send_top_frame() {
-        let exc = send_badarg(
-            &Term::atom(erly_symbols::Atom::from_utf8(b"some_unregistered_atom").unwrap()),
-            &Term::atom(erly_symbols::Atom::from_utf8(b"hi").unwrap()),
-        );
 
-        // Reason term is the bare `badarg` atom (so catch/try see what OTP raises).
-        assert_eq!(exc.class, dreamvm_error::Class::Error);
-        assert!(
-            matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
-            "reason must be the bare badarg atom, got {:?}",
-            exc.value
-        );
-
-        // Top frame MFA: {erlang, send, [Name, Msg]}.
-        let (m, f, args) = exc
-            .synthetic_top_frame
-            .as_deref()
-            .expect("op_send badarg must carry a synthetic {erlang, send, Args} top frame");
-        assert!(
-            matches!(m.view(), ReprView::Atom(a) if a.atom().as_str() == "erlang"),
-            "top frame module must be erlang, got {m:?}"
-        );
-        assert!(
-            matches!(f.view(), ReprView::Atom(a) if a.atom().as_str() == "send"),
-            "top frame function must be send, got {f:?}"
-        );
-        let expected_args = Term::cons(
-            Term::atom(erly_symbols::Atom::from_utf8(b"some_unregistered_atom").unwrap()),
-            Term::cons(
-                Term::atom(erly_symbols::Atom::from_utf8(b"hi").unwrap()),
-                Term::nil(),
-            ),
-        );
-        assert_eq!(
-            *args, expected_args,
-            "top frame args must be the verbatim [Name, Msg]"
-        );
-
-        // EEP-54 error_info: #{module => erl_erts_errors} (no `cause` key).
-        let error_info = exc
-            .top_frame_error_info
-            .as_deref()
-            .expect("op_send badarg must carry an erl_erts_errors error_info map");
-        let expected_info = Term::map_from_pairs(vec![(
-            Term::atom(erly_symbols::Atom::from_utf8(b"module").unwrap()),
-            Term::atom(erly_symbols::Atom::from_utf8(b"erl_erts_errors").unwrap()),
-        )]);
-        assert_eq!(
-            *error_info, expected_info,
-            "error_info must be exactly #{{module => erl_erts_errors}}"
-        );
-    }
 
     /// The `!` operator and `erlang:send/2` BIF must produce byte-identical
     /// badarg stacktraces (they share OTP's `do_send` + `save_stacktrace`).
@@ -105380,7 +105053,7 @@ mod tests {
 
         const HEAVY_COST: u32 = 137;
         static ROWS: [dreamvm_error::EmbeddedBifCost; 1] = [dreamvm_error::EmbeddedBifCost {
-            pole: dreamvm_error::BifCostPole::Stateless,
+            pole: dreamvm_bif_traits::BifCostPole::Stateless,
             module: "costtest",
             function: "heavy",
             arity: 0,
@@ -105402,7 +105075,7 @@ mod tests {
                 dreamvm_error::DeclaredBifCostProvenance::Default,
                 dreamvm_error::ReductionChargeOwner::DispatchDescriptor,
                 dreamvm_error::BifSchedule::Normal,
-                dreamvm_error::NativeAuthoringSurface::DreamBif,
+                dreamvm_bif_traits::NativeAuthoringSurface::DreamBif,
                 dreamvm_error::DeclaredBifCostKind::Default,
                 None,
             ),

@@ -333,6 +333,22 @@ impl SelectedDistSpawnTicket {
     }
 }
 
+/// A build capability read from the interpreter that executes the caller.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedSystemInfoBuildQuery {
+    /// Runtime build variant, such as `debug` or `opt`.
+    BuildType,
+    /// Emulator build variant, matching the runtime build variant.
+    EmulatorType,
+    /// Execution engine flavor of the running interpreter.
+    EmulatorFlavor,
+    /// Whether invariant assertion instrumentation is compiled in.
+    DebugCompiled,
+    /// Whether an ERTS-compatible lock-order checker is compiled in.
+    LockChecking,
+}
+
 /// One purpose-bound post-call effect selected by a lexical process BIF.
 ///
 /// After panic and terminal validation, the scheduler prepares every required
@@ -353,6 +369,8 @@ pub enum SelectedProcessBifEffect {
     ProcessFlag(SelectedProcessFlag),
     /// Apply one VM system flag after its exact prior value is installed.
     SystemFlag(SelectedSystemFlag),
+    /// Return one static interpreter build capability.
+    SystemInfoBuild(SelectedSystemInfoBuildQuery),
     /// Read or replace the caller's canonical sequential-trace token.
     SeqTrace(SelectedSeqTraceOperation),
     /// Publish or deactivate one process alias after its exact return installs.
@@ -673,6 +691,11 @@ pub enum SelectedSeqTraceOperation {
     Clear,
     /// Read one validated component without materializing a token.
     Info(SelectedSeqTraceItem),
+    /// Advance an active token, optionally requiring exact arbitrary-label equality.
+    Print {
+        match_label_argument: Option<usize>,
+        message_argument: usize,
+    },
 }
 
 /// Component accepted by the sequential-token read surface.
@@ -1492,6 +1515,16 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Stage one static build capability observation.
+    #[doc(hidden)]
+    pub fn select_system_info_build(&mut self, query: SelectedSystemInfoBuildQuery) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::SystemInfoBuild(query));
+        Ok(())
+    }
+
     /// Stage one validated operation on the caller's sequential token.
     #[doc(hidden)]
     pub fn select_seq_trace(&mut self, operation: SelectedSeqTraceOperation) -> Result<(), ()> {
@@ -1922,6 +1955,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::SystemFlag(_)
+                    | SelectedProcessBifEffect::SystemInfoBuild(_)
                     | SelectedProcessBifEffect::SeqTrace(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)

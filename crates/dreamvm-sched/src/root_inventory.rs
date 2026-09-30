@@ -3932,6 +3932,46 @@ impl<'roots> RunningRootInventory<'roots> {
         detached
     }
 
+    /// Detach print message and label roles while the complete caller scope is retained.
+    pub(crate) fn detach_direct_process_bif_seq_trace_print_roles(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        call: &dreamvm_interp::ResidentProcessBifCall,
+        argument: usize,
+        prepared: &dreamvm_process::PreparedResidentSeqTraceSend,
+    ) -> Result<
+        (dreamvm_term::OwnedTerm, dreamvm_term::OwnedTerm),
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("print detachment requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "print detachment retains the complete caller root plan"
+        );
+        let detached = interp.detach_direct_process_bif_seq_trace_print_roles(
+            call, heap_scope, term_lease, process, prepared, argument,
+        );
+        drop((process, zero, table));
+        detached
+    }
+
     /// Detach one tuple child from a direct process-BIF argument while its
     /// complete running inventory remains withdrawn.
     ///
