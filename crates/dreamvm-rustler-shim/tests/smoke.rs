@@ -649,31 +649,87 @@ async fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
     let _serial = PROOF_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_body();
     let _release = ReleaseBody;
-    let (mut primary, owner) = initialized().await;
-    let caller = spawn(&mut primary, &owner, "runtime_cross_home");
-    let caller_home = caller.clone();
-    let mut schedulers = dreamvm_sched::SchedulerSet::build_with_home_of(primary, 2,
-        std::sync::Arc::new(move |pid| usize::from(*pid != caller_home))).into_schedulers();
+    let (primary, owner) = initialized().await;
+    let mut schedulers = dreamvm_sched::SchedulerSet::build(primary, 2).into_schedulers();
+    // The primary keeps its already claimed thread. The sibling has not run
+    // yet, so its dedicated thread claims that home's existing resident owner.
+    let mut sibling = schedulers.pop().expect("the set has its sibling home");
+    let mut primary = schedulers.pop().expect("the set has its primary home");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let mut sibling_received = false;
-    loop {
-        for (home, scheduler) in schedulers.iter_mut().enumerate() {
-            match scheduler.run_one() {
-                dreamvm_sched::RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value) if pid == caller => {
-                    assert!(sibling_received, "send must publish before dirty callback returns");
-                    assert_eq!(tokens(value), vec![Token::Tuple(4), Token::Atom("true".into()), Token::Atom("true".into()), Token::Atom("true".into()), Token::Atom("true".into()), Token::End]);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sibling_stop = std::sync::Arc::clone(&stop);
+    let (events, observed) = std::sync::mpsc::channel::<Result<Vec<Token>, String>>();
+    let (receiver_ready, receiver_pid) = std::sync::mpsc::sync_channel(1);
+    let sibling_owner = owner.clone();
+    let driver = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .expect("create sibling scheduler runtime");
+        runtime.block_on(async move {
+            let receiver = spawn(&mut sibling, &sibling_owner, "runtime_cross_home_receiver");
+            receiver_ready.send(receiver).expect("primary awaits the actual sibling receiver");
+            while !sibling_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let result = sibling.run_one();
+                match result {
+                    dreamvm_sched::RunResult::Exited(_, dreamvm_sched::SchedulerExitReason::Normal, value) => {
+                        let _ = events.send(Ok(tokens(value)));
+                    }
+                    dreamvm_sched::RunResult::Exited(_, reason, _) => {
+                        let _ = events.send(Err(format!("sibling fixture exits abnormally: {reason:?}")));
+                        return;
+                    }
+                    dreamvm_sched::RunResult::Exception(_, error) => {
+                        let _ = events.send(Err(exception_observation(error)));
+                        return;
+                    }
+                    _ => {}
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = events.send(Err("sibling scheduler exceeded its proof deadline".into()));
                     return;
                 }
-                dreamvm_sched::RunResult::Exited(_, dreamvm_sched::SchedulerExitReason::Normal, value) => {
-                    assert_eq!(home, 1, "the receiving child is owned by the sibling");
-                    assert_eq!(tokens(value), vec![Token::Atom("ok".into())]);
-                    assert!(!DIRTY_RESOURCE_BODY_FINISHED.load(std::sync::atomic::Ordering::Acquire));
-                    sibling_received = true;
-                    DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
-                }
-                dreamvm_sched::RunResult::Exception(_, error) => panic!("cross-home native fixture raised: {}", exception_observation(error)),
-                _ => {}
+                tokio::task::yield_now().await;
             }
+        });
+    });
+    struct StopSibling {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        driver: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for StopSibling {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(driver) = self.driver.take() {
+                driver.join().expect("sibling scheduler driver must not panic");
+            }
+        }
+    }
+    let _sibling = StopSibling { stop, driver: Some(driver) };
+    let receiver = receiver_pid.recv_timeout(std::time::Duration::from_secs(2))
+        .expect("sibling admits its receiver before caller entry");
+    let function = primary.atom_table().intern("runtime_cross_home").expect("admit fixture function");
+    let entry = primary.prepare_selected_direct_entry(function, &[erly_etf::Term::Pid(receiver.to_erly())])
+        .expect("retain exact same-VM sibling PID through canonical entry import");
+    let caller = primary.spawn_activated_module(owner, entry, dreamvm_process::SpawnOpts::default());
+    let mut sibling_received = false;
+    loop {
+        for event in observed.try_iter() {
+            assert_eq!(event.unwrap_or_else(|error| panic!("sibling native fixture: {error}")),
+                vec![Token::Atom("ok".into())]);
+            assert!(!DIRTY_RESOURCE_BODY_FINISHED.load(std::sync::atomic::Ordering::Acquire));
+            sibling_received = true;
+            DIRTY_RESOURCE_BODY_RELEASE.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let result = primary.run_one();
+        match result {
+            dreamvm_sched::RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value) if pid == caller => {
+                assert!(sibling_received, "send must publish before dirty callback returns");
+                assert_eq!(tokens(value), vec![Token::Tuple(4), Token::Atom("true".into()), Token::Atom("true".into()), Token::Atom("true".into()), Token::Atom("true".into()), Token::End]);
+                return;
+            }
+            dreamvm_sched::RunResult::Exited(_, reason, _) => panic!("cross-home caller exits abnormally: {reason:?}"),
+            dreamvm_sched::RunResult::Exception(_, error) => panic!("cross-home native fixture raised: {}", exception_observation(error)),
+            _ => {}
         }
         assert!(std::time::Instant::now() < deadline, "cross-home native send did not complete");
         tokio::task::yield_now().await;

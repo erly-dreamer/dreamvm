@@ -19,7 +19,8 @@
     runtime_outcomes/0,
     runtime_sends/0,
     runtime_resource/0,
-    runtime_cross_home/0,
+    runtime_cross_home/1,
+    runtime_cross_home_receiver/0,
     runtime_cancel/0,
     local_consume/1,
     local_fallible_consume/1,
@@ -88,8 +89,9 @@ runtime_resource() ->
      Ref =:= rustler_fallible_consume_timeslice({echo, Ref}),
      byte_size(rustler_fallible_consume_timeslice({binary, Ref}))}.
 
-runtime_cross_home() ->
-    Target = spawn(fun() -> receive 73 -> ok end end),
+runtime_cross_home_receiver() -> receive 73 -> ok end.
+
+runtime_cross_home(Target) ->
     true = register(rustler_dirty_cross_home, Target),
     rustler_fallible_consume_timeslice({Target, 73}).
 

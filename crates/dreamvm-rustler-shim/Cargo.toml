@@ -56,6 +56,7 @@ dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-process = { path = "../dreamvm-process" }
 tokio = { workspace = true }
 erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
 inventory = { workspace = true }
 
 # These safe source-compatibility spellings and their chaining exactly match

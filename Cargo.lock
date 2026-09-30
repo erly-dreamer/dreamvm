@@ -5539,6 +5539,7 @@ dependencies = [
  "dreamvm-rustler-macros",
  "dreamvm-sched",
  "dreamvm-term",
+ "erly-etf",
  "erly-symbols",
  "inventory",
  "num-bigint",
