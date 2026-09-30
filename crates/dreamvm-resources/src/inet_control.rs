@@ -6,8 +6,6 @@
 //! authority without exposing a provider resource type, process word, or
 //! owning BEAM term.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use std::{
     future::Future,
     pin::Pin,

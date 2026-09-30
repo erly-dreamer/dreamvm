@@ -28,7 +28,7 @@ dreamvm-process = { path = "../dreamvm-process", features = ["term-heap-kernel-m
 # A dirty `#[nif]` lowers to a dirty `#[bif]`, whose generated body references
 # `CancelToken` and tokio (the offload trap); the shim re-exports both through
 # `__private` so the facade rewrite resolves, exactly as `dreamvm-native` does.
-dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
+dreamvm-resources = { path = "../dreamvm-resources" }
 tokio = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
@@ -48,7 +48,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
+dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }

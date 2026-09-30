@@ -15,7 +15,6 @@ fault-inject = []
 term-heap-kernel-migration = [
     "dreamvm-bif-inet/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
-    "dreamvm-resources/term-heap-kernel-migration",
 ]
 
 [dependencies]

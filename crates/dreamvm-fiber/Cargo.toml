@@ -20,7 +20,7 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # Layer 5 (same-layer DAG): the SHIPPED bounded {rust_panic, Msg} reason
 # builder (256B cap) the poll's catch_unwind arm uses.
-dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
+dreamvm-resources = { path = "../dreamvm-resources" }
 # Layer 5 (same-layer DAG): the messaging vocabulary the Fiber recv verbs
 # deliver -- Delivery<T> + classify (the OTP envelope unwrapped once).
 dreamvm-messaging = { path = "../dreamvm-messaging" }

@@ -5,6 +5,8 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 `dreamvm-resources` is the sans-I/O home for native resource lifecycles and
 small pieces of VM-owned coordination state that several higher layers share.
 It contains no scheduler, socket implementation, process heap, or direct I/O.
+Canonical message, reason, inet-control, and process-group carriers are
+ordinary source paths. There is no term-storage composition selector.
 Its runtime-neutral trap coordination may use an entered Tokio handle to launch
 work, but higher layers still supply every future, blocking closure, and
 BEAM-visible result shape.

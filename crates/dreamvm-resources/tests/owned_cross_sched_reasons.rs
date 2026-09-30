@@ -1,6 +1,5 @@
 //! Selected cross-scheduler exit and monitor-down reason ownership.
 
-#![cfg(feature = "term-heap-kernel-migration")]
 
 use dreamvm_resources::cross_sched::{Channel, CrossSchedMonitorObject, CrossSchedSignal};
 use dreamvm_term::{OwnedTerm, Pid, Ref};

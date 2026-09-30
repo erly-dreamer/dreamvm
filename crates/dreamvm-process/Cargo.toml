@@ -22,7 +22,6 @@ unsafe-arena = [
 # selection to its safe ProcessHeap owner; no process chooses a representation
 # at runtime.
 term-heap-kernel-migration = [
-    "dreamvm-resources/term-heap-kernel-migration",
 ]
 
 [dependencies]

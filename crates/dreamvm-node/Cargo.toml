@@ -14,7 +14,6 @@ term-heap-kernel-migration = [
     "dreamvm-bif-pg/term-heap-kernel-migration",
     "dreamvm-distribution/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
-    "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
 ]
 

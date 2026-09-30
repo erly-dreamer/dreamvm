@@ -80,7 +80,7 @@ dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon", optional = true }
 # serve loop. Lives in dreamvm-resources (layer 5) so this host (8) and the BIF
 # surface (6) reach the same queue without an upward edge. Downward + acyclic
 # (resources does not name host-runtime) -- verified by `cargo xtask check-layers`.
-dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
+dreamvm-resources = { path = "../dreamvm-resources" }
 # The one production host-runtime (8) -> sched (7) edge: `install_file_server_2`
 # boots a SupervisedFileHost into a live Scheduler (new + spawn_rust_process +
 # start + install_rust_host). Downward + acyclic (sched does not name

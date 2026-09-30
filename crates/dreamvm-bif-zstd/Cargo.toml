@@ -9,7 +9,6 @@ description = "Native implementation of OTP zstd NIF primitives for DREAM"
 [features]
 default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
-    "dreamvm-resources/term-heap-kernel-migration",
 ]
 
 [dependencies]

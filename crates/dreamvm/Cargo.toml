@@ -26,7 +26,6 @@ term-heap-kernel-migration = [
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-logging/term-heap-kernel-migration",
     "dreamvm-node/term-heap-kernel-migration",
-    "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
 ]
 # TEST-ONLY leaf-JIT wiring. The VM library (layer 7) must NOT depend on

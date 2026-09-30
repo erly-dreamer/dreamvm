@@ -4,8 +4,6 @@
 //! process-independent group argument and completed notification recipe needed
 //! at the scheduler boundary.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use tokio::sync::oneshot;
 
 /// Publish one detached `pg` group argument after the caller's trap is durable.

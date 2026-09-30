@@ -10,10 +10,9 @@ use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
 type ErasedLoggingBackend = dyn Any + Send + Sync;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 type ErasedPgService = dyn Any + Send + Sync;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PgServiceSlot {
     service: Arc<ErasedPgService>,
     take: Box<dyn Fn() -> Option<crate::pg_service::SelectedPgNotification> + Send + Sync>,
@@ -25,7 +24,7 @@ struct PgServiceSlot {
 #[derive(Default)]
 pub struct VmServices {
     logging: OnceLock<Arc<ErasedLoggingBackend>>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pg: OnceLock<PgServiceSlot>,
 }
 
@@ -87,7 +86,7 @@ impl VmServices {
     /// The slot is purpose-named and single-assignment. It is not a provider
     /// registry: only the `pg` BIF surface can recover the concrete service,
     /// while the scheduler can only drain notifications and report exits.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn install_pg<T, N, R, C>(
         &self,
         service: Arc<T>,
@@ -117,7 +116,7 @@ impl VmServices {
     }
 
     /// Clone the installed process-group host as its concrete service type.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
     pub fn pg_arc<T>(&self) -> Option<Arc<T>>
     where
@@ -127,14 +126,14 @@ impl VmServices {
     }
 
     /// Take one ready process-group notification from the FIFO head.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[must_use]
     pub fn take_pg_notification(&self) -> Option<crate::pg_service::SelectedPgNotification> {
         (self.pg.get()?.take)()
     }
 
     /// Restore one unpublished process-group notification to the FIFO head.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn restore_pg_notification(&self, notification: crate::pg_service::SelectedPgNotification) {
         if let Some(service) = self.pg.get() {
             (service.restore)(notification);
@@ -142,7 +141,7 @@ impl VmServices {
     }
 
     /// Report one exact process exit to the installed process-group host.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn cleanup_pg_process(&self, pid: &dreamvm_term::Pid) {
         if let Some(service) = self.pg.get() {
             (service.cleanup)(pid);

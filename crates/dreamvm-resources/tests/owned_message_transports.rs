@@ -1,6 +1,5 @@
 //! Selected transport-carrier ownership and ordering coverage.
 
-#![cfg(feature = "term-heap-kernel-migration")]
 
 use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
 use dreamvm_resources::dist_inbox::{DistEvent, DistInbox};

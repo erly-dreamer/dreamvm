@@ -1,6 +1,5 @@
 //! Real-thread lifecycle evidence for yielding-to-trap admission.
 
-#![cfg(feature = "term-heap-kernel-migration")]
 
 use std::sync::mpsc;
 use std::task::{Context, Poll};
