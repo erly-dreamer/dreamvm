@@ -221,115 +221,12 @@ impl OpenGenServerDeliveryDraft {
     }
 }
 
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct OpenGenServerDecodeState(Option<OpenGenServerDeliveryDraft>);
-
-impl Decode for OpenGenServerDeliveryDraft {
-    type State = OpenGenServerDecodeState;
-
-    fn begin_decode(
-        document: &SelectedTermDocument,
-        root: SelectedNodeId,
-    ) -> Result<Self::State, ConvError> {
-        let Some(SelectedNodeKind::Tuple { arity }) = document.kind(root) else {
-            return Ok(OpenGenServerDecodeState(Some(Self::info())));
-        };
-        let tag = document
-            .child_at(root, 0)
-            .and_then(|node| document.atom_name(node));
-        let draft = match (*arity, tag) {
-            (3, Some("$gen_call")) | (3, Some("system")) => {
-                let Some(from) = document.child_at(root, 1) else {
-                    return Ok(OpenGenServerDecodeState(Some(Self::info())));
-                };
-                let Some((reply, tag_path)) = reply_draft(document, from) else {
-                    return Ok(OpenGenServerDecodeState(Some(Self::info())));
-                };
-                let payload_path = OwnedTermRolePath::root()
-                    .tuple_field(2)
-                    .map_err(|_| role_path_error())?;
-                let kind = if tag == Some("system") {
-                    OpenGenServerDraftKind::System {
-                        reply,
-                        payload_role: 1,
-                        source_role: 2,
-                    }
-                } else {
-                    OpenGenServerDraftKind::Call {
-                        reply,
-                        payload_role: 1,
-                    }
-                };
-                Self {
-                    roles: if tag == Some("system") {
-                        vec![tag_path, payload_path, OwnedTermRolePath::root()]
-                    } else {
-                        vec![tag_path, payload_path]
-                    },
-                    kind,
-                }
-            }
-            (2, Some("$gen_cast")) => Self {
-                roles: vec![
-                    OwnedTermRolePath::root()
-                        .tuple_field(1)
-                        .map_err(|_| role_path_error())?,
-                ],
-                kind: OpenGenServerDraftKind::Cast { payload_role: 0 },
-            },
-            (3, Some("timeout"))
-                if document
-                    .child_at(root, 2)
-                    .and_then(|node| document.atom_name(node))
-                    == Some("$gen_timeout") =>
-            {
-                let Some(reference) = document
-                    .child_at(root, 1)
-                    .and_then(|node| reference(document, node))
-                else {
-                    return Ok(OpenGenServerDecodeState(Some(Self::info())));
-                };
-                Self {
-                    roles: vec![
-                        OwnedTermRolePath::root()
-                            .tuple_field(0)
-                            .map_err(|_| role_path_error())?,
-                    ],
-                    kind: OpenGenServerDraftKind::Timeout {
-                        reference,
-                        message_role: 0,
-                    },
-                }
-            }
-            _ => Self::info(),
-        };
-        Ok(OpenGenServerDecodeState(Some(draft)))
-    }
-
-    fn resume_decode(
-        state: &mut Self::State,
-        _document: &SelectedTermDocument,
-        work_budget: usize,
-    ) -> SelectedDecodeProgress<Self> {
-        match state.0.take() {
-            Some(value) if work_budget > 0 => SelectedDecodeProgress::Ready {
-                value,
-                work_charged: 1,
-            },
-            value => {
-                state.0 = value;
-                SelectedDecodeProgress::Pending { work_charged: 0 }
-            }
-        }
-    }
-}
-
 /// Bounded open gen-server classifier retaining one exact mailbox source.
 #[must_use = "open gen-server classification must resume or recover its source"]
 #[doc(hidden)]
 pub struct OpenGenServerDeliverySession {
-    decode: OwnedDecodeSession<OpenGenServerDeliveryDraft>,
+    source: OwnedTerm,
+    probe: EnvelopeProbe,
 }
 
 /// Progress from one open gen-server envelope classification.
@@ -408,72 +305,269 @@ impl OpenGenServerDeliveryProgress {
     }
 }
 
-impl OpenGenServerDeliverySession {
-    /// Grow only the opaque owned-term cursor between bounded slices.
-    pub fn reserve_cursor_capacity(self, required: usize) -> Self {
-        let decode = match self.decode.reserve_cursor_capacity(required) {
-            Ok(session) => session,
-            Err(failure) => failure.session,
-        };
-        Self { decode }
+#[derive(Clone)]
+enum EnvelopeHeader {
+    Tuple(usize),
+    Cons,
+    Atom(Atom),
+    Pid(Pid),
+    Ref(Ref),
+    Other,
+}
+
+struct EnvelopeProbe {
+    headers: Vec<(OwnedTermRolePath, EnvelopeHeader)>,
+}
+
+enum EnvelopeProbeNext {
+    Header(OwnedTermRolePath),
+    Storage,
+}
+
+impl EnvelopeProbe {
+    fn get(&self, path: OwnedTermRolePath) -> Result<EnvelopeHeader, EnvelopeProbeNext> {
+        self.headers
+            .iter()
+            .find(|(known, _)| *known == path)
+            .map(|(_, header)| header.clone())
+            .ok_or(EnvelopeProbeNext::Header(path))
     }
 
-    /// Advance classification under one positive work budget.
-    pub fn resume(self, work_budget: usize) -> OpenGenServerDeliveryProgress {
-        match self.decode.resume(work_budget) {
-            OwnedDecodeProgress::Pending {
-                session,
-                work_charged,
-            } => OpenGenServerDeliveryProgress::Pending {
-                session: Self { decode: session },
-                work_charged,
-            },
-            OwnedDecodeProgress::NeedCapacity {
-                session,
-                request,
-                work_charged,
-            } => OpenGenServerDeliveryProgress::NeedCapacity {
-                session: Self { decode: session },
-                request,
-                work_charged,
-            },
-            OwnedDecodeProgress::Ready {
-                source,
-                mut value,
-                work_charged,
-            } => {
-                if value.roles.is_empty() {
-                    OpenGenServerDeliveryProgress::Ready {
-                        delivery: value.finish(Vec::new()).expect("zero-role open delivery"),
-                        retired_source: Some(source),
-                        work_charged,
+    fn draft(&self) -> Result<OpenGenServerDeliveryDraft, EnvelopeProbeNext> {
+        let storage = |_| EnvelopeProbeNext::Storage;
+        let root = OwnedTermRolePath::root();
+        let arity = match self.get(root.clone())? {
+            EnvelopeHeader::Tuple(arity) => arity,
+            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+        };
+        if arity != 2 && arity != 3 {
+            return Ok(OpenGenServerDeliveryDraft::info());
+        }
+        let tag = match self.get(root.tuple_field(0).map_err(storage)?)? {
+            EnvelopeHeader::Atom(atom) => atom,
+            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+        };
+        let mut roles = Vec::new();
+        roles.try_reserve_exact(3).map_err(|_| EnvelopeProbeNext::Storage)?;
+        let kind = match (arity, tag.as_str()) {
+            (3, "$gen_call" | "system") => {
+                let from_path = root.tuple_field(1).map_err(storage)?;
+                if !matches!(self.get(from_path.clone())?, EnvelopeHeader::Tuple(2)) {
+                    return Ok(OpenGenServerDeliveryDraft::info());
+                }
+                let from_pid = match self.get(from_path.tuple_field(0).map_err(storage)?)? {
+                    EnvelopeHeader::Pid(pid) => pid,
+                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                };
+                let tag_path = from_path.tuple_field(1).map_err(storage)?;
+                let (reply_ref, alias) = match self.get(tag_path.clone())? {
+                    EnvelopeHeader::Ref(reference) => (reference, false),
+                    EnvelopeHeader::Cons => {
+                        let head_path = tag_path.cons_head().map_err(storage)?;
+                        let reference_path = match self.get(head_path.clone())? {
+                            EnvelopeHeader::Atom(atom) if atom.as_str() == "alias" => {
+                                tag_path.cons_tail().map_err(storage)?
+                            }
+                            EnvelopeHeader::Cons => {
+                                match self.get(head_path.cons_head().map_err(storage)?)? {
+                                    EnvelopeHeader::Atom(atom) if atom.as_str() == "alias" => {}
+                                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                                }
+                                head_path.cons_tail().map_err(storage)?
+                            }
+                            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                        };
+                        match self.get(reference_path)? {
+                            EnvelopeHeader::Ref(reference) => (reference, true),
+                            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                        }
+                    }
+                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                };
+                let reply = ReplyDraft {
+                    from_pid,
+                    reply_ref,
+                    tag_role: 0,
+                    alias,
+                };
+                roles.push(tag_path);
+                roles.push(root.tuple_field(2).map_err(storage)?);
+                if tag.as_str() == "system" {
+                    roles.push(root);
+                    OpenGenServerDraftKind::System {
+                        reply,
+                        payload_role: 1,
+                        source_role: 2,
                     }
                 } else {
-                    let paths = std::mem::take(&mut value.roles).into_boxed_slice();
-                    match source.select_same_backing_roles(paths) {
-                        Ok(selection) => OpenGenServerDeliveryProgress::Ready {
-                            delivery: value
-                                .finish(selection.into_roles())
-                                .expect("role selection matches open gen-server draft"),
-                            retired_source: None,
-                            work_charged,
-                        },
-                        Err(failure) => OpenGenServerDeliveryProgress::RoleSelectionFailed {
-                            failure,
-                            draft: value,
-                            work_charged,
-                        },
+                    OpenGenServerDraftKind::Call {
+                        reply,
+                        payload_role: 1,
                     }
                 }
             }
-            OwnedDecodeProgress::Failed {
-                source,
-                work_charged,
-                ..
-            } => OpenGenServerDeliveryProgress::Failed {
-                source,
-                work_charged,
-            },
+            (2, "$gen_cast") => {
+                roles.push(root.tuple_field(1).map_err(storage)?);
+                OpenGenServerDraftKind::Cast { payload_role: 0 }
+            }
+            (3, "timeout") => {
+                match self.get(root.tuple_field(2).map_err(storage)?)? {
+                    EnvelopeHeader::Atom(atom) if atom.as_str() == "$gen_timeout" => {}
+                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                }
+                let reference = match self.get(root.tuple_field(1).map_err(storage)?)? {
+                    EnvelopeHeader::Ref(reference) => reference,
+                    _ => return Ok(OpenGenServerDeliveryDraft::info()),
+                };
+                roles.push(root.tuple_field(0).map_err(storage)?);
+                OpenGenServerDraftKind::Timeout {
+                    reference,
+                    message_role: 0,
+                }
+            }
+            _ => return Ok(OpenGenServerDeliveryDraft::info()),
+        };
+        Ok(OpenGenServerDeliveryDraft { roles, kind })
+    }
+}
+
+struct EnvelopeHeaderVisitor(Option<EnvelopeHeader>);
+impl dreamvm_term::OwnedTermBoundedVisitor for EnvelopeHeaderVisitor {
+    type Error = ();
+    fn visit(&mut self, event: dreamvm_term::OwnedTermBoundedVisitEvent) -> Result<(), ()> {
+        use dreamvm_term::OwnedTermBoundedVisitEvent as Event;
+        self.0 = Some(match event {
+            Event::BeginTuple { arity } => EnvelopeHeader::Tuple(arity),
+            Event::BeginCons => EnvelopeHeader::Cons,
+            Event::Atom(atom) => EnvelopeHeader::Atom(atom),
+            Event::Pid(pid) => EnvelopeHeader::Pid(pid),
+            Event::Reference(reference) => EnvelopeHeader::Ref(reference),
+            _ => EnvelopeHeader::Other,
+        });
+        // Only the selected root announcement belongs to envelope parsing.
+        // Payloads and arbitrary reply-tag suffixes remain canonical owners.
+        Err(())
+    }
+}
+
+impl OpenGenServerDeliverySession {
+    /// Envelope parsing retains only schema paths, so no document cursor grows.
+    pub fn reserve_cursor_capacity(self, _required: usize) -> Self {
+        self
+    }
+
+    /// Read at most one bounded root announcement per work unit.
+    pub fn resume(mut self, work_budget: usize) -> OpenGenServerDeliveryProgress {
+        let mut charged = 0;
+        while charged < work_budget {
+            match self.probe.draft() {
+                Ok(mut draft) => {
+                    let paths = std::mem::take(&mut draft.roles).into_boxed_slice();
+                    if paths.is_empty() {
+                        return OpenGenServerDeliveryProgress::Ready {
+                            delivery: draft.finish(Vec::new()).expect("zero-role envelope"),
+                            retired_source: Some(self.source),
+                            work_charged: charged,
+                        };
+                    }
+                    return match self.source.select_same_backing_roles(paths) {
+                        Ok(selection) => OpenGenServerDeliveryProgress::Ready {
+                            delivery: draft
+                                .finish(selection.into_roles())
+                                .expect("envelope schema roles"),
+                            retired_source: None,
+                            work_charged: charged,
+                        },
+                        Err(failure) => OpenGenServerDeliveryProgress::RoleSelectionFailed {
+                            failure,
+                            draft,
+                            work_charged: charged,
+                        },
+                    };
+                }
+                Err(EnvelopeProbeNext::Storage) => break,
+                Err(EnvelopeProbeNext::Header(path)) => {
+                    if self.probe.headers.try_reserve(1).is_err() {
+                        break;
+                    }
+                    let mut paths = Vec::new();
+                    if paths.try_reserve_exact(1).is_err() {
+                        break;
+                    }
+                    paths.push(path.clone());
+                    let selection = match self
+                        .source
+                        .clone()
+                        .select_same_backing_roles(paths.into_boxed_slice())
+                    {
+                        Ok(selection) => selection,
+                        Err(failure)
+                            if failure.rejection
+                                == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+                        {
+                            break;
+                        }
+                        Err(_) => {
+                            return OpenGenServerDeliveryProgress::Failed {
+                                source: self.source,
+                                work_charged: charged,
+                            };
+                        }
+                    };
+                    let header_source = selection
+                        .into_roles()
+                        .pop()
+                        .expect("one envelope header role");
+                    let mut cursor = dreamvm_term::OwnedTermVisitCursor::new(header_source);
+                    let mut visitor = EnvelopeHeaderVisitor(None);
+                    loop {
+                        match cursor.resume(&mut visitor, 1) {
+                            Ok(dreamvm_term::OwnedTermVisitCursorProgress::NeedCapacity {
+                                required,
+                                ..
+                            }) => {
+                                if cursor.reserve_work_capacity(required).is_err() {
+                                    return OpenGenServerDeliveryProgress::Pending {
+                                        session: self,
+                                        work_charged: charged,
+                                    };
+                                }
+                            }
+                            Err(failure) => {
+                                if matches!(
+                                    failure.rejection,
+                                    dreamvm_term::OwnedTermVisitCursorRejection::Storage
+                                ) {
+                                    return OpenGenServerDeliveryProgress::Pending {
+                                        session: self,
+                                        work_charged: charged,
+                                    };
+                                }
+                                if matches!(
+                                    failure.rejection,
+                                    dreamvm_term::OwnedTermVisitCursorRejection::Resource
+                                ) {
+                                    visitor.0 = Some(EnvelopeHeader::Other);
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let Some(header) = visitor.0 else {
+                        return OpenGenServerDeliveryProgress::Failed {
+                            source: self.source,
+                            work_charged: charged,
+                        };
+                    };
+                    self.probe.headers.push((path, header));
+                    charged += 1;
+                }
+            }
+        }
+        OpenGenServerDeliveryProgress::Pending {
+            session: self,
+            work_charged: charged,
         }
     }
 }
@@ -482,7 +576,10 @@ impl OpenGenServerDeliverySession {
 #[doc(hidden)]
 pub fn classify_open_gen_server(msg: OwnedTerm) -> OpenGenServerDeliverySession {
     OpenGenServerDeliverySession {
-        decode: OwnedDecodeSession::new(msg),
+        source: msg,
+        probe: EnvelopeProbe {
+            headers: Vec::new(),
+        },
     }
 }
 

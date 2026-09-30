@@ -47,7 +47,11 @@ projection failure retains the source for retry.
 `classify_open_gen_server` handles the open OTP call, cast, system, and timer
 envelopes used by the runtime before it selects an application protocol.
 The source and every selected role stay owned across cooperative suspension.
-No delivery borrows from a movable process heap.
+No delivery borrows from a movable process heap. Open-envelope parsing reads
+only the schema's tuple, cons, atom, pid, and reference announcements through
+bounded canonical root probes. Arbitrary payloads and reply-tag suffixes stay
+as same-backing owners, including native resources; the eventual raw or typed
+callback boundary owns their interpretation.
 
 Kernel signals, node topology, and pg membership events are recognized only
 when their `KernelMask` bit is enabled. Pg deliveries preserve the subscription
