@@ -20,10 +20,8 @@ use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SubstrateError
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_node_substrate::{SelectedHostSendSource, SelectedNativeTimerDestination};
 use dreamvm_process::PidGenerator;
-use dreamvm_term::{
-    OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm, next_ref_counter,
-    ref_counter_words,
-};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
+
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid, Pid as ErlPid};
 use tokio::runtime::Handle;
@@ -170,8 +168,7 @@ impl<'a> Context<'a> {
         B: FnOnce(Option<T>) -> EtfTerm + Send + 'static,
     {
         let host_op_tx = self.host_op_tx.clone();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let atom_table = Arc::clone(self.atom_table);
+
         let service_pid = self.service_pid.clone();
         self.spawn_blocking_owned(service, op, move |result| {
             let message = build(result);
@@ -185,21 +182,6 @@ impl<'a> Context<'a> {
                     SendDest::LocalPid(service_pid),
                     source,
                 );
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                let message = dreamvm_etf::etf_to_dream_in_domain(
-                    &message,
-                    &atom_table,
-                    host_op_tx.identity_domain(),
-                    None,
-                )
-                .expect("internal blocking completion is ETF-compatible");
-                let _ = host_op_tx.send(HostOp::Send {
-                    from: service_pid.clone(),
-                    dest: SendDest::LocalPid(service_pid),
-                    msg: OffHeapTerm::detach(&message),
-                });
             }
         })
     }
@@ -269,21 +251,6 @@ impl<'a> Context<'a> {
         {
             return self.queue_selected_send(dest, &message);
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let message = dreamvm_etf::etf_to_dream_in_domain(
-                &message,
-                self.atom_table,
-                self.host_op_tx.identity_domain(),
-                None,
-            )
-            .map_err(|error| EffectError::TermConversion(error.into()))?;
-            self.queue(HostOp::Send {
-                from: self.service_pid.clone(),
-                dest,
-                msg: OffHeapTerm::detach(&message),
-            })
-        }
     }
 
     /// Queue an ETF message back to this service.
@@ -300,21 +267,6 @@ impl<'a> Context<'a> {
         {
             return self
                 .queue_selected_send(SendDest::LocalPid(self.service_pid.clone()), &message);
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let message = dreamvm_etf::etf_to_dream_in_domain(
-                &message,
-                self.atom_table,
-                self.host_op_tx.identity_domain(),
-                None,
-            )
-            .map_err(|error| EffectError::TermConversion(error.into()))?;
-            self.queue(HostOp::Send {
-                from: self.service_pid.clone(),
-                dest: SendDest::LocalPid(self.service_pid.clone()),
-                msg: OffHeapTerm::detach(&message),
-            })
         }
     }
 
@@ -388,40 +340,12 @@ impl<'a> Context<'a> {
         {
             return Err(EffectError::ForeignTimer(timer.clone()));
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.queue(HostOp::CancelNativeTimer {
-            ref_: timer.clone(),
-            ack: None,
-        })?;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         self.host_op_tx
             .send_selected_native_timer_access(self.service_pid.clone(), timer.clone(), true, None)
             .map_err(|_| EffectError::VmStopped)?;
         Ok(())
-    }
-
-    /// Queue a node-wide scan for the live process using the most memory.
-    ///
-    /// The result arrives in this service's mailbox as `{Tag, {Pid, Bytes}}`.
-    /// If the VM's process snapshot is empty, the second element is
-    /// `undefined`. The scan never blocks the callback waiting for scheduler
-    /// owners. This narrow effect is private to DREAM's monitoring service.
-    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn request_largest_process_memory(
-        &mut self,
-        tag: EtfTerm,
-    ) -> Result<(), EffectError> {
-        let tag = dreamvm_etf::etf_to_dream_in_domain(
-            &tag,
-            self.atom_table,
-            self.host_op_tx.identity_domain(),
-            None,
-        )
-        .map_err(|error| EffectError::TermConversion(error.into()))?;
-        self.queue(HostOp::LargestProcessMemory {
-            requester: self.service_pid.clone(),
-            tag: OffHeapTerm::detach(&tag),
-        })
     }
 
     /// Monitor a process and return the reference carried by its later `DOWN`.
@@ -490,40 +414,6 @@ impl<'a> Context<'a> {
             ref_: monitor.clone(),
             ack: None,
         })
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn arm_timer(
-        &mut self,
-        destination: EtfTerm,
-        after_ms: u64,
-        message: EtfTerm,
-        wrapped: bool,
-    ) -> Result<DreamRef, EffectError> {
-        let dest = timer_destination(&destination, self.host_op_tx.identity_domain())
-            .ok_or_else(|| EffectError::InvalidTimerDestination(destination.clone()))?;
-        let message = dreamvm_etf::etf_to_dream_in_domain(
-            &message,
-            self.atom_table,
-            self.host_op_tx.identity_domain(),
-            None,
-        )
-        .map_err(|error| EffectError::TermConversion(error.into()))?;
-        let reference = self
-            .host_op_tx
-            .identity_domain()
-            .mint_ref(ref_counter_words(next_ref_counter()))
-            .expect("fresh callback timer ref uses valid words");
-        self.queue(HostOp::ArmNativeTimer {
-            ref_: reference.clone(),
-            dest: OffHeapTerm::detach(&dest),
-            after_ms,
-            msg: OffHeapTerm::detach(&message),
-            wrapped,
-            deferred: false,
-            ack: None,
-        })?;
-        Ok(reference)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -620,23 +510,6 @@ fn send_destination(
                 })
             }
         }
-        _ => None,
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn timer_destination(
-    destination: &EtfTerm,
-    identity_domain: &dreamvm_term::VmIdentityDomain,
-) -> Option<DreamTerm> {
-    match destination {
-        EtfTerm::Pid(pid) => {
-            let pid = identity_domain.classify_pid(pid.clone(), None).ok()?;
-            pid.local_parts(identity_domain)
-                .is_some()
-                .then(|| DreamTerm::pid(pid))
-        }
-        EtfTerm::Atom(name) => Some(DreamTerm::atom(name.clone())),
         _ => None,
     }
 }
@@ -765,43 +638,6 @@ impl std::fmt::Debug for ReplyTo {
 }
 
 impl ReplyTo {
-    /// Queue a reply through the VM that created this capability.
-    ///
-    /// This method is synchronous and nonblocking.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ReplyError::TermConversion`] when `value` cannot be
-    /// represented by DREAM, or [`ReplyError::VmStopped`] if the VM no
-    /// longer accepts process effects.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the substrate's `reply_term` operation rejects the reply for
-    /// a reason other than a closed VM channel. Every `ReplyTo` this crate
-    /// hands out targets a pid or an alias with no reply scope, which is the
-    /// shape `reply_term` accepts once the value itself converts; this path
-    /// exists to surface a contract violation rather than to model an
-    /// expected failure.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
-        let value = dreamvm_etf::etf_to_dream_in_domain(
-            &value,
-            &self.atom_table,
-            self.host_op_tx.identity_domain(),
-            None,
-        )
-        .map_err(|error| ReplyError::TermConversion(error.into()))?;
-        let mut tx =
-            self.host_op_tx
-                .into_substrate(self.pid_gen, self.atom_table, self.service_pid);
-        match tx.reply_term(self.inner, value) {
-            Ok(()) => Ok(()),
-            Err(SubstrateError::ChannelClosed) => Err(ReplyError::VmStopped),
-            Err(error) => panic!("valid raw reply capability was rejected: {error}"),
-        }
-    }
-
     /// Queue a reply through the VM that created this capability.
     ///
     /// This method is synchronous and nonblocking. The selected runtime keeps
@@ -1296,50 +1132,6 @@ mod context_tests {
             rx.recv().expect("cancel"),
             HostOp::CancelNativeTimer { ref_, ack: None } if ref_ == timer
         ));
-    }
-
-    #[test]
-    fn callback_etf_payloads_recover_nested_exact_current_identity() {
-        let (router, rx) = router_on("raw-payloads@host");
-        let domain = router.host_op_tx.identity_domain().clone();
-        let mut context = Context::new(&router);
-        let exact = local_pid(&router, 41);
-        let wire = domain.wire_identity();
-        let stale = Pid::new(wire.atom().clone(), 42, 0, wire.creation().wrapping_add(1));
-        let message = EtfTerm::Tuple(vec![EtfTerm::Pid(exact), EtfTerm::Pid(stale)]);
-
-        context
-            .send_self(message.clone())
-            .expect("self send queues");
-        let destination = EtfTerm::Pid(context.self_pid());
-        context
-            .send_after(destination, 5, message)
-            .expect("timer queues");
-
-        for operation in [rx.recv().expect("send"), rx.recv().expect("timer")] {
-            let payload = match operation {
-                HostOp::Send { msg, .. } => msg,
-                HostOp::ArmNativeTimer { msg, .. } => msg,
-                other => panic!("expected a payload-bearing callback effect, got {other:?}"),
-            };
-            let dreamvm_term::ReprView::Tuple(elements) = payload.as_term().view() else {
-                panic!("expected tuple payload");
-            };
-            let dreamvm_term::ReprView::Pid(exact) = elements[0].view() else {
-                panic!("expected exact pid");
-            };
-            let dreamvm_term::ReprView::Pid(stale) = elements[1].view() else {
-                panic!("expected stale pid");
-            };
-            assert!(
-                exact.local_parts(&domain).is_some(),
-                "exact-current nested payload identity must recover local provenance"
-            );
-            assert!(
-                !stale.is_internal(),
-                "stale same-name nested payload identity must remain external"
-            );
-        }
     }
 
     #[test]

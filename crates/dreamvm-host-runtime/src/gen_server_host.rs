@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_etf::dream_to_etf;
+
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_node_substrate::SelectedNativeExitSource;
 use dreamvm_node_substrate::{DreamSubstrateTx, ResidentHostEffects, SubstrateError};
@@ -27,9 +27,7 @@ use dreamvm_sched::{
     ChildAdmission, ChildConfig, ChildSeat, ChildSpawnError, ResidentRuntime,
     ResidentRuntimeReceiver, RootRustHostAdmissionError, RootRustHostConfig, Scheduler,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
-use dreamvm_term::Term as DreamTerm;
+
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{
@@ -40,7 +38,6 @@ use erly_genserver_core::{
 use erly_node_substrate::GenCallTag;
 use erly_node_substrate::{
     GenCallEnvelope, NodeSubstrate, SubstrateEvent, TimerError, classify_system_message,
-    try_decode_system_message,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 use futures_util::FutureExt;
@@ -94,12 +91,9 @@ struct GenServerInbound {
 /// Scheduler-to-task events. A terminal event carries the exact reason while
 /// ordinary sender closure remains the fallback for VM-wide shutdown.
 enum GenServerInboundEvent {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Message(PendingMessage<dreamvm_term::OffHeapTerm>),
     #[cfg(feature = "term-heap-kernel-migration")]
     Message(PendingMessage<dreamvm_term::OwnedTerm>),
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Exit(dreamvm_term::OffHeapTerm),
+
     #[cfg(feature = "term-heap-kernel-migration")]
     Exit(dreamvm_term::OwnedTerm),
 }
@@ -131,18 +125,6 @@ impl RustProcess for SupervisedGenServer {
         Some(self.pending.clone())
     }
 
-    /// Forward an inbound mailbox term to the drive task. No decode here: the
-    /// etf conversion + protocol decode belong on the tokio task, next to the
-    /// server, so the scheduler thread does the least work. A send failure means
-    /// the drive task already ended; drop the message. The reply path is the
-    /// `HostOp` channel, so no inline replies are returned.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
-        let msg = self.pending.track(dreamvm_term::OffHeapTerm::detach(&msg));
-        let _ = self.inbound_tx.send(GenServerInboundEvent::Message(msg));
-        Vec::new()
-    }
-
     /// Move one selected mailbox owner into the shared drive task. Channel
     /// closure and task cancellation retire queued owners through the pending
     /// tracker without rebuilding a process term.
@@ -155,21 +137,6 @@ impl RustProcess for SupervisedGenServer {
             .inbound_tx
             .send(GenServerInboundEvent::Message(self.pending.track(msg)));
         Vec::new()
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn handle_exit(&mut self, reason: DreamTerm) -> ExitDisposition {
-        if self
-            .inbound_tx
-            .send(GenServerInboundEvent::Exit(
-                dreamvm_term::OffHeapTerm::detach(&reason),
-            ))
-            .is_ok()
-        {
-            ExitDisposition::Deferred
-        } else {
-            ExitDisposition::Immediate
-        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -195,33 +162,8 @@ mod bridge_accounting_tests {
     use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
     use dreamvm_process::PidGenerator;
     use dreamvm_rust_process::RustProcess;
-    use dreamvm_term::Term;
 
     use super::{GenServerInboundEvent, ReceiveTimeout, ReceiveTimeoutArm, SupervisedGenServer};
-
-    #[test]
-    fn forwarded_message_stays_pending_until_drive_task_receives_it() {
-        let (mut host, mut inbound) = SupervisedGenServer::new();
-        let tracker = host
-            .pending_message_tracker()
-            .expect("channel-backed host publishes its tracker");
-
-        host.handle_message(Term::int(1));
-        assert_eq!(tracker.len(), 1);
-
-        let GenServerInboundEvent::Message(message) = inbound
-            .rx
-            .try_recv()
-            .expect("drive task receives forwarded message")
-        else {
-            panic!("expected a message event");
-        };
-        assert_eq!(
-            message.into_inner(),
-            dreamvm_term::OffHeapTerm::detach(&Term::int(1))
-        );
-        assert!(tracker.is_empty());
-    }
 
     #[test]
     fn receive_timeout_arm_treats_a_closed_host_op_lane_as_shutdown() {
@@ -271,20 +213,13 @@ pub(crate) trait InitFailureReason: Sized {
     type ChildBootReason;
 
     fn from_etf(reason: EtfTerm) -> Self;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn into_owned(self) -> dreamvm_nif::OwnedTerm;
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn into_selected_source(
         self,
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> SelectedNativeExitSource;
 }
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) trait ChildInitFailureReason: InitFailureReason<ChildBootReason = Self> {}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl<R> ChildInitFailureReason for R where R: InitFailureReason<ChildBootReason = R> {}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) trait ChildInitFailureReason:
@@ -299,20 +234,11 @@ impl<R> ChildInitFailureReason for R where
 }
 
 impl InitFailureReason for EtfTerm {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    type ChildBootReason = Self;
     #[cfg(feature = "term-heap-kernel-migration")]
     type ChildBootReason = dreamvm_nif::OwnedTerm;
 
     fn from_etf(reason: EtfTerm) -> Self {
         reason
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn into_owned(self) -> dreamvm_nif::OwnedTerm {
-        let reason = dreamvm_etf::etf_to_dream_unindexed(&self)
-            .expect("gen_server startup reasons are representable DREAM terms");
-        dreamvm_nif::OwnedTerm::from_raw(&reason)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -322,21 +248,6 @@ impl InitFailureReason for EtfTerm {
     ) -> SelectedNativeExitSource {
         SelectedNativeExitSource::from_etf(&self, identity_domain)
             .unwrap_or_else(|_| SelectedNativeExitSource::system_limit())
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl InitFailureReason for OffHeapTerm {
-    type ChildBootReason = Self;
-
-    fn from_etf(reason: EtfTerm) -> Self {
-        let reason = dreamvm_etf::etf_to_dream_unindexed(&reason)
-            .expect("gen_server startup reasons are representable DREAM terms");
-        OffHeapTerm::detach(&reason)
-    }
-
-    fn into_owned(self) -> dreamvm_nif::OwnedTerm {
-        dreamvm_nif::OwnedTerm::from_off_heap(self)
     }
 }
 
@@ -376,8 +287,6 @@ impl InitFailureReason for SelectedHostedInitReason {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) type HostedOwnedInitReason = OffHeapTerm;
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) type HostedOwnedInitReason = SelectedHostedInitReason;
 
@@ -396,16 +305,6 @@ fn standard_boot_error(error: GenServerBootError<EtfTerm>) -> GenServerError<Sub
         GenServerBootError::Init(reason) => GenServerError::InitFailed { reason },
         GenServerBootError::ProcessLimitReached => {
             GenServerError::Substrate(SubstrateError::ProcessLimitReached)
-        }
-    }
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-fn owned_boot_error(error: GenServerBootError<OffHeapTerm>) -> OffHeapTerm {
-    match error {
-        GenServerBootError::Init(reason) => reason,
-        GenServerBootError::ProcessLimitReached => {
-            <OffHeapTerm as InitFailureReason>::from_etf(EtfTerm::Atom(Atom::known("system_limit")))
         }
     }
 }
@@ -544,10 +443,6 @@ where
     G: GenServer,
     R: ChildInitFailureReason,
 {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let trap_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit)).map_err(
-        |payload| ChildGenServerBootError::Init(R::from_etf(startup_panic_reason(payload))),
-    )?;
     #[cfg(feature = "term-heap-kernel-migration")]
     let trap_exit = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit)) {
         Ok(trap_exit) => trap_exit,
@@ -708,16 +603,6 @@ pub(crate) trait HostedDriver: Send + 'static {
         cont: EtfTerm,
     ) -> ContinueControl<Self::State>;
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn serve_one(
-        tx: &mut DreamSubstrateTx,
-        timer: &mut ReceiveTimeout,
-        pid: &DreamPid,
-        atom_table: &AtomTable,
-        state: Self::State,
-        term: DreamTerm,
-    ) -> Served<Self::State>;
-
     #[cfg(feature = "term-heap-kernel-migration")]
     fn serve_one_owned(
         tx: &mut DreamSubstrateTx,
@@ -732,15 +617,6 @@ pub(crate) trait HostedDriver: Send + 'static {
         tx: &mut DreamSubstrateTx,
         pid: &DreamPid,
         reason: EtfTerm,
-        state: Self::State,
-    );
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn terminate_from_vm_exit(
-        tx: &mut DreamSubstrateTx,
-        pid: &DreamPid,
-        atom_table: &AtomTable,
-        reason: DreamTerm,
         state: Self::State,
     );
 
@@ -759,9 +635,6 @@ pub(crate) trait HostedHibernateDriver: HostedDriver {
     type Dormant: Send + 'static;
 
     fn hibernate(state: Self::State) -> Self::Dormant;
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn resume(dormant: Self::Dormant) -> Result<Self::State, DreamTerm>;
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn resume(dormant: Self::Dormant) -> Result<Self::State, SelectedHostedExitReason>;
@@ -1041,18 +914,6 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         run_continue_chain::<FacadeAdapter<G>>(tx, timer, pid, state, cont)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn serve_one(
-        tx: &mut DreamSubstrateTx,
-        timer: &mut ReceiveTimeout,
-        pid: &DreamPid,
-        atom_table: &AtomTable,
-        state: Self::State,
-        term: DreamTerm,
-    ) -> Served<Self::State> {
-        serve_one_facade::<G>(tx, timer, pid, atom_table, state, term)
-    }
-
     #[cfg(feature = "term-heap-kernel-migration")]
     fn serve_one_owned(
         tx: &mut DreamSubstrateTx,
@@ -1084,20 +945,6 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn terminate_from_vm_exit(
-        _tx: &mut DreamSubstrateTx,
-        _pid: &DreamPid,
-        _atom_table: &AtomTable,
-        reason: DreamTerm,
-        state: Self::State,
-    ) {
-        let reason =
-            dream_to_etf(&reason).unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
-        let mut context = raw::Context::new(&state.reply_router);
-        G::terminate(reason, state.inner, &mut context);
-    }
-
     #[cfg(feature = "term-heap-kernel-migration")]
     fn terminate_from_vm_exit(
         _tx: &mut DreamSubstrateTx,
@@ -1126,14 +973,6 @@ impl<G: raw::Hibernate> HostedHibernateDriver for FacadeDriver<G> {
 
     fn hibernate(state: Self::State) -> Self::Dormant {
         <FacadeAdapter<G> as Hibernate>::hibernate(state)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn resume(dormant: Self::Dormant) -> Result<Self::State, DreamTerm> {
-        <FacadeAdapter<G> as Hibernate>::resume(dormant).map_err(|reason| {
-            dreamvm_etf::etf_to_dream_unindexed(&reason)
-                .unwrap_or_else(|_| DreamTerm::atom(Atom::known("shutdown")))
-        })
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1304,16 +1143,9 @@ where
         let (mut state, init_timeout, init_continue) = match startup {
             Ok(startup) => startup,
             Err(reason) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let reason = reason.into_owned();
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let cleanup = runtime_authority.fail_initialization_claim(
-                    dreamvm_process::ExitReason::from_exit_term(reason.clone().into_raw()),
-                );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let cleanup = claim_selected_init_reason(&runtime_authority, reason);
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _ = ack_tx.send(InitAck::Failed { reason, cleanup });
+
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _ = ack_tx.send(InitAck::Failed { cleanup });
                 return;
@@ -1464,27 +1296,6 @@ fn init_cancelled(cancel_rx: &tokio::sync::watch::Receiver<()>) -> bool {
     cancel_rx.has_changed().unwrap_or(true)
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn fail_async_init(
-    runtime: &dreamvm_sched::ResidentRuntime,
-    failure: AsyncOwnedInitFailure,
-    ack_tx: tokio::sync::oneshot::Sender<InitAck>,
-) {
-    let reason = match failure {
-        AsyncOwnedInitFailure::Reason(reason) => reason,
-        AsyncOwnedInitFailure::Panic(message) => {
-            OffHeapTerm::detach(&dreamvm_resources::rust_panic_reason(&message))
-        }
-    };
-    let cleanup = runtime.fail_initialization_claim(dreamvm_process::ExitReason::from_exit_term(
-        reason.clone().into_term(),
-    ));
-    let _ = ack_tx.send(InitAck::Failed {
-        reason: dreamvm_nif::OwnedTerm::from_off_heap(reason),
-        cleanup,
-    });
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn fail_async_init(
     runtime: &dreamvm_sched::ResidentRuntime,
@@ -1521,28 +1332,6 @@ where
         init,
     )
     .map_err(standard_boot_error)
-}
-
-#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
-pub(crate) fn spawn_gen_server_with_owned_init_driver<G, D, F>(
-    sched: &mut Scheduler,
-    registration: Option<Atom>,
-    runtime: &Handle,
-    init: F,
-) -> Result<DreamPid, OffHeapTerm>
-where
-    G: GenServer<State = D::State>,
-    D: HostedDriver,
-    F: FnOnce() -> Result<D::State, OffHeapTerm>,
-{
-    spawn_gen_server_with_init_reason_driver::<G, D, _, OffHeapTerm>(
-        sched,
-        registration,
-        runtime,
-        PendingWorkLimits::new(),
-        init,
-    )
-    .map_err(owned_boot_error)
 }
 
 /// Scheduler-level assembly seam for a named hibernating Rust gen_server.
@@ -1707,16 +1496,9 @@ where
         let (mut state, init_timeout, init_continue) = match startup {
             Ok(startup) => startup,
             Err(reason) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let reason = reason.into_owned();
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let cleanup = runtime_authority.fail_initialization_claim(
-                    dreamvm_process::ExitReason::from_exit_term(reason.clone().into_raw()),
-                );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let cleanup = claim_selected_init_reason(&runtime_authority, reason);
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _ = ack_tx.send(InitAck::Failed { reason, cleanup });
+
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _ = ack_tx.send(InitAck::Failed { cleanup });
                 return;
@@ -1823,118 +1605,6 @@ where
     ))
 }
 
-/// Consume one inbound mailbox term (already converted to `erly_etf`) and
-/// decode it into the [`SubstrateEvent`] the gen_server callbacks dispatch on.
-///
-/// The DREAM analogue of `erly-node-{blocking,tokio}`'s `MailboxEvent` ->
-/// `SubstrateEvent` conversion, over a raw mailbox term:
-///
-/// - `{'$gen_call', {From, Tag}, Req}` -> [`SubstrateEvent::GenCall`];
-/// - `{system, {From, Tag}, Req}` -> [`SubstrateEvent::SysCall`];
-/// - anything else -> [`SubstrateEvent::Message`], which the core's `classify`
-///   further routes -- a `{'$gen_cast', Msg}` to `handle_cast`, and a trapped
-///   `{'EXIT', From, Reason}` / `{'DOWN', ...}` received as ordinary mailbox
-///   messages to `handle_info`.
-fn decode_event(etf: EtfTerm) -> SubstrateEvent {
-    if let Some(envelope) = GenCallEnvelope::try_from_term(&etf) {
-        return SubstrateEvent::GenCall { envelope };
-    }
-    if let Some(sys) = try_decode_system_message(&etf) {
-        return SubstrateEvent::SysCall {
-            from_pid: sys.from_pid,
-            tag: sys.tag,
-            message: classify_system_message(sys.request),
-        };
-    }
-    SubstrateEvent::Message(etf)
-}
-
-#[cfg(test)]
-mod decode_event_tests {
-    use erly_node_substrate::{GenCallTag, SubstrateEvent, SystemMessage};
-    use erly_symbols::{Atom, Pid, Ref};
-
-    use super::{EtfTerm, decode_event};
-
-    fn test_pid() -> Pid {
-        Pid::new(Atom::known("decode@host"), 1, 0, 1)
-    }
-
-    fn test_ref() -> Ref {
-        Ref::new(Atom::known("decode@host"), 1, &[1, 0, 0]).expect("valid reference")
-    }
-
-    fn from_tag() -> EtfTerm {
-        EtfTerm::Tuple(vec![
-            EtfTerm::Pid(test_pid()),
-            EtfTerm::Reference(test_ref()),
-        ])
-    }
-
-    #[test]
-    fn generic_cast_message_moves_its_owned_graph_into_the_event() {
-        let bytes = vec![0x5a; 4096];
-        let original_allocation = bytes.as_ptr();
-
-        let event = decode_event(EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known("$gen_cast")),
-            EtfTerm::Binary(bytes),
-        ]));
-        let SubstrateEvent::Message(EtfTerm::Tuple(elements)) = &event else {
-            panic!("a cast envelope must remain a raw message for core classification");
-        };
-        let EtfTerm::Binary(bytes) = &elements[1] else {
-            panic!("the cast payload must remain a binary");
-        };
-
-        assert_eq!(
-            bytes.as_ptr(),
-            original_allocation,
-            "generic dispatch must retain the input allocation instead of cloning it"
-        );
-        assert_eq!(bytes.len(), 4096);
-        assert!(bytes.iter().all(|byte| *byte == 0x5a));
-    }
-
-    #[test]
-    fn gen_call_envelopes_still_decode_before_raw_message_fallback() {
-        let request = EtfTerm::Binary(vec![1, 2, 3]);
-        let event = decode_event(EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known("$gen_call")),
-            from_tag(),
-            request.clone(),
-        ]));
-
-        let SubstrateEvent::GenCall { envelope } = event else {
-            panic!("a valid '$gen_call' envelope must remain a gen call");
-        };
-        assert_eq!(envelope.from_pid, test_pid());
-        assert!(matches!(envelope.tag, GenCallTag::Mref(reference) if reference == test_ref()));
-        assert_eq!(envelope.request, request);
-    }
-
-    #[test]
-    fn system_envelopes_still_decode_before_raw_message_fallback() {
-        let event = decode_event(EtfTerm::Tuple(vec![
-            EtfTerm::Atom(Atom::known("system")),
-            from_tag(),
-            EtfTerm::Atom(Atom::known("get_state")),
-        ]));
-
-        let SubstrateEvent::SysCall {
-            from_pid,
-            tag,
-            message,
-        } = event
-        else {
-            panic!("a valid system envelope must remain a sys call");
-        };
-        assert_eq!(from_pid, test_pid());
-        assert!(matches!(tag, GenCallTag::Mref(reference) if reference == test_ref()));
-        assert!(matches!(message, SystemMessage::GetState));
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct ReceiveTimeout {
     pending: Option<DreamRef>,
@@ -1947,30 +1617,6 @@ impl ReceiveTimeout {
 
     pub(crate) fn is_armed(&self) -> bool {
         self.pending.is_some()
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn intercept(
-        &mut self,
-        tx: &mut DreamSubstrateTx,
-        owner: &DreamPid,
-        atom_table: &AtomTable,
-        term: DreamTerm,
-    ) -> Option<DreamTerm> {
-        if let Some(fire_ref) = decode_timeout_fire(&term) {
-            return match &self.pending {
-                Some(pending) if pending == &fire_ref => {
-                    self.pending = None;
-                    Some(DreamTerm::atom(Atom::known("timeout")))
-                }
-                _ => None,
-            };
-        }
-
-        if !is_system_message(&term, atom_table) {
-            self.cancel(tx, owner);
-        }
-        Some(term)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2090,39 +1736,6 @@ pub(crate) enum ReceiveTimeoutArm {
     SubstrateClosed,
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn decode_timeout_fire(term: &DreamTerm) -> Option<DreamRef> {
-    let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
-        return None;
-    };
-    if elements.len() != 3
-        || elements[0].as_atom()?.atom().as_str() != "timeout"
-        || elements[2].as_atom()?.atom().as_str() != "$gen_timeout"
-    {
-        return None;
-    }
-    elements[1].as_reference().cloned()
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn is_system_message(term: &DreamTerm, _atom_table: &AtomTable) -> bool {
-    let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
-        return false;
-    };
-    if elements
-        .first()
-        .and_then(DreamTerm::as_atom)
-        .map(|atom| atom.atom().as_str())
-        != Some("system")
-    {
-        return false;
-    }
-    dream_to_etf(term)
-        .ok()
-        .and_then(|term| try_decode_system_message(&term))
-        .is_some()
-}
-
 /// The result of running the init/continue chain: continue the loop with the
 /// warmed-up state, or stop before the first mailbox message.
 pub(crate) enum ContinueControl<S> {
@@ -2228,23 +1841,6 @@ async fn drive<D: HostedDriver>(
     while let Some(event) = inbound_rx.recv().await {
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    let dream_term = dream_term.into_inner();
-                    let Some(term) =
-                        timer.intercept(&mut tx, &pid, &atom_table, dream_term.into_term())
-                    else {
-                        continue;
-                    };
-                    match D::serve_one(&mut tx, &mut timer, &pid, &atom_table, state, term) {
-                        Served::Continue(next) | Served::Hibernate(next) => state = next,
-                        Served::SubstrateClosed(state) => {
-                            D::shutdown(&mut tx, &pid, state);
-                            return;
-                        }
-                        Served::Stopped => return,
-                    }
-                }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let Some(delivery) =
@@ -2275,12 +1871,6 @@ async fn drive<D: HostedDriver>(
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    let reason = reason.into_term();
-                    D::terminate_from_vm_exit(&mut tx, &pid, &atom_table, reason.clone(), state);
-                    complete_hosted_exit_term(&mut tx, &pid, reason);
-                }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let termination =
@@ -2385,10 +1975,6 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
                     match D::resume(dormant) {
                         Ok(next_state) => state = next_state,
                         Err(reason) => {
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            if begin_hosted_exit_term(&mut tx, &pid, reason.clone()) {
-                                complete_hosted_exit_term(&mut tx, &pid, reason);
-                            }
                             #[cfg(feature = "term-heap-kernel-migration")]
                             if begin_selected_hosted_exit(&mut tx, &pid, reason) {
                                 complete_hosted_exit_owned(&mut tx, &pid);
@@ -2416,10 +2002,7 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
                                 // No state to hand `terminate`: the working set is
                                 // exactly what could not be rebuilt. Exit with the
                                 // author's reason and let the supervisor restart.
-                                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                                if begin_hosted_exit_term(&mut tx, &pid, reason.clone()) {
-                                    complete_hosted_exit_term(&mut tx, &pid, reason);
-                                }
+
                                 #[cfg(feature = "term-heap-kernel-migration")]
                                 if begin_selected_hosted_exit(&mut tx, &pid, reason) {
                                     complete_hosted_exit_owned(&mut tx, &pid);
@@ -2436,27 +2019,6 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
         let Some(event) = next else { break };
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    let dream_term = dream_term.into_inner();
-                    let Some(term) =
-                        timer.intercept(&mut tx, &pid, &atom_table, dream_term.into_term())
-                    else {
-                        continue;
-                    };
-                    match D::serve_one(&mut tx, &mut timer, &pid, &atom_table, state, term) {
-                        Served::Continue(nxt) => state = nxt,
-                        Served::Hibernate(nxt) => {
-                            state = nxt;
-                            hibernate_now = true;
-                        }
-                        Served::SubstrateClosed(state) => {
-                            D::shutdown(&mut tx, &pid, state);
-                            return;
-                        }
-                        Served::Stopped => return,
-                    }
-                }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let Some(delivery) =
@@ -2491,12 +2053,6 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    let reason = reason.into_term();
-                    D::terminate_from_vm_exit(&mut tx, &pid, &atom_table, reason.clone(), state);
-                    complete_hosted_exit_term(&mut tx, &pid, reason);
-                }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let termination =
@@ -2523,215 +2079,6 @@ pub(crate) enum Served<S> {
     Hibernate(S),
     SubstrateClosed(S),
     Stopped,
-}
-
-/// Handle exactly one inbound mailbox term -- the body both drive loops share.
-///
-/// Decodes the term, arbitrates it against the pending receive-timeout (drop a
-/// stale fire, turn this server's live fire into the synthesised `timeout` info
-/// message, cancel a pending timeout on any other message (OTP's `decode_msg`),
-/// dispatches it through the callbacks, and applies the outcome.
-pub(crate) fn serve_one_raw<G: GenServer>(
-    tx: &mut DreamSubstrateTx,
-    timer: &mut ReceiveTimeout,
-    pid: &DreamPid,
-    _atom_table: &AtomTable,
-    state: G::State,
-    dream_term: DreamTerm,
-) -> Served<G::State> {
-    // A term that does not convert (no DREAM analogue) is a non-protocol
-    // message; drop it (no reply), the same fail-quiet as net_kernel.
-    let Ok(etf) = dream_to_etf(&dream_term) else {
-        return Served::Continue(state);
-    };
-
-    let outcome = dispatch_event::<G>(decode_event(etf), state);
-    match apply_outcome::<G::State, DreamSubstrateTx>(tx, outcome) {
-        ApplyResult::Continue(next) => Served::Continue(next),
-        ApplyResult::ContinueTimeout {
-            state: next,
-            after_ms,
-        } => match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
-            ReceiveTimeoutArm::Armed => Served::Continue(next),
-            ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(next),
-        },
-        ApplyResult::Hibernate(next) => Served::Hibernate(next),
-        ApplyResult::Stop { reason, state } => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
-            G::terminate(reason.clone(), state);
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reason);
-            }
-            Served::Stopped
-        }
-        // OTP gen_server.erl:2511-2516: terminate runs first, and the reply
-        // still fires from the `after` clause if terminate raises.
-        ApplyResult::StopWithReply {
-            envelope,
-            reply_term,
-            reason,
-            state,
-        } => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
-            let terminate_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                G::terminate(reason.clone(), state);
-            }));
-            let _ = tx.reply_gen_call(&envelope, reply_term);
-            if let Err(payload) = terminate_result {
-                std::panic::resume_unwind(payload);
-            }
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reason);
-            }
-            Served::Stopped
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn serve_one_facade<G: RawGenServer>(
-    tx: &mut DreamSubstrateTx,
-    timer: &mut ReceiveTimeout,
-    pid: &DreamPid,
-    atom_table: &AtomTable,
-    state: FacadeState<G>,
-    dream_term: DreamTerm,
-) -> Served<FacadeState<G>> {
-    let (caller, request, reply_to) = match decode_facade_call(&dream_term) {
-        Ok(Some(decoded)) => decoded,
-        Ok(None) => {
-            return serve_one_raw::<FacadeAdapter<G>>(
-                tx, timer, pid, atom_table, state, dream_term,
-            );
-        }
-        Err(error) => {
-            return stop_for_term_conversion::<G>(
-                tx,
-                pid,
-                "raw_call_conversion_error",
-                error,
-                state.inner,
-                state.reply_router,
-            );
-        }
-    };
-
-    let call = raw::Call {
-        caller,
-        request,
-        reply_to: raw::ReplyTo::new(&state.reply_router, reply_to),
-    };
-    let reply = {
-        let mut context = raw::Context::new(&state.reply_router);
-        G::handle_call(state.inner, call, &mut context)
-    };
-    let reply_router = state.reply_router;
-    match reply {
-        raw::CallReply::Reply(reply) => {
-            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
-            {
-                return stop_for_term_conversion::<G>(
-                    tx,
-                    pid,
-                    "raw_reply_conversion_error",
-                    error,
-                    reply.state,
-                    reply_router,
-                );
-            }
-            Served::Continue(FacadeState {
-                inner: reply.state,
-                reply_router,
-            })
-        }
-        raw::CallReply::ReplyTimeout(reply) => {
-            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
-            {
-                return stop_for_term_conversion::<G>(
-                    tx,
-                    pid,
-                    "raw_reply_conversion_error",
-                    error,
-                    reply.state,
-                    reply_router,
-                );
-            }
-            let state = FacadeState {
-                inner: reply.state,
-                reply_router,
-            };
-            match timer.arm(tx, pid, Duration::from_millis(reply.after_ms)) {
-                ReceiveTimeoutArm::Armed => Served::Continue(state),
-                ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(state),
-            }
-        }
-        raw::CallReply::ReplyHibernate(reply) => {
-            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
-            {
-                return stop_for_term_conversion::<G>(
-                    tx,
-                    pid,
-                    "raw_reply_conversion_error",
-                    error,
-                    reply.state,
-                    reply_router,
-                );
-            }
-            Served::Hibernate(FacadeState {
-                inner: reply.state,
-                reply_router,
-            })
-        }
-        raw::CallReply::Defer { state } => Served::Continue(FacadeState {
-            inner: state,
-            reply_router,
-        }),
-        raw::CallReply::DeferTimeout { state, after_ms } => {
-            let state = FacadeState {
-                inner: state,
-                reply_router,
-            };
-            match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
-                ReceiveTimeoutArm::Armed => Served::Continue(state),
-                ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(state),
-            }
-        }
-        raw::CallReply::DeferHibernate { state } => Served::Hibernate(FacadeState {
-            inner: state,
-            reply_router,
-        }),
-        raw::CallReply::Stop(reply) => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reply.reason.clone());
-            let terminate_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = raw::Context::new(&reply_router);
-                G::terminate(reply.reason.clone(), reply.state, &mut context);
-            }));
-            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
-            {
-                tracing::error!(
-                    service_pid = ?pid,
-                    error = %error,
-                    "raw gen_server stop reply could not be converted; callback stop reason wins"
-                );
-            }
-            if let Err(payload) = terminate_result {
-                std::panic::resume_unwind(payload);
-            }
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reply.reason);
-            }
-            Served::Stopped
-        }
-        raw::CallReply::StopNoReply { reason, state } => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
-            let mut context = raw::Context::new(&reply_router);
-            G::terminate(reason.clone(), state, &mut context);
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reason);
-            }
-            Served::Stopped
-        }
-    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2995,49 +2342,6 @@ fn apply_selected_facade_call_reply<G: RawGenServer>(
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn decode_facade_call(
-    term: &DreamTerm,
-) -> Result<Option<(ErlPid, EtfTerm, dreamvm_messaging::ReplyTo)>, dreamvm_etf::EtfError> {
-    let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
-        return Ok(None);
-    };
-    if elements.len() != 3
-        || elements[0].as_atom().map(|atom| atom.atom().as_str()) != Some("$gen_call")
-    {
-        return Ok(None);
-    }
-    let dreamvm_term::ReprView::Tuple(from) = elements[1].view() else {
-        return Ok(None);
-    };
-    if from.len() != 2 {
-        return Ok(None);
-    }
-    let Some(caller) = from[0].as_pid().map(dreamvm_term::Pid::to_erly) else {
-        return Ok(None);
-    };
-    let Some(reply_to) = dreamvm_messaging::runtime::reply_to_from_wire(&elements[1]) else {
-        return Ok(None);
-    };
-    let request = dream_to_etf(&elements[2])?;
-    Ok(Some((caller, request, reply_to)))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn queue_facade_reply(
-    tx: &mut DreamSubstrateTx,
-    reply_to: raw::ReplyTo,
-    reply: EtfTerm,
-    atom_table: &AtomTable,
-) -> Result<(), dreamvm_etf::EtfError> {
-    let reply =
-        dreamvm_etf::etf_to_dream_in_domain(&reply, atom_table, tx.identity_domain(), None)?;
-    match tx.reply_term(reply_to.into_inner(), reply) {
-        Ok(()) | Err(SubstrateError::ChannelClosed) => Ok(()),
-        Err(error) => panic!("valid raw reply capability was rejected: {error}"),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn queue_facade_reply(
     tx: &mut DreamSubstrateTx,
@@ -3051,43 +2355,6 @@ fn queue_facade_reply(
             reason: "selected raw reply preparation failed",
         }),
     }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn stop_for_term_conversion<G: RawGenServer>(
-    tx: &mut DreamSubstrateTx,
-    pid: &DreamPid,
-    reason_tag: &'static str,
-    error: dreamvm_etf::EtfError,
-    state: G::State,
-    reply_router: raw::ReplyRouter,
-) -> Served<FacadeState<G>> {
-    let (callback_reason, vm_reason) = match error {
-        dreamvm_etf::EtfError::AtomTableCapExceeded => (
-            EtfTerm::Atom(Atom::known("system_limit")),
-            DreamTerm::atom(Atom::known("system_limit")),
-        ),
-        error => {
-            let message = error.to_string().into_bytes();
-            (
-                EtfTerm::Tuple(vec![
-                    EtfTerm::Atom(Atom::known(reason_tag)),
-                    EtfTerm::Binary(message.clone()),
-                ]),
-                DreamTerm::tuple2(
-                    DreamTerm::atom(Atom::known(reason_tag)),
-                    DreamTerm::binary(message),
-                ),
-            )
-        }
-    };
-    let fenced = begin_hosted_exit_term(tx, pid, vm_reason.clone());
-    let mut context = raw::Context::new(&reply_router);
-    G::terminate(callback_reason, state, &mut context);
-    if fenced {
-        complete_hosted_exit_term(tx, pid, vm_reason);
-    }
-    Served::Stopped
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3129,38 +2396,10 @@ fn begin_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: EtfT
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn complete_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: EtfTerm) {
-    let _ = tx.complete_hosted_exit_etf(pid.to_erly(), reason);
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn complete_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &DreamPid, reason: EtfTerm) {
     drop(reason);
     complete_hosted_exit_owned(tx, pid);
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn begin_hosted_exit_term(
-    tx: &mut DreamSubstrateTx,
-    pid: &DreamPid,
-    reason: DreamTerm,
-) -> bool {
-    if tx.begin_hosted_exit(pid.to_erly(), reason).is_err() {
-        tx.terminate_local(&pid.to_erly());
-        false
-    } else {
-        true
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn complete_hosted_exit_term(
-    tx: &mut DreamSubstrateTx,
-    pid: &DreamPid,
-    reason: DreamTerm,
-) {
-    let _ = tx.complete_hosted_exit(pid.to_erly(), reason);
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
