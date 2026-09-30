@@ -61,7 +61,7 @@ inventory = { workspace = true }
 # source-compatible high-level conversion module and root `SerdeTerm` wrapper.
 [features]
 big_integer = ["dep:num-bigint"]
-default = ["nif_version_2_15"]
+default = ["nif_version_2_15", "term-heap-kernel-migration"]
 # Upstream Rustler accepts this historical feature spelling. Its derives are
 # available unconditionally in both Rustler 0.37 and the DREAM shim.
 derive = []

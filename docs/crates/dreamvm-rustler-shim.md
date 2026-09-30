@@ -21,6 +21,10 @@ resolve. It is therefore an external compatibility crate, exempt from the
 other compat/proc-macro crates. It is a workspace member so the gate builds and
 lints it; the source bundle auto-includes it for the `[patch]` target.
 
+The ordinary crate default selects the canonical lexical call arena while
+retaining Rustler's `nif_version_2_15` default marker. Its dependency feature
+composition uses the same heap and ownership authority as runtime callers.
+
 ## Shape
 
 Two crates, one substrate:
