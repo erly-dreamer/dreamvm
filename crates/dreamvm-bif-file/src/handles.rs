@@ -51,26 +51,13 @@
 //! worker while the calling process is parked, never on the scheduler thread.
 
 use std::any::Any;
-use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write as _};
+use std::fs::File;
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_resources::cancel::CancelToken;
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwner};
 use dreamvm_term::{ErasedResource, Pid, ResourceRef};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
-use erly_file::PosixError;
-use erly_file_host_core::posix::io_error_to_posix;
-use erly_symbols::Atom;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::iolist::flatten_iolist;
 
 // ---------------------------------------------------------------------------
 // PrimFileHandle
@@ -140,19 +127,6 @@ impl PrimFileHandle {
     /// Report whether sequential reads are admitted by OTP's descriptor map.
     pub(crate) fn sequential_readable(&self) -> bool {
         self.sequential_readable
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn require_controller(&self) -> Result<(), Exception> {
-        let Some(controller) = &self.controller else {
-            return Ok(());
-        };
-        let current = ResourceOwner::current().map_err(|_| not_on_controlling_process())?;
-        if current.pid().exact_local_identity_key() == controller.exact_local_identity_key() {
-            Ok(())
-        } else {
-            Err(not_on_controlling_process())
-        }
     }
 
     fn force_close(&self) -> bool {
@@ -325,9 +299,3 @@ pub(crate) fn selected_handle_from_resource(
         (Some(_), _) => Err(SelectedHandleFailure::NotController),
     }
 }
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[path = "handles_inverse.rs"]
-mod inverse;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) use inverse::*;

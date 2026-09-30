@@ -527,3 +527,6 @@ compiled `.beam` consumer over a fabricated interpreter result.
 - `erly-file-host-core` and `erly-file` own filesystem behavior and typed
   results.
 - `erly-symbols` owns canonical atom identity.
+
+Positioned-I/O and reply helpers retain typed host requests and semantic replies.
+Their inverse owning-term callbacks and representation-specific tests are absent.
