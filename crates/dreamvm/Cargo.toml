@@ -72,6 +72,7 @@ dreamvm-bif-maps = { path = "../dreamvm-bif-maps" }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
 dreamvm-bif-password = { path = "../dreamvm-bif-password" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 inventory = { workspace = true }
 dreamvm-ets = { path = "../dreamvm-ets" }

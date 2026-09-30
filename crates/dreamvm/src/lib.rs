@@ -70,8 +70,8 @@
 //! `dreamvm-native` and `dreamvm-host-runtime`.
 //!
 //! The default build uses the selected process heap and safe collector. The
-//! `unsafe-jit` feature is test-only and forwards a leaf-JIT factory into the
-//! interpreter seam; production JIT wiring happens at the CLI composition root.
+//! runtime exposes interpreted execution. Native object inspection remains a
+//! separate tooling surface and supplies no generated execution entry.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -79,10 +79,10 @@ use std::sync::Arc;
 
 pub use dreamvm_atom_table::{AtomLimit, AtomLimitError};
 pub use dreamvm_code_server::CodePath;
-pub use dreamvm_error::{Class, Exception};
+pub use dreamvm_error::Class;
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dreamvm_term::OwnedTerm;
-pub use dreamvm_term::{AtomIndex, ReprView, Term};
+pub use dreamvm_term::AtomIndex;
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use erly_etf::Term as EtfTerm;
 
@@ -101,8 +101,8 @@ pub type VmRunValue = dreamvm_sched::SchedulerRunValue;
 /// No rows have been accepted yet. Keeping the production value explicit
 /// makes table construction complete without implying that a calibration
 /// artifact or runtime override exists.
-const EMBEDDED_BIF_COST_OVERLAY: dreamvm_error::EmbeddedBifCostOverlay =
-    dreamvm_error::EmbeddedBifCostOverlay::EMPTY;
+const EMBEDDED_BIF_COST_OVERLAY: dreamvm_bif_traits::EmbeddedBifCostOverlay =
+    dreamvm_bif_traits::EmbeddedBifCostOverlay::EMPTY;
 
 /// Build the full merged BIF dispatch table.
 ///
@@ -125,7 +125,7 @@ pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_e
 
 fn build_bif_table_with_capabilities_and_cost_overlay(
     capabilities: &[&str],
-    cost_overlay: dreamvm_error::EmbeddedBifCostOverlay,
+    cost_overlay: dreamvm_bif_traits::EmbeddedBifCostOverlay,
 ) -> dreamvm_bif_erlang::BifTable {
     #[cfg(feature = "term-heap-kernel-migration")]
     let _process_inventory_link_anchor =

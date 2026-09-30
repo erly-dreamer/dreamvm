@@ -1146,6 +1146,7 @@ dependencies = [
  "dreamvm-bif-maps",
  "dreamvm-bif-os-mon",
  "dreamvm-bif-password",
+ "dreamvm-bif-traits",
  "dreamvm-bif-zstd",
  "dreamvm-code-server",
  "dreamvm-config",

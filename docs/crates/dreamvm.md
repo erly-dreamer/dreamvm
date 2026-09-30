@@ -38,10 +38,9 @@ paths.
   build and returns `OwnedTerm` through the same scheduler path.
 - `build_bif_table` assembles the BIF resolver used by both execution paths.
 
-The crate re-exports `Term`, `AtomIndex`, `ReprView`, `Class`, `Exception`,
-`CodePath`, `AtomLimit`, and `AtomLimitError` for this low-level API.
-The selected build also re-exports `OwnedTerm` and `EtfTerm` for its two
-scheduled-entry argument forms.
+The crate re-exports `AtomIndex`, `Class`, `CodePath`, `AtomLimit`, and
+`AtomLimitError`. Its execution boundaries expose `OwnedTerm` and `EtfTerm`
+for heap-independent values and external-format arguments.
 Application protocols should prefer the typed codecs and canonical process
 identities exposed by `dreamvm-native`.
 
