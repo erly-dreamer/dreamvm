@@ -292,6 +292,13 @@ enter the blocking worker. The default composition uses the same semantic
 worker, including its lock on the original descriptor rather than a cloned
 host file, so close and controller-down ordering do not depend on composition.
 
+Positioned writes wipe the descriptor's sequential-read cache without
+rewinding its physical position. The scalar form converts iodata before that
+wipe; the list form wipes before traversing requests, including an empty or
+malformed list. Record admission checks the descriptor tag and resource owner;
+the module field does not restrict private `prim_file` operations, matching
+OTP's `get_fd_data/1`.
+
 The list forms preserve OTP's progressive effects. Each valid pwrite pair is
 performed in order, and writes before a later malformed pair remain visible.
 The returned `{error, {N, Reason}}` counts only complete preceding pairs.
@@ -546,7 +553,7 @@ iodata collection, including rejection of integer top-level values and improper
 integer tails. Close, write, and owner-down cleanup serialize on the descriptor's
 existing pending-close mutex. The improper open-mode terminal carries the
 `prim_file:build_fd_data/5` synthetic frame through the existing owned-exception
-cohort boundary. Sequential read and read-ahead buffer closure remains pending.
+cohort boundary. Sequential reads use the descriptor's same resource owner.
 
 Sequential selected reads retain read-ahead bytes inside the existing
 descriptor resource. `read/2` consumes buffered bytes before requesting the
