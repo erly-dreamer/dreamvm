@@ -32380,6 +32380,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let copied_bits = lower_copied_bits
             .checked_add(phase_one.phase_one_copied_bits)
             .ok_or(WritableConstructionSettlementFailure::PostcommitInvariant)?;
+        // The successful owner replacement retains the compiler's live X
+        // prefix and the holder's detached operand roots. Dead physical slots
+        // were excluded from relocation and must not retain old-owner words.
+        for slot in self.x_regs.iter_mut().skip(request.live) {
+            *slot = self.nil_word;
+        }
         dispatch::binary::charge_selected_writable_copy_reductions(self, copied_bits);
         Ok(())
     }

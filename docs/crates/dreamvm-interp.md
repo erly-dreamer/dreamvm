@@ -1411,7 +1411,11 @@ initialized Y frame, every distinct operand coordinate, and the entry
 destination. Its reversible sizing pass validates every size before append
 qualification and reserves the complete tail without reading later put
 values. Phase one then installs the unpublished writer and charges append-copy
-reductions. Ordered phase-two callbacks validate and write each put directly
+reductions. Successful owner replacement clears physical X slots beyond the
+compiler's live prefix to nil, so a later full-bank root inventory cannot
+retain unrelocated words from the replaced owner. Detached operand and result
+roots remain in the construction holder. Ordered phase-two callbacks validate
+and write each put directly
 into that reserved tail without allocation; every successful binary put is
 charged before the next segment.
 
