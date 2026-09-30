@@ -3329,7 +3329,7 @@ pub(crate) async fn flush_dist_exits(
         #[cfg(feature = "term-heap-kernel-migration")]
         let result = match to {
             DistExitTarget::Pid(to) => {
-                node.send_exit2_owned_with_token(&target_node, &from, &to, reason, trace_token)
+                node.send_exit2_owned_with_token(&target_node, &from, &to, reason, trace_token, priority)
                     .await
             }
             DistExitTarget::Alias(alias) => {

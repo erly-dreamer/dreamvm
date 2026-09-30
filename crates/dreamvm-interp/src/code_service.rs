@@ -18,7 +18,9 @@ use dreamvm_error::{Exception, OffHeapException};
 use dreamvm_process::TrapFuture;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
-use dreamvm_term::{OffHeapTerm, Pid};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::Pid;
 use erly_symbols::Atom;
 
 /// Bytes retained by a normalized `code:load_binary/3` request.

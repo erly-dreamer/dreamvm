@@ -620,6 +620,21 @@ main(_) ->
         BadMonitorOptions([priority | improper]), BadMonitorOptions([unknown]),
         BadMonitorOptions([{alias, unknown}]), BadMonitorOptions([{tag}])}]),
 
+    StaleExitPort = binary_to_term(<<131, 120, 119, NodeLen:8, Node/binary,
+                                    1:64, (Creation bxor 1):32>>),
+    ForeignExitPort = binary_to_term(<<131, 120, 119, (byte_size(RemoteNode)):8,
+                                      RemoteNode/binary, 1:64, Creation:32>>),
+    ExitPortResults = fun(PortTarget) ->
+        [try apply(erlang, Function, Arguments) of ExitPortValue -> ExitPortValue
+         catch error:badarg -> badarg end ||
+            {Function, Arguments} <- [{exit, [PortTarget, normal]},
+                                      {exit, [PortTarget, normal, [priority]]},
+                                      {exit_signal, [PortTarget, normal]},
+                                      {exit_signal, [PortTarget, normal, [priority]]}]]
+    end,
+    io:format("exit_external_ports|~0p~n", [{
+        ExitPortResults(StaleExitPort), ExitPortResults(ForeignExitPort)}]),
+
     BadBump = fun(Value) ->
         try erlang:bump_reductions(Value) of Result -> Result
         catch error:badarg -> badarg end
@@ -696,6 +711,7 @@ adarg,none,erl_erts_errors},{badarg,none,erl_erts_errors}]]}",
             "monitor_options_alias|{{true,killed,false,false},{true,none,false,false},{true,killed,true,false}}",
             "monitor_options_priority|{priority,ordinary}",
             "monitor_options_validation|{true,false,badarg,badarg,badarg,badarg}",
+            "exit_external_ports|{[true,true,true,true],[badarg,badarg,badarg,badarg]}",
             "bump_reductions|{true,true,badarg,badarg}",
         ],
         "sanity: pinned OTP process-edge baseline changed:\n{otp:#?}"

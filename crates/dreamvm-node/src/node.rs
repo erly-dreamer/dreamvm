@@ -3591,7 +3591,7 @@ impl DreamNode {
         to: &DreamPid,
         reason: OwnedTerm,
     ) -> Result<bool, NodeCoordError> {
-        self.send_exit2_owned_with_token(target_node, from, to, reason, None)
+        self.send_exit2_owned_with_token(target_node, from, to, reason, None, false)
             .await
     }
 
@@ -3605,6 +3605,7 @@ impl DreamNode {
         to: &DreamPid,
         reason: OwnedTerm,
         trace_token: Option<OwnedSeqTraceToken>,
+        priority: bool,
     ) -> Result<bool, NodeCoordError> {
         if let Some(peer) = self.pool.get_mut(target_node) {
             let reason = owned_to_etf(reason).map_err(NodeCoordError::Transport)?;
@@ -3615,7 +3616,7 @@ impl DreamNode {
                 .map_err(NodeCoordError::Transport)?;
             let trace_token = trace_token.filter(|_| generation.as_ref().is_none_or(|stamp| stamp.is_current()));
             peer.conn
-                .send_exit2_preencoded(from, to, reason, trace_token)
+                .send_exit2_preencoded_priority(from, to, reason, trace_token, priority)
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -5872,6 +5873,28 @@ mod tests {
         assert_eq!(wire_to, &to.to_erly());
         assert_eq!(wire_reason.as_str(), reason);
         assert_eq!(wire_token.as_ref(), trace_token);
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[tokio::test]
+    async fn selected_direct_pid_exit_preserves_authored_priority_on_wire() {
+        let atoms = atom_table();
+        let mut node = dream_node(&atoms);
+        let (peer, mut remote) = attach_test_peer(&mut node, "priority-exit@127.0.0.1", 2).await;
+        let from = node.identity_domain().mint_pid(117, 0).unwrap();
+        let to = DreamPid::external(ErlPid::new(Atom::known("priority-exit@127.0.0.1"), 118, 0, 2));
+        let (inbox, _receiver) = dreamvm_resources::DistInbox::new_in_domain(node.identity_domain().clone());
+        crate::driver::flush_dist_exits(&mut node, vec![dreamvm_process::PendingDistExit {
+            target_node: peer, from: from.clone(), to: dreamvm_process::DistExitTarget::Pid(to.clone()),
+            reason: OwnedTerm::portable_atom(Atom::known("authored_priority")),
+            trace_token: None, priority: true,
+        }], &inbox).await;
+        assert!(matches!(next_selected_test_message(&mut remote).await,
+            erly_erldist::DistMessage::AltactSigSend {
+                from: wire_from, to: erly_erldist::AltactTarget::Pid(wire_to),
+                is_exit: true, prio: true, payload: EtfTerm::Atom(ref reason), trace_token: None,
+            } if wire_from == from.to_erly() && wire_to == to.to_erly()
+                && reason.as_str() == "authored_priority"));
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

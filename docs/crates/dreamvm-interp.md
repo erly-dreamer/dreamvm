@@ -1287,10 +1287,11 @@ outside the nonnegative OTP-small range falls back to 1024 bytes, while a hint
 above DREAM's binary limit enters the catchable `system_limit` exception path
 without allocating a writer.
 
-Native-record construction is also shared with the JIT. `classify_record_id`,
-`build_created_record`, and `build_updated_record` operate on already-resolved
-definitions or instances. Module visibility and definition lookup stay with the
-caller because those checks need the active module context.
+Native-record construction uses the selected resident recipes and exact
+scheduler-owned term builder. Module visibility and definition lookup stay
+with the interpreter because those checks need the active module context.
+The displaced raw record assembly helpers and callback process interface are
+deleted; higher-order calls use the selected dynamic-apply boundary.
 
 ## Optional JIT seam
 

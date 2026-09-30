@@ -1722,10 +1722,15 @@ fn selected_exit_signal<'call>(
                 .map_err(crate::arith::selected_projection_exception)?
                 .map_or(Ok(Target::Noop), |reference| Ok(Target::Alias(reference))),
             LexicalTermClass::Resource => Ok(Target::Noop),
-            LexicalTermClass::Port => value.as_port()
-                .map_err(crate::arith::selected_projection_exception)?
-                .filter(|port| process.accepts_exit_port(port))
-                .map(Target::Port).ok_or(ExceptionSpec::Badarg),
+            LexicalTermClass::Port => {
+                let port = value.as_port().map_err(crate::arith::selected_projection_exception)?
+                    .ok_or(ExceptionSpec::RustPanic)?;
+                match process.classify_exit_port(&port) {
+                    Some(true) => Ok(Target::Port(port)),
+                    Some(false) => Ok(Target::Noop),
+                    None => Err(ExceptionSpec::Badarg),
+                }
+            },
             _ => Err(ExceptionSpec::Badarg),
         }
     });

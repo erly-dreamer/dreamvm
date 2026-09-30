@@ -446,6 +446,20 @@ const PROBE_BODY: &str = r#"
     StGraphClear = erlang:seq_trace(sequential_trace_token, []),
     Pr("st_arbitrary_label", {StGraphRead, element(2, StGraphClear) =:= StGraphLabel}),
 
+    erlang:seq_trace(label, StGraphLabel),
+    erlang:seq_trace(print, false),
+    erlang:seq_trace(serial, {7,9}),
+    StPrintDisabled = erlang:seq_trace_print(#{message => [<<1,2>>, self()]}),
+    StPrintSerial = erlang:seq_trace_info(serial),
+    StPrintMismatch = erlang:seq_trace_print({different, StGraphLabel}, ignored),
+    StMismatchSerial = erlang:seq_trace_info(serial),
+    StPrintMatched = erlang:seq_trace_print(StGraphLabel, {unrestricted, [self()]}),
+    StMatchedSerial = erlang:seq_trace_info(serial),
+    erlang:seq_trace(sequential_trace_token, []),
+    StPrintAbsent = erlang:seq_trace_print(absent),
+    io:format("st_print_disabled=~w~n", [{StPrintDisabled, StPrintSerial,
+        StPrintMismatch, StMismatchSerial, StPrintMatched, StMatchedSerial, StPrintAbsent}]),
+
     %% Target-owned process_info reads preserve the worker's token, so the
     %% reset row cannot pass merely because a tokenless user request clears it.
     StParent = self(),
@@ -633,6 +647,7 @@ fn dream_trace_observability_matches_otp() {
     );
     assert!(otp.contains("st_independent_timestamps={56,true}\n"));
     assert!(otp.contains("st_arbitrary_label={true,true}\n"));
+    assert!(otp.contains("st_print_disabled={true,{serial,{7,10}},false,{serial,{7,10}},true,{serial,{7,11}},false}\n"));
     assert!(otp.contains("st_vm_reset_workers={true,true,true,true}\n"));
     assert!(otp.contains("st_signed_serial={{serial,{-1,0}},{serial,{0,-576460752303423488}},true,{serial,{3,0}}}\n"));
     assert!(

@@ -7273,7 +7273,7 @@ impl<'a> ResidentOps<'a> {
     /// Read an owned copy of a process's sequential-trace token.
     #[must_use]
 
-    /// Clear current token state and every queued token under the target owner.
+    /// Retire only stale token state and queued carriers under the target owner.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn reset_owner_seq_trace_state(&mut self, pid: &Pid) -> bool {
@@ -7281,8 +7281,7 @@ impl<'a> ResidentOps<'a> {
             let Some(process) = process else {
                 return false;
             };
-            process.reset_seq_trace_state();
-            process.inbox.clear_message_tokens();
+            process.retire_stale_seq_trace_state();
             true
         })
     }

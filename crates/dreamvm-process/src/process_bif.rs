@@ -1614,11 +1614,18 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
-    /// Whether a port is internal to the calling VM's exact identity domain.
+    /// Classify a local port exit or a stale local external port no-op.
+    /// A foreign-node external port is not a valid exit target.
     #[doc(hidden)]
     #[must_use]
-    pub fn accepts_exit_port(&self, port: &dreamvm_term::Port) -> bool {
-        port.local_parts(self.residents.identity_domain()).is_some()
+    pub fn classify_exit_port(&self, port: &dreamvm_term::Port) -> Option<bool> {
+        if port.local_parts(self.residents.identity_domain()).is_some() {
+            Some(true)
+        } else if self.residents.is_local_node(&port.node_atom()) {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     /// Stage one identity-only process monitor for post-terminal settlement.

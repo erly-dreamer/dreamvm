@@ -1580,10 +1580,13 @@ carrier is retired. A stale prepared send, exit, or receive cannot overwrite a
 newer valid current token. Retained process counters carry the same provenance
 independently of an active token. They retain OTP's full unsigned counter;
 arriving token serials enter as unsigned sixty-bit values, and outgoing token
-fields use the signed sixty-bit projection. Owner scrubs remove stale tokens and preserve fresh
-postactivation local or foreign tokens. Selected reset fanout and token BIF
-setter/read joins are still required before this service is the active reset
-producer.
+fields use the signed sixty-bit projection. Owner scrubs remove stale tokens
+and preserve fresh postactivation local or foreign tokens. The selected reset
+producer admits its exact live-owner request and reply batch before installing
+the caller trap. Checked generation activation precedes fanout publication;
+the caller waits for every existing owner fence before returning `true`.
+Generation exhaustion preserves the prior generation and settles the retained
+trap with `system_limit` after retiring the unpublished batch.
 
 A dying process's active sequential-trace token is captured on the exit path,
 with the serial bump OTP applies when it generates an exit signal, and parked
@@ -1611,8 +1614,9 @@ latest event/wire snapshot. A send increments the clock without moving the
 last-count, a receive installs the arriving snapshot unchanged while updating
 the counters beneath it, and spawn inheritance seeds both child counters from
 the inherited Serial. Clearing one process's token preserves its counters;
-VM-wide reset clears the counters and queued message tokens as a single table
-operation.
+VM-wide reset invalidates old counters and queued tokens at one canonical
+generation activation. Ordered owner acknowledgments scrub only stale state,
+so fresh tokens received or created after activation survive the sweep.
 
 Inbound distribution links and monitors remain queued signals until the local
 target handles them. If target exit wins first, the table emits an exact

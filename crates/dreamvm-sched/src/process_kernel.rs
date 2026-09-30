@@ -524,6 +524,30 @@ impl SelectedInetControlReply {
     }
 }
 
+/// Retain the checked reset outcome while all ordered owner fences settle.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct SelectedSeqTraceResetResumeRecipe {
+    activated: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_error::ResumeRecipe for SelectedSeqTraceResetResumeRecipe {
+    fn resume(self: Box<Self>, context: &mut dreamvm_error::ResumeContext<'_>)
+        -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure>
+    {
+        let activated = self.activated.load(std::sync::atomic::Ordering::Acquire);
+        fn build_result<'build>(builder: &mut dreamvm_term::TermBuilder<'build>, roots: dreamvm_term::TermBuildRootCohort<'build>, activated: bool)
+            -> Result<(), RegionSetTermBuildRejection>
+        {
+            if !roots.is_empty() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
+            let result = builder.atom(erly_symbols::Atom::known(if activated { "true" } else { "system_limit" }))?;
+            builder.select_result(result)
+        }
+        if activated { context.return_term_or_retry(self, |builder, roots| build_result(builder, roots, true)) }
+        else { context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| build_result(builder, roots, false)) }
+    }
+}
+
 /// A process-independent completion recipe allocated before the host effect.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct SelectedInetControlResumeRecipe {
@@ -2074,6 +2098,11 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum PreparedSelectedProcessBifRelationship {
+    ResetSeqTrace {
+        generation: dreamvm_process::SeqTraceResetGeneration,
+        activated: Arc<std::sync::atomic::AtomicBool>,
+        requests: Vec<dreamvm_process::PreparedResidentSignalDelivery>,
+    },
     SuspensionOrigin {
         origin: Option<dreamvm_process::PreparedSelectedSuspendOrigin>,
         failure_tag: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -29753,7 +29782,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             let remote = match target {
                 Target::Pid(pid) if pid.local_parts(self.context.state.identity_domain()).is_none() => {
-                    Some((pid.node_atom().clone(), dreamvm_process::DistExitTarget::Pid(pid), false))
+                    Some((pid.node_atom().clone(), dreamvm_process::DistExitTarget::Pid(pid), priority))
                 }
                 Target::Alias(alias) if alias.local_parts(self.context.state.identity_domain()).is_none() => {
                     Some((alias.node_atom().clone(), dreamvm_process::DistExitTarget::Alias(alias), priority))
@@ -30635,6 +30664,61 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
+    /// Admit every owner fence before advancing the exact VM reset generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_seq_trace_reset(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure> {
+        let requester = self.process().pid.clone();
+        let admitted = (|| -> Result<_, ()> {
+            let targets = self.context.state.try_live_pids().map_err(|_| ())?;
+            let mut requests = Vec::new();
+            let mut waits = Vec::new();
+            requests.try_reserve_exact(targets.len()).map_err(|_| ())?;
+            waits.try_reserve_exact(targets.len()).map_err(|_| ())?;
+            for target in targets {
+                let Some(route) = self.context.state.prepare_resident_delivery_route(&target)? else { continue; };
+                let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+                let reply = self.context.state.prepare_transferable_resident_delivery_route(&requester)?
+                    .ok_or(())?.prepare_process_liveness_reply(ack)?;
+                requests.push(route.prepare_reset_seq_trace_request(reply)?);
+                waits.push(wait);
+            }
+            Ok((requests, waits))
+        })();
+        let (requests, waits) = match admitted {
+            Ok(batch) => batch,
+            Err(()) => return self.settle_running_direct_process_bif(
+                task, heap_scope, process_table, port_table, call,
+                dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                    terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                        spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit, value: None,
+                    }, retained_pins: Vec::new(),
+                }, None),
+        };
+        let containment = self.prepare_running_process_bif_postpublication_containment()?;
+        let activated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recipe = Box::new(SelectedSeqTraceResetResumeRecipe { activated: activated.clone() });
+        let future: dreamvm_error::TrapFuture = Box::pin(async move {
+            for wait in waits { let _ = wait.await; }
+            dreamvm_error::TrapCompletion::Resume(recipe)
+        });
+        let effect = PreparedSelectedProcessBifEffect {
+            request: None, failure_reply: None, pg_request: None, trace_delivered: None,
+            relationship: Some(PreparedSelectedProcessBifRelationship::ResetSeqTrace {
+                generation: self.context.state.seq_trace_generation(), activated, requests,
+            }),
+        };
+        Ok(RunningSelectedProcessBifSettlement::Trap {
+            call, future, publication: Some(PreparedSelectedProcessBifPublication { effect, containment }),
+        })
+    }
+
     /// Admit the exact previous flag value before publishing its replacement.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_running_selected_system_flag(
@@ -30654,6 +30738,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::process_bif::SelectedSystemFlag as Flag;
         use std::sync::atomic::Ordering;
 
+        if matches!(flag, Flag::ResetSeqTrace) {
+            return self.settle_running_selected_seq_trace_reset(task, heap_scope, process_table, port_table, call);
+        }
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
         let _setter = vm.system_flags.lock_selected_setter();
         let defaults = vm.spawn_defaults.get();
@@ -30892,8 +30979,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(RunningSelectedProcessBifSettlement::Continue);
         }
 
-        let reset_targets =
-            matches!(&flag, Flag::ResetSeqTrace).then(|| self.context.resident_pids());
 
         enum Prior {
             Atom(erly_symbols::Atom),
@@ -31007,18 +31092,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .write()
                     .expect("sequential tracer lock poisoned") = pid;
             }
-            Flag::ResetSeqTrace => {
-                for pid in reset_targets
-                    .expect("trace reset captured its resident sweep before terminal admission")
-                {
-                    self.context.write_process(&pid, |process| {
-                        if let Some(process) = process {
-                            process.reset_seq_trace_state();
-                            process.inbox.clear_message_tokens();
-                        }
-                    });
-                }
-            }
+            Flag::ResetSeqTrace => unreachable!("reset settles through its admitted owner fences"),
             Flag::TraceControlWord(value) => {
                 dreamvm_process::set_trace_control_word(value);
             }
@@ -35354,6 +35428,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } = effect;
         if let Some(relationship) = relationship {
             match relationship {
+                PreparedSelectedProcessBifRelationship::ResetSeqTrace { generation, activated, requests } => {
+                    if generation.advance().is_ok() {
+                        activated.store(true, std::sync::atomic::Ordering::Release);
+                        for request in requests {
+                            dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, request)
+                                .map_err(|_| ())?;
+                        }
+                    }
+                }
                 PreparedSelectedProcessBifRelationship::SuspensionOrigin {
                     origin,
                     failure_tag,
@@ -58802,8 +58885,7 @@ impl ProcessKernel {
                 ),
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Signal::ResetSeqTrace { mut reply } => {
-                    self.process_mut().reset_seq_trace_state();
-                    self.process_mut().inbox.clear_message_tokens();
+                    self.process_mut().retire_stale_seq_trace_state();
                     reply.mark_process_liveness_alive();
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
