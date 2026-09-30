@@ -657,7 +657,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
         }
         self.process
-            .finish_ets_match_candidate(&request, matched)
+            .finish_ets_match_candidate_in_dispatch(
+                &request,
+                &self.cur_module.owner().dispatch_borrow(),
+                matched,
+            )
             .map_err(InterpError::EtsSettlementFailed)?;
         self.process.selected_call_trace = None;
         Ok(())

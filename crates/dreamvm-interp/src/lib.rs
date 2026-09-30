@@ -22949,13 +22949,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn validate_ets_request(&self, request: &ResidentEtsRequest) -> Result<(), ResidentEtsFailure> {
-        let Some(holder) = self.resident_ets.as_ref() else {
-            return Err(ResidentEtsFailure::StaleRequest);
-        };
         let same_owner = self
             .dispatch_module
             .as_ref()
             .is_some_and(|owner| request.owner.same_owner(owner));
+        self.validate_ets_request_geometry(request, same_owner)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_ets_request_geometry(
+        &self,
+        request: &ResidentEtsRequest,
+        same_owner: bool,
+    ) -> Result<(), ResidentEtsFailure> {
+        let Some(holder) = self.resident_ets.as_ref() else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
         if self.ip != request.resume_ip
             || !same_owner
             || holder.generation != request.generation
@@ -26027,6 +26036,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         matched: bool,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        self.finish_ets_match_candidate_validated(matched)
+    }
+
+    // The dispatcher lends its actual issuing owner before parking it. Every
+    // remaining request check is shared with the scheduler's parked-owner path.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_ets_match_candidate_in_dispatch(
+        &mut self,
+        request: &ResidentEtsRequest,
+        owner: &ExecutionModuleDispatchBorrow,
+        matched: bool,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request_geometry(request, request.owner.same_dispatch_owner(owner))?;
+        self.finish_ets_match_candidate_validated(matched)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_ets_match_candidate_validated(
+        &mut self,
+        matched: bool,
+    ) -> Result<(), ResidentEtsFailure> {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         if !matches!(holder.operation, ResidentEtsOperation::MatchObject | ResidentEtsOperation::SelectDelete) {
             return Err(ResidentEtsFailure::StaleRequest);
