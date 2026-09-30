@@ -47,7 +47,7 @@ registry, raw operation modules, owning reply builder, and callback trap-send
 helpers are absent. Workers return semantic replies for construction on the
 resumed caller's heap.
 `prim_file:list_dir/1` has one canonical lexical ProcessBIF registration in
-the selected authority. Its process-owned continuation retains the caller
+the ordinary authority. Its process-owned continuation retains the caller
 identity and projects the path before dirty-I/O admission;
 the scheduler supplies the later group-leader, logger, and term-building
 authority. `prim_file:list_dir_all/1` shares that rooted path and terminal,
@@ -188,8 +188,7 @@ Together the native entries include:
 - loader access through `erl_prim_loader:read_file/1`; and
 - VM-local filename encoding through `file:native_name_encoding/0`.
 
-`file:native_name_encoding/0` is a scalar terminal in both term
-compositions. The selected body reads the same VM-local resolved policy and
+`file:native_name_encoding/0` is a scalar terminal in the ordinary runtime. Its body reads the same VM-local resolved policy and
 returns the canonical `utf8` or `latin1` atom directly. It retains no argument
 or owning term role and does not route through an interpreter fast path.
 
@@ -288,9 +287,8 @@ composition. `prim_file:pread/{2,3}` and `prim_file:pwrite/{2,3}` retain the
 descriptor, list spine, tuple fields, and iodata as process-owned roots while
 they classify the request. Iodata copying is bounded to 64 KiB per yielding
 slice. Only the projected descriptor resource, numeric plan, and owned bytes
-enter the blocking worker. The default composition uses the same semantic
-worker, including its lock on the original descriptor rather than a cloned
-host file, so close and controller-down ordering do not depend on composition.
+enter the blocking worker, which locks the original descriptor rather than a
+cloned host file. Close and controller-down ordering retain that exact resource.
 
 Positioned writes wipe the descriptor's sequential-read cache without
 rewinding its physical position. The scalar form converts iodata before that
@@ -316,15 +314,9 @@ actually set, the way `erl_errno_id()` does for C BEAM. A socket error crossing
 an errno the platform does not name becomes `errno_<N>` rather than a
 plausible-looking neighbour.
 
-One known divergence remains in owning-term path callbacks: OTP's `prim_file`
-rejects a bare atom filename, while the old extractor accepts it as a filename.
-Atom filenames belong to the public `file`
-module, whose `file_name_1/2` normalizes them before calling `prim_file`.
-DREAM's interpreter delegates several public file paths directly to private
-providers. The selected `prim_file:read_file/1`, `read_file_info/1`, and
-`read_link_info/1` providers now reject atoms; their public routes must reach
-OTP `file.beam` for atom inputs. Remaining owning-term private providers need
-the same correction before their atom acceptance can be removed.
+Private filename providers reject bare atoms. Public `file` atom filenames
+enter the loaded OTP wrapper for its filename normalization before reaching
+the native provider.
 
 `erl_prim_loader:read_file/1` deliberately collapses filesystem failures to the
 loader's bare `error` atom. Other operations return their documented
@@ -439,9 +431,8 @@ boundary. Tokio-backed drives use Tokio's blocking pool.
 No-runtime drives share four reusable standard workers per VM and a bounded
 waiting queue; saturation raises `error:system_limit` instead of creating an
 unbounded number of host threads. Both runtime flavors share cancellation,
-completion wakeups, and per-VM blocking-pool accounting. The default
-composition detaches its completed term before publication. The selected
-composition instead carries plain filesystem results and a semantic
+completion wakeups, and per-VM blocking-pool accounting. Workers carry plain
+filesystem results and a semantic
 `FileReply` graph. A single-use resume recipe builds that graph through the
 exact destination's `TermBuilder`; no process-local `Term`, `OffHeapTerm`, or
 reference-counted heap node crosses the worker boundary. Open carries the
@@ -449,8 +440,8 @@ resource reference itself, while file metadata, positioned I/O, directory
 names, paths, and transfer counts remain typed host data until completion.
 Worker death builds `{error, closed}` through the same destination recipe.
 Dropping a parked trap cancels its token, and checkpointing file loops retire
-without publishing a result. A direct call outside a scheduler slot stays
-synchronous because there is no process to park and resume.
+without publishing a result. The lexical callback requires its admitted process capability; worker and
+terminal ownership do not escape that boundary.
 
 The portable `copy` and `sendfile` write loops retry short writes but require
 each successful write to consume at least one byte. A non-empty zero-progress
@@ -502,23 +493,10 @@ targets use a functionally equivalent chunked `pread` and `write` fallback.
 
 ## Verification
 
-The inverse-profile integration tests exercise registered BIF entries against
-real temporary files, including the owning-term virtual metadata adapter.
-Selected tests keep their typed filename decoding checks. Real `.beam`
-differentials cover selected raw handles, positioned I/O, and directory
-warning order against the `mise.toml`-pinned C BEAM:
-
-```console
-cargo test -p dreamvm-bif-file
-cargo test -p dreamvm-bif-file --features term-heap-kernel-migration
-cargo test -p dreamvm --test file_diff_oracle
-cargo test -p dreamvm-cli --test dream_prim_file_controller_diff
-cargo test -p dreamvm-sched --test prim_file_list_dir_warning_oracle
-cargo test -p dreamvm-sched --no-default-features \
-  --features term-heap-kernel-migration,test-observability \
-  --test prim_file_list_dir_warning_oracle
-just gate
-```
+Typed filename checks remain crate-local. Existing real `.beam` differentials
+cover raw handles, positioned I/O, and directory warning order against the
+`mise.toml`-pinned C BEAM. Run the affected real file, controller, or warning
+consumer while iterating; follow the working loop for integration validation.
 
 When changing BEAM-visible behavior, verify the contract in the pinned OTP
 source and add the failing DREAM case before the fix. Prefer a real file or

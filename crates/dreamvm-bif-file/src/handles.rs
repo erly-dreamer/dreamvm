@@ -286,7 +286,6 @@ impl OnOwnerDown for PrimFileOwnerHook {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SelectedHandleFailure {
     FunctionClause,
@@ -299,7 +298,7 @@ pub(crate) enum SelectedHandleFailure {
 /// Controller identity is compared with the pid captured when the yielding
 /// continuation was admitted, rather than consulting thread-local scheduler
 /// state after a later resume.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn selected_handle_from_resource(
     reference: &ResourceRef,
     owner: Option<&Pid>,

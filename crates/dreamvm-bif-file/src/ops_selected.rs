@@ -9,7 +9,7 @@ use erly_file::PosixError;
 use erly_file_host_core::posix::io_error_to_posix;
 
 /// Selected lexical `file:native_name_encoding/0` implementation.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[dreamvm_bif_macro::bif(module = "file", name = "native_name_encoding", arity = 0, cost = 1)]
 pub fn bif_file_native_name_encoding_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -81,7 +81,7 @@ fn blocking_list_dir(path: &Path, token: &CancelToken) -> BlockingIo<Vec<Vec<u8>
 /// The worker retains only the canonical caller identity and raw filesystem
 /// bytes. Filename warnings stay as purpose-specific descriptions until the
 /// scheduler prepares their current group-leader and timestamp metadata.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn blocking_selected_list_dir(
     path: &Path,
     caller: &dreamvm_term::Pid,
@@ -116,7 +116,7 @@ pub(crate) fn blocking_selected_list_dir(
 /// Successful listings share `prim_file:list_dir/1`'s selected filename
 /// conversion and warning transaction. The loader's `check_file_result/3`
 /// then collapses a translation failure to bare `error`.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn blocking_selected_loader_list_dir(
     path: &Path,
     caller: &dreamvm_term::Pid,

@@ -1,6 +1,6 @@
 //! Direct selected evidence for the Unix private device-cwd NIF boundary.
 
-#![cfg(all(unix, feature = "term-heap-kernel-migration"))]
+#![cfg(unix)]
 
 use core::convert::Infallible;
 

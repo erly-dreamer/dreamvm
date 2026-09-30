@@ -1,7 +1,5 @@
 //! Direct selected-terminal evidence for `file:native_name_encoding/0`.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use std::sync::Arc;
 
 use dreamvm_bif_file::{NativeNameEncoding, set_native_name_encoding};

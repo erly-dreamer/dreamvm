@@ -1,7 +1,5 @@
 //! Canonical selected process registration for `prim_file:list_dir/1`.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use dreamvm_bif_traits::{BifCostModel, BifVisibility};
 use dreamvm_process::SelectedProcessBifRegistration;
 

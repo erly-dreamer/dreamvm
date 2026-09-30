@@ -15,30 +15,25 @@
 //!     `{time, universal}`).  The conversion is done in erly's `fs_ops` using
 //!     `localtime_r` (matching C BEAM's TZ handling), not here.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::trap::FileReply;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_error::FilenameWarning;
 
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 use erly_symbols::Atom;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ok_binary(bytes: Vec<u8>) -> FileReply {
     FileReply::ok_value(FileReply::binary(bytes))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ok_u64(value: u64) -> FileReply {
     FileReply::ok_value(FileReply::integer(value))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ok_charlist(bytes: &[u8]) -> FileReply {
     FileReply::ok_value(FileReply::charlist(bytes))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ok_atom() -> FileReply {
     FileReply::ok()
 }
@@ -84,7 +79,7 @@ pub(crate) fn list_dir_invalid_name() -> InvalidName {
 /// Both values are process-independent host descriptions. The scheduler later
 /// builds the return and every logger event together under one destination
 /// transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedListDirReply {
     pub(crate) reply: FileReply,
     pub(crate) warnings: Vec<FilenameWarning>,
@@ -95,7 +90,7 @@ pub(crate) struct SelectedListDirReply {
 ///
 /// The worker produces only the host reply and purpose-specific warning
 /// descriptions. It does not consult thread-local VM settings.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn selected_list_dir_reply_in_encoding(
     names: Vec<Vec<u8>>,
     invalid: InvalidName,
@@ -132,7 +127,6 @@ pub(crate) fn selected_list_dir_reply_in_encoding(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_decode_native_name(
     bytes: &[u8],
     encoding: crate::encoding::NativeNameEncoding,
@@ -156,7 +150,7 @@ pub(crate) fn selected_decode_native_name(
 ///
 /// OTP's `read_link_1/2` maps a failed `internal_native2name/1` decode to
 /// `einval` for `read_link/1`, while `read_link_all/1` returns the raw binary.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn selected_read_link_reply(
     bytes: Vec<u8>,
     accept_raw_names: bool,
@@ -169,7 +163,6 @@ pub(crate) fn selected_read_link_reply(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ok_file_info(info: FileInfo) -> FileReply {
     FileReply::ok_value(selected_file_info_record(info))
 }
@@ -200,17 +193,14 @@ pub struct VirtualFileInfo {
     pub mode: u32,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_error_posix(err: PosixError) -> FileReply {
     FileReply::error_named(err.to_atom_str())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_error_named_reason(reason: &str) -> FileReply {
     FileReply::error_named(reason)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_error_atom() -> FileReply {
     FileReply::atom("error")
 }
@@ -219,7 +209,6 @@ pub(crate) fn selected_error_atom() -> FileReply {
 // Term construction helpers
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_file_info_record(info: FileInfo) -> FileReply {
     let undefined = || FileReply::atom("undefined");
     let file_type = info.file_type.map_or_else(undefined, |value| {
@@ -258,7 +247,6 @@ fn selected_file_info_record(info: FileInfo) -> FileReply {
     ])
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_file_time(time: FileTime) -> FileReply {
     match time {
         FileTime::Posix { seconds } => FileReply::integer(seconds),
@@ -284,11 +272,10 @@ fn selected_file_time(time: FileTime) -> FileReply {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests {
     use super::*;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_link_target_decode_follows_filename_encoding_and_raw_policy() {
         use crate::encoding::NativeNameEncoding;
@@ -327,7 +314,6 @@ mod selected_tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_loader_full_name_uses_active_filename_encoding() {
         use crate::encoding::NativeNameEncoding;

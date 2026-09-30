@@ -6,22 +6,14 @@ publish.workspace = true
 license.workspace = true
 description = "Native file and primitive loader operations for DREAM"
 
-[features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-    "dreamvm-bif-inet/term-heap-kernel-migration",
-    "dreamvm-process/term-heap-kernel-migration",
-    "dreamvm-resources/term-heap-kernel-migration",
-]
-
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+dreamvm-bif-inet = { path = "../dreamvm-bif-inet", features = ["term-heap-kernel-migration"] }
 dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-process = { path = "../dreamvm-process", features = ["term-heap-kernel-migration"] }
+dreamvm-resources = { path = "../dreamvm-resources", features = ["term-heap-kernel-migration"] }
 dreamvm-term = { path = "../dreamvm-term" }
 chrono = { workspace = true }
 erly-file = { workspace = true }
