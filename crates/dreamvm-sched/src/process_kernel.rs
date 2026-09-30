@@ -28610,6 +28610,117 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(status) => status,
                 Err(failure) => return RunningResidentMaterialization::Fatal(failure),
             };
+            if matches!(status, dreamvm_interp::InitConfigFdStatus::Snapshot) {
+                return match task.interp.capture_init_config_fd_snapshot(target, self.context.state.identity_domain()) {
+                    Ok(()) => RunningResidentMaterialization::Retry(request),
+                    Err(ResidentStatelessBifFailure::HolderAllocation) => {
+                        match task.interp.init_config_fd_system_limit(target) {
+                            Ok(()) => RunningResidentMaterialization::Retry(request),
+                            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                        }
+                    }
+                    Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                };
+            }
+            if matches!(status, dreamvm_interp::InitConfigFdStatus::Map) {
+                let map_request = match task.interp.prepare_init_config_fd_map(target) {
+                    Ok(request) => request,
+                    Err(dreamvm_interp::MapUpdateSettlementFailure::Allocation) => {
+                        return match task.interp.init_config_fd_system_limit(target) {
+                            Ok(()) => RunningResidentMaterialization::Retry(request),
+                            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                        };
+                    }
+                    Err(_) => return RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch),
+                };
+                let source = match task.interp.take_init_config_fd_map_source(target) {
+                    Ok(source) => source,
+                    Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+                };
+                if let Some((values, recipe)) = source {
+                    let mut owned = Some(values);
+                    let mut plan = Some(recipe);
+                    match self.build_running_config_fd_plan(task, heap_scope, &mut owned, &mut plan) {
+                        Ok(build) => {
+                            report_running_resident_stateless_build_retirement(build.retirement_incident, "configuration map source");
+                            if let Err(failure) = task.interp.install_init_config_fd_map_source(target, heap_scope, build.built) {
+                                return RunningResidentMaterialization::Fatal(failure);
+                            }
+                        }
+                        Err(ResidentStatelessBifFailure::HolderAllocation) => {
+                            let restored = task.interp.restore_init_config_fd_map_source(target,
+                                owned.take().expect("configuration map refusal retains roles"),
+                                plan.take().expect("configuration map refusal retains plan"));
+                            return match restored.and_then(|()| task.interp.init_config_fd_system_limit(target)) {
+                                Ok(()) => RunningResidentMaterialization::Retry(request),
+                                Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                            };
+                        }
+                        Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+                    }
+                }
+                return match self.settle_running_map_update(task, heap_scope, map_request) {
+                    RunningMapUpdateSettlement::Continue | RunningMapUpdateSettlement::Completed
+                    | RunningMapUpdateSettlement::Retry { allocation_retry: false } => RunningResidentMaterialization::Retry(request),
+                    RunningMapUpdateSettlement::Retry { allocation_retry: true }
+                    | RunningMapUpdateSettlement::Fatal(dreamvm_interp::MapUpdateSettlementFailure::Allocation) => {
+                        match task.interp.init_config_fd_system_limit(target) {
+                            Ok(()) => RunningResidentMaterialization::Retry(request),
+                            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                        }
+                    }
+                    _ => RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch),
+                };
+            }
+            if matches!(status, dreamvm_interp::InitConfigFdStatus::Publish) {
+                let source = match task.interp.init_config_fd_return_source(target) {
+                    Ok(source) => source,
+                    Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+                };
+                let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let value = builder.existing(roots.first().ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+                    builder.select_result(value)
+                });
+                let mut values = Vec::new();
+                let plan = match plan {
+                    Ok(plan) if values.try_reserve_exact(1).is_ok() => plan,
+                    Ok(_) | Err(RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity) => {
+                        return match task.interp.init_config_fd_system_limit(target) {
+                            Ok(()) => RunningResidentMaterialization::Retry(request),
+                            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                        };
+                    }
+                    Err(_) => return RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::TerminalInstall),
+                };
+                values.push(source);
+                let mut owned = Some(values);
+                let mut plan = Some(plan);
+                let built = match self.build_running_config_fd_plan(task, heap_scope, &mut owned, &mut plan) {
+                    Ok(built) => built,
+                    Err(ResidentStatelessBifFailure::HolderAllocation) => {
+                        return match task.interp.init_config_fd_system_limit(target) {
+                            Ok(()) => RunningResidentMaterialization::Retry(request),
+                            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                        };
+                    }
+                    Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+                };
+                report_running_resident_stateless_build_retirement(built.retirement_incident, "configuration terminal");
+                return match task.interp.publish_init_config_fd(target, built.built) {
+                    Ok((true, retired)) => {
+                        report_running_resident_stateless_build_retirement(retired, "configuration cache replacement");
+                        RunningResidentMaterialization::Installed
+                    }
+                    Ok((false, _)) => RunningResidentMaterialization::Retry(request),
+                    Err(ResidentStatelessBifFailure::HolderAllocation) => {
+                        match task.interp.init_config_fd_system_limit(target) {
+                            Ok(()) => RunningResidentMaterialization::Retry(request),
+                            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                        }
+                    }
+                    Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                };
+            }
             if matches!(status, dreamvm_interp::InitConfigFdStatus::Source) {
                 use dreamvm_interp::InitConfigFdSourceAction as Action;
                 let action = match task.interp.advance_init_config_fd_source(target) {
@@ -28642,7 +28753,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Err(Build::Owner(dreamvm_term::RegionSetOwnerBuildRejection::AllocationFailure)
                                 | Build::Preparation(Preparation::Plan(dreamvm_term::TermBuildPlanPreparationRejection::Allocation))
                                 | Build::Preparation(Preparation::RootScratchAllocationFailure)
-                                | Build::Build(dreamvm_term::RegionSetTermBuildRejection::Allocation)) => {
+                                | Build::Build(dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                    | dreamvm_term::RegionSetTermBuildRejection::Capacity)) => {
                                     task.interp.retry_init_config_fd_artifact(target)
                                         .and_then(|()| task.interp.init_config_fd_system_limit(target))
                                 }

@@ -54,7 +54,7 @@ pub(super) struct ConfigFdCall {
     pub(super) init: Arc<super::InitArgs>,
     pub(super) domain: VmIdentityDomain,
     pub(super) set: bool,
-    pub(super) snapshot: ConfigFdSnapshot,
+    pub(super) snapshot: Option<ConfigFdSnapshot>,
     pub(super) detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
     pub(super) sources: Option<ConfigFdSources>,
     pub(super) import: Option<ConfigFdImport>,
@@ -113,6 +113,7 @@ pub enum InitConfigFdSourceAction {
 #[derive(Clone, Copy)]
 #[doc(hidden)]
 pub enum InitConfigFdStatus {
+    Snapshot,
     Detach,
     Source,
     Lookup,
@@ -125,6 +126,7 @@ pub enum InitConfigFdStatus {
 impl ConfigFdCall {
     pub(super) fn status(&self) -> InitConfigFdStatus {
         if self.system_limit { InitConfigFdStatus::SystemLimit }
+        else if self.snapshot.is_none() { InitConfigFdStatus::Snapshot }
         else if self.sources.is_none() { InitConfigFdStatus::Detach }
         else if self.map.is_none() { InitConfigFdStatus::Source }
         else if self.set && !self.map_ready { InitConfigFdStatus::Map }
@@ -293,7 +295,7 @@ impl ConfigFdCall {
         if self.map.is_some() {
             return Ok(InitConfigFdSourceAction::Ready);
         }
-        let entries = match &self.snapshot {
+        let entries = match self.snapshot.as_ref().ok_or(super::ResidentStatelessBifFailure::StaleRequest)? {
             ConfigFdSnapshot::Canonical { map, .. } => {
                 self.map = Some(map.clone());
                 return Ok(InitConfigFdSourceAction::Ready);

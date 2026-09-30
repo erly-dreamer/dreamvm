@@ -389,20 +389,26 @@ boot path used for relative configuration includes. This mirrors the state the
 C runtime keeps in its `init` process and avoids rereading a closed descriptor
 on restart.
 
-Values read by the launcher begin as portable ETF artifacts. They have not
-entered a DREAM VM yet, so the cache keeps them source-erased and converts them
-through the receiving VM's atom and identity rules when
-`init:get_configfd/1` first reads them. An exact-current pid or reference then
-recovers that VM's internal provenance, while stale and foreign incarnations
+Launch values begin as ETF artifacts and enter one canonical, exact-VM
+configuration map on first use. Compilation and plan construction retain their
+sources across bounded slices without graph or depth caps. Current pid and
+reference identities recover VM provenance; stale and foreign incarnations
 remain external.
 
-`init:set_configfd/2` is different: its value is already a live term in this
-VM. The cache detaches that term into heap-independent storage instead of
-serializing it back through ETF. A later `init:get_configfd/1` copies the
-stored value into the caller's arena. Internal pids and references therefore
-retain their exact VM provenance, resources retain their allocation identity,
-and binaries retain their ordinary DREAM value semantics across configuration
-cache reads.
+Both functions accept arbitrary exact map keys, matching `init.erl`.
+`init:set_configfd/2` detaches its key and value together, preserving resource
+identity and shared graphs. It uses the existing canonical map-update engine.
+A getter copies the selected immutable value into the caller's selected heap,
+or returns `none` when the key is absent.
+
+The caller holder inventories all resident argument, map and detach roots.
+Return construction occurs before cache publication. An allocation-free
+version credit commits the terminal and cache together; a stale version
+publishes neither and retries from the current map with the authored key and
+value retained. Displaced owners retire after releasing the cache lock.
+Resource refusals produce `system_limit`; qualification and invariant failures
+remain runtime failures. The launch artifact collection is retired after its
+one-way canonical publication and does not remain as a second cache.
 
 `init:get_arguments/0` preserves user-selection order for stock `user_sup`.
 The noninteractive synthetic `dreamvm_user_io` default is omitted when

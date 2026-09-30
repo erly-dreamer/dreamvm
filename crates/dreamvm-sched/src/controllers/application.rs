@@ -172,9 +172,9 @@ pub fn pack_app_descriptor_etf(
 ///
 /// Returns [`AppKeysLoadError::Parse`] when `bytes` is not a valid `.app`
 /// resource, wrapping whatever [`erly_app_resource::from_source_bytes`]
-/// reports. Returns [`AppKeysLoadError::Term`] when an environment key, an
-/// environment value, or the `mod` callback's start argument cannot be
-/// admitted to the atom table. Parsed values remain external artifacts until
+/// reports. Returns [`AppKeysLoadError::Term`] when an environment key or
+/// callback module cannot be admitted to the atom table. Parsed values remain
+/// external artifacts until
 /// the boot executor imports them with the complete process root inventory.
 pub fn load_app_keys_from_bytes(
     bytes: &[u8],

@@ -3,6 +3,7 @@
 //! The descriptors are real inherited files, not paths rewritten as `-config`.
 //! This pins the observable environment merge and the grouped
 //! `init:get_argument(configfd)` value against the mise-pinned OTP runtime.
+//! The same run checks arbitrary cache keys and a retained PID/reference graph.
 
 #![cfg(unix)]
 
@@ -47,7 +48,16 @@ fn run_with_config_descriptors(binary: &Path, prefix: &[&str]) -> (Output, Strin
     let second_fd = second.as_raw_fd();
     assert!(first_fd >= 3 && second_fd >= 3);
 
-    let expression = "io:format(\"arg=~p env=~p~n\",[init:get_argument(configfd),application:get_env(kernel, logger_level)]), erlang:halt().";
+    let expression = concat!(
+        "Key={configfd,make_ref()}, ",
+        "Value={self(),make_ref(),#{nested=>[{shared,<<\"config\">>}],key=>Key}}, ",
+        "ok=init:set_configfd(Key,Value), ",
+        "Roundtrip=(init:get_configfd(Key)=:=Value), ",
+        "Missing=(init:get_configfd({missing,make_ref()})=:=none), ",
+        "io:format(\"arg=~p env=~p cache=~p missing=~p~n\",",
+        "[init:get_argument(configfd),application:get_env(kernel, logger_level),Roundtrip,Missing]), ",
+        "erlang:halt()."
+    );
     let output = Command::new(binary)
         .args(prefix)
         .arg("-noshell")
@@ -59,7 +69,7 @@ fn run_with_config_descriptors(binary: &Path, prefix: &[&str]) -> (Output, Strin
         .env("RUST_LOG", "off")
         .output()
         .expect("run erl-compatible launcher");
-    let expected = format!("arg={{ok,[[\"{first_fd}\",\"{second_fd}.config\"]]}} env={{ok,error}}");
+    let expected = format!("arg={{ok,[[\"{first_fd}\",\"{second_fd}.config\"]]}} env={{ok,error}} cache=true missing=true");
     (output, expected)
 }
 

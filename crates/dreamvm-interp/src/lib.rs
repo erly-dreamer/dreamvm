@@ -801,15 +801,6 @@ fn maybe_emit_call_trace(
 // InitArgs -- the parsed command-line flags `init:get_argument/1` reads back.
 // ---------------------------------------------------------------------------
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug, Clone)]
-enum ConfigDescriptor {
-    /// A launch artifact that has not entered this VM's identity domain yet.
-    Artifact(Arc<erly_etf::Term>),
-    /// A value supplied by a running process and detached from its heap.
-    Vm(OffHeapTerm),
-}
-
 /// The parsed `init:get_argument/1` / `init:get_arguments/0` flag table.
 ///
 /// Mirrors OTP's contract: each flag name maps to a list of value-lists,
@@ -875,18 +866,19 @@ pub struct InitArgs {
     /// start. Keep the already-resolved typed mode separately so
     /// `net_kernel:longnames/0` still observes the effective node identity.
     node_name_mode: Option<dreamvm_config::NodeNameMode>,
-    /// Parsed configuration values keyed by inherited descriptor number.
+    /// A VM-local configuration map seeded from inherited descriptor numbers.
+    ///
+    /// Running Erlang code can use arbitrary map keys through
+    /// `init:set_configfd/2` and retrieve the same values with `init:get_configfd/1`.
     ///
     /// OTP's application controller stores these in the `init` process after
     /// consuming `-configfd`, so `init:restart/0,1` can reuse the value without
     /// reading a descriptor that has already reached EOF and been closed.
     ///
     /// CLI launch artifacts remain ETF until their first read into the VM.
-    /// Values supplied by `init:set_configfd/2` stay as detached DREAM terms
+    /// Values supplied by `init:set_configfd/2` stay in the canonical VM map
     /// so internal pid/reference and resource identity is not erased by an ETF
     /// round trip.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    config_descriptors: Arc<std::sync::RwLock<HashMap<i32, ConfigDescriptor>>>,
     #[cfg(feature = "term-heap-kernel-migration")]
     config_descriptors: Arc<std::sync::RwLock<selected_config_fd::ConfigFdCache>>,
 }
@@ -926,6 +918,7 @@ impl InitArgs {
             script_name: None,
             interactive_shell: false,
             node_name_mode: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
             config_descriptors: Arc::new(std::sync::RwLock::new(Default::default())),
         }
     }
@@ -991,6 +984,7 @@ impl InitArgs {
     /// Repeated descriptor ids replace the prior value, matching the cache's
     /// identity by numeric descriptor rather than by the optional `.config`
     /// spelling accepted on the command line.
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn with_config_descriptors<I>(self, descriptors: I) -> Self
     where
         I: IntoIterator<Item = (i32, erly_etf::Term)>,
@@ -1000,35 +994,7 @@ impl InitArgs {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .seed(descriptors);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.config_descriptors
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .extend(
-                descriptors
-                    .into_iter()
-                    .map(|(descriptor, term)| {
-                        (descriptor, ConfigDescriptor::Artifact(Arc::new(term)))
-                    }),
-            );
         self
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn config_descriptor(&self, descriptor: i32) -> Option<ConfigDescriptor> {
-        self.config_descriptors
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&descriptor)
-            .cloned()
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn set_config_descriptor(&self, descriptor: i32, config: OffHeapTerm) {
-        self.config_descriptors
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(descriptor, ConfigDescriptor::Vm(config));
     }
 
     /// Lookup a flag by name. Returns the list of per-occurrence value
@@ -4106,6 +4072,8 @@ pub struct ReturnTraceMark {
     /// the existing publication continuation consumes each terminal action.
     #[cfg(feature = "term-heap-kernel-migration")]
     routes: Vec<SelectedReturnTraceRoute>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    native_origin: Option<SelectedNativeTraceOrigin>,
     /// `true` when a `{return_trace}` / `{exception_trace}` match-spec action
     /// armed this frame: on `Return`, emit `{trace, Pid, return_from, MFA,
     /// RetVal}` for the callee. A mark may exist with `return_from == false`
@@ -4119,6 +4087,39 @@ pub struct ReturnTraceMark {
     /// at the call site only for locally-breakpointed callees, so a return from
     /// an untraced frame never fires `return_to` even while the flag is set.
     pub return_to: bool,
+}
+
+/// Exact native trace continuation. Result words remain in X0 or the
+/// existing native holder until the shared return-source admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedNativeTraceOrigin {
+    generation: core::num::NonZeroU64,
+    owner: ExecutionModuleCatchOwner,
+    ip: usize,
+    tail: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::fmt::Debug for SelectedNativeTraceOrigin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SelectedNativeTraceOrigin")
+            .field("generation", &self.generation).field("ip", &self.ip)
+            .field("tail", &self.tail).finish_non_exhaustive()
+    }
+}
+
+/// Completed entry admission transferred once to the chosen implementation.
+/// It carries no args, result words, effect state or evaluator authority.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedCompletedCallTraceEntry {
+    generation: core::num::NonZeroU64,
+    owner: ExecutionModuleCatchOwner,
+    ip: usize,
+    module: Atom,
+    function: Atom,
+    arity: u32,
+    tail: bool,
+    trace_frame_depth: Option<usize>,
 }
 
 /// One session's immutable call snapshot and terminal actions.
@@ -6288,6 +6289,7 @@ struct SelectedCallTraceEvaluationHolder {
     arity: u32,
     routes: Vec<dreamvm_trace::registry::SelectedCallTraceRoute>,
     supports_exception_trace: bool,
+    include_global: bool,
     tail_call: bool,
     caller_mfa: Option<(Atom, Atom, u32)>,
     process_dump: Vec<u8>,
@@ -13858,6 +13860,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     selected_call_trace: Option<SelectedCallTraceEvaluationHolder>,
     #[cfg(feature = "term-heap-kernel-migration")]
+    selected_completed_call_trace_entry: Option<SelectedCompletedCallTraceEntry>,
+    #[cfg(feature = "term-heap-kernel-migration")]
     selected_send: Option<SelectedSendState>,
 
     /// Next nonwrapping selected trace compiler generation.
@@ -15105,62 +15109,6 @@ fn dispatch_init<P: SchedulingPolicy>(
     let ok_atom = || Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"));
 
     match (func_name, arity) {
-        // init:get_configfd(Fd) -> none | Config
-        //
-        // The CLI reads inherited descriptors to EOF, closes them, and stores
-        // the parsed root term here before boot. OTP's application controller
-        // consults this cache before reading so init:restart reuses the same
-        // value. DREAM has no BEAM init process, making this the VM-local
-        // equivalent of init.erl's `configfdid_to_config` state.
-        ("get_configfd", 1) => {
-            let descriptor = match args[0].view() {
-                ReprView::Int(value) => match i32::try_from(value) {
-                    Ok(descriptor) => descriptor,
-                    Err(_) => return Some(Err(Exception::badarg_no_interner())),
-                },
-                _ => return Some(Err(Exception::badarg_no_interner())),
-            };
-            let Some(config) = ctx
-                .init_args
-                .as_deref()
-                .and_then(|init_args| init_args.config_descriptor(descriptor))
-            else {
-                return Some(Ok(Term::atom(
-                    erly_symbols::Atom::from_utf8(b"none").expect("atom"),
-                )));
-            };
-            Some(match config {
-                ConfigDescriptor::Artifact(config) => dreamvm_etf::etf_to_dream_in_domain(
-                    &config,
-                    ctx.atom_table,
-                    ctx.services.identity_domain(),
-                    None,
-                )
-                .map_err(|_| Exception::badarg_no_interner()),
-                ConfigDescriptor::Vm(config) => {
-                    Ok(config.as_term().copy_into(&mut Arena::current()))
-                }
-            })
-        }
-        // init:set_configfd(Fd, Config) -> ok
-        //
-        // The CLI normally seeds this before boot. Keep the mutation surface
-        // because OTP's exported function updates init's map and pure BEAM
-        // callers are allowed to observe the new value through get_configfd.
-        ("set_configfd", 2) => {
-            let descriptor = match args[0].view() {
-                ReprView::Int(value) => match i32::try_from(value) {
-                    Ok(descriptor) => descriptor,
-                    Err(_) => return Some(Err(Exception::badarg_no_interner())),
-                },
-                _ => return Some(Err(Exception::badarg_no_interner())),
-            };
-            let Some(init_args) = ctx.init_args.as_deref() else {
-                return Some(Err(Exception::badarg_no_interner()));
-            };
-            init_args.set_config_descriptor(descriptor, OffHeapTerm::detach(&args[1]));
-            Some(Ok(ok_atom()))
-        }
         // init:script_name() -> string()
         //
         // Configuration-descriptor string includes are resolved relative to
@@ -21027,6 +20975,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 selected_trace_pattern_compile: _selected_trace_pattern_compile,
             #[cfg(feature = "term-heap-kernel-migration")]
                 selected_call_trace: _selected_call_trace,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                selected_completed_call_trace_entry: _selected_completed_call_trace_entry,
             #[cfg(feature = "term-heap-kernel-migration")]
                 selected_send: _selected_send,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -21388,6 +21338,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             selected_trace_pattern_compile: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_call_trace: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_completed_call_trace_entry: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_send: None,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -28321,19 +28273,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 },
             });
         }
-        let snapshot = init
-            .config_descriptors
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .snapshot(&domain)
-            .map_err(|failure| match failure {
-                selected_config_fd::ConfigFdCacheFailure::Capacity => {
-                    ResidentStatelessBifFailure::HolderAllocation
-                }
-                selected_config_fd::ConfigFdCacheFailure::ForeignVm => {
-                    ResidentStatelessBifFailure::ForeignOperand
-                }
-            })?;
         let inputs = self
             .x_regs
             .get(..count)
@@ -28363,7 +28302,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 init,
                 domain,
                 set,
-                snapshot,
+                snapshot: None,
                 detach: None,
                 sources: None,
                 import: None,
@@ -28559,6 +28498,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.config_fd_call_mut(target)?.advance_source()
     }
 
+    /// Capture the current cache only after the caller holder is admitted.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn capture_init_config_fd_snapshot(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let call = self.config_fd_call_mut(target)?;
+        if !call.domain.same_vm(domain) || call.snapshot.is_some() {
+            return Err(ResidentStatelessBifFailure::ForeignOperand);
+        }
+        let snapshot = call.init.config_descriptors.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot(domain).map_err(|failure| match failure {
+                selected_config_fd::ConfigFdCacheFailure::Capacity => ResidentStatelessBifFailure::HolderAllocation,
+                selected_config_fd::ConfigFdCacheFailure::ForeignVm => ResidentStatelessBifFailure::ForeignOperand,
+            })?;
+        call.snapshot = Some(snapshot);
+        Ok(())
+    }
+
     /// Observe the next closed configuration operation without lending sources.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -28576,7 +28536,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         target: PreparedResidentStatelessBifTarget,
     ) -> Result<(), ResidentStatelessBifFailure> {
+        if let Some(map) = self.resident_map_update.as_ref()
+            && !matches!(map.completion, ResidentMapUpdateCompletion::InitConfigFd { generation, .. }
+                if generation == target.generation)
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         self.config_fd_call_mut(target)?.system_limit = true;
+        // Only this closed map purpose can be present. Its result was never
+        // published to X0; authored arguments and detach roots remain in the
+        // stateless holder until the ordinary exception terminal completes.
+        // No configuration cache lock is held during recipe retirement.
+        self.resident_map_update = None;
         Ok(())
     }
 
@@ -28680,8 +28651,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         let init = Arc::clone(&call.init);
         let domain = call.domain.clone();
-        let version = call.snapshot.version();
-        let mutating = call.set || call.snapshot.is_launch();
+        let snapshot = call.snapshot.as_ref().ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let version = snapshot.version();
+        let mutating = call.set || snapshot.is_launch();
         let map = if call.set { call.result.as_ref() } else { call.map.as_ref() }
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?.clone();
         let classify = |failure| match failure {
@@ -28705,7 +28677,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let snapshot = init.config_descriptors.read().unwrap_or_else(|poisoned| poisoned.into_inner())
                 .snapshot(&domain).map_err(classify)?;
             let call = self.config_fd_call_mut(target)?;
-            call.snapshot = snapshot;
+            call.snapshot = Some(snapshot);
             call.map = None;
             call.lookup = None;
             call.result = None;
@@ -35026,6 +34998,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Every fallible validation precedes the destination write. The result
     /// remains a separately inventoried holder root until that point, so the
     /// final publication requires neither allocation nor another heap read.
+    /// A configuration-cache completion retains this result for bounded detach
+    /// and version-checked cache publication instead of advancing the opcode.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn finish_map_update_settlement(
@@ -41765,6 +41739,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         let mut active_module: Option<ExecutionModuleDispatchBorrow> = None;
         for return_frame in self.call_stack.iter().rev() {
+            if return_frame.return_trace.as_ref().is_some_and(|mark| mark.native_origin.is_some()) {
+                continue;
+            }
+
             let module = match return_frame.return_module.as_ref() {
                 Some(owner) => {
                     active_module = Some(owner.dispatch_borrow());
@@ -49077,7 +49055,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // cloned below. Checked once per slot entry, never in the hot loop.
         if self.process.resume_via_sentinel_return {
             self.process.resume_via_sentinel_return = false;
-            match self.tail_return_step()? {
+            let step = match self.tail_return_step() {
+                Ok(step) => step,
+                Err(error) => {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if matches!(&error, InterpError::SelectedTraceSemanticService { .. }
+                        | InterpError::SelectedCallTraceEmissionRequested { .. }) {
+                        // Publication/source retry must not redispatch the
+                        // already completed native body at the retained IP.
+                        self.process.resume_via_sentinel_return = true;
+                    }
+                    self.save_dispatch_module();
+                    return Err(error);
+                }
+            };
+            match step {
                 DispatchStep::Continue => {
                     // HO continuation resumed (next closure entry or outer
                     // resume_ip set): fall through into the dispatch loop.
@@ -49168,6 +49160,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ho_caller_modules.len(),
                 "pending higher-order continuations and caller modules diverged"
             );
+
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if self.selected_native_trace_completion_ready(ip) {
+                self.process.ip = ip;
+                self.process.fcalls = fcalls;
+                let step = match self.op_return() {
+                    Ok(step) => step,
+                    Err(error) => {
+                        self.save_dispatch_module();
+                        return Err(error);
+                    }
+                };
+                ip = self.process.ip;
+                fcalls = self.process.fcalls;
+                match step {
+                    DispatchStep::Continue => continue,
+                    other => return self.finalize_step(other),
+                }
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if self.process.selected_completed_call_trace_entry.as_ref()
+                .is_some_and(|entry| entry.ip != ip || !entry.owner.same_owner(self.cur_module.owner())) {
+                // The actual native frame owns pending terminal marks. This
+                // completed admission record owns no roots or body effects.
+                self.process.selected_completed_call_trace_entry = None;
+            }
 
             // Refresh the loop-local only when an opcode actually switched the
             // active module (cross-module call/return, exception unwind into a
@@ -54698,6 +54716,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         false
     }
 
+    /// A normal native result reached its exact caller CP. The frame retains
+    /// all frozen event authority while X0 remains under the full inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_native_trace_completion_ready(&self, ip: usize) -> bool {
+        let frame_mark = self
+            .process
+            .call_stack
+            .last()
+            .and_then(|frame| frame.return_trace.as_ref());
+        let pending_mark = self
+            .process
+            .selected_call_trace
+            .as_ref()
+            .filter(|holder| {
+                matches!(holder.purpose, SelectedCallTracePurpose::Return { frame_depth, .. }
+                if frame_depth == self.process.call_stack.len())
+            })
+            .and_then(|holder| holder.armed_return_trace.as_ref());
+        frame_mark
+            .or(pending_mark)
+            .and_then(|mark| mark.native_origin.as_ref())
+            .is_some_and(|origin| {
+                !origin.tail
+                    && origin.ip.checked_add(1) == Some(ip)
+                    && origin.owner.same_owner(self.cur_module.owner())
+            })
+    }
+
     /// Retain the frame and sole return value until every session publishes.
     /// No caller stack, CP, module or X register changes on a pending service.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -54796,6 +54842,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 arity,
                 routes: Vec::new(),
                 supports_exception_trace: true,
+                include_global: false,
                 tail_call: false,
                 caller_mfa: None,
                 process_dump: Vec::new(),
@@ -54842,6 +54889,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .expect("pending return owns its frame marks");
             if holder.next_route == marks.routes.len() {
                 // Dropping the canonical source happens outside any transaction.
+                if let Some(origin) = marks.native_origin.as_ref()
+                    && self
+                        .process
+                        .selected_completed_call_trace_entry
+                        .as_ref()
+                        .is_some_and(|entry| entry.generation == origin.generation)
+                {
+                    self.process.selected_completed_call_trace_entry = None;
+                }
                 self.process.selected_call_trace = None;
                 return Ok(());
             }
@@ -55340,6 +55396,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         append(mfa(&current, self.process.ip))?;
         let mut active = None;
         for frame in self.process.call_stack.iter().rev() {
+            if frame.return_trace.as_ref().is_some_and(|mark| mark.native_origin.is_some()) {
+                continue;
+            }
+
             let module = match &frame.return_module {
                 Some(owner) => {
                     active = Some(owner.dispatch_borrow());
@@ -55369,7 +55429,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .ok_or(InterpError::InvalidLabel(Label(target_ip as u32)))?;
         let module = callee_module.atom(callee_module.name).atom().clone();
         let name = callee_module.atom(function.name).atom().clone();
-        self.selected_call_trace_preflight_mfa(module, name, function.arity, true, tail_call)
+        if let Some(entry) = self.process.selected_completed_call_trace_entry.take() {
+            if entry.ip == self.process.ip
+                && entry.owner.same_owner(self.cur_module.owner())
+                && entry.module == module
+                && entry.function == name
+                && entry.arity == function.arity
+                && entry.tail == tail_call
+            {
+                let mark = if let Some(depth) = entry.trace_frame_depth {
+                    let frame = self
+                        .process
+                        .call_stack
+                        .get(depth)
+                        .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+                    if depth + 1 != self.process.call_stack.len()
+                        || frame
+                            .return_trace
+                            .as_ref()
+                            .and_then(|mark| mark.native_origin.as_ref())
+                            .is_none_or(|origin| origin.generation != entry.generation)
+                    {
+                        return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
+                    }
+                    let mut mark = self
+                        .process
+                        .call_stack
+                        .pop()
+                        .expect("validated entry retains its native trace frame")
+                        .return_trace;
+                    if let Some(mark) = mark.as_mut() {
+                        mark.native_origin = None;
+                    }
+                    mark
+                } else {
+                    None
+                };
+                return Ok(mark);
+            }
+            // A callback/new site retires only the rootless completed-admission
+            // record. Parent native marks remain on their actual trace frame.
+        }
+        self.selected_call_trace_preflight_mfa(module, name, function.arity, true, false, tail_call)
     }
 
     /// Finish the selected call breakpoint for one exact MFA before its entry
@@ -55386,6 +55487,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         name: erly_symbols::Atom,
         arity: u32,
         supports_exception_trace: bool,
+        include_global: bool,
         tail_call: bool,
     ) -> Result<Option<Box<ReturnTraceMark>>, InterpError> {
         if let Some(holder) = self.process.selected_call_trace.as_ref() {
@@ -55396,6 +55498,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 || holder.arity != arity
                 || holder.tracee != self.process.pid
                 || holder.supports_exception_trace != supports_exception_trace
+                || holder.include_global != include_global
                 || holder.tail_call != tail_call
             {
                 self.process.selected_call_trace = None;
@@ -55419,7 +55522,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 arity,
             )
             .into_iter()
-            .filter(|route| route.local)
+            .filter(|route| include_global || route.local)
             .collect();
             if routes.is_empty() {
                 return Ok(None);
@@ -55465,6 +55568,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 arity,
                 routes,
                 supports_exception_trace,
+                include_global,
                 tail_call,
                 caller_mfa,
                 process_dump,
@@ -55473,6 +55577,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 pending_emission: None,
                 armed_return_trace: Some(Box::new(ReturnTraceMark {
                     routes: terminal_routes,
+                    native_origin: None,
                     return_from: false,
                     return_to: false,
                 })),
@@ -55916,10 +56021,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         tail_call: bool,
     ) -> Result<(), InterpError> {
-        let module = erly_symbols::Atom::from_utf8(module.as_bytes())
+        let module = Atom::from_utf8(module.as_bytes())
             .map_err(|_| SelectedCallTraceEmissionFailure::ProgramGeneration)?;
-        let function = erly_symbols::Atom::from_utf8(function.as_bytes())
+        let function = Atom::from_utf8(function.as_bytes())
             .map_err(|_| SelectedCallTraceEmissionFailure::ProgramGeneration)?;
+        if let Some(entry) = self.process.selected_completed_call_trace_entry.as_ref() {
+            if entry.ip == self.process.ip
+                && entry.owner.same_owner(self.cur_module.owner())
+                && entry.module == module
+                && entry.function == function
+                && entry.arity == arity
+                && entry.tail == tail_call
+            {
+                if let Some(depth) = entry.trace_frame_depth {
+                    if self
+                        .process
+                        .call_stack
+                        .get(depth)
+                        .and_then(|frame| frame.return_trace.as_ref())
+                        .and_then(|mark| mark.native_origin.as_ref())
+                        .is_none_or(|origin| origin.generation != entry.generation)
+                    {
+                        return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
+                    }
+                }
+                return Ok(());
+            }
+        }
         if self.process.selected_call_trace.is_none()
             && !self
                 .proc_ctx
@@ -55929,8 +56057,68 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return Ok(());
         }
-        let mark = self.selected_call_trace_preflight_mfa(module, function, arity, false, tail_call)?;
-        debug_assert!(mark.is_none());
+        if self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
+            return Ok(());
+        }
+        // Reserve the actual continuation frame before expression effects.
+        self.process.call_stack.try_reserve(1).map_err(|_| {
+            InterpError::SelectedTraceSemanticService {
+                resume_ip: self.process.ip,
+                allocation_retry: true,
+            }
+        })?;
+        let mut mark = self.selected_call_trace_preflight_mfa(
+            module.clone(),
+            function.clone(),
+            arity,
+            true,
+            true,
+            tail_call,
+        )?;
+        let generation = self
+            .process
+            .next_selected_call_trace_generation
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        self.process.next_selected_call_trace_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        let owner = self.cur_module.owner().catch_owner();
+        let ip = self.process.ip;
+        let prior_depth = self.process.call_stack.len();
+        if let Some(mark) = mark.as_mut() {
+            mark.native_origin = Some(SelectedNativeTraceOrigin {
+                generation,
+                owner: self.cur_module.owner().catch_owner(),
+                ip,
+                tail: tail_call,
+            });
+        }
+        if tail_call {
+            self.push_tail_trace_return_frame(mark);
+        } else if mark.is_some() {
+            self.process.call_stack.push(ReturnFrame {
+                return_ip: ip
+                    .checked_add(1)
+                    .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?,
+                return_module: Some(self.cur_module.owner().shared_execution_handle()),
+                caller_y_top: self.process.y_top,
+                caller_stack_words: self.process.stack_words,
+                return_trace: mark,
+                resident_ets_fold: None,
+            });
+        }
+        self.process.selected_completed_call_trace_entry = Some(SelectedCompletedCallTraceEntry {
+            generation,
+            owner,
+            ip,
+            module,
+            function,
+            arity,
+            tail: tail_call,
+            trace_frame_depth: (self.process.call_stack.len() != prior_depth)
+                .then_some(prior_depth),
+        });
         Ok(())
     }
 
@@ -58301,6 +58489,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         {
+            if matches!((func_name, arity), ("get_configfd", 1) | ("set_configfd", 2)) {
+                let ctx = self.proc_ctx.as_deref()?;
+                let Some(init) = ctx.init_args.as_ref().map(Arc::clone) else {
+                    return Some(Err(ResidentStatelessBifFailure::ForeignOperand.into()));
+                };
+                let domain = ctx.services.identity_domain().clone();
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                let site = if is_tail { ResidentStatelessBifSite::CallExtOnly } else { ResidentStatelessBifSite::CallExt };
+                return Some(self.process.prepare_selected_init_config_fd(site, is_tail,
+                    self.cur_module.owner().dispatch_borrow(), init, domain, func_name == "set_configfd")
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()));
+            }
             if func_name == "get_arguments" && arity == 0 {
                 let entries = {
                     let ctx = self.proc_ctx.as_deref()?;
@@ -69154,7 +69354,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.ip += 1;
                 } else {
                     match self.process.call_stack.pop() {
-                        Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+                        Some(frame)
+                            if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
+                                || (cfg!(feature = "term-heap-kernel-migration")
+                                    && frame.return_trace.is_some()) =>
+                        {
                             self.process.call_stack.push(frame);
                             self.process.resume_via_sentinel_return = true;
                         }
@@ -69565,7 +69769,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
         match self.process.call_stack.pop() {
-            Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
+            Some(frame)
+                if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
+                    || (cfg!(feature = "term-heap-kernel-migration")
+                        && frame.return_trace.is_some()) =>
+            {
                 self.trap_terminating_sentinel(frame, future)
             }
             Some(frame) => {
@@ -86744,172 +86952,6 @@ mod tests {
         dispatch_init(&mut process, &mut ctx, func_name, arity)
     }
 
-    #[test]
-    fn init_get_configfd_returns_cached_term_and_none_for_unknown_descriptor() {
-        let cached = erly_etf::Term::List {
-            elements: vec![erly_etf::Term::Tuple(vec![
-                erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(b"kernel").unwrap()),
-                erly_etf::Term::Nil,
-            ])],
-            tail: Box::new(erly_etf::Term::Nil),
-        };
-        let init_args = InitArgs::new().with_config_descriptors([(3, cached)]);
-
-        let found =
-            call_dispatch_init_with_args_and_init_args("get_configfd", &[Term::int(3)], &init_args)
-                .expect("intercept")
-                .expect("cached term");
-        assert!(matches!(found.view(), ReprView::Cons(_, _)));
-
-        let missing =
-            call_dispatch_init_with_args_and_init_args("get_configfd", &[Term::int(4)], &init_args)
-                .expect("intercept")
-                .expect("none term");
-        assert!(matches!(missing.view(), ReprView::Atom(atom) if atom.atom().as_str() == "none"));
-
-        let set = call_dispatch_init_with_args_and_init_args(
-            "set_configfd",
-            &[Term::int(4), Term::int(99)],
-            &init_args,
-        )
-        .expect("intercept")
-        .expect("set cached term");
-        assert!(matches!(set.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"));
-
-        let updated =
-            call_dispatch_init_with_args_and_init_args("get_configfd", &[Term::int(4)], &init_args)
-                .expect("intercept")
-                .expect("updated cached term");
-        assert_eq!(updated.as_int(), Some(99));
-    }
-
-    #[test]
-    fn init_get_configfd_classifies_artifact_identities_in_the_receiving_vm() {
-        use dreamvm_bif_erlang::ProcessBifTable;
-        use dreamvm_process::{ProcessTable, SpawnOpts};
-
-        let atom_table = Arc::new(make_atom_table());
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
-        let caller_pid = process_table
-            .resident_pid(&caller_erl_pid)
-            .expect("spawned caller must remain resident");
-        let domain = process_table.identity_domain().clone();
-
-        let exact_pid = domain.mint_pid(17, 3).expect("exact-current pid");
-        let exact_ref = domain
-            .mint_ref([19, 0, 0])
-            .expect("exact-current reference");
-        let exact_erly_pid = exact_pid.to_erly();
-        let exact_erly_ref = exact_ref.to_erly();
-        let stale_creation = exact_erly_pid.creation().wrapping_add(1);
-        let stale_pid =
-            erly_symbols::Pid::new(exact_erly_pid.node().clone(), 23, 5, stale_creation);
-        let stale_ref =
-            erly_symbols::Ref::new(exact_erly_ref.node().clone(), stale_creation, &[29, 0, 0])
-                .expect("stale reference");
-        let foreign_node = erly_symbols::Atom::from_utf8(b"foreign@configfd.test").unwrap();
-        let foreign_pid = erly_symbols::Pid::new(foreign_node.clone(), 31, 7, 11);
-        let foreign_ref =
-            erly_symbols::Ref::new(foreign_node, 11, &[37, 0, 0]).expect("foreign reference");
-        let artifact = erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Pid(exact_erly_pid),
-            erly_etf::Term::Reference(exact_erly_ref),
-            erly_etf::Term::Pid(stale_pid.clone()),
-            erly_etf::Term::Reference(stale_ref.clone()),
-            erly_etf::Term::Pid(foreign_pid.clone()),
-            erly_etf::Term::Reference(foreign_ref.clone()),
-        ]);
-        let init_args = InitArgs::new().with_config_descriptors([(8, artifact)]);
-        let process_bif_table = ProcessBifTable::new();
-        let mut process = Process::new(caller_pid);
-        process.x_regs[0] = Term::int(8);
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.init_args = Some(Arc::new(init_args));
-
-        let found = dispatch_init(&mut process, &mut ctx, "get_configfd", 1)
-            .expect("intercept")
-            .expect("decode cached artifact");
-        let fields = found.as_tuple().expect("artifact tuple");
-
-        assert_eq!(
-            fields[0].as_pid().and_then(|pid| pid.local_parts(&domain)),
-            Some((17, 3)),
-            "an exact-current artifact pid recovers VM-local provenance"
-        );
-        assert_eq!(
-            fields[1]
-                .as_reference()
-                .and_then(|reference| reference.local_parts(&domain)),
-            Some([19, 0, 0].as_slice()),
-            "an exact-current artifact reference recovers VM-local provenance"
-        );
-        assert!(matches!(fields[2].view(), ReprView::Pid(pid)
-                if pid.local_parts(&domain).is_none() && pid.to_erly() == stale_pid));
-        assert!(matches!(fields[3].view(), ReprView::Ref(reference)
-                if reference.local_parts(&domain).is_none() && reference.to_erly() == stale_ref));
-        assert!(matches!(fields[4].view(), ReprView::Pid(pid)
-                if pid.local_parts(&domain).is_none() && pid.to_erly() == foreign_pid));
-        assert!(matches!(fields[5].view(), ReprView::Ref(reference)
-                if reference.local_parts(&domain).is_none() && reference.to_erly() == foreign_ref));
-    }
-
-    #[test]
-    fn init_set_configfd_preserves_vm_identity_and_resource_provenance() {
-        use dreamvm_term::resource::{ErasedResource, ResourceRef};
-        use std::any::Any;
-
-        struct ConfigResource;
-        impl ErasedResource for ConfigResource {
-            fn is_closed(&self) -> bool {
-                false
-            }
-
-            fn force_close(&self) {}
-
-            fn as_any(&self) -> &dyn Any {
-                self
-            }
-        }
-
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let pid = domain.mint_pid(17, 3).expect("internal pid");
-        let reference = domain.mint_ref([19, 0, 0]).expect("internal ref");
-        let resource = ResourceRef::from_erased(Arc::new(ConfigResource), "test::ConfigResource");
-        let binary = Term::binary(vec![0xde, 0xad, 0xbe, 0xef]);
-        let config = Term::tuple(vec![
-            Term::pid(pid.clone()),
-            Term::reference(reference.clone()),
-            Term::resource(resource.clone()),
-            binary.clone(),
-        ]);
-        let init_args = InitArgs::new();
-
-        call_dispatch_init_with_args_and_init_args(
-            "set_configfd",
-            &[Term::int(7), config],
-            &init_args,
-        )
-        .expect("intercept")
-        .expect("set cached VM term");
-        let found =
-            call_dispatch_init_with_args_and_init_args("get_configfd", &[Term::int(7)], &init_args)
-                .expect("intercept")
-                .expect("get cached VM term");
-        let fields = found.as_tuple().expect("stored tuple");
-
-        assert_eq!(fields[0].as_pid(), Some(&pid));
-        assert!(fields[0].as_pid().expect("pid").is_internal());
-        assert_eq!(fields[1].as_reference(), Some(&reference));
-        assert!(fields[1].as_reference().expect("reference").is_internal());
-        assert!(
-            fields[2].as_resource().expect("resource").ptr_eq(&resource),
-            "configfd retention must preserve the resource allocation"
-        );
-        assert_eq!(fields[3], binary);
-    }
-
-    /// Walk a `[[char()]]` Term and convert to a `Vec<String>`.
     fn plain_args_list_to_vec(term: Term) -> Vec<String> {
         let mut result = Vec::new();
         let mut cur = term;
