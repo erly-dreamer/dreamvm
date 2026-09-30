@@ -242,10 +242,10 @@ pub mod codec {
     //! [`SelectedDecodeProgress`] under the runtime's work budget.
     //!
     pub use dreamvm_nif::selected_traits::{Decode, Encode};
+    pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
     pub use dreamvm_nif::{
         SelectedDecodeProgress, SelectedEncodeContext, SelectedNodeId, SelectedTermDocument,
     };
-    pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
     pub use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 }

@@ -105,7 +105,6 @@ pub enum EvalDispatchError {
     /// A non-blocking `try_*` operation found the bounded ingress lane full.
     /// Async operations wait for capacity instead of returning this.
     Full,
-
 }
 
 impl std::fmt::Display for EvalDispatchError {
@@ -113,7 +112,6 @@ impl std::fmt::Display for EvalDispatchError {
         match self {
             Self::SchedulerGone => write!(f, "eval scheduler ingress channel closed"),
             Self::Full => write!(f, "eval external-ingress lane is full"),
-
         }
     }
 }
@@ -433,7 +431,6 @@ impl EvalHandle {
         dest: SendDest,
         envelope: OffVmCallSource,
     ) -> Result<(), EvalDispatchError> {
-
         let permit = self.reserve_ingress().await?;
         if publish_reserved(
             permit,
@@ -461,7 +458,6 @@ impl EvalHandle {
         dest: SendDest,
         envelope: OffVmCallSource,
     ) -> Result<(), EvalDispatchError> {
-
         let op = self.deposit_call(alias.clone(), reply, dest, envelope);
         let result = self.ingress.try_send(op);
         self.wake();
@@ -767,9 +763,7 @@ mod cancellation_guard_tests {
     async fn dropping_a_dispatch_awaiting_ingress_capacity_deposits_nothing() {
         let (handle, mut ingress_rx) = handle_with_ingress(1);
         let alias = handle.mint_alias().expect("mint live alias");
-
         // Fill the single ingress slot so the next dispatch must wait.
-        ;
 
         handle
             .send(
@@ -835,10 +829,13 @@ mod cancellation_guard_tests {
         guard.cancel();
         drop(guard);
 
-        assert!(matches!(
-            cleanup_rx.try_recv(),
-            Ok(HostOp::CancelChannelAlias { alias: observed }) if observed == alias
-        ), "explicit cancellation queues the exact cleanup op");
+        assert!(
+            matches!(
+                cleanup_rx.try_recv(),
+                Ok(HostOp::CancelChannelAlias { alias: observed }) if observed == alias
+            ),
+            "explicit cancellation queues the exact cleanup op"
+        );
         assert!(
             cleanup_rx.try_recv().is_err(),
             "dropping a cancelled guard must not queue a second op"

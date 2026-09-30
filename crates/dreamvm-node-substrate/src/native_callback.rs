@@ -106,7 +106,6 @@ impl NativeCallbackSender {
 }
 
 enum NativeCallbackReply {
-
     Selected(SelectedNativeApplyReply),
 
     SelectedFailure(NativeCallbackProjectionError),
@@ -115,7 +114,6 @@ enum NativeCallbackReply {
 impl NativeCallbackReply {
     fn into_term(self) -> Result<EtfTerm, NativeCallbackReceiveError> {
         match self {
-
             Self::Selected(result) => result.into_term(),
 
             Self::SelectedFailure(error) => Err(NativeCallbackReceiveError::Projection(error)),
@@ -129,7 +127,6 @@ pub enum NativeCallbackReceiveError {
     /// The result producer closed the one-shot without a result.
     Closed,
     /// The selected bounded result could not be encoded or projected.
-
     Projection(NativeCallbackProjectionError),
 }
 
@@ -155,7 +152,6 @@ pub enum NativeCallbackTryRecvError {
     /// The result producer closed the one-shot without a result.
     Closed,
     /// The selected bounded result could not be encoded or projected.
-
     Projection(NativeCallbackProjectionError),
 }
 
@@ -468,13 +464,11 @@ pub enum NativeCallbackError {
     /// An argument term could not be converted into a VM term.
     ArgConversion(EtfError),
     /// A selected callback value could not become a bounded semantic recipe.
-
     SelectedPreparation(SelectedEtfTermBuildRecipeFailure),
     /// The scheduler's `HostOp` channel is closed (the scheduler is gone).
     SchedulerGone,
     /// A selected result could not be encoded or projected outside the
     /// scheduler.
-
     ResultProjection(NativeCallbackProjectionError),
     /// The apply was dispatched but the result channel closed before a value
     /// arrived. This covers scheduler shutdown, an unencodable default-runtime
@@ -783,7 +777,6 @@ impl NativeCallbackHandle {
         atom_table: Arc<AtomTable>,
         next_token: Arc<AtomicU64>,
     ) -> Self {
-
         let _ = atom_table;
         Self {
             host_op_tx,
@@ -820,7 +813,6 @@ impl NativeCallbackHandle {
         function: Atom,
         args: Vec<EtfTerm>,
     ) -> Result<NativeCallbackReceiver, NativeCallbackError> {
-
         let source = SelectedApplyMfaSource::from_etf(
             module,
             function,
@@ -922,7 +914,6 @@ impl NativeCallbackHandle {
         fun: EtfTerm,
         args: Vec<EtfTerm>,
     ) -> Result<NativeCallbackReceiver, NativeCallbackError> {
-
         let source =
             SelectedNativeApplyFunSource::from_etf(&fun, &args, self.host_op_tx.identity_domain())
                 .map_err(NativeCallbackError::SelectedPreparation)?;
