@@ -757,8 +757,9 @@ parallel token queue.
 A delivered selected monitor `DOWN` also carries its exact canonical `Ref` in
 a private monitor-specific token carrier. Only the dedicated DOWN reservation
 can allocate and install that carrier. It is one boxed cold value, so the
-ordinary selected `InboxEntry` remains 64 bytes and gains no ref field or
-generic purpose tag. A selected demonitor `[flush]` searches the priority lane before
+ordinary `InboxEntry` gains no ref field or generic purpose tag. Its inline
+sequence-token metadata determines the common entry size. A selected demonitor
+`[flush]` searches the priority lane before
 the ordinary lane by this scalar identity, removes without allocating or
 opening the term heap, rewinds both receive cursors, and updates the packed
 message and root counts in the same terminal. A wrong ref leaves the complete

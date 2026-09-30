@@ -15134,11 +15134,11 @@ mod migration_tests {
     }
 
     #[test]
-    fn selected_monitor_down_carrier_preserves_hot_entry_layout() {
-        assert_eq!(Inbox::resident_entry_layout(), (64, 8));
-        assert_eq!(std::mem::size_of::<ResidentInboxMsgToken>(), 56);
-        assert_eq!(std::mem::size_of::<ResidentMonitorDownMessageBox>(), 8);
-        assert_eq!(std::mem::size_of::<Ref>(), 40);
+    fn selected_monitor_down_carrier_keeps_one_cold_pointer() {
+        assert_eq!(
+            std::mem::size_of::<ResidentMonitorDownMessageBox>(),
+            std::mem::size_of::<usize>()
+        );
     }
 
     #[test]
