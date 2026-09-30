@@ -208,6 +208,11 @@ remains unreachable from production, so this construction neither duplicates
 the legacy hook's compilation nor enables generated publication or execution.
 Generic and inexact paths construct no service.
 
+Generated application startup consumes the catalog's runtime identity metadata.
+The generated catalog contains no linked executable descriptors or entry
+addresses. Object files, manifests, and provenance remain offline inspection
+outputs; the generated build script grants no legacy object-linking authority.
+
 The generator copies the distribution executable's exact OTP ZIP, paired OTP
 BootImage, and optional Elixir ZIP into `.dreamvm/runtime`. It writes relative
 Cargo environment configuration for the extracted `dreamvm-cli` build script.
