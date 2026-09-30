@@ -22129,12 +22129,6 @@ fn decode_selected_prepared_code_handles(
     result.expect("an admitted loader list read invokes its callback")
 }
 
-/// Detach a binary shell while retaining its immutable byte backing.
-fn detach_code_service_binary(term: &Term) -> Option<OffHeapTerm> {
-    term.as_binary()?;
-    Some(OffHeapTerm::detach(term))
-}
-
 /// Iterate the elements of a proper list term (stops at the first non-cons).
 fn proper_list_iter(list: &Term) -> impl Iterator<Item = Term> + '_ {
     let mut cur = list.clone();
@@ -58463,11 +58457,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .ok()?;
                 Some(CodeServiceOperation::LoadAbs { module, path })
             }
-            ("load_binary", 3) => Some(CodeServiceOperation::LoadBinary {
-                module: module(&args[0])?,
-                filename: filename(&args[1])?,
-                binary: detach_code_service_binary(&args[2])?,
-            }),
             ("atomic_load", 1) => {
                 let mut binaries = Vec::new();
                 let mut modules = Vec::new();
@@ -85233,21 +85222,6 @@ mod tests {
             Some("dream")
         );
         assert!(term_to_string(&Term::binary(vec![0xff])).is_none());
-    }
-
-    #[test]
-    fn code_service_binary_retains_shared_bytes() {
-        let binary = Term::binary(vec![0x46; 4096]);
-        let original = binary.as_binary().expect("binary");
-        let original_pointer = original.as_ptr();
-
-        let detached = detach_code_service_binary(&binary).expect("binary detaches");
-        let shared = detached.as_binary().expect("detached binary");
-        assert_eq!(shared.as_ptr(), original_pointer);
-        assert_eq!(shared, original);
-
-        drop(binary);
-        assert_eq!(detached.as_binary(), Some(shared));
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
