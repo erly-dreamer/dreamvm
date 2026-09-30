@@ -56,9 +56,12 @@ feature or alternate owning-value callback vocabulary.
   duplicate-key replacement before destination encoding. A
   constructed magic reference retains its resource payload shell while
   comparing by canonical reference identity.
-- `NifLoadProcessEnv` lends module-load callbacks process identity, atom
-  admission, source-free ETF decoding, and staged sends without exposing a
-  resident word or process table.
+- `NifLoadProcessEnv` lends native callbacks process identity, atom
+  admission, source-free ETF decoding, and document sends without exposing a
+  resident word or process table. Module initialization stages its sends until
+  admission commits; ordinary normal and dirty callbacks settle sends before
+  returning to the callback body. `NifCallOutcome` retains the actual return or
+  exception across destination retries, including catchable `nif_panicked`.
 - `NifResourceCallbackEnv` lends destructor and DOWN callbacks VM identity,
   atom admission, source-free ETF decoding, local process queries, and
   no-sender document delivery. UTF-8 and Latin-1 admission failures are typed

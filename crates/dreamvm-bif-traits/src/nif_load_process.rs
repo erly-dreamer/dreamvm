@@ -1,4 +1,4 @@
-//! Source-free operations available to a Rustler module-load callback.
+//! Source-free process operations available to Rustler callbacks.
 
 use std::sync::Arc;
 
@@ -7,10 +7,11 @@ use erly_symbols::Atom;
 
 use crate::{LocalPidDomain, NifCallTermDocument, NifResourceAtomAdmissionFailure};
 
-/// Process-bound operations available while `load_nif/2` runs.
+/// Process-bound operations available during a native callback.
 ///
-/// The callback retains no resident word or process table. Sends are staged
-/// as immutable documents for the scheduler to settle after the callback.
+/// The callback retains no resident word or process table. Module-load sends
+/// remain staged until initialization commits. Ordinary callbacks settle each
+/// source-free send before returning its result to the callback body.
 #[doc(hidden)]
 pub trait NifLoadProcessEnv {
     /// Mint one VM-local reference.
@@ -21,7 +22,7 @@ pub trait NifLoadProcessEnv {
         data: &[u8],
         safe: bool,
     ) -> Option<(Arc<NifCallTermDocument>, usize)>;
-    /// Return the process that called `load_nif/2`.
+    /// Return the process that entered the callback.
     fn self_pid(&self) -> Pid;
     /// Return VM membership proof for retained Rustler local pids.
     fn local_pid_domain(&mut self) -> LocalPidDomain;
@@ -40,7 +41,7 @@ pub trait NifLoadProcessEnv {
     fn is_process_alive(&mut self, pid: &Pid) -> bool;
     /// Resolve a process-only local registered name.
     fn whereis(&mut self, name: &Atom) -> Option<Pid>;
-    /// Stage a source-free message for post-callback settlement.
+    /// Send a source-free message using the callback publication contract.
     fn nif_send_selected(&mut self, target: &Pid, msg: Arc<NifCallTermDocument>) -> bool;
 }
 
@@ -56,6 +57,6 @@ pub enum NifCallOutcome {
     Raise(Arc<NifCallTermDocument>),
     /// Raise Rustler's explicit bad argument result.
     BadArg,
-    /// Contain a Rust panic separately from an explicit bad argument result.
+    /// Raise catchable `error:nif_panicked` after a Rust callback panic.
     Panicked,
 }
