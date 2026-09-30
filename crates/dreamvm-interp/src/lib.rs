@@ -62223,11 +62223,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let selected_events =
             parsed.flags & (dreamvm_trace::flags::TRACE_CALLS | dreamvm_trace::flags::TRACE_SEND);
-        if selected_events == 0
-            || (enable
-                && parsed.flags & dreamvm_trace::flags::TRACE_CALLS != 0
-                && parsed.flags & dreamvm_trace::flags::TRACE_ARITY_ONLY == 0)
-        {
+        if selected_events == 0 {
             return Err(self.selected_trace_badarg());
         }
         let current = self.process.pid.clone();
