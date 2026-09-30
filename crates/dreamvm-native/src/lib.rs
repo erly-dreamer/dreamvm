@@ -600,20 +600,13 @@ pub mod process {
     //! [`TypedGenServer::trap_exit`] only when the service needs linked exits as
     //! mailbox messages.
     //!
-    //! ### Starting a typed service from BEAM
+    //! ### Starting an existing service value
     //!
     //! A preconstructed Rust value starts through [`ServiceStart::typed`] and
     //! [`Node::spawn_service_once`]. The anonymous
     //! [`Node::spawn_typed_gen_server`] method is the shortest form when no
     //! registration or process policy is needed. BEAM-started native child
-    //! registration through `dreamvm:spawn_native/2,3` is not available in the
-    //! selected build.
-    //!
-    //! A raw [`raw::GenServer`] can opt into the same BEAM-started path with
-    //! `raw::register_native_gen_server!`. Its ordinary [`raw::GenServer::init`]
-    //! callback receives the `InitArgs` term and controls the raw ETF reply
-    //! protocol. Link-time registration is unnecessary when Rust starts the
-    //! service through [`ServiceSpec::gen_server`].
+    //! registration through `dreamvm:spawn_native/2,3` is unavailable.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
     //! identity types the host API speaks. Use [`atom`] for a name fixed in the

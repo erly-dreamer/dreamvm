@@ -247,17 +247,9 @@ finite grace period. Zero is valid. Durations with sub-millisecond precision or
 more than `u64` milliseconds fail recursive specification validation instead
 of being rounded or truncated for DREAM's internal supervisor core.
 
-A service that BEAM code starts through
-`dreamvm:spawn_native/2,3` also supplies a fallible constructor from its
-initialization term and registers with
-`register_native_typed_gen_server!`. The macro infers a constructor
-`FnOnce(I) -> Result<T, E>` with `I: Decode` and `E: Encode`; application code
-does not unpack ETF. An `E` value becomes the exact `{error, Reason}` reason.
-A codec failure has the stable shape
-`{native_init_decode_error, Path, Detail}`, where `Path` is a binary or
-`undefined` and `Detail` is a tagged tuple such as
-`{wrong_type, Expected, Got}`. Either failure removes the provisional process
-and registration before returning.
+BEAM-started native child registration through `dreamvm:spawn_native/2,3`
+is unavailable. Rust starts services through the factory or existing-value
+paths above.
 
 Services that can discard reconstructible state implement `TypedHibernate`.
 `ServiceSpec::hibernating_typed` covers reusable factory state;
@@ -290,11 +282,6 @@ When a library helper accepts any of the three spec types, use the sealed
 applications select a home through a constructor and cannot implement new
 homes. Keeping the inferred generic preserves fiber-only options such as
 `stack_size` without making ordinary call sites name a marker type.
-When BEAM code must start that raw service through `dreamvm:spawn_native/2,3`,
-`process::raw::register_native_gen_server!` adds its type to the executable's link-time
-registry. This is the raw counterpart to
-`register_native_typed_gen_server!`; ordinary Rust-started services do not
-need either registration macro.
 
 Async and thread process homes expose `recv_timeout` with the shared
 `RecvTimeout` result. A timeout leaves the mailbox ready for a later receive;
