@@ -9978,6 +9978,59 @@ impl DetachedTerminalAttachment {
     }
 }
 
+/// Reuse the original terminal proof after startup teardown removed its holder.
+/// The pending purpose, rather than a new Taskless interpretation, owns the
+/// already-validated startup join until halt consumes it.
+fn take_reprojected_pending_terminal_for_halt(
+    lease: &mut RunLease<'_>,
+    hosts: &HostAttachmentStore,
+    fibers: &NativeFiberRegistry,
+) -> Result<Option<PreparedResidentTerminal>, ResidentTerminalPrepareError> {
+    if lease.execution_kind() != ResidentExecutionKind::Taskless {
+        return Ok(None);
+    }
+    let prepared = match lease.body().pending_owner_exit.as_ref() {
+        Some(PendingSelectedResidentTerminal::Prepare { prepared, .. })
+        | Some(PendingSelectedResidentTerminal::LivePanic { prepared, .. })
+            if matches!(prepared.attachment, PreparedTerminalAttachment::None) => prepared,
+        _ => return Ok(None),
+    };
+    lease
+        .prevalidate_close()
+        .map_err(ResidentTerminalPrepareError::Resident)?;
+    if prepared.pid != lease.process().pid
+        || prepared.directory != lease.address().directory_generation()
+        || !lease.process().has_pending_owner_exit_reason()
+        || hosts.has_terminal_entry(&prepared.pid)
+        || fibers.has_terminal_entry(&prepared.pid)
+    {
+        return Err(ResidentTerminalPrepareError::StartupCleanupMismatch);
+    }
+    let pending = lease
+        .body_mut()
+        .pending_owner_exit
+        .take()
+        .expect("the validated halt purpose retains its terminal");
+    let reason = lease.process_mut().take_pending_owner_exit_reason();
+    let (mut prepared, retired) = match pending {
+        PendingSelectedResidentTerminal::Prepare { prepared, .. } => {
+            (prepared, retire_selected_send_values(reason))
+        }
+        PendingSelectedResidentTerminal::LivePanic {
+            prepared, payload, ..
+        } => {
+            (prepared, retire_selected_send_values((reason, payload)))
+        }
+        _ => unreachable!("halt consumes only the validated unprepared purpose"),
+    };
+    lease.clear_taken_owner_exit_pending();
+    retain_first_panic(
+        retired.map_or(Ok(()), Err),
+        &mut prepared.holder_drop_panic,
+    );
+    Ok(Some(prepared))
+}
+
 /// Validate the complete resident, startup, and external attachment join.
 ///
 /// Every mismatch is answered while the lease is still armed. In particular,
@@ -50569,17 +50622,27 @@ impl ProcessKernel {
         else {
             return Ok(ResidentTerminalStart::Missing);
         };
-        let mut prepared =
-            match prepare_resident_terminal(&lease, &self.host_attachments, &self.fibers) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    lease.finish_parked();
-                    return Err(error);
-                }
-            };
+        let prepared = take_reprojected_pending_terminal_for_halt(
+            &mut lease,
+            &self.host_attachments,
+            &self.fibers,
+        )
+        .and_then(|pending| match pending {
+            Some(prepared) => Ok(prepared),
+            None => prepare_resident_terminal(&lease, &self.host_attachments, &self.fibers),
+        });
+        let mut prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                lease.finish_parked();
+                return Err(error);
+            }
+        };
 
         {
-            let startup_selected = if lease.retire_completed_startup_terminal() {
+            let startup_selected = if prepared.startup_selected
+                || lease.retire_completed_startup_terminal()
+            {
                 true
             } else {
                 let reason = dreamvm_process::SelectedStartupCloseReason::from_owned(

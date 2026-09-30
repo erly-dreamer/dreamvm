@@ -5202,6 +5202,13 @@ impl<'store> RunLease<'store> {
         self.body_mut().pending_service = None;
     }
 
+    /// Retire retry membership after halt moves its exact pending terminal.
+    pub(crate) fn clear_taken_owner_exit_pending(&mut self) {
+        assert!(self.body().pending_owner_exit.is_none());
+        assert!(!self.process().has_pending_owner_exit_reason());
+        self.remove_pending(PendingResidentKind::OwnerExit);
+    }
+
     /// Retain one immediate General Service disposition under this exact
     /// withdrawn lease. Every index allocation was reserved when the resident
     /// was seated, so this tail is infallible.
@@ -6305,47 +6312,22 @@ impl<'store> RunLease<'store> {
                 Err(SpawnLimitError)
             };
         }
-        let store = self
-            .store
-            .as_deref_mut()
-            .expect("an armed lease retains its resident store");
-        let parent = &mut self
-            .body
-            .as_deref_mut()
-            .expect("an armed lease owns its parent body")
-            .process;
-        let reserved = state.reserve_child_process(opts, store.home())?;
-        let (mut candidate, mut publication) = reserved
-            .into_runtime_admission()
-            .map_err(|_| SpawnLimitError)?;
-        let prepared_parent = candidate.prepare_beam_child(parent, linked)?;
-        let child = candidate.pid().clone();
-        #[cfg(all(test, feature = "test-observability"))]
-        let fail_publication = std::mem::take(&mut store.fail_next_beam_child_publication);
-        let seat = match store.prepare_runtime_seat(
-            candidate,
-            &publication,
-            ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
-            InitialMembership::Parked,
-        ) {
-            Ok(seat) => seat,
-            Err(_) => {
-                prepared_parent.discard(parent);
-                return Err(SpawnLimitError);
-            }
-        };
-        let resident = seat.install();
-        let applied_parent = prepared_parent.apply(parent);
-        #[cfg(all(test, feature = "test-observability"))]
-        if fail_publication {
-            publication.corrupt_private_publication_for_test();
-        }
-        if !publication.try_publish() {
-            return Err(SpawnLimitError);
-        }
-        let _ = resident.commit();
-        applied_parent.commit();
-        Ok(Some(child))
+        let reserved = state.reserve_child_process(opts, self.store().home())?;
+        self.with_active_beam(|scope| {
+            let (_, _, _, mut resident) = scope.into_parts();
+            resident.admit_selected_local_beam_child(
+                state,
+                reserved,
+                intent,
+                false,
+                linked.then_some(dreamvm_process::SelectedLocalSpawnLink { priority: false }),
+                None,
+                None,
+                None,
+            )
+        })
+        .map_err(|_| SpawnLimitError)?
+        .map(Some)
     }
 
     fn addresses_pid(&self, pid: &Pid) -> bool {
@@ -7706,6 +7688,8 @@ impl ActiveBeamResidentScope<'_> {
             priority_link,
             monitor_ref.clone(),
         )?;
+        #[cfg(all(test, feature = "test-observability"))]
+        let fail_publication = std::mem::take(&mut self.store.fail_next_beam_child_publication);
         let seat = self
             .store
             .prepare_runtime_seat(
@@ -7734,6 +7718,10 @@ impl ActiveBeamResidentScope<'_> {
             monitor_tag,
             alias_mode,
         );
+        #[cfg(all(test, feature = "test-observability"))]
+        if fail_publication {
+            publication.corrupt_private_publication_for_test();
+        }
         if !publication.try_publish() {
             self.process
                 .rollback_selected_local_spawn_parent(&child, linked, monitor_ref.as_ref());
@@ -8524,7 +8512,16 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let table = ProcessTable::new(Arc::new(AtomTable::default()));
+            Self::with_limit(ProcessLimit::DEFAULT.get())
+        }
+
+        fn with_limit(limit: u32) -> Self {
+            let table = ProcessTable::new_with_runtime_limits(
+                Arc::new(AtomTable::default()),
+                Arc::new(SpawnDefaultsStore::new()),
+                Arc::new(PendingWorkDefaultsStore::new()),
+                ProcessLimit::new(limit).expect("the fixture process limit is valid"),
+            );
             let mut store = ResidentStore::new(
                 table.identity_domain().clone(),
                 table.pid_directory_handle(),
@@ -8540,29 +8537,30 @@ mod tests {
             &mut self,
             priority: ProcessPriority,
         ) -> (Pid, DirectoryGeneration, Box<ResidentBody>) {
-            let pid = self.table.spawn(SpawnOpts::default());
-            let generation = self
-                .table
-                .pid_directory_handle()
-                .directory_generation(&pid)
-                .expect("the directory fixture owns the resident");
-            // The retained table process keeps a real directory publication
-            // alive. The store receives an independent constructed payload, so
-            // this proof does not need a production extraction adapter.
-            let mut process = Process::new_with_defaults(
-                self.table.identity_domain().clone(),
-                pid.clone(),
+            let reserved = ProcessState::reserve_direct_process(
+                &mut self.table,
                 SpawnOpts::default(),
-                &self.table.spawn_defaults().get(),
-            );
+                self.store.home(),
+            )
+            .expect("the fixture reserves one exact process owner");
+            let (candidate, mut publication) = reserved
+                .into_runtime_admission()
+                .expect("the fixture reservation belongs to the Store");
+            let pid = candidate.pid().clone();
+            let generation = candidate.directory_generation();
+            let (mut process, mut heap) = candidate
+                .into_process_parts(&publication)
+                .expect("the fixture retains its exact directory token");
             process.flags.priority = priority;
             #[cfg(feature = "beam")]
             let execution = ResidentExecution::Active(ActiveExecution::Beam(Box::new(
-                active_beam_task(&pid, &self.table),
+                active_beam_task(&pid, &self.table, &mut heap),
             )));
             #[cfg(not(feature = "beam"))]
             let execution = ResidentExecution::Active(ActiveExecution::Taskless);
-            (pid, generation, ResidentBody::new(process, execution))
+            let body = ResidentBody::new(process, heap, execution);
+            assert!(publication.try_publish());
+            (pid, generation, body)
         }
 
         fn seat(
@@ -8613,25 +8611,7 @@ mod tests {
             priority: ProcessPriority,
             membership: InitialMembership,
         ) -> (Pid, ResidentAddress) {
-            let (pid, generation) = self
-                .table
-                .pid_directory_handle()
-                .publish_observation_fixture()
-                .expect("fixture directory admission");
-            let mut process = Process::new_with_defaults(
-                self.table.identity_domain().clone(),
-                pid.clone(),
-                SpawnOpts::default(),
-                &self.table.spawn_defaults().get(),
-            );
-            process.flags.priority = priority;
-            #[cfg(feature = "beam")]
-            let execution = ResidentExecution::Active(ActiveExecution::Beam(Box::new(
-                active_beam_task(&pid, &self.table),
-            )));
-            #[cfg(not(feature = "beam"))]
-            let execution = ResidentExecution::Active(ActiveExecution::Taskless);
-            let body = ResidentBody::new(process, execution);
+            let (pid, generation, body) = self.body(priority);
             let prepared = self
                 .store
                 .prepare_seat(&pid, generation, None, &body.process)
@@ -8647,15 +8627,20 @@ mod tests {
     fn active_beam_task(
         pid: &Pid,
         table: &dreamvm_process::ProcessTable,
+        heap: &mut ProcessHeap,
     ) -> Task<crate::LatencyPolicy> {
         let module = crate::portable_return_test_module("active_beam_lease");
         let activated = crate::activate_test_module_for_table(table, module);
-        Task::new(pid.clone(), InterpreterProcess::new(pid.clone()), activated)
+        let interp = heap.with_term_scope(|scope| {
+            InterpreterProcess::new_in_term_scope(pid.clone(), scope)
+        });
+        Task::new(pid.clone(), interp, activated)
     }
 
     #[cfg(feature = "beam")]
     fn install_active_beam(lease: &mut RunLease<'_>, table: &dreamvm_process::ProcessTable) {
-        let task = active_beam_task(&lease.process().pid, table);
+        let body = lease.body_mut();
+        let task = active_beam_task(&body.process.pid, table, &mut body.heap);
         lease.body_mut().execution =
             ResidentExecution::Active(ActiveExecution::Beam(Box::new(task)));
     }
@@ -8694,7 +8679,7 @@ mod tests {
 
         lease
             .with_active_beam(|scope| {
-                let (task, _roots, mut residents) = scope.into_parts();
+                let (task, _heap, _roots, mut residents) = scope.into_parts();
                 assert_eq!(residents.address(), address);
                 assert_eq!(residents.process().pid, current);
                 assert_eq!(
@@ -8723,7 +8708,7 @@ mod tests {
             .expect("current resident restored");
         lease
             .with_active_beam(|scope| {
-                let (task, _roots, residents) = scope.into_parts();
+                let (task, _heap, _roots, residents) = scope.into_parts();
                 assert_eq!(task.interp.stack_words, 17);
                 assert!(residents.process().flags.trap_exit);
             })
@@ -8749,7 +8734,7 @@ mod tests {
 
         lease
             .with_active_beam(|scope| {
-                let (_, _, resident) = scope.into_parts();
+                let (_, _, _, resident) = scope.into_parts();
                 assert!(resident.startup_cleanup_matches());
             })
             .expect("ordinary BEAM projects without startup cleanup");
@@ -8761,7 +8746,7 @@ mod tests {
         ));
         lease
             .with_active_beam(|scope| {
-                let (_, _, resident) = scope.into_parts();
+                let (_, _, _, resident) = scope.into_parts();
                 assert!(
                     !resident.startup_cleanup_matches(),
                     "ordinary BEAM cannot satisfy a BEAM-fiber cleanup"
@@ -8772,7 +8757,7 @@ mod tests {
         lease.body_mut().process.flags.is_fiber = true;
         lease
             .with_active_beam(|scope| {
-                let (_, _, resident) = scope.into_parts();
+                let (_, _, _, resident) = scope.into_parts();
                 assert!(
                     resident.startup_cleanup_matches(),
                     "the Process fiber flag and active BEAM execution project BeamFiber"
@@ -8787,7 +8772,7 @@ mod tests {
         ));
         lease
             .with_active_beam(|scope| {
-                let (_, _, resident) = scope.into_parts();
+                let (_, _, _, resident) = scope.into_parts();
                 assert!(
                     !resident.startup_cleanup_matches(),
                     "a foreign directory generation must fail closed"
@@ -8917,9 +8902,11 @@ mod tests {
         assert!(!fiber.finish_queued(true));
         assert_eq!(fixture.store.run_queue_observer().len(), 0);
 
-        fixture.store.queue_wakeup(host_pid.clone());
-        fixture.store.queue_wakeup(fiber_pid.clone());
-        assert_eq!(fixture.store.drain_pending_wakeups().unwrap(), 0);
+        #[cfg(feature = "beam")]
+        {
+            assert!(!fixture.store.ensure_beam_queued(&host_pid, false).unwrap());
+            assert!(!fixture.store.ensure_beam_queued(&fiber_pid, false).unwrap());
+        }
         assert_eq!(fixture.store.run_queue_observer().len(), 0);
 
         let mut current = fixture
@@ -8959,7 +8946,7 @@ mod tests {
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = lease.with_active_beam(|scope| {
-                let (task, _roots, _residents) = scope.into_parts();
+                let (task, _heap, _roots, _residents) = scope.into_parts();
                 task.interp.stack_words = 23;
                 panic!("injected active BEAM callback panic");
             });
@@ -9098,21 +9085,54 @@ mod tests {
     #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[test]
     fn false_beam_child_publication_rolls_back_parent_pending_and_admission() {
-        let (mut state, mut store) = runtime_state_and_store_with_limit(0, 2);
-        let (parent, _) = publish_runtime_taskless(&mut state, &mut store);
-        store.claim_current_thread().unwrap();
-        store.fail_next_beam_child_publication = true;
-        let mut parent_lease = store
+        use core::convert::Infallible;
+        use dreamvm_term::{AtomIndex, PreparedTermBuildPlan};
+
+        let mut fixture = Fixture::with_limit(2);
+        let (parent, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        fixture.store.fail_next_beam_child_publication = true;
+        let mut parent_lease = fixture.store
             .lease_pid(&parent)
             .unwrap()
             .expect("the parent is resident");
-        parent_lease.process_mut().flags.seq_trace_token =
-            Some(dreamvm_process::SeqTraceToken::default());
-        let prior_token = parent_lease.process().flags.seq_trace_token.clone();
+        parent_lease.with_active_beam(|scope| {
+            let (_, mut heap, _, mut resident) = scope.into_parts();
+            let mut metadata = resident.process_mut().prepare_selected_seq_trace_default().unwrap();
+            metadata.selected_replace_flag(dreamvm_process::SeqTraceFlag::Send, true);
+            metadata.selected_replace_serial(3, 7);
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let label = builder.small(41)?;
+                builder.select_result(label)
+            }).unwrap();
+            let label = match heap.try_bounded_cons_build(
+                fixture.table.term_domain_lease(),
+                plan,
+                Vec::new(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+            ).unwrap() {
+                dreamvm_gc::ProcessRegionConsBuildAttempt::Appended(label) => label,
+                dreamvm_gc::ProcessRegionConsBuildAttempt::NeedsGrowth(_) => {
+                    panic!("an immediate token label needs no heap growth")
+                }
+            };
+            resident.process_mut().commit_selected_seq_trace_token(label, metadata, heap.nil(), true);
+        }).unwrap();
+        let observe_token = |scope: ActiveBeamLeaseScope<'_>| {
+            let (_, mut heap, _, resident) = scope.into_parts();
+            let (label, metadata) = resident.process().selected_seq_trace_snapshot(&mut heap)
+                .unwrap().unwrap().expect("the parent retains a nonempty selected token");
+            let nil = heap.nil();
+            let label = heap.with_pinned_term_ref_pair(&label, nil, |label, _| label.as_small())
+                .unwrap();
+            (label, metadata.selected_flag_bits(), metadata.selected_serial_pair(),
+                metadata.selected_sender(&parent))
+        };
+        let prior_token = parent_lease.with_active_beam(observe_token).unwrap();
+        assert_eq!(prior_token, (Some(41), 1, (3, 7), parent.clone()));
         assert!(
             parent_lease
                 .admit_beam_child(
-                    &mut state,
+                    &mut fixture.table,
                     &parent,
                     SpawnOpts::default(),
                     test_spawn_intent(),
@@ -9126,14 +9146,13 @@ mod tests {
                 .rare_opt()
                 .is_none_or(|rare| rare.links.is_empty())
         );
-        assert_eq!(parent_lease.process().flags.seq_trace_token, prior_token);
+        assert_eq!(parent_lease.with_active_beam(observe_token).unwrap(), prior_token);
         assert!(!parent_lease.has_pending(PendingResidentKind::Spawn));
         parent_lease.finish_parked();
-        let retry = state
-            .reserve_child_process(SpawnOpts::default(), 0)
+        let retry = ProcessState::reserve_child_process(&mut fixture.table, SpawnOpts::default(), 0)
             .expect("failed publication restores the +P claim");
         drop(retry);
-        assert_eq!(store.index.len(), 1);
+        assert_eq!(fixture.store.index.len(), 1);
     }
 
     #[test]
@@ -9324,19 +9343,10 @@ mod tests {
             .pid_directory_handle()
             .directory_generation(&pid)
             .expect("directory fixture owns pid");
-        let duplicate = ResidentBody::new(
-            Process::new_with_defaults(
-                fixture.table.identity_domain().clone(),
-                pid.clone(),
-                SpawnOpts::default(),
-                &fixture.table.spawn_defaults().get(),
-            ),
-            ResidentExecution::Active(ActiveExecution::Taskless),
-        );
         assert!(matches!(
             fixture
                 .store
-                .prepare_seat(&pid, original_generation, None, &duplicate.process,),
+                .prepare_seat_inner(&pid, original_generation, None, &pid, false),
             Err(ResidentSeatError::Duplicate)
         ));
         assert_eq!(fixture.store.stopped_len(), 1);

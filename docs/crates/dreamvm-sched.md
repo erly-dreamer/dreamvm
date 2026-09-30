@@ -3170,7 +3170,12 @@ An embedded scheduler therefore activates one kernel shutdown authority at
 construction and consumes it exactly once in `Scheduler::drop`. The consuming
 scope settles abandoned lease recovery, extracts typed on-load terminal
 effects into a pre-reserved rootless journal, and closes every resident on the
-owner thread. Each scheduler then releases one exact environment owner. Only
+owner thread. A startup failure may already have retired its execution holder
+while its pending terminal still owns the unfinished startup cleanup. Halt
+moves that exact pending terminal and retires its source, rather than minting
+a fresh startup proof from the resulting taskless body. Fresh terminals still
+validate startup kind, generation, and installed attachment together.
+Each scheduler then releases one exact environment owner. Only
 the last release seals shared code and term admission before settling its
 terminal effects; dropping an individual sibling leaves the surviving VM open.
 A consumed `ProcessKernel` may reach its lower destructor only with an empty
