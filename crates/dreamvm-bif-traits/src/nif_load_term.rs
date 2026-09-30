@@ -1627,6 +1627,24 @@ impl NifLoadTermDocument {
         self.native_field_names.get(range.into_range())
     }
 
+    /// Return the first direct child with one constant-size document lookup.
+    ///
+    /// Bounded decoders charge one work unit when advancing this link. Invalid
+    /// node IDs return `None`; no node storage or resident authority is lent.
+    #[must_use]
+    pub fn first_child(&self, node: NifLoadTermNodeId) -> Option<NifLoadTermNodeId> {
+        self.nodes.get(node.0)?.first_child
+    }
+
+    /// Return the next sibling with one constant-size document lookup.
+    ///
+    /// The caller retains this exact immutable document and charges one work
+    /// unit per link advancement rather than rescanning child ordinals.
+    #[must_use]
+    pub fn next_sibling(&self, node: NifLoadTermNodeId) -> Option<NifLoadTermNodeId> {
+        self.nodes.get(node.0)?.next_sibling
+    }
+
     /// Return one direct child by wire-order ordinal.
     #[must_use]
     pub fn child_at(&self, node: NifLoadTermNodeId, index: usize) -> Option<NifLoadTermNodeId> {

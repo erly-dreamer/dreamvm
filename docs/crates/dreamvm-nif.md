@@ -28,6 +28,10 @@ to read a process heap outside its destination scope.
 - `ConvError` reports a typed shape mismatch. `Bytes` is a BEAM binary,
   `ByteList` is a proper list of byte integers, and `Vec<T>` is a proper list.
   `IoData` flattens supported iodata into an owned buffer.
+- Generic `HashMap<K, V, S>` values use the canonical map builder. Decoding
+  retains partial keys, values, and output across bounded child steps and
+  fallible storage admission. Constant-size document sibling links prevent
+  repeated scans of earlier map children.
 - `Resource<T>` and the resource derives expose typed native resources.
   Selected top-level decoding projects the manifest-joined allocation from
   the owned Fragment root. Nested resources cannot enter the source-free
@@ -70,6 +74,7 @@ source projection; it is not another value owner.
 | Enum unit variant | atom |
 | Enum data variant | tagged tuple |
 | `Vec<T>` / `[T]` | proper list |
+| `HashMap<K, V, S>` | map with encoded keys and values |
 | `ByteList` | proper list of byte integers |
 | `Bytes` / `String` / `str` | binary |
 | `()` | empty tuple |

@@ -1477,6 +1477,15 @@ impl Encode for bool {
     }
 }
 
+impl Encode for () {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        context.tuple(&[])
+    }
+}
+
 macro_rules! impl_signed_encode {
     ($($ty:ty),* $(,)?) => {$(
         impl Encode for $ty {
@@ -1625,6 +1634,12 @@ impl std::ops::Deref for Bytes {
     }
 }
 
+impl std::borrow::Borrow<[u8]> for Bytes {
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 impl Encode for Bytes {
     fn encode_selected<'build>(
         &self,
@@ -1685,6 +1700,41 @@ impl<T: Encode> Encode for Vec<T> {
             tail = context.cons(head, tail)?;
         }
         Ok(tail)
+    }
+}
+
+impl<K: Encode, V: Encode, S> Encode for std::collections::HashMap<K, V, S> {
+    fn selected_owned_role_count(&self) -> usize {
+        self.iter().fold(0usize, |total, (key, value)| {
+            total
+                .saturating_add(key.selected_owned_role_count())
+                .saturating_add(value.selected_owned_role_count())
+        })
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(self.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for (key, value) in self {
+            let key = key.encode_selected(context)?;
+            let value = value.encode_selected(context)?;
+            pairs.push((key, value));
+        }
+        // Bound comparison admission by this actual map, without imposing a
+        // semantic graph-size limit on its keys or values.
+        let comparisons = self
+            .len()
+            .checked_mul(self.len())
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        context.canonical_map(
+            &pairs,
+            CanonicalMapBuildBudget::new(self.len(), comparisons, usize::MAX, usize::MAX),
+        )
     }
 }
 
@@ -1890,6 +1940,7 @@ macro_rules! impl_scalar_decode {
 }
 
 impl_scalar_decode!(Atom, "atom", SelectedNodeKind::Atom(value) => value.clone());
+impl_scalar_decode!((), "empty tuple", SelectedNodeKind::Tuple { arity: 0 } => ());
 impl_scalar_decode!(Pid, "pid", SelectedNodeKind::Pid(value) => value.clone());
 impl_scalar_decode!(Port, "port", SelectedNodeKind::Port(value) => value.clone());
 impl_scalar_decode!(Ref, "reference", SelectedNodeKind::Reference(value) => value.clone());
@@ -2327,6 +2378,212 @@ impl<T: Decode> Decode for Vec<T> {
                     work_charged: child,
                 } => {
                     state.terminal = true;
+                    return SelectedDecodeProgress::Failed {
+                        error,
+                        work_charged: work_charged + child,
+                    };
+                }
+            }
+        }
+        SelectedDecodeProgress::Pending { work_charged }
+    }
+}
+
+/// Bounded generic map decoder state over one retained semantic document.
+#[doc(hidden)]
+pub struct SelectedHashMapDecodeState<K: Decode, V: Decode, S> {
+    cursor: Option<SelectedNodeId>,
+    remaining: usize,
+    key_state: Option<K::State>,
+    value_state: Option<V::State>,
+    key: Option<K>,
+    value: Option<V>,
+    values: Option<std::collections::HashMap<K, V, S>>,
+}
+
+impl<K, V, S> Decode for std::collections::HashMap<K, V, S>
+where
+    K: Decode + Eq + std::hash::Hash,
+    V: Decode,
+    S: std::hash::BuildHasher + Default,
+{
+    type State = SelectedHashMapDecodeState<K, V, S>;
+
+    fn begin_decode(
+        document: &SelectedTermDocument,
+        node: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        let remaining = document
+            .map_pair_count(node)
+            .ok_or_else(|| ConvError::wrong_type("map", document.kind_name(node)))?;
+        Ok(SelectedHashMapDecodeState {
+            cursor: document.first_child(node),
+            remaining,
+            key_state: None,
+            value_state: None,
+            key: None,
+            value: None,
+            values: Some(std::collections::HashMap::with_hasher(S::default())),
+        })
+    }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        document: &SelectedTermDocument,
+        work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        let mut work_charged = 0;
+        while work_charged < work_budget && state.values.is_some() {
+            if state.remaining == 0 {
+                if state.cursor.is_some() {
+                    return SelectedDecodeProgress::Failed {
+                        error: ConvError::wrong_type("complete map", "extra child"),
+                        work_charged: work_charged + 1,
+                    };
+                }
+                return SelectedDecodeProgress::Ready {
+                    value: state.values.take().expect("active map decoder"),
+                    work_charged: work_charged + 1,
+                };
+            }
+            let Some(cursor) = state.cursor else {
+                return SelectedDecodeProgress::Failed {
+                    error: ConvError::wrong_type("complete map", "missing child"),
+                    work_charged: work_charged + 1,
+                };
+            };
+            if state.value.is_some() {
+                // Capacity was admitted before either child began. No child
+                // decoder or user output is replayed when storage refuses.
+                state.values.as_mut().expect("active map decoder").insert(
+                    state.key.take().expect("decoded map key"),
+                    state.value.take().expect("decoded map value"),
+                );
+                state.cursor = document.next_sibling(cursor);
+                state.remaining -= 1;
+                work_charged += 1;
+                continue;
+            }
+            if state.key.is_none() {
+                if state.key_state.is_none() {
+                    if state
+                        .values
+                        .as_mut()
+                        .expect("active map decoder")
+                        .try_reserve(1)
+                        .is_err()
+                    {
+                        return SelectedDecodeProgress::NeedCapacity {
+                            work_charged,
+                            additional: 1,
+                        };
+                    }
+                    state.key_state = match K::begin_decode(document, cursor) {
+                        Ok(child) => Some(child),
+                        Err(error) => {
+                            return SelectedDecodeProgress::Failed {
+                                error,
+                                work_charged: work_charged + 1,
+                            };
+                        }
+                    };
+                    work_charged += 1;
+                    continue;
+                }
+                match K::resume_decode(
+                    state.key_state.as_mut().expect("map key decoder"),
+                    document,
+                    work_budget - work_charged,
+                ) {
+                    SelectedDecodeProgress::Ready {
+                        value,
+                        work_charged: child,
+                    } => {
+                        state.key = Some(value);
+                        state.key_state = None;
+                        work_charged += child;
+                    }
+                    SelectedDecodeProgress::Pending {
+                        work_charged: child,
+                    } => {
+                        return SelectedDecodeProgress::Pending {
+                            work_charged: work_charged + child,
+                        };
+                    }
+                    SelectedDecodeProgress::NeedCapacity {
+                        work_charged: child,
+                        additional,
+                    } => {
+                        return SelectedDecodeProgress::NeedCapacity {
+                            work_charged: work_charged + child,
+                            additional,
+                        };
+                    }
+                    SelectedDecodeProgress::Failed {
+                        error,
+                        work_charged: child,
+                    } => {
+                        return SelectedDecodeProgress::Failed {
+                            error,
+                            work_charged: work_charged + child,
+                        };
+                    }
+                }
+                continue;
+            }
+            if state.value_state.is_none() {
+                let Some(value_node) = document.next_sibling(cursor) else {
+                    return SelectedDecodeProgress::Failed {
+                        error: ConvError::wrong_type("complete map", "missing value"),
+                        work_charged: work_charged + 1,
+                    };
+                };
+                state.value_state = match V::begin_decode(document, value_node) {
+                    Ok(child) => Some(child),
+                    Err(error) => {
+                        return SelectedDecodeProgress::Failed {
+                            error,
+                            work_charged: work_charged + 1,
+                        };
+                    }
+                };
+                state.cursor = Some(value_node);
+                work_charged += 1;
+                continue;
+            }
+            match V::resume_decode(
+                state.value_state.as_mut().expect("map value decoder"),
+                document,
+                work_budget - work_charged,
+            ) {
+                SelectedDecodeProgress::Ready {
+                    value,
+                    work_charged: child,
+                } => {
+                    state.value = Some(value);
+                    state.value_state = None;
+                    work_charged += child;
+                }
+                SelectedDecodeProgress::Pending {
+                    work_charged: child,
+                } => {
+                    return SelectedDecodeProgress::Pending {
+                        work_charged: work_charged + child,
+                    };
+                }
+                SelectedDecodeProgress::NeedCapacity {
+                    work_charged: child,
+                    additional,
+                } => {
+                    return SelectedDecodeProgress::NeedCapacity {
+                        work_charged: work_charged + child,
+                        additional,
+                    };
+                }
+                SelectedDecodeProgress::Failed {
+                    error,
+                    work_charged: child,
+                } => {
                     return SelectedDecodeProgress::Failed {
                         error,
                         work_charged: work_charged + child,
@@ -3682,6 +3939,62 @@ mod tests {
         ));
         let (_source, value) = drive::<i64>(OwnedDecodeSession::new(source));
         assert_eq!(value, 42);
+    }
+
+    #[test]
+    fn selected_hash_map_decode_preserves_children_under_small_work_slices() {
+        let expected = std::collections::HashMap::from([
+            ("alpha".to_owned(), vec![1_u64, 2, 3]),
+            ("omega".to_owned(), vec![4_u64]),
+        ]);
+        let recipe = SelectedEncodeRecipe::try_from_owned(expected.clone())
+            .unwrap_or_else(|_| panic!("prepare generic canonical map"));
+        let (roles, plan) = recipe.into_parts();
+        assert!(roles.is_empty());
+        let (source, _fixture) = materialize(plan);
+        let (_source, document) = project_document(OwnedTermDocumentSession::new(source));
+        type Map = std::collections::HashMap<String, Vec<u64>>;
+        let mut state = Map::begin_decode(&document, document.root()).expect("begin generic map");
+        let mut yielded = false;
+        loop {
+            match Map::resume_decode(&mut state, &document, 1) {
+                SelectedDecodeProgress::Pending { work_charged } => {
+                    assert!(work_charged <= 1);
+                    yielded = true;
+                }
+                SelectedDecodeProgress::Ready {
+                    value,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 1);
+                    assert!(yielded);
+                    assert_eq!(value, expected);
+                    break;
+                }
+                SelectedDecodeProgress::NeedCapacity { .. } => {
+                    panic!("small map storage admission")
+                }
+                SelectedDecodeProgress::Failed { error, .. } => {
+                    panic!("generic map rejected: {error}")
+                }
+            }
+        }
+        type Wrong = std::collections::HashMap<String, u64>;
+        let mut state = Wrong::begin_decode(&document, document.root()).expect("map shape");
+        loop {
+            match Wrong::resume_decode(&mut state, &document, 1) {
+                SelectedDecodeProgress::Pending { work_charged } => assert!(work_charged <= 1),
+                SelectedDecodeProgress::Failed {
+                    error,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 1);
+                    assert_eq!(error, ConvError::wrong_type("u64", "cons"));
+                    break;
+                }
+                _ => panic!("list cannot decode as an integer map value"),
+            }
+        }
     }
 
     #[cfg(feature = "derive")]
