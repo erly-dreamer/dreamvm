@@ -26,7 +26,10 @@ use dreamvm_host_runtime::{
     TypedHibernate, calls,
 };
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Bytes, Decode, Encode};
+use dreamvm_nif::{
+    Bytes, Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
+    OwnedTerm,
+};
 #[cfg(feature = "beam")]
 use dreamvm_nif::{Resource, resource};
 use dreamvm_sched::Scheduler;
@@ -37,6 +40,24 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
+}
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(256) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve owned source cursor")),
+            OwnedDecodeProgress::Ready { value, .. } => return value,
+            _ => panic!("decode the exact owned result"),
+        };
+    }
 }
 
 fn runtime() -> SchedulerRuntime {
@@ -169,10 +190,7 @@ impl Hibernate for RawService {
 fn assert_init_reason(error: SpawnError, expected: &InitReason) {
     match error {
         SpawnError::InitFailed { reason } => {
-            assert_eq!(
-                reason.decode::<InitReason>().expect("decode reason"),
-                *expected
-            )
+            assert_eq!(decode_owned::<InitReason>(reason), *expected)
         }
         other => panic!("expected InitFailed, got {other:?}"),
     }
@@ -206,10 +224,7 @@ fn raw_immediate_reply_atom_cap_exits_with_system_limit() {
     let CallError::ServerDown(reason) = error else {
         panic!("expected a visible server exit, got {error:?}");
     };
-    assert_eq!(
-        reason.decode::<Atom>().expect("atom exit reason").as_str(),
-        "system_limit"
-    );
+    assert_eq!(decode_owned::<Atom>(reason).as_str(), "system_limit");
 }
 
 #[cfg(feature = "beam")]
@@ -232,7 +247,7 @@ fn raw_unrepresentable_call_request_exits_instead_of_reaching_handle_info() {
     let CallError::ServerDown(reason) = error else {
         panic!("expected a visible server exit, got {error:?}");
     };
-    let (tag, detail): (Atom, Bytes) = reason.decode().expect("structured conversion reason");
+    let (tag, detail): (Atom, Bytes) = decode_owned(reason);
     assert_eq!(tag.as_str(), "raw_call_conversion_error");
     assert!(
         String::from_utf8_lossy(detail.as_ref())
@@ -280,10 +295,7 @@ fn fallible_typed_factories_preserve_the_exact_reason_direct_and_supervised() {
                 },
         } => {
             assert_eq!(id, atom("fallible_service"));
-            assert_eq!(
-                reason.decode::<InitReason>().expect("decode reason"),
-                expected
-            );
+            assert_eq!(decode_owned::<InitReason>(reason), expected);
         }
         other => panic!("unexpected supervisor error: {other:?}"),
     }
@@ -379,7 +391,7 @@ impl HandleCall<Generation> for RestartingService {
 
 impl HandleCall<Restart> for RestartingService {
     fn handle_call(&mut self, _call: Restart, _: &mut SvcCtx<'_>) -> TypedCallReply<bool> {
-        TypedCallReply::stop(true, atom("restart_requested"))
+        TypedCallReply::stop(true, OwnedTerm::portable_atom(atom("restart_requested")))
     }
 }
 
@@ -555,9 +567,7 @@ fn supervisor_policy_is_distinct_from_its_child_service_policy() {
     let CallError::ServerDown(reason) = error else {
         panic!("expected panic DOWN, got {error:?}");
     };
-    let (kind, message) = reason
-        .decode::<(Atom, Bytes)>()
-        .expect("structured termination panic reason");
+    let (kind, message) = decode_owned::<(Atom, Bytes)>(reason);
     assert_eq!(kind, atom("rust_panic"));
     assert_eq!(message.as_slice(), b"resident termination failed");
 }
@@ -681,7 +691,7 @@ fn sync_and_async_factory_panics_use_the_same_structured_reason() {
         .expect_err("async factory panic must reject startup");
 
     let decode = |error| match error {
-        SpawnError::InitFailed { reason } => reason.decode::<RustPanic>().expect("panic reason"),
+        SpawnError::InitFailed { reason } => decode_owned::<RustPanic>(reason),
         other => panic!("expected InitFailed, got {other:?}"),
     };
     let expected = RustPanic {
