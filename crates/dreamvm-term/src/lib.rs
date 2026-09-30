@@ -75,6 +75,11 @@ pub use binary_storage::BinaryRefcInfo;
 pub use binary_storage::resident_binary_bit_extent_supported;
 #[doc(hidden)]
 pub use execution_word::{
+    OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure,
+    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
+};
+#[doc(hidden)]
+pub use execution_word::{
     ActivatedModuleLiteralCohort, ActivatedModuleLiteralRole, ActivatedModuleLiteralSelection,
     ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef, BuiltTerm,
     CanonicalMapBuildBudget, DecodedExecutionWord, DecodedFragmentStorageWord,

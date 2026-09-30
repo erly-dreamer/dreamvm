@@ -6319,7 +6319,7 @@ struct SelectedCallTraceEvaluationHolder {
     pending_emission: Option<SelectedCallTracePendingEmission>,
     armed_return_trace: Option<Box<ReturnTraceMark>>,
     arguments_source: Option<SelectedCallTraceSource>,
-    exact_inputs: Option<selected_call_trace::ExactInputs>,
+    exact_inputs: Option<selected_call_trace::SourceRequest>,
 }
 
 /// Same-IP holder for one selected process send and its bounded detach.
@@ -55414,6 +55414,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             allocation_retry,
                         });
                     }
+                    Ok(selected_call_trace::Progress::Rootless {
+                        work_charged,
+                        request,
+                    }) => {
+                        holder.exact_inputs = None;
+                        let (reply, semantic_work, allocation_retry) =
+                            Self::settle_rootless_selected_call_semantic(
+                                holder.workspace.as_ref().expect("retained ETS evaluator"),
+                                request,
+                                holder,
+                            );
+                        if allocation_retry {
+                            self.process.charge_reductions(
+                                u32::try_from(work_charged)
+                                    .unwrap_or(u32::MAX)
+                                    .saturating_add(semantic_work),
+                            );
+                            return Err(InterpError::SelectedTraceSemanticService {
+                                resume_ip: self.process.ip,
+                                allocation_retry: true,
+                            });
+                        }
+                        if holder
+                            .workspace
+                            .as_mut()
+                            .expect("retained ETS evaluator")
+                            .accept_reply(reply)
+                            .is_err()
+                        {
+                            self.process.selected_call_trace = None;
+                            return Err(SelectedCallTraceEmissionFailure::ProgramGeneration.into());
+                        }
+                        self.process.charge_reductions(
+                            u32::try_from(work_charged)
+                                .unwrap_or(u32::MAX)
+                                .saturating_add(semantic_work),
+                        );
+                        return Err(InterpError::SelectedTraceSemanticService {
+                            resume_ip: self.process.ip,
+                            allocation_retry,
+                        });
+                    }
                     Ok(selected_call_trace::Progress::Ready {
                         work_charged,
                         reply,
@@ -55540,6 +55582,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             if matches!(
                                 request.operation(),
                                 SelectedTraceSemanticOperation::ExactInputs { .. }
+                                    | SelectedTraceSemanticOperation::Describe { .. }
                             ) {
                                 let holder = self
                                     .process
@@ -55554,7 +55597,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     );
                                 };
                                 holder.exact_inputs = Some(
-                                    selected_call_trace::ExactInputs::new(request, source.clone())
+                                    selected_call_trace::SourceRequest::new(request, source.clone())
                                         .map_err(|_| {
                                             SelectedCallTraceEmissionFailure::ProgramGeneration
                                         })?,

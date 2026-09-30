@@ -19,6 +19,43 @@ pub enum OwnedTermExactCompareProgress {
     },
 }
 
+/// Structural container metadata for one selected detached source path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum OwnedTermContainerShape {
+    /// A tuple with its exact field count.
+    Tuple {
+        /// Exact tuple arity.
+        arity: usize,
+    },
+    /// A cons cell.
+    Cons,
+    /// A map with its exact association count.
+    Map {
+        /// Exact map size.
+        pair_count: usize,
+    },
+    /// A value outside the tuple, cons, and map families.
+    Other,
+}
+
+/// The result of one bounded source-shape slice.
+#[doc(hidden)]
+pub enum OwnedTermContainerShapeProgress {
+    /// The retained source needs another slice.
+    Pending {
+        /// Units consumed by this slice.
+        work_charged: usize,
+    },
+    /// The selected structural metadata is available.
+    Ready {
+        /// Units consumed by this slice.
+        work_charged: usize,
+        /// Exact container metadata.
+        shape: OwnedTermContainerShape,
+    },
+}
+
 /// A refused slice with its charged work and retained continuation.
 #[doc(hidden)]
 pub struct OwnedTermExactCompareFailure {
@@ -44,6 +81,7 @@ enum Phase {
     Left,
     Right,
     Compare,
+    Shape,
     Ready(Ordering),
 }
 
@@ -55,6 +93,8 @@ enum Phase {
 /// no borrowed source or resident execution word survives a slice.
 #[doc(hidden)]
 pub struct OwnedTermExactCompareWorkspace {
+    shape_only: bool,
+    shape: Option<OwnedTermContainerShape>,
     left: OwnedTerm,
     right: OwnedTerm,
     phase: Phase,
@@ -77,6 +117,8 @@ impl OwnedTermExactCompareWorkspace {
     ) -> Self {
         let initial = Some(OwnedSemanticMapDiscovery::new(left.clone()));
         Self {
+            shape_only: false,
+            shape: None,
             left,
             right,
             initial,
@@ -88,6 +130,13 @@ impl OwnedTermExactCompareWorkspace {
             right_path: OwnedSemanticRoleCursor::new_deque(right_path),
             pair: OwnedSemanticPairCursor::new(),
         }
+    }
+
+    /// Retain one source and path for structural container projection.
+    pub fn for_container_shape(source: OwnedTerm, path: std::collections::VecDeque<usize>) -> Self {
+        let mut workspace = Self::new(source.clone(), source, path, Default::default());
+        workspace.shape_only = true;
+        workspace
     }
 
     /// A refused transition can restart its read-only census from the exact
@@ -249,7 +298,7 @@ impl OwnedTermExactCompareWorkspace {
                     OwnedSemanticOverrideProgress::Ready { .. } => self.phase = Phase::Left,
                 }
             }
-            Phase::Left | Phase::Right | Phase::Compare => {
+            Phase::Left | Phase::Right | Phase::Compare | Phase::Shape => {
                 let schedule = self
                     .schedule
                     .as_ref()
@@ -273,12 +322,41 @@ impl OwnedTermExactCompareWorkspace {
                 match self.phase {
                     Phase::Left => match self.left_path.resume(&left, 1)? {
                         OwnedSemanticRoleProgress::Pending { .. } => {}
-                        OwnedSemanticRoleProgress::Ready { .. } => self.phase = Phase::Right,
+                        OwnedSemanticRoleProgress::Ready { .. } => {
+                            self.phase = if self.shape_only {
+                                Phase::Shape
+                            } else {
+                                Phase::Right
+                            }
+                        }
                     },
                     Phase::Right => match self.right_path.resume(&right, 1)? {
                         OwnedSemanticRoleProgress::Pending { .. } => {}
                         OwnedSemanticRoleProgress::Ready { .. } => self.phase = Phase::Compare,
                     },
+                    Phase::Shape => {
+                        let value = OwnedSemanticPairCursor::<PreparedSemanticObject>::value_at(
+                            &left,
+                            self.left_path.selected()?,
+                        )?;
+                        self.shape = Some(match value {
+                            SemanticValue::Scalar(_) => OwnedTermContainerShape::Other,
+                            SemanticValue::Object(object) => {
+                                match left.object_header_borrowed(object)? {
+                                    SemanticObjectHeader::Tuple { arity } => {
+                                        OwnedTermContainerShape::Tuple { arity }
+                                    }
+                                    SemanticObjectHeader::Cons => OwnedTermContainerShape::Cons,
+                                    SemanticObjectHeader::Map { pair_count, .. } => {
+                                        OwnedTermContainerShape::Map { pair_count }
+                                    }
+                                    _ => OwnedTermContainerShape::Other,
+                                }
+                            }
+                        });
+                        self.phase = Phase::Ready(Ordering::Equal);
+                        return Ok(Some(Ordering::Equal));
+                    }
                     Phase::Compare => {
                         let left = PreparedSemanticLocusSource {
                             source: &left,
@@ -309,9 +387,52 @@ impl OwnedTermExactCompareWorkspace {
         Ok(None)
     }
 
+    /// Advance a structural projection through the same bounded source stages.
+    pub fn resume_container_shape(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure> {
+        if !self.shape_only {
+            return Err(OwnedTermExactCompareFailure {
+                rejection: PersistentMapRejection::SemanticContract {
+                    message: "comparison workspace is not a shape projection",
+                },
+                work_charged: 0,
+            });
+        }
+        match self.resume_slice(work_budget)? {
+            OwnedTermExactCompareProgress::Pending { work_charged } => {
+                Ok(OwnedTermContainerShapeProgress::Pending { work_charged })
+            }
+            OwnedTermExactCompareProgress::Ready { work_charged, .. } => {
+                Ok(OwnedTermContainerShapeProgress::Ready {
+                    work_charged,
+                    shape: self.shape.expect("completed selected shape projection"),
+                })
+            }
+        }
+    }
+
+    /// Advance an exact pair through at most `work_budget` bounded units.
+    /// A workspace constructed for container metadata refuses this operation.
+    pub fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedTermExactCompareProgress, OwnedTermExactCompareFailure> {
+        if self.shape_only {
+            return Err(OwnedTermExactCompareFailure {
+                rejection: PersistentMapRejection::SemanticContract {
+                    message: "shape workspace is not an exact comparison",
+                },
+                work_charged: 0,
+            });
+        }
+        self.resume_slice(work_budget)
+    }
+
     /// Advance at most `work_budget` existing source or pair units. Capacity
     /// handling and source-stage transitions each consume one unit as well.
-    pub fn resume(
+    fn resume_slice(
         &mut self,
         work_budget: usize,
     ) -> Result<OwnedTermExactCompareProgress, OwnedTermExactCompareFailure> {

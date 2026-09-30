@@ -16,7 +16,8 @@
 
 mod owned_comparison;
 pub use owned_comparison::{
-    OwnedTermExactCompareFailure, OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
+    OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure,
+    OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
 };
 
 use core::cmp::Ordering;
@@ -20743,6 +20744,79 @@ mod tests {
         }
         assert_eq!(discovery.maps.len(), 2);
         assert_eq!(discovery.postorder.len(), 2);
+    }
+
+    #[test]
+    fn owned_exact_comparison_retains_selected_paths_across_bounded_slices() {
+        let domains = TestDomains::new();
+        let (left, _) = domains.flat_map_of_small_pairs(&[(1, 10)]);
+        let (right, _) = domains.flat_map_of_small_pairs(&[(1, 20)]);
+        let owned = |root: PersistentRoot| {
+            let PersistentMapPairRoot::Fragment(root) = root.into_map_pair_root() else {
+                panic!("fixture lost its Fragment root");
+            };
+            OwnedTerm::from_persistent_map_pair_fragment(root)
+        };
+        let left = owned(left);
+        let right = owned(right);
+        for (path, expected) in [
+            (
+                std::collections::VecDeque::new(),
+                OwnedTermContainerShape::Map { pair_count: 1 },
+            ),
+            (
+                std::collections::VecDeque::from([1]),
+                OwnedTermContainerShape::Other,
+            ),
+        ] {
+            let mut projection =
+                OwnedTermExactCompareWorkspace::for_container_shape(left.clone(), path);
+            loop {
+                match projection.resume_container_shape(1) {
+                    Ok(OwnedTermContainerShapeProgress::Pending { work_charged }) => {
+                        assert_eq!(work_charged, 1)
+                    }
+                    Ok(OwnedTermContainerShapeProgress::Ready {
+                        work_charged,
+                        shape,
+                    }) => {
+                        assert_eq!(work_charged, 1);
+                        assert_eq!(shape, expected);
+                        break;
+                    }
+                    Err(_) => panic!("valid selected map shape refused"),
+                }
+            }
+        }
+        for (child, expected) in [(0, Ordering::Equal), (1, Ordering::Less)] {
+            let mut comparison = OwnedTermExactCompareWorkspace::new(
+                left.clone(),
+                right.clone(),
+                std::collections::VecDeque::from([child]),
+                std::collections::VecDeque::from([child]),
+            );
+            let Err(refusal) = comparison.resume(0) else {
+                panic!("zero budget must refuse without consuming source paths");
+            };
+            assert!(!refusal.is_storage_refusal());
+            assert_eq!(refusal.work_charged, 0);
+            loop {
+                match comparison.resume(1) {
+                    Ok(OwnedTermExactCompareProgress::Pending { work_charged }) => {
+                        assert_eq!(work_charged, 1);
+                    }
+                    Ok(OwnedTermExactCompareProgress::Ready {
+                        work_charged,
+                        ordering,
+                    }) => {
+                        assert_eq!(work_charged, 1);
+                        assert_eq!(ordering, expected);
+                        break;
+                    }
+                    Err(_) => panic!("valid selected map path refused"),
+                }
+            }
+        }
     }
 
     #[test]

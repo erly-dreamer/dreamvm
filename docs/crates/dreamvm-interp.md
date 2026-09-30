@@ -75,7 +75,9 @@ inventory. Every route observes the same canonical immutable argument source,
 and publication retries retain its existing destination recipe before callee
 entry. Repeated match variables retain the ETS semantic request while the
 existing term comparison workspace resolves exact source paths in bounded
-slices. The ETS workspace remains the sole match evaluator.
+slices. Literal, guard, and general body settlement still need to join this source
+boundary before ordinary match programs are complete.
+The ETS workspace remains the sole match evaluator.
 
 ## Process state
 

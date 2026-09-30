@@ -23,8 +23,8 @@ mod persistent_map;
 )]
 mod persistent_map_store;
 pub use persistent_map_store::{
-    LexicalBoundedMapField, OwnedTermExactCompareFailure, OwnedTermExactCompareProgress,
-    OwnedTermExactCompareWorkspace,
+    LexicalBoundedMapField, OwnedTermContainerShape, OwnedTermContainerShapeProgress,
+    OwnedTermExactCompareFailure, OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
 };
 mod persistent_term_store;
 mod portable_hash_stream;

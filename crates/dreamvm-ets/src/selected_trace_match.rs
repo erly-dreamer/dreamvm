@@ -471,6 +471,9 @@ pub struct SelectedTraceValueRecipeId {
 #[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedTraceValueShape {
+    /// A value outside the tuple, cons, and map families. This structural reply
+    /// does not provide scalar type or value evidence for guards or equality.
+    NonContainer,
     Small(i64),
     Atom(Atom),
     Nil,
