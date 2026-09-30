@@ -9,12 +9,10 @@
 use std::future::Future;
 use std::time::Duration;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_distribution::term_conv::{
     SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::OffVmRemoteChannelTarget;
+
 use dreamvm_process::{
     OffVmRemoteAction, PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExit,
     PendingDistLinkExitDrain, PendingDistMonitor, PendingDistRelationshipNoproc,
@@ -22,15 +20,13 @@ use dreamvm_process::{
     PendingDistUnlink,
 };
 use dreamvm_resources::{DistEvent, DistInboxSender, DistMonitorObject, DistMonitorRecipient};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::{OwnedBatchDrain, SelectedEtfExitEnvelope, SelectedEtfExitReason};
 use dreamvm_sched::{NoprocReply, RunResult, Scheduler};
 use dreamvm_term::Pid as DreamPid;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{DeferredMagicReferenceSave, OwnedTerm, Ref as DreamRef};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_erldist::{
     PreencodedEtfTerm, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailureKind,
     PreparedDistSendTarget, PreparedDistSpawnReply, PreparedDistSpawnReplyFailureKind,
@@ -39,7 +35,6 @@ use erly_erldist::{
 };
 use erly_symbols::NodeName;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::selected_publication::{DeferredPublicationStep, publish_one_deferred};
 use crate::{DreamNode, NodeCoordError};
 
@@ -90,21 +85,8 @@ impl PeerReadPolicy {
     }
 }
 
-/// Scheduler-independent form of one outbound send.
-///
-/// `PendingDistSend` already owns heap-independent payloads. This form encodes
-/// its typed seq-trace token into the detached wire tuple used by the
-/// distribution coordinator.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) struct DetachedDistSend {
-    target: dreamvm_process::DistSendTarget,
-    from: DreamPid,
-    msg: dreamvm_term::OffHeapTerm,
-    trace_token: Option<dreamvm_term::OffHeapTerm>,
-}
-
 /// Scheduler-independent selected distribution send.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct DetachedOwnedDistSend {
     target: dreamvm_process::DistSendTarget,
     from: DreamPid,
@@ -112,14 +94,12 @@ pub(crate) struct DetachedOwnedDistSend {
     off_vm_call_ref: Option<DreamRef>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedEncodedOwnedSource {
     source: OwnedTerm,
     chunks: Vec<Box<[u8]>>,
     saves: Vec<DeferredMagicReferenceSave>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedSeqTokenParts {
     label: OwnedTerm,
     flags: i64,
@@ -128,21 +108,18 @@ struct SelectedSeqTokenParts {
     last_count: i64,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedSeqTokenEnvelope {
     label: OwnedTerm,
     prefix: Box<[u8]>,
     suffix: Box<[u8]>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedEncodedSeqToken {
     label: SelectedEncodedOwnedSource,
     prefix: Box<[u8]>,
     suffix: Box<[u8]>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedDistRetainedSources {
     message: OwnedTerm,
     token_label: Option<OwnedTerm>,
@@ -151,7 +128,6 @@ struct SelectedDistRetainedSources {
     retirement_incident: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistSendStage {
     Initial {
         message: OwnedTerm,
@@ -194,7 +170,7 @@ enum SelectedDistSendStage {
 }
 
 /// One durable selected distribution FIFO head.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedDistSendHead {
     token_generation: Option<dreamvm_process::SeqTraceGenerationStamp>,
     from: DreamPid,
@@ -203,7 +179,6 @@ pub(crate) struct SelectedDistSendHead {
     stage: Option<SelectedDistSendStage>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedDistSpawnWireIdentity {
     peer: NodeName,
     request_id: erly_symbols::Ref,
@@ -214,7 +189,6 @@ struct SelectedDistSpawnWireIdentity {
     arity: u32,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedDistSpawnRetainedSources {
     options: OwnedTerm,
     arguments: OwnedTerm,
@@ -223,7 +197,6 @@ struct SelectedDistSpawnRetainedSources {
     retirement_incident: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistSpawnStage {
     Initial {
         identity: SelectedDistSpawnWireIdentity,
@@ -262,7 +235,7 @@ enum SelectedDistSpawnStage {
 }
 
 /// One durable selected distributed-spawn FIFO head.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedDistSpawnHead {
     requester: DreamPid,
     request_ref: dreamvm_term::Ref,
@@ -270,12 +243,11 @@ pub(crate) struct SelectedDistSpawnHead {
 }
 
 /// Remaining selected spawn requests retained behind the sole active head.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedDistSpawnIngress {
     pending: std::vec::IntoIter<PendingDistSpawnRequest>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSpawnIngress {
     fn new(pending: Vec<PendingDistSpawnRequest>) -> Self {
         Self {
@@ -288,7 +260,6 @@ impl SelectedDistSpawnIngress {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Iterator for SelectedDistSpawnIngress {
     type Item = PendingDistSpawnRequest;
 
@@ -297,7 +268,6 @@ impl Iterator for SelectedDistSpawnIngress {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedDistSpawnIngress {
     fn drop(&mut self) {
         while let Some(request) = self.pending.next() {
@@ -306,7 +276,6 @@ impl Drop for SelectedDistSpawnIngress {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistSpawnReplyStage {
     Source(PendingDistSpawnReply),
     FrameSource {
@@ -323,18 +292,17 @@ enum SelectedDistSpawnReplyStage {
 }
 
 /// Sole selected spawn-reply FIFO head.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedDistSpawnReplyHead {
     stage: Option<SelectedDistSpawnReplyStage>,
 }
 
 /// Durable suffix behind the sole selected spawn-reply head.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) struct SelectedDistSpawnReplyIngress {
     pending: OwnedBatchDrain<PendingDistSpawnReply>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSpawnReplyIngress {
     fn new(pending: OwnedBatchDrain<PendingDistSpawnReply>) -> Self {
         Self { pending }
@@ -345,7 +313,6 @@ impl SelectedDistSpawnReplyIngress {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Iterator for SelectedDistSpawnReplyIngress {
     type Item = PendingDistSpawnReply;
 
@@ -354,7 +321,6 @@ impl Iterator for SelectedDistSpawnReplyIngress {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSendHead {
     fn new(send: DetachedOwnedDistSend) -> Self {
         let DetachedOwnedDistSend {
@@ -902,7 +868,6 @@ impl SelectedDistSendHead {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSpawnHead {
     fn new(request: PendingDistSpawnRequest) -> Self {
         let PendingDistSpawnRequest {
@@ -1318,7 +1283,6 @@ impl SelectedDistSpawnHead {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedDistSpawnHead {
     fn drop(&mut self) {
         let Some(stage) = self.stage.take() else {
@@ -1360,7 +1324,6 @@ impl Drop for SelectedDistSpawnHead {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSpawnReplyHead {
     fn new(entry: PendingDistSpawnReply) -> Self {
         Self {
@@ -1507,7 +1470,6 @@ impl SelectedDistSpawnReplyHead {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn publish_selected_spawn_reply_lost(entry: PendingDistSpawnReply, scheduler: &mut Scheduler) {
     let PendingDistSpawnReply {
         peer_node: _,
@@ -1534,32 +1496,27 @@ fn publish_selected_spawn_reply_lost(entry: PendingDistSpawnReply, scheduler: &m
     scheduler.dist_inbox_notify().notify_one();
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistSpawnReplyDrive {
     Pending(SelectedDistSpawnReplyHead),
     Complete,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistSpawnDrive {
     Pending(SelectedDistSpawnHead),
     Complete,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistHeadDrive {
     Pending(SelectedDistSendHead),
     Complete,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedDistPublicationFailure {
     More,
     Terminal { incident: bool },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistRetainedSources {
     fn into_untraced_message(self) -> OwnedTerm {
         let Self { message, token_label, message_saves, token_saves, retirement_incident } = self;
@@ -1600,7 +1557,6 @@ impl SelectedDistRetainedSources {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSpawnRetainedSources {
     fn publish_one_magic_reference(&mut self) -> Result<(), SelectedDistPublicationFailure> {
         match publish_one_deferred(
@@ -1631,12 +1587,10 @@ impl SelectedDistSpawnRetainedSources {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_owned(source: OwnedTerm) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).is_err()
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_dist_encoded(source: SelectedEncodedOwnedSource) {
     let SelectedEncodedOwnedSource {
         source,
@@ -1653,7 +1607,6 @@ fn retire_selected_dist_encoded(source: SelectedEncodedOwnedSource) {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_dist_initial(message: OwnedTerm, token: Option<SelectedSeqTokenParts>) {
     let message_incident = retire_selected_owned(message);
     let token_incident = token
@@ -1667,7 +1620,6 @@ fn retire_selected_dist_initial(message: OwnedTerm, token: Option<SelectedSeqTok
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_dist_spawn_initial(options: OwnedTerm, arguments: OwnedTerm) {
     let option_incident = retire_selected_owned(options);
     let argument_incident = retire_selected_owned(arguments);
@@ -1679,7 +1631,6 @@ fn retire_selected_dist_spawn_initial(options: OwnedTerm, arguments: OwnedTerm) 
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_dist_spawn_request(request: PendingDistSpawnRequest) {
     let PendingDistSpawnRequest {
         target_node,
@@ -1704,7 +1655,6 @@ fn retire_selected_dist_spawn_request(request: PendingDistSpawnRequest) {
     ));
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_dist_envelope(message: OwnedTerm, token: Option<SelectedSeqTokenEnvelope>) {
     let message_incident = retire_selected_owned(message);
     let token_incident = token
@@ -1718,7 +1668,6 @@ fn retire_selected_dist_envelope(message: OwnedTerm, token: Option<SelectedSeqTo
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_dist_wire_target(
     target: &dreamvm_process::DistSendTarget,
 ) -> Option<(NodeName, PreparedDistSendTarget)> {
@@ -1751,7 +1700,6 @@ fn selected_dist_wire_target(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_dist_i64_wire_len(value: i64) -> usize {
     if (0..=255).contains(&value) {
         return 2;
@@ -1762,7 +1710,6 @@ fn selected_dist_i64_wire_len(value: i64) -> usize {
     3 + selected_dist_i64_digits(value)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_dist_i64_digits(value: i64) -> usize {
     let bytes = value.unsigned_abs().to_le_bytes();
     bytes
@@ -1772,7 +1719,6 @@ fn selected_dist_i64_digits(value: i64) -> usize {
         .unwrap_or(1)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn write_selected_dist_i64(value: i64, out: &mut Vec<u8>) {
     if let Ok(value) = u8::try_from(value) {
         out.extend_from_slice(&[97, value]);
@@ -1788,7 +1734,6 @@ fn write_selected_dist_i64(value: i64, out: &mut Vec<u8>) {
     out.extend_from_slice(&value.unsigned_abs().to_le_bytes()[..digits]);
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_dist_atom_wire_len(atom: &erly_symbols::Atom) -> Option<usize> {
     let bytes = atom.as_bytes();
     u16::try_from(bytes.len()).ok()?;
@@ -1799,7 +1744,6 @@ fn selected_dist_atom_wire_len(atom: &erly_symbols::Atom) -> Option<usize> {
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn write_selected_dist_atom(atom: &erly_symbols::Atom, out: &mut Vec<u8>) -> Option<()> {
     let bytes = atom.as_bytes();
     if let Ok(len) = u8::try_from(bytes.len()) {
@@ -1813,12 +1757,10 @@ fn write_selected_dist_atom(atom: &erly_symbols::Atom, out: &mut Vec<u8>) -> Opt
     Some(())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_dist_pid_wire_len(pid: &erly_symbols::Pid) -> Option<usize> {
     selected_dist_atom_wire_len(pid.node())?.checked_add(13)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn write_selected_dist_pid(pid: &erly_symbols::Pid, out: &mut Vec<u8>) -> Option<()> {
     out.push(88);
     write_selected_dist_atom(pid.node(), out)?;
@@ -1828,7 +1770,6 @@ fn write_selected_dist_pid(pid: &erly_symbols::Pid, out: &mut Vec<u8>) -> Option
     Some(())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_dist_token_envelope(
     token: SelectedSeqTokenParts,
 ) -> Result<SelectedSeqTokenEnvelope, SelectedSeqTokenParts> {
@@ -1877,9 +1818,7 @@ fn selected_dist_token_envelope(
 /// the same split the multi-worker runtime makes when a sibling scheduler
 /// publishes its sends to the peer-pool owner.
 pub struct PendingDistSendBatch {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    sends: Vec<DetachedDistSend>,
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     sends: Vec<DetachedOwnedDistSend>,
     atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
 }
@@ -1892,9 +1831,7 @@ impl PendingDistSendBatch {
     /// a batch of dropped sends.
     pub fn take_from(scheduler: &mut Scheduler) -> Self {
         let atom_table = scheduler.arc_atom_table();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let sends = detach_dist_sends(scheduler.dist_outbox().take_sends());
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let sends = detach_owned_dist_sends(scheduler.dist_outbox().take_sends());
         Self { sends, atom_table }
     }
@@ -1923,8 +1860,8 @@ pub(crate) enum DetachedDistSpawnLinkOutcome {
     Bind,
     /// Tear down the remote relationship with this detached exit reason.
     Exit(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] dreamvm_term::OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] dreamvm_term::OwnedTerm,
+
+         dreamvm_term::OwnedTerm,
     ),
 }
 
@@ -1940,18 +1877,14 @@ pub(crate) enum DetachedDistSpawnLinkOutcome {
 pub(crate) enum WorkerDistOp {
     Links(Vec<PendingDistLink>),
     Monitors(Vec<PendingDistMonitor>),
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Sends(Vec<DetachedDistSend>),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     Sends(Vec<DetachedOwnedDistSend>),
     Demonitors(Vec<PendingDistDemonitor>),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     GroupLeaders(Vec<dreamvm_process::PendingDistGroupLeader>),
     Exits(Vec<PendingDistExit>),
     SpawnRequests(Vec<PendingDistSpawnRequest>),
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    SpawnReplies(Vec<PendingDistSpawnReply>),
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     SpawnReplies(OwnedBatchDrain<PendingDistSpawnReply>),
     SpawnLinks(Vec<DetachedDistSpawnLink>),
     SpawnMonitors(Vec<PendingDistSpawnMonitor>),
@@ -1980,28 +1913,6 @@ pub(crate) fn detach_dist_spawn_links(
         .collect()
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn detach_dist_sends(
-    pending: Vec<dreamvm_process::PendingDistSend>,
-) -> Vec<DetachedDistSend> {
-    pending
-        .into_iter()
-        .map(|send| {
-            let (target, from, msg, token) = send.into_parts();
-            let trace_token = token
-                .as_ref()
-                .map(|token| dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from)));
-            DetachedDistSend {
-                target,
-                from,
-                msg,
-                trace_token,
-            }
-        })
-        .collect()
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn detach_owned_dist_sends(
     pending: Vec<dreamvm_process::PendingOwnedDistSend>,
 ) -> Vec<DetachedOwnedDistSend> {
@@ -2113,56 +2024,11 @@ impl DreamNode {
         .await
     }
 
-    /// Route an already-claimed batch of outbound distribution sends through
-    /// this node's peer pool.
-    ///
-    /// This is one step of [`Self::drive_scheduler_once`] exposed on its own,
-    /// for a caller that drives the wire by hand -- polling peers and applying
-    /// inbound events itself rather than calling a whole drive cycle. Such a
-    /// caller still owes this step, because the scheduler's outbound send
-    /// queue is where every remote-target send lands: a BEAM `Pid ! Msg` to a
-    /// remote pid, and equally a Rust host's `HostOp::Send` with a remote
-    /// `SendDest`.
-    /// A pg scope's `discover` / `local_data` / `update` protocol traffic
-    /// reaches distribution this way and no other.
-    ///
-    /// The cross-node pg harnesses
-    /// (`dreamvm-node/tests/pg_cross_node_convergence.rs` and
-    /// `dreamvm-acceptance/tests/dynamic_member.rs`) are those callers, and
-    /// they route through here rather than re-deriving the [`DistSendTarget`]
-    /// arm: the opcode selection (`DOP_SEND` / `DOP_REG_SEND` /
-    /// `DOP_ALIAS_SEND`, each with its seq_trace `_TT` variant) is real
-    /// protocol logic, and a second copy of it living in a test harness would
-    /// drift from this one and start certifying the wrong wire shape.
-    ///
-    /// The claim is a separate step ([`PendingDistSendBatch::take_from`])
-    /// because the batch is detached from the scheduler that produced it. A
-    /// caller whose scheduler lives behind a lock another thread also
-    /// drives claims under that lock and releases it before awaiting here,
-    /// which is the same separation the multi-worker runtime already makes
-    /// when a sibling scheduler publishes its sends to the pool owner.
-    ///
-    /// [`DistSendTarget`]: dreamvm_process::DistSendTarget
-    ///
-    /// # Cancellation
-    ///
-    /// The selected runtime installs the complete batch into its durable FIFO
-    /// before returning an already-ready future, so later cancellation cannot
-    /// drop the claimed source. The default runtime writes inside the future
-    /// and still requires callers to let a started call finish.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn flush_dist_send_batch(&mut self, batch: PendingDistSendBatch) {
-        if batch.sends.is_empty() {
-            return;
-        }
-        flush_dist_sends(self, batch.sends, &batch.atom_table).await;
-    }
-
     /// Install one selected batch into the durable distribution FIFO.
     ///
     /// Installation occurs before this method returns. The ready future keeps
     /// the common caller shape without retaining the batch across a yield.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub fn flush_dist_send_batch(&mut self, batch: PendingDistSendBatch) -> std::future::Ready<()> {
         flush_dist_sends(self, batch.sends, &batch.atom_table)
     }
@@ -2184,10 +2050,9 @@ impl DreamNode {
             let _ = request.reply.send(reply);
         }
         self.advance_net_ticktime_change(&net_ticktime_state, &inbox)?;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let admit_new_outbound = !self.selected_dist_outbound_pending();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let admit_new_outbound = true;
+
         if admit_new_outbound {
             // Ask for the connections this cycle's parked sends need before
             // the dial drain runs, so a send to a cold node rides the link it
@@ -2202,13 +2067,13 @@ impl DreamNode {
             flush_pending_off_vm_remote_channel_monitors(self, scheduler).await;
             flush_pending_dist_monitors(self, scheduler).await;
             flush_pending_dist_sends(self, scheduler).await;
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             if !self.selected_dist_outbound_pending() {
                 let pending = scheduler.dist_outbox().take_group_leaders();
                 flush_dist_group_leaders(self, pending, scheduler).await;
             }
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if self.selected_dist_send_pending() {
             self.drive_selected_dist_send_once(scheduler);
         } else if self.selected_dist_group_leader_pending() {
@@ -2220,10 +2085,8 @@ impl DreamNode {
             self.drive_selected_dist_spawn_reply_once(scheduler);
         }
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let admit_later_outbound = !self.selected_dist_outbound_pending();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let admit_later_outbound = true;
+
         if admit_later_outbound {
             flush_pending_off_vm_remote_channel_demonitors(self, scheduler).await;
             flush_pending_dist_demonitors(self, scheduler).await;
@@ -2295,7 +2158,7 @@ where
                         scheduler.park_for_process_capacity(wait);
                         return true;
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                         return true;
@@ -2387,11 +2250,7 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
             // started, and that function's whole body is
             // `self() ! {nodedown, Node}` (`erlang.erl:12546`). A successful
             // dial leaves the watch armed for the real disconnect.
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            if let Ok(node_atom) = erly_symbols::Atom::from_utf8(req.node.as_str().as_bytes()) {
-                scheduler.fire_node_monitors(&node_atom);
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             scheduler.dist_inbox_sender().push(DistEvent::MonitorNodeConnectFailed {
                 node: req.node.clone(), primary: true,
             });
@@ -2418,12 +2277,8 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         }
 
         let Ok(target_node) = NodeName::parse(pending_monitor.target.node_atom().as_str()) else {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            scheduler.dist_outbox().complete_channel_alias_server_down(
-                &pending_monitor.ref_,
-                Term::atom(erly_symbols::Atom::known("noconnection")),
-            );
-            #[cfg(feature = "term-heap-kernel-migration")]
+            ;
+
             scheduler
                 .dist_outbox()
                 .complete_channel_alias_server_down_owned(
@@ -2444,12 +2299,8 @@ async fn flush_pending_off_vm_remote_channel_monitors(
                 let inbox = scheduler.dist_inbox_sender();
                 quarantine_uncertain_connection(node, &target_node, &inbox);
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            scheduler.dist_outbox().complete_channel_alias_server_down(
-                &pending_monitor.ref_,
-                Term::atom(erly_symbols::Atom::known("noconnection")),
-            );
-            #[cfg(feature = "term-heap-kernel-migration")]
+            ;
+
             scheduler
                 .dist_outbox()
                 .complete_channel_alias_server_down_owned(
@@ -2476,7 +2327,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         scheduler
             .dist_outbox()
             .establish_off_vm_channel_monitor(&pending_monitor);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         match pending_monitor.action {
             OffVmRemoteAction::MonitorOnly => continue,
             OffVmRemoteAction::Call { payload, admission } => {
@@ -2486,62 +2337,13 @@ async fn flush_pending_off_vm_remote_channel_monitors(
                 continue;
             }
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let OffVmRemoteAction::Call(envelope) = &pending_monitor.action else {
-            continue;
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let from = pending_monitor.wire_watcher.clone();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let sent = match &pending_monitor.target {
-            OffVmRemoteChannelTarget::Pid(pid) => {
-                node.send(pid, envelope, Some(&from), false, None).await
-            }
-            OffVmRemoteChannelTarget::Name { node: peer, name } => {
-                let peer = NodeName::parse(peer.as_str()).map_err(|error| {
-                    NodeCoordError::InvalidNodeName {
-                        name: peer.as_str().to_owned(),
-                        reason: error.to_string(),
-                    }
-                });
-                match peer {
-                    Ok(peer) => {
-                        // Code-server gossip is emitted by the node driver
-                        // itself, not by a BEAM process, so there is no active
-                        // seq_trace token to carry.
-                        node.send_reg(&peer, name.as_str(), envelope, &from, false, None)
-                            .await
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if sent.is_ok() {
-            continue;
-        }
 
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let rollback = node
-            .rollback_channel_monitor_p(&target_node, &pending_monitor.ref_)
-            .await;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        scheduler
-            .dist_outbox()
-            .forget_off_vm_channel_monitor(&pending_monitor.ref_);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        scheduler.dist_outbox().complete_channel_alias_server_down(
-            &pending_monitor.ref_,
-            Term::atom(erly_symbols::Atom::known("noconnection")),
-        );
+        ;
+        ;
         // `Ok(false)` is benign: a same-batch monitor exit or physical
         // connection replacement may already have retired the old entry.
         // Only a write error leaves the peer's monitor state uncertain.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if rollback.is_err() {
-            let inbox = scheduler.dist_inbox_sender();
-            quarantine_uncertain_connection(node, &target_node, &inbox);
-        }
+
     }
 }
 
@@ -2595,7 +2397,7 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
 /// failures are dropped for the same reason (a `{Name, Node}` target
 /// whose atoms are not in the table cannot identify a real peer).
 async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     if node.selected_dist_send_pending() {
         return;
     }
@@ -2681,158 +2483,8 @@ fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Sche
     }
 }
 
-/// Send a detached batch collected from any scheduler worker.
-///
-/// `PendingDistSend` owns its message off-heap, so moving the batch between
-/// scheduler threads does not retain a process heap. The distribution runtime
-/// uses this entry point to serialize every worker's outbound sends through
-/// its one peer-pool owner.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) async fn flush_dist_sends(
-    node: &mut DreamNode,
-    pending: Vec<DetachedDistSend>,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) {
-    use dreamvm_process::DistSendTarget;
-    for send in pending {
-        let from = send.from;
-        match send.target {
-            DistSendTarget::Pid {
-                pid: target,
-                priority,
-            } => {
-                tracing::trace!(
-                    target: "dreamvm_distribution::dist_send",
-                    kind = "pid",
-                    target_pid = target.id(),
-                    from = from.id(),
-                    "dist_send",
-                );
-                let res = node
-                    .send(
-                        &target,
-                        &send.msg,
-                        Some(&from),
-                        priority,
-                        send.trace_token.as_ref(),
-                    )
-                    .await;
-                if let Err(ref e) = res {
-                    tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        kind = "pid",
-                        err = %e,
-                        "dist_send err",
-                    );
-                }
-            }
-            DistSendTarget::RegName {
-                name,
-                node: node_idx,
-                priority,
-            } => {
-                let Some(reg_name) = atom_table.by_index(name) else {
-                    tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        kind = "reg_name",
-                        "dist_send name atom not interned, drop",
-                    );
-                    continue;
-                };
-                let Some(peer_node) = atom_table.by_index(node_idx) else {
-                    tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        kind = "reg_name",
-                        "dist_send node atom not interned, drop",
-                    );
-                    continue;
-                };
-                let Ok(peer_node) = NodeName::parse(&peer_node) else {
-                    tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        kind = "reg_name",
-                        "dist_send node atom is not a valid node name, drop",
-                    );
-                    continue;
-                };
-                tracing::trace!(
-                    target: "dreamvm_distribution::dist_send",
-                    kind = "reg_name",
-                    name = %reg_name,
-                    node = %peer_node,
-                    from = from.id(),
-                    "dist_send",
-                );
-                let res = node
-                    .send_reg(
-                        &peer_node,
-                        &reg_name,
-                        &send.msg,
-                        &from,
-                        priority,
-                        send.trace_token.as_ref(),
-                    )
-                    .await;
-                if let Err(ref e) = res {
-                    tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        kind = "reg_name",
-                        err = %e,
-                        "dist_send err",
-                    );
-                }
-            }
-            // Remote process alias send. The alias ref was minted on a remote
-            // node (alias.node() names the peer). The peer resolves it in its
-            // local alias_table; silent drop if the alias has been deregistered
-            // (OTP semantics for expired alias). We also drop silently on
-            // NoConnection (fire-and-forget, same as DOP_SEND on an unreachable
-            // peer) or if the peer did not negotiate the relevant DFLAG
-            // (send_alias returns Ok(false)).
-            //
-            // Ordinary send -> DOP_ALIAS_SEND (op 33). An EEP-76 `[priority]`
-            // send whose peer negotiated DFLAG_ALTACT_SIG -> DOP_ALTACT_SIG_SEND
-            // (op 37) with the PRIO flag; the priority bit falls back to an
-            // ordinary alias send when the peer lacks DFLAG_ALTACT_SIG.
-            //
-            // OTP citation: dist.c:1642-1655 (altact/prio emit) + dist.c:1675-1681
-            // (alias-send emit), dist.c:2555-2576 / 2579+ (receive).
-            DistSendTarget::AliasRef { alias, priority } => {
-                let peer_name = alias.node_atom().as_str().to_owned();
-                tracing::trace!(
-                    target: "dreamvm_distribution::dist_send",
-                    kind = "alias_ref",
-                    peer = %peer_name,
-                    from = from.id(),
-                    priority,
-                    "dist_send",
-                );
-                let res = node
-                    .send_alias(alias, &send.msg, &from, priority, send.trace_token.as_ref())
-                    .await;
-                match &res {
-                    Ok(false) => tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        kind = "alias_ref",
-                        "dist_send alias: dflag_alias not negotiated, drop",
-                    ),
-                    Err(e) => tracing::trace!(
-                        target: "dreamvm_distribution::dist_send",
-                        kind = "alias_ref",
-                        err = %e,
-                        "dist_send alias err, drop",
-                    ),
-                    Ok(true) => {}
-                }
-            }
-        }
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 const SELECTED_DIST_ETF_WORK_BUDGET: usize = 64;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DreamNode {
     #[must_use]
     pub(crate) fn selected_dist_send_pending(&self) -> bool {
@@ -3015,7 +2667,7 @@ impl DreamNode {
 }
 
 /// Install one selected batch as durable FIFO ingress.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn flush_dist_sends(
     node: &mut DreamNode,
     pending: Vec<DetachedOwnedDistSend>,
@@ -3033,7 +2685,7 @@ pub(crate) fn flush_dist_sends(
 }
 
 /// Install one selected distributed-spawn batch as durable FIFO ingress.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 fn install_selected_dist_spawn_requests(
     node: &mut DreamNode,
     pending: Vec<PendingDistSpawnRequest>,
@@ -3048,7 +2700,6 @@ fn install_selected_dist_spawn_requests(
     node.selected_dist_spawn_ingress = Some(SelectedDistSpawnIngress::new(pending));
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn install_selected_dist_spawn_replies(
     node: &mut DreamNode,
     pending: OwnedBatchDrain<PendingDistSpawnReply>,
@@ -3061,44 +2712,6 @@ fn install_selected_dist_spawn_replies(
         "a later selected distribution batch cannot pass the durable FIFO head"
     );
     node.selected_dist_spawn_reply_ingress = Some(SelectedDistSpawnReplyIngress::new(pending));
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod detached_send_tests {
-    use dreamvm_process::{DistSendTarget, PendingDistSend, SeqTraceToken};
-    use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, VmIdentityDomain};
-    use erly_symbols::Pid;
-
-    use super::detach_dist_sends;
-
-    #[test]
-    fn detached_batch_can_cross_from_a_scheduler_to_the_coordinator() {
-        let from = Pid::new("nonode@nohost".parse().unwrap(), 7, 0, 0);
-        let target = Pid::new("peer@127.0.0.1".parse().unwrap(), 11, 0, 1);
-        let identity_domain = VmIdentityDomain::new();
-        let from = identity_domain
-            .classify_pid(from, None)
-            .expect("valid local pid");
-        let token = SeqTraceToken {
-            label: Term::tuple(vec![Term::int(1), Term::int(2)]),
-            sender: Some(from.clone()),
-            ..SeqTraceToken::default()
-        };
-        let batch = detach_dist_sends(vec![PendingDistSend::new(
-            DistSendTarget::Pid {
-                pid: DreamPid::external(target),
-                priority: false,
-            },
-            from,
-            OffHeapTerm::detach(&Term::int(42)),
-            Some(token),
-        )]);
-
-        let len = std::thread::spawn(move || batch.len())
-            .join()
-            .expect("detached distribution batch crosses a thread boundary");
-        assert_eq!(len, 1);
-    }
 }
 
 /// Drain `pending_dist_monitors` accumulated by `bif_monitor_2` /
@@ -3176,16 +2789,8 @@ pub(crate) async fn flush_dist_monitors(
                 }
                 dreamvm_process::DistMonitorTarget::Pid(pid) => DistMonitorObject::Pid(pid),
             };
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            scheduler.apply_dist_events(vec![DistEvent::MonitorPExit {
-                recipient: DistMonitorRecipient::Process(entry.watcher),
-                ref_: entry.ref_,
-                from: object,
-                reason: dreamvm_term::OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known(
-                    "noconnection",
-                ))),
-            }]);
-            #[cfg(feature = "term-heap-kernel-migration")]
+            ;
+
             publish_selected_noconnection_monitor_exit(
                 scheduler,
                 entry.watcher,
@@ -3318,20 +2923,7 @@ pub(crate) async fn flush_dist_links(
 
 /// Queue the local half of a failed remote-link establishment.
 fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler: &mut Scheduler) {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        let noconnection = dreamvm_term::Term::atom(
-            erly_symbols::Atom::from_utf8(b"noconnection").expect("noconnection is a valid atom"),
-        );
-        scheduler.apply_dist_events(vec![DistEvent::Exit {
-            to: local.clone(),
-            from: remote.clone(),
-            reason: dreamvm_term::OffHeapTerm::detach(&noconnection),
-            link_exit: true,
-            trace_token: None,
-        }]);
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     {
         scheduler.dist_inbox_sender().push(DistEvent::Exit {
             to: local.clone(),
@@ -3348,7 +2940,7 @@ fn deliver_noconnection_link_exit(local: &DreamPid, remote: &DreamPid, scheduler
 /// The issuing process has already reserved its identity-only queue entry and
 /// exact automatic-connect admission. This batch survives the bounded worker
 /// channel transfer; transport failure retires the uncertain peer once.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) fn flush_dist_group_leaders(
     node: &mut DreamNode,
     pending: Vec<dreamvm_process::PendingDistGroupLeader>,
@@ -3397,22 +2989,14 @@ pub(crate) async fn flush_dist_exits(
             from,
             to,
             reason,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             trace_token,
             priority,
         } = entry;
         // Pid target -> DOP_EXIT2; alias (ref) target -> DOP_ALTACT_SIG_SEND
         // exit. OTP `send_exit_signal_bif` routes both through
         // `erts_dsig_send_exit2`.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let result = match to {
-            DistExitTarget::Pid(to) => node.send_exit2(&target_node, &from, &to, &reason).await,
-            DistExitTarget::Alias(alias) => {
-                node.send_exit2_alias(&target_node, &from, &alias, &reason, priority)
-                    .await
-            }
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let result = match to {
             DistExitTarget::Pid(to) => {
                 node.send_exit2_owned_with_token(&target_node, &from, &to, reason, trace_token, priority)
@@ -3547,11 +3131,7 @@ pub(crate) async fn flush_dist_link_exits(
             reason,
             trace_token,
         } = entry;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let result = node
-            .flush_local_link_exit(admission, &pid, &reason, trace_token.as_ref())
-            .await;
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let result = node
             .flush_local_link_exit_owned(admission, &pid, reason, trace_token)
             .await;
@@ -3706,56 +3286,8 @@ async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut
     flush_dist_spawn_requests(node, pending, scheduler).await;
 }
 
-/// Send distributed-spawn requests collected from any scheduler worker.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) async fn flush_dist_spawn_requests(
-    node: &mut DreamNode,
-    pending: Vec<PendingDistSpawnRequest>,
-    scheduler: &mut Scheduler,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    for entry in pending {
-        let result = node
-            .send_spawn_request(
-                &entry.target_node,
-                &entry.from,
-                &entry.group_leader,
-                entry.module.as_str(),
-                entry.function.as_str(),
-                entry.arity,
-                &entry.args,
-                entry.request_ref.clone(),
-                entry.options.as_term(),
-            )
-            .await;
-        match result {
-            Ok(true) => {}
-            Ok(false) => {
-                // Peer not connected: deliver immediate error reply.
-                tracing::trace!(
-                    target: "dreamvm_node::dist_spawn_request",
-                    target_node = %entry.target_node,
-                    "dist_spawn_request: peer not connected, delivering noconnection reply"
-                );
-                deliver_noconnection_spawn_reply(entry.from, entry.request_ref, scheduler);
-            }
-            Err(e) => {
-                tracing::debug!(
-                    target: "dreamvm_node::dist_spawn_request",
-                    target_node = %entry.target_node,
-                    error = %e,
-                    "dist_spawn_request: transport error, delivering noconnection reply"
-                );
-                deliver_noconnection_spawn_reply(entry.from, entry.request_ref, scheduler);
-            }
-        }
-    }
-}
-
 /// Retain selected distributed-spawn requests as one durable FIFO ingress.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) async fn flush_dist_spawn_requests(
     node: &mut DreamNode,
     pending: Vec<PendingDistSpawnRequest>,
@@ -3829,50 +3361,8 @@ async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &
     flush_dist_spawn_replies(node, pending).await;
 }
 
-/// Send distributed-spawn replies collected from any scheduler worker.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) async fn flush_dist_spawn_replies(
-    node: &mut DreamNode,
-    pending: Vec<PendingDistSpawnReply>,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    for entry in pending {
-        let res = node
-            .send_spawn_reply(
-                &entry.peer_node,
-                &entry.to,
-                entry.request_id.clone(),
-                entry.result.clone(),
-                &entry.error_reason,
-                entry.link_setup,
-                entry.monitor_setup,
-            )
-            .await;
-        match res {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::trace!(
-                    target: "dreamvm_node::dist_spawn_reply",
-                    peer_node = %entry.peer_node,
-                    "spawn_reply: peer not connected, reply dropped"
-                );
-            }
-            Err(e) => {
-                tracing::debug!(
-                    target: "dreamvm_node::dist_spawn_reply",
-                    peer_node = %entry.peer_node,
-                    error = %e,
-                    "spawn_reply: transport error, reply dropped"
-                );
-            }
-        }
-    }
-}
-
 /// Retain selected spawn replies as one source-conserving FIFO ingress.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub(crate) async fn flush_dist_spawn_replies(
     node: &mut DreamNode,
     pending: OwnedBatchDrain<PendingDistSpawnReply>,
@@ -3942,16 +3432,8 @@ pub(crate) async fn flush_dist_spawn_monitors(
             peer_node = %entry.peer_node,
             "spawn reply monitor arrived after disconnect; delivering noconnection DOWN"
         );
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        scheduler.apply_dist_events(vec![DistEvent::MonitorPExit {
-            recipient: DistMonitorRecipient::Process(entry.watcher),
-            ref_: entry.ref_,
-            from: DistMonitorObject::Pid(entry.child),
-            reason: dreamvm_term::OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known(
-                "noconnection",
-            ))),
-        }]);
-        #[cfg(feature = "term-heap-kernel-migration")]
+        ;
+
         publish_selected_noconnection_monitor_exit(
             scheduler,
             entry.watcher,
@@ -3961,7 +3443,6 @@ pub(crate) async fn flush_dist_spawn_monitors(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn publish_selected_noconnection_monitor_exit(
     scheduler: &Scheduler,
     watcher: DreamPid,
@@ -3995,16 +3476,7 @@ async fn flush_dist_spawn_link(
 ) {
     match entry.outcome {
         DetachedDistSpawnLinkOutcome::Exit(reason) => {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let result = node
-                .send_spawn_link_exit(
-                    &entry.peer_node,
-                    &entry.requester,
-                    &entry.child,
-                    reason.as_term(),
-                )
-                .await;
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             let result = node
                 .send_spawn_link_exit_owned(
                     &entry.peer_node,
@@ -4049,7 +3521,7 @@ async fn flush_dist_spawn_link(
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests {
     use super::*;
 
@@ -4325,574 +3797,5 @@ mod selected_tests {
 
         flush_pending_dist_spawn_links(&mut node, &mut scheduler).await;
         assert_noconnection_exit(selected_exit_message(&mut scheduler, &requester), &child);
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scheduler_work_uses_the_busy_peer_window() {
-        assert_eq!(
-            poll_read_window(true, false, None),
-            crate::node::BUSY_POLL_READ_WINDOW
-        );
-        assert_eq!(
-            poll_read_window(false, true, Some(Duration::ZERO)),
-            crate::node::BUSY_POLL_READ_WINDOW
-        );
-    }
-
-    #[test]
-    fn idle_peer_wait_is_full_but_never_outlives_a_timer() {
-        assert_eq!(
-            poll_read_window(false, false, None),
-            crate::node::POLL_READ_WINDOW
-        );
-        assert_eq!(
-            poll_read_window(false, false, Some(Duration::from_millis(7))),
-            Duration::from_millis(7)
-        );
-        assert_eq!(
-            poll_read_window(false, false, Some(Duration::from_secs(1))),
-            crate::node::POLL_READ_WINDOW
-        );
-        assert_eq!(
-            poll_read_window(false, false, Some(Duration::ZERO)),
-            Duration::ZERO
-        );
-    }
-
-    #[test]
-    fn adaptive_peer_window_samples_after_earlier_drive_work() {
-        let mut scheduler = new_test_scheduler();
-        let clock = scheduler.enable_virtual_clock();
-        clock.freeze();
-
-        let pid = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
-        let now =
-            u64::try_from(scheduler.vm_registries().virtual_clock.mono_ns().max(0) / 1_000_000)
-                .unwrap();
-        scheduler.test_arm_receive_timer(&pid, now + 125, 0);
-        let early_window = scheduler
-            .time_until_next_timer()
-            .expect("armed receive timer has a deadline");
-        assert!(early_window > Duration::ZERO);
-
-        // The policy is carried across connection draining and awaited
-        // outbound work, then resolved at the poll boundary. Model that work
-        // consuming the whole early sample before polling begins.
-        clock.advance(early_window + Duration::from_millis(1));
-        assert_eq!(
-            PeerReadPolicy::Adaptive.resolve(&mut scheduler),
-            Duration::ZERO,
-            "the peer read must observe a timer that became due during earlier drive work"
-        );
-    }
-
-    /// A throwaway VM-owned reference for tests.
-    fn test_ref(scheduler: &Scheduler, n: u32) -> dreamvm_term::Ref {
-        scheduler
-            .vm_identity_domain()
-            .mint_ref_words(&[n])
-            .expect("valid test reference")
-    }
-
-    fn new_test_scheduler() -> Scheduler {
-        use dreamvm_atom_table::AtomTable;
-        use dreamvm_bif_erlang::BifTable;
-        Scheduler::new(AtomTable::default(), BifTable::new())
-    }
-
-    /// Activate one test's own local distribution identity.
-    ///
-    /// The live node/creation registry behind `NodeIdentityReservation` is
-    /// process-global, and `cargo test` runs this module's tests as threads in
-    /// one process. Two tests reserving the same pair therefore collide, so
-    /// every test names its own node rather than sharing one and serialising.
-    fn activate_test_identity(scheduler: &Scheduler, node: &str, creation: u32) {
-        let token = scheduler
-            .vm_identity_domain()
-            .begin_distribution_incarnation()
-            .expect("reserve test distribution incarnation");
-        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
-            erly_symbols::NodeName::parse(node).expect("valid test node name"),
-            creation,
-        )
-        .expect("reserve test wire identity");
-        scheduler
-            .vm_identity_domain()
-            .activate_distribution(&token, &mut reservation)
-            .expect("activate test distribution identity");
-    }
-
-    fn lower_monitor_failure_probe(bytes: &[u8]) -> dreamvm_ir::DreamModule {
-        use dreamvm_ir::lower;
-
-        let repr = dreamvm_loader::parse_beam(bytes).expect("parse monitor probe");
-        lower(&repr, &dreamvm_bif_erlang::BifTable::new()).expect("lower monitor probe")
-    }
-
-    fn atom(name: &str) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
-    }
-
-    fn tuple_elements(term: &Term) -> &[Term] {
-        let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
-            panic!("expected tuple, got {term:?}");
-        };
-        elements
-    }
-
-    async fn monitor_establishment_failure_probe(bytes: &[u8], local_node: &str, alias_mode: &str) {
-        use dreamvm_process::SpawnOpts;
-        use dreamvm_sched::EntryPoint;
-        use dreamvm_term::ReprView;
-
-        let mut scheduler = new_test_scheduler();
-        dreamvm_bif_erlang::lifecycle::seed_live_node(&scheduler.vm_registries(), local_node);
-        dreamvm_bif_erlang::lifecycle::seed_node_alive(&scheduler.vm_registries(), true);
-        scheduler
-            .set_dynamic_node_name_key(true)
-            .expect("test scheduler publishes dynamic node mode");
-        activate_test_identity(&scheduler, local_node, 0);
-        let module = lower_monitor_failure_probe(bytes);
-        let parent = scheduler.test_admit_resident(SpawnOpts::default());
-        let run = scheduler.atom_table().intern("run").expect("run atom");
-        let watcher = scheduler.spawn(
-            module,
-            EntryPoint {
-                function: run,
-                args: vec![
-                    Term::pid(parent.clone()),
-                    atom("missing_worker"),
-                    atom("peer@host"),
-                    atom(alias_mode),
-                ],
-            },
-            SpawnOpts::default(),
-        );
-
-        for _ in 0..64 {
-            let _ = scheduler.run_one();
-        }
-        let ready = scheduler
-            .test_with_resident(&parent, |process| process.inbox.peek_all())
-            .expect("parent alive");
-        assert_eq!(ready.len(), 1, "probe must announce one monitor ref");
-        let ready = tuple_elements(&ready[0]);
-        assert!(matches!(ready[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ready"));
-        assert!(matches!(ready[1].view(), ReprView::Pid(p) if p == &watcher));
-        let ReprView::Ref(reference) = ready[2].view() else {
-            panic!("ready message must carry the monitor ref");
-        };
-        let reference = reference.clone();
-        assert_eq!(
-            scheduler.test_with_resident_ops(|residents| residents.resolve_alias(&reference)),
-            Some(watcher.clone()),
-            "monitor/3 alias must be live before the DOWN"
-        );
-
-        let mut node = DreamNode::start(
-            NodeName::parse(local_node).unwrap(),
-            "cookie",
-            scheduler.arc_atom_table(),
-        )
-        .expect("construct disconnected node");
-        flush_pending_dist_monitors(&mut node, &mut scheduler).await;
-        flush_pending_dist_monitors(&mut node, &mut scheduler).await;
-
-        // Failure completion uses the distribution-event path before touching
-        // process state. A foreign owner is forwarded through its inbox; this
-        // primary-owned probe verifies the resulting DOWN and alias semantics.
-        for _ in 0..64 {
-            let _ = scheduler.run_one();
-            if scheduler
-                .test_with_resident(&parent, |process| process.inbox.message_len())
-                .expect("parent alive")
-                == 2
-            {
-                break;
-            }
-        }
-        let messages = scheduler
-            .test_with_resident(&parent, |process| process.inbox.peek_all())
-            .expect("parent alive");
-        assert_eq!(messages.len(), 2, "ready plus exactly one completion");
-        let done = tuple_elements(&messages[1]);
-        assert!(matches!(done[0].view(), ReprView::Atom(a) if a.atom().as_str() == "done"));
-        assert!(matches!(done[1].view(), ReprView::Ref(r) if r == &reference));
-        let down = tuple_elements(&done[2]);
-        assert_eq!(down.len(), 5);
-        assert!(
-            matches!(down[0].view(), ReprView::Atom(a) if a.atom().as_str() == "monitor_failed")
-        );
-        assert!(matches!(down[1].view(), ReprView::Ref(r) if r == &reference));
-        assert!(matches!(down[2].view(), ReprView::Atom(a) if a.atom().as_str() == "process"));
-        let object = tuple_elements(&down[3]);
-        assert!(
-            matches!(object[0].view(), ReprView::Atom(a) if a.atom().as_str() == "missing_worker")
-        );
-        assert!(matches!(object[1].view(), ReprView::Atom(a) if a.atom().as_str() == "peer@host"));
-        assert!(matches!(down[4].view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection"));
-
-        let expected_alias_result = if alias_mode == "explicit_unalias" {
-            "survived"
-        } else {
-            "rejected"
-        };
-        assert!(
-            matches!(done[3].view(), ReprView::Atom(a) if a.atom().as_str() == expected_alias_result),
-            "{alias_mode} alias result must be {expected_alias_result}; done={:?}",
-            messages[1]
-        );
-
-        let exact_reference = reference.clone();
-        let (monitor_absent, alias_monitor_absent) = scheduler
-            .test_with_resident(&watcher, |process| {
-                let rare = process.rare_opt().expect("monitor state allocated");
-                (
-                    !rare.monitors_out.contains_key(&exact_reference),
-                    !rare.alias_monitors_out.contains_key(&exact_reference),
-                )
-            })
-            .expect("probe waits for stop after reporting");
-        assert!(monitor_absent);
-        assert!(alias_monitor_absent);
-        assert_eq!(
-            scheduler.test_with_resident_ops(|residents| residents.resolve_alias(&reference)),
-            (alias_mode == "explicit_unalias").then_some(watcher),
-            "only explicit_unalias survives the DOWN"
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_remote_name_monitor_uses_the_canonical_down_signal_path() {
-        let bytes = dreamvm_test_fixtures::fixture_bytes("dist_monitor_failure_probe");
-        monitor_establishment_failure_probe(bytes, "driver-demonitor@identity.test", "demonitor")
-            .await;
-        monitor_establishment_failure_probe(
-            bytes,
-            "driver-unalias@identity.test",
-            "explicit_unalias",
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn failed_remote_link_returns_noconnection_through_the_inbox() {
-        use dreamvm_process::{PendingDistLink, ProcessStatus, SpawnOpts, signal_queue::Signal};
-
-        let mut scheduler = new_test_scheduler();
-        activate_test_identity(&scheduler, "driver-link@identity.test", 0);
-        let linker = scheduler.test_admit_resident(SpawnOpts::default());
-        let remote = DreamPid::external(erly_symbols::Pid::new(
-            "peer@host".parse().unwrap(),
-            9,
-            0,
-            1,
-        ));
-        scheduler
-            .test_with_resident_mut_rescheduled(&linker, |process| {
-                process.status = ProcessStatus::Suspended;
-                process.flags.trap_exit = true;
-                process.rare_mut().links.insert(remote.clone());
-            })
-            .unwrap();
-        scheduler.test_with_resident_ops(|residents| {
-            residents.queue_dist_link(PendingDistLink {
-                target_node: NodeName::parse("peer@host").unwrap(),
-                local: linker.clone(),
-                remote: remote.clone(),
-            });
-        });
-
-        let mut node = DreamNode::start(
-            NodeName::parse("driver-link@identity.test").unwrap(),
-            "cookie",
-            scheduler.arc_atom_table(),
-        )
-        .expect("construct disconnected node");
-        flush_pending_dist_links(&mut node, &mut scheduler).await;
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let _ = scheduler.run_one();
-
-        let signals = scheduler
-            .test_with_resident(&linker, |process| {
-                process.inbox.signal_iter().cloned().collect::<Vec<_>>()
-            })
-            .expect("trap-exit linker remains alive");
-        assert!(
-            signals.iter().any(|signal| {
-                matches!(signal,
-                Signal::Exit {
-                    from,
-                    reason: dreamvm_process::ExitReason::Abnormal(reason),
-                    link_exit: true,
-                    ..
-                } if from == &remote
-                    && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "noconnection"))
-            }),
-            "failed link signals: {signals:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn reverse_exit_admission_restores_current_and_suffix_in_fifo() {
-        use dreamvm_process::{ExitReason, SpawnOpts};
-
-        let mut scheduler = new_test_scheduler();
-        activate_test_identity(&scheduler, "driver-exit-retry@identity.test", 0);
-        let first = scheduler.test_admit_resident(SpawnOpts::default());
-        let second = scheduler.test_admit_resident(SpawnOpts::default());
-        scheduler.terminate_process(&first, ExitReason::Normal);
-        scheduler.terminate_process(&second, ExitReason::Normal);
-
-        let pending = scheduler.dist_outbox().take_link_exits();
-        assert_eq!(pending.len(), 2);
-        let mut node = DreamNode::start(
-            NodeName::parse("driver-exit-retry@identity.test").unwrap(),
-            "cookie",
-            scheduler.arc_atom_table(),
-        )
-        .expect("construct reverse-exit retry node");
-        DreamNode::reject_next_reverse_exit_fanout_admission();
-        let inbox = scheduler.dist_inbox_sender();
-        let pending = flush_dist_link_exits(&mut node, pending, &inbox)
-            .await
-            .expect("capacity rejection returns the exact unattempted drain");
-        assert_eq!(pending.len(), 2);
-        assert!(scheduler.dist_outbox().restore_link_exits(pending).is_ok());
-
-        let mut restored = scheduler.dist_outbox().take_link_exits();
-        assert_eq!(restored.next().unwrap().pid, first);
-        assert_eq!(restored.next().unwrap().pid, second);
-        assert!(restored.next().is_none());
-    }
-
-    /// The regression for the `erpc:multicall` noconnection hang:
-    /// a `spawn_request` whose recorded `reply_state` carries a CUSTOM
-    /// `reply_tag` (a per-call ref `T`, exactly the erpc multicall shape) must
-    /// synthesise `{T, Ref, error, noconnection}`, using `T` as the message
-    /// tag. Before the fix this delivered `{spawn_reply, Ref, error,
-    /// noconnection}` and the collection receive matching `{T, ReqId, ...}`
-    /// never fired -- the hang.
-    #[test]
-    fn noconnection_spawn_reply_uses_custom_reply_tag() {
-        use dreamvm_process::DistSpawnReplyState;
-        use dreamvm_term::{ReprView, Term};
-
-        let mut scheduler = new_test_scheduler();
-        let requester = scheduler.test_admit_resident(Default::default());
-
-        let spawn_ref = test_ref(&scheduler, 7);
-        // The custom reply tag `T` -- a distinct ref, as erpc multicall uses.
-        let custom_tag_ref = test_ref(&scheduler, 42);
-        let custom_tag = Term::reference(custom_tag_ref.clone());
-
-        // The `{reply, error_only}` + `{reply_tag, T}` + `{monitor, [{tag, T}]}`
-        // erpc multicall config: NO_SMSG set (suppress success), the error reply
-        // (which the noconnection synthesis IS) still delivered, custom tag `T`.
-        scheduler.test_with_resident_ops(|residents| {
-            residents.record_dist_spawn_reply_state(
-                &requester,
-                spawn_ref.clone(),
-                DistSpawnReplyState {
-                    peer_node: NodeName::parse("peer@host").unwrap(),
-                    reply_tag: dreamvm_term::OffHeapTerm::detach(&custom_tag),
-                    no_smsg: true,
-                    no_emsg: false,
-                    link: false,
-                    monitor: true,
-                    monitor_tag: Some(dreamvm_term::OffHeapTerm::detach(&custom_tag)),
-                },
-            )
-        });
-
-        deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
-        let _ = scheduler.run_one();
-
-        // Exactly one message is delivered: `{T, SpawnRef, error, noconnection}`.
-        let msgs = scheduler
-            .test_with_resident(&requester, |process| process.inbox.peek_all())
-            .expect("requester alive");
-        assert_eq!(
-            msgs.len(),
-            1,
-            "exactly one noconnection spawn-reply must be delivered (the multicall \
-             collection receive blocks forever without it)"
-        );
-
-        let ReprView::Tuple(elems) = msgs[0].view() else {
-            panic!("expected a 4-tuple spawn reply, got {:?}", msgs[0]);
-        };
-        assert_eq!(elems.len(), 4, "spawn reply is a 4-tuple");
-
-        // Element 0 must be the custom reply tag `T` (a reference), not the
-        // default `spawn_reply` atom.
-        match elems[0].view() {
-            ReprView::Ref(r) => assert_eq!(
-                r, &custom_tag_ref,
-                "reply tag must be the recorded custom reply_tag T"
-            ),
-            other => panic!("reply tag must be the custom reference T, got {other:?}"),
-        }
-        // Element 1: the spawn ref.
-        match elems[1].view() {
-            ReprView::Ref(r) => {
-                assert_eq!(r, &spawn_ref, "element 1 is the spawn ref")
-            }
-            other => panic!("element 1 must be the spawn ref, got {other:?}"),
-        }
-        // Element 2 == `error`, element 3 == `noconnection`.
-        assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
-            "element 2 must be the `error` atom"
-        );
-        assert!(
-            matches!(elems[3].view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection"),
-            "element 3 must be the `noconnection` atom"
-        );
-
-        // The reply state must be consumed (the noconnection synthesis resolves
-        // the request, the same as the inbound SpawnReply handler's `remove`).
-        assert!(
-            scheduler
-                .test_with_resident(&requester, |process| {
-                    process
-                        .rare_opt()
-                        .is_none_or(|rare| !rare.dist_spawn_reply_state.contains_key(&spawn_ref))
-                })
-                .expect("requester alive"),
-            "the reply state must be removed once the request resolves"
-        );
-    }
-
-    /// Every sent request has process-owned state. Without it a synthesized
-    /// reply is stale and must be dropped.
-    #[test]
-    fn noconnection_spawn_reply_without_state_is_dropped() {
-        let mut scheduler = new_test_scheduler();
-        let requester = scheduler.test_admit_resident(Default::default());
-        let spawn_ref = test_ref(&scheduler, 11);
-
-        deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
-        let _ = scheduler.run_one();
-
-        assert!(
-            scheduler
-                .test_with_resident(&requester, |process| process.inbox.message_is_empty())
-                .expect("requester alive")
-        );
-    }
-
-    /// `SPAWN_NO_EMSG` (`{reply, success_only}` / `{reply, no}`) suppresses the
-    /// error reply entirely -- OTP `send_error:` is gated on
-    /// `!(monitor_oflags & ERTS_ML_FLG_SPAWN_NO_EMSG)`. No message must land.
-    #[test]
-    fn noconnection_spawn_reply_honours_no_emsg_suppression() {
-        use dreamvm_process::DistSpawnReplyState;
-        use dreamvm_term::Term;
-
-        let mut scheduler = new_test_scheduler();
-        let requester = scheduler.test_admit_resident(Default::default());
-        let spawn_ref = test_ref(&scheduler, 13);
-        let tag = Term::reference(test_ref(&scheduler, 99));
-
-        scheduler.test_with_resident_ops(|residents| {
-            residents.record_dist_spawn_reply_state(
-                &requester,
-                spawn_ref.clone(),
-                DistSpawnReplyState {
-                    peer_node: NodeName::parse("peer@host").unwrap(),
-                    reply_tag: dreamvm_term::OffHeapTerm::detach(&tag),
-                    no_smsg: false,
-                    no_emsg: true, // success_only: suppress the error reply
-                    link: false,
-                    monitor: false,
-                    monitor_tag: None,
-                },
-            )
-        });
-
-        deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
-        let _ = scheduler.run_one();
-
-        assert!(
-            scheduler
-                .test_with_resident(&requester, |process| process.inbox.message_is_empty())
-                .expect("requester alive"),
-            "SPAWN_NO_EMSG must suppress the noconnection error reply entirely"
-        );
-        // The state is still consumed (the request resolved, just silently).
-        assert!(
-            scheduler
-                .test_with_resident(&requester, |process| {
-                    process
-                        .rare_opt()
-                        .is_none_or(|rare| !rare.dist_spawn_reply_state.contains_key(&spawn_ref))
-                })
-                .expect("requester alive"),
-            "reply state consumed even when the reply is suppressed"
-        );
-    }
-
-    #[tokio::test]
-    async fn spawn_reply_bind_after_disconnect_queues_local_noconnection_exit() {
-        use std::sync::Arc;
-
-        use dreamvm_atom_table::AtomTable;
-        use dreamvm_process::{DistSpawnLinkOutcome, PendingDistSpawnLink};
-        use dreamvm_process::{ExitReason, signal_queue::Signal};
-
-        let mut scheduler = new_test_scheduler();
-        let requester = scheduler.test_admit_resident(Default::default());
-        let child = DreamPid::external(erly_symbols::Pid::new(
-            "peer@host".parse().unwrap(),
-            90,
-            0,
-            0,
-        ));
-        scheduler
-            .test_with_resident_mut_rescheduled(&requester, |process| {
-                process.status = dreamvm_process::ProcessStatus::Suspended;
-                process.rare_mut().links.insert(child.clone());
-            })
-            .unwrap();
-        scheduler.test_queue_dist_spawn_link(PendingDistSpawnLink {
-            peer_node: NodeName::parse("peer@host").unwrap(),
-            requester: requester.clone(),
-            child: child.clone(),
-            outcome: DistSpawnLinkOutcome::Bind,
-        });
-        let mut node = DreamNode::start(
-            NodeName::parse("dream@host").unwrap(),
-            "cookie",
-            Arc::new(AtomTable::default()),
-        )
-        .unwrap();
-
-        flush_pending_dist_spawn_links(&mut node, &mut scheduler).await;
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let _ = scheduler.run_one();
-
-        let signal = scheduler
-            .test_with_resident_mut_preserving_membership(&requester, |process| {
-                process.next_signal()
-            })
-            .flatten()
-            .expect("bind failure must resolve the local link");
-        assert!(matches!(
-            signal,
-            Signal::Exit {
-                from,
-                reason: ExitReason::Abnormal(reason),
-                link_exit: true,
-                ..
-            } if from == child
-                && matches!(reason.view(), dreamvm_term::ReprView::Atom(atom)
-                    if atom.atom().as_str() == "noconnection")
-        ));
     }
 }

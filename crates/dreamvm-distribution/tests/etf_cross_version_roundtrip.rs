@@ -5,8 +5,6 @@
 //! against OTP `external.c` and the erly encoder without the retired raw
 //! `Term` conversion route.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use dreamvm_distribution::term_conv::owned_to_etf;
 use dreamvm_term::OwnedTerm;
 use erly_etf::{Term as EtfTerm, encode_with_prefix};

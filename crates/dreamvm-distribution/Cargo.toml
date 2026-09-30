@@ -7,9 +7,6 @@ license.workspace = true
 description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 
 [features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-]
 
 [dependencies]
 dreamvm-term        = { path = "../dreamvm-term" }

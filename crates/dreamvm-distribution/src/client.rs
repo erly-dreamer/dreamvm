@@ -16,14 +16,14 @@ use dreamvm_process::{DistMonitorTarget, OffVmRemoteChannelTarget};
 #[cfg(test)]
 use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox};
 use dreamvm_resources::{DistInboxSender, DistMonitorRecipient};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::{
     ExternalNodeLease, NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain,
     VmIdentityIncarnationToken, VmIdentityLifecycleError, VmWireIdentity,
 };
 use erly_erldist::AltactTarget;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_erldist::{
     PreparedDistFrame, PreparedDistSend, PreparedDistSendFailure, PreparedDistSendFailureKind,
     PreparedDistSendTarget, PreparedDistSpawnReply, PreparedDistSpawnReplyFailure,
@@ -47,7 +47,7 @@ use crate::dist_link_table::{
 use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
 use crate::router::{prepare_dist_event_for_recipient, validate_peer_bound_control_source};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use crate::term_conv::owned_to_etf;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::DistTransport;
@@ -229,7 +229,7 @@ pub struct PeerConnection {
 }
 
 /// Admission failure for an identity-only group-leader control.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum GroupLeaderControlFailure {
@@ -241,7 +241,6 @@ pub enum GroupLeaderControlFailure {
     Installed(DistError),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl GroupLeaderControlFailure {
     /// Whether a resource refusal leaves this valid control retryable.
     #[must_use]
@@ -261,7 +260,7 @@ impl GroupLeaderControlFailure {
 }
 
 /// Failure to commit one selected prepared send to its exact live peer.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum SelectedPreparedSendCommitFailure<PublicationError> {
@@ -287,7 +286,7 @@ pub enum SelectedPreparedSendCommitFailure<PublicationError> {
 
 /// Failure to commit one prepared spawn reply and its connection
 /// relationships as a single publication.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum SelectedPreparedSpawnReplyCommitFailure<PublicationError> {
@@ -321,14 +320,14 @@ impl PeerConnection {
 
     /// Validate the exact peer before a caller moves segmented ETF terms into
     /// the prepared-send source.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn preflight_selected_preencoded_send(&self) -> Result<(), DistError> {
         self.ensure_routable()
     }
 
     /// Compute the exact combined ETF term allowance for one selected send.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn selected_preencoded_send_term_budget(
         &self,
@@ -340,7 +339,7 @@ impl PeerConnection {
     }
 
     /// Compute the exact combined ETF allowance for one selected spawn request.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn selected_preencoded_spawn_request_term_budget(
@@ -363,7 +362,7 @@ impl PeerConnection {
     }
 
     /// Frame one segmented ETF send through this exact negotiated peer.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn prepare_selected_preencoded_send(
@@ -374,7 +373,7 @@ impl PeerConnection {
     }
 
     /// Frame one selected spawn request through this exact negotiated peer.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn prepare_selected_preencoded_spawn_request(
@@ -385,7 +384,7 @@ impl PeerConnection {
     }
 
     /// Frame one spawn reply through this exact negotiated peer.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn prepare_selected_preencoded_spawn_reply(
@@ -402,7 +401,7 @@ impl PeerConnection {
     /// admission invokes `publish`. The closure itself only pushes into the
     /// reserved tables, so link/monitor visibility and frame installation
     /// share one irreversible boundary.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     pub fn commit_selected_prepared_spawn_reply<PublicationError>(
@@ -481,7 +480,7 @@ impl PeerConnection {
 
     /// Admit one prepared FIFO head, run its irreversible publication exactly
     /// once, install it, and advance at most one bounded transport segment.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn commit_selected_prepared_send<PublicationError>(
@@ -637,7 +636,7 @@ impl PeerConnection {
     }
 
     /// Whether one selected segmented send still owns this peer's adapter head.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn has_pending_selected_prepared_write(&self) -> bool {
         self.conn.has_pending_prepared_write()
@@ -1563,7 +1562,7 @@ impl PeerConnection {
     /// # Errors
     ///
     /// Returns routing, conversion, and transport errors before publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub async fn send_spawn_link_exit_owned(
         &mut self,
@@ -1591,7 +1590,7 @@ impl PeerConnection {
     ///
     /// Returns a routing, owned-projection, unsupported-wire-shape, or
     /// transport error before reporting delivery.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub async fn send_exit2_owned(
         &mut self,
@@ -1609,7 +1608,7 @@ impl PeerConnection {
     /// The leader and target are identity handles; this operation needs no
     /// detached term conversion. Connection quarantine, frame admission, and
     /// output accounting share the ordinary control-message transaction.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn send_group_leader(
         &mut self,
@@ -1648,7 +1647,7 @@ impl PeerConnection {
     /// The node coordinator uses this after converting the reason and optional
     /// sequential token as one source-owned preparation. No term traversal or
     /// source ownership remains at this destination terminal.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub async fn send_exit2_preencoded(
         &mut self,
@@ -1662,7 +1661,7 @@ impl PeerConnection {
 
     /// Preserve requested priority in the exact peer's alternative-action PID exit.
     /// Fall back to ordinary EXIT2 when the peer does not support that opcode.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub async fn send_exit2_preencoded_priority(
         &mut self,
@@ -1696,7 +1695,7 @@ impl PeerConnection {
     ///
     /// Returns a routing, owned-projection, unsupported-wire-shape, or
     /// transport error before reporting delivery.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub async fn send_exit2_alias_owned(
         &mut self,
@@ -1715,7 +1714,7 @@ impl PeerConnection {
     }
 
     /// Whether this exact routed peer admits an alternative-action exit.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub fn admits_selected_alias_exit(&self) -> Result<bool, DistError> {
         self.ensure_routable()?;
@@ -1723,7 +1722,7 @@ impl PeerConnection {
     }
 
     /// Publish one already encoded selected alias exit and optional token.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     pub async fn send_exit2_alias_preencoded(
         &mut self,
@@ -2784,7 +2783,7 @@ mod tests {
         // would find a writable socket and pass whether or not it blocks.
         let mut queued = 0;
         for _ in 0..64 {
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 use erly_erldist::PreencodedEtfTerm;
 
@@ -2826,7 +2825,6 @@ mod tests {
              prove anything about a later output attempt"
         );
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             use erly_erldist::{PreencodedEtfTerm, PreparedFrameAdmissionFailureKind};
 
@@ -2932,7 +2930,6 @@ mod tests {
         (peer, server_connection)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     async fn next_test_message(connection: &mut erly_erldist_tokio::DistConnection) -> DistMessage {
         use std::time::Duration;
 
@@ -2950,7 +2947,6 @@ mod tests {
         panic!("selected owned exit did not reach the peer");
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[tokio::test]
     async fn selected_owned_exit2_preserves_payload_alias_and_priority_forms() {
         let (mut peer, mut remote) = connected_test_peer().await;
@@ -3187,7 +3183,7 @@ mod tests {
             peer.backstop_flush(),
             Err(DistError::DynamicNameAdoptionPending)
         ));
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         {
             let (inbox, _receiver) = DistInbox::new_in_domain(VmIdentityDomain::new());
             assert!(matches!(
@@ -3841,7 +3837,6 @@ mod tests {
         .await
         .expect("the initial link enters the live relationship table");
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         peer.send_exit2_preencoded(
             &local,
             &remote_identity,
@@ -3970,7 +3965,7 @@ mod tests {
         let cleanup_child =
             DreamPid::external(ErlPid::new("server@127.0.0.1".parse().unwrap(), 82, 0, 2));
         peer.bind_spawn_reply_link(&cleanup_requester, &cleanup_child);
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         let cleanup_error = peer
             .send_spawn_link_exit_owned(
                 &cleanup_requester,

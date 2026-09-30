@@ -37,11 +37,9 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::DistServer;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{ProcessTable, SpawnOpts};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
 use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistMessage, connect_at};
 use erly_etf::Term as EtfTerm;
@@ -52,102 +50,9 @@ use dreamvm_test_epmd as common;
 
 const COOKIE: &str = "statiocookie";
 
-/// A routed inbound SEND must advance the node-wide `statistics(io)` input total
-/// by at least the payload size (the encoded wire frame is larger still).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[tokio::test]
-async fn inbound_dist_send_feeds_statistics_io() {
-    let daemon = EpmdGuard::start();
-
-    let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
-    let io_accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
-
-    // A live local process to receive the inbound SEND.
-    let target_pid = proc_table.spawn(SpawnOpts::default());
-
-    // DREAM acceptor: hidden node, ephemeral port, registered with the private
-    // epmd. `accept_one` funnels the accepted connection through
-    // `DistListenerHandle::accept` -> `DistTransport::from`, which installs the
-    // `statistics(io)` traffic observer.
-    let mut server = DistServer::with_epmd(
-        "dream_statio@localhost",
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        daemon.addr(),
-    )
-    .expect("valid local node name")
-    .with_io_accounting(Arc::clone(&io_accounting));
-    let mut listener = server
-        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-        .await
-        .expect("bind + EPMD registration must succeed");
-    let addr: SocketAddr = format!("127.0.0.1:{}", listener.epmd_registered_port())
-        .parse()
-        .unwrap();
-
-    let initiator = tokio::spawn(async move {
-        let id = initiator_identity("peer_statio@localhost");
-        let peer = NodeName::parse("dream_statio@localhost").unwrap();
-        connect_at(addr, &id, &peer, COOKIE, &ConnectOptions::default())
-            .await
-            .expect("initiator handshake must complete")
-    });
-
-    let node_key = server
-        .accept_one(&mut listener)
-        .await
-        .expect("acceptor handshake must complete");
-    assert!(server.is_connected(&node_key));
-
-    let mut peer_conn = initiator.await.expect("initiator task must not panic");
-
-    // Snapshot AFTER the handshake so only the message frame enters the delta.
-    let (in0, _out0) = io_accounting.totals();
-
-    // A 1000-byte binary payload: the encoded wire frame (ETF term + dist header
-    // + length prefix) is strictly larger, so the input delta must exceed 1000.
-    let payload = vec![b'y'; 1000];
-    peer_conn
-        .send(DistMessage::Send {
-            to: target_pid.to_erly(),
-            message: EtfTerm::Binary(payload.clone()),
-            trace_token: None,
-        })
-        .await
-        .expect("initiator SEND must flush");
-
-    // Poll the accepted peer until the SEND is routed (TCP delivery is async).
-    let mut routed = 0usize;
-    for _ in 0..50 {
-        routed += server
-            .poll_all(&mut proc_table)
-            .await
-            .expect("poll_all must not error");
-        if routed > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(routed, 1, "the inbound SEND must route exactly once");
-
-    let (in1, _out1) = io_accounting.totals();
-    let in_delta = in1 - in0;
-
-    assert!(
-        in_delta >= payload.len() as u64,
-        "the routed inbound dist SEND must advance statistics(io) input by at \
-         least the {}-byte payload (the wire frame is larger); got {in_delta}",
-        payload.len()
-    );
-
-    let _ = peer_conn.close().await;
-}
-
 /// The selected acceptor accounts the same real socket bytes while retaining
 /// the payload as an ETF recipe in its typed FIFO.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[tokio::test]
 async fn inbound_dist_send_feeds_statistics_io() {
     let daemon = EpmdGuard::start();

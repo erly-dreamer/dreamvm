@@ -14,10 +14,10 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_atom_table::AtomTableError;
 use dreamvm_resources::{DistEvent, DistInboxSender, DistMonitorObject, DistMonitorRecipient};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::{
     OwnedMessageEnvelope, SelectedEtfExitEnvelope, SelectedEtfExitReason, SelectedEtfSeqTraceToken,
     SelectedMessageFrom, StagedToken,
@@ -122,7 +122,6 @@ fn admitted_external_ref(
     Ok(classified)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn parse_selected_dist_spawn_options(
     options: &SpawnOptList,
 ) -> Result<dreamvm_resources::SelectedInboundDistSpawnOptions, ()> {
@@ -301,12 +300,10 @@ fn parse_selected_dist_spawn_options(
     Ok(selected)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 const SELECTED_INBOUND_MAX_TERMS: usize = 65_536;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 const SELECTED_INBOUND_MAX_SCALAR_BYTES: usize = 32 * 1024 * 1024;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn compile_selected_etf_recipe(
     source: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
@@ -342,7 +339,6 @@ fn compile_selected_etf_recipe(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn etf_i64(term: &erly_etf::Term) -> Option<i64> {
     match term {
         erly_etf::Term::SmallInteger(value) => Some(i64::from(*value)),
@@ -362,7 +358,6 @@ fn etf_i64(term: &erly_etf::Term) -> Option<i64> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn decode_selected_trace_token(
     token: Option<&erly_etf::Term>,
     atom_table: &Arc<AtomTable>,
@@ -413,7 +408,6 @@ fn decode_selected_trace_token(
     )))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn compile_selected_exit_reason(
     reason: &erly_etf::Term,
     atom_table: &Arc<AtomTable>,
@@ -440,7 +434,6 @@ fn compile_selected_exit_reason(
     Ok(SelectedEtfExitReason::abnormal(recipe))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn compile_selected_exit_envelope(
     reason: &erly_etf::Term,
     trace_token: Option<&erly_etf::Term>,
@@ -452,7 +445,6 @@ fn compile_selected_exit_envelope(
     Ok(SelectedEtfExitEnvelope::new(reason, trace_token))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn compile_selected_message(
     payload: &erly_etf::Term,
     trace_token: Option<&erly_etf::Term>,
@@ -855,7 +847,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(None); // stale pid: drop silently
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 let Some(message) = compile_selected_message(
                     message,
@@ -894,7 +886,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(None); // stale pid: drop silently
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 let Some(message) = compile_selected_message(
                     message,
@@ -950,7 +942,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             //
             // OTP reference: `dist.c case DOP_REG_SEND_TT` (op 16):
             // `token = tuple[5]`, then passed to `erts_queue_dist_message`.
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 match compile_selected_message(
                     message,
@@ -993,7 +985,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(None); // stale pid: drop silently
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 let envelope = compile_selected_exit_envelope(
                     reason,
@@ -1025,7 +1017,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(None); // stale pid: drop silently
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 let envelope = compile_selected_exit_envelope(
                     reason,
@@ -1055,7 +1047,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(None); // stale pid: drop silently
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 let envelope = compile_selected_exit_envelope(
                     reason,
@@ -1081,7 +1073,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(None); // stale pid: drop silently
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 let envelope = compile_selected_exit_envelope(
                     reason,
@@ -1226,7 +1218,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(None); // stale pid: watcher is on a previous incarnation, drop
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 let recipient = match monitor_route.as_ref() {
                     Some((_, recipient)) => recipient.clone(),
@@ -1266,7 +1258,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let Some(normalized_to) = classify_local_pid(to.clone(), identity_domain)? else {
                 return Ok(None); // stale pid: watcher is on a previous incarnation, drop
             };
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 let recipient = match monitor_route.as_ref() {
                     Some((_, recipient)) => recipient.clone(),
@@ -1362,7 +1354,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             // so a malformed token surfaces the same way a malformed payload
             // does.
             let alias = admitted_local_ref(alias.clone(), identity_domain)?;
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 match compile_selected_message(
                     message,
@@ -1407,7 +1399,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
             let from =
                 admitted_external_pid(from.clone(), identity_domain, "SPAWN_REQUEST parent pid")?;
             let group_leader = identity_domain.classify_pid(group_leader.clone(), None)?;
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             {
                 use dreamvm_resources::{
                     SelectedInboundDistSpawnRejection, SelectedInboundDistSpawnRequest,
@@ -1587,7 +1579,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     // AltactSigSend carries a token in `trace_token` when
                     // `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02) is set. Decode it
                     // and forward in `DistEvent::Send::trace_token`.
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     {
                         let Some(message) = compile_selected_message(
                             payload,
@@ -1615,7 +1607,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     }
                     // Forward the token when `ERTS_DOP_ALTACT_SIG_FLG_TOKEN` (0x02)
                     // was set -- same pattern as the `DOP_REG_SEND_TT` path above.
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     {
                         let Some(message) = compile_selected_message(
                             payload,
@@ -1647,7 +1639,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     // for the whole opcode and passes it to
                     // `erts_proc_sig_send_dist_altact_msg`.
                     let alias = admitted_local_ref(alias.clone(), identity_domain)?;
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     {
                         let Some(message) = compile_selected_message(
                             payload,
@@ -1677,7 +1669,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     // `erts_proc_sig_send_dist_exit` for every target form
                     // (`dist.c` `case DOP_ALTACT_SIG_SEND`), so a pid-targeted
                     // exit installs it exactly like `DOP_EXIT2_TT` does.
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     let envelope = compile_selected_exit_envelope(
                         payload,
                         altact_trace_token.as_ref(),
@@ -1690,7 +1682,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                             .as_ref()
                             .expect("exit sender classified above")
                             .clone(),
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         envelope,
                         link_exit: false, // EXIT2 semantics: direct, not link-propagated
                     }))
@@ -1708,7 +1700,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     // Same single opcode-level token the pid-targeted exit
                     // installs: `erts_proc_sig_send_dist_exit` receives it for
                     // every target form.
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     let envelope = compile_selected_exit_envelope(
                         payload,
                         altact_trace_token.as_ref(),
@@ -1721,7 +1713,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                             .as_ref()
                             .expect("exit sender classified above")
                             .clone(),
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         envelope,
                     }))
                 }
@@ -1733,7 +1725,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                 // OTP: dist.c:2649-2683 (ALIAS flag keeps `to` a ref; EXIT flag
                 // -> erts_proc_sig_send_dist_exit resolves the alias owner).
                 (true, AltactTarget::Alias(alias)) => {
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     let envelope = compile_selected_exit_envelope(
                         payload,
                         altact_trace_token.as_ref(),
@@ -1743,7 +1735,7 @@ pub(crate) fn prepare_dist_event_for_recipient(
                     Ok(Some(DistEvent::AliasExit {
                         alias: admitted_local_ref(alias.clone(), identity_domain)?,
                         from: exit_from.expect("exit sender classified above"),
-                        #[cfg(feature = "term-heap-kernel-migration")]
+
                         envelope,
                         priority: *prio,
                     }))

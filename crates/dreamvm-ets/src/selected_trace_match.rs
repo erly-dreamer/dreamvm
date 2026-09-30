@@ -1928,9 +1928,11 @@ fn selected_trace_call_allowed_in_scope(
 // trace forms use check_trace. The remaining shared catalog is DBIF_ALL.
 fn selected_table_call_allowed(opcode: SelectedTraceCallOpcode) -> bool {
     selected_trace_call_allowed_in_scope(opcode, SelectedTraceExpressionScope::Guard)
-        && !matches!(opcode,
+        && !matches!(
+            opcode,
             SelectedTraceCallOpcode::GetTraceControlWord
-            | SelectedTraceCallOpcode::IsSequentialTrace)
+                | SelectedTraceCallOpcode::IsSequentialTrace
+        )
 }
 
 enum CompileState {
@@ -2159,8 +2161,11 @@ fn install_validation_opcode(
             }
         }
         ValidationTask::Literal(node) => {
-            let slot = &mut builder.nodes.get_mut(node.0 as usize)
-                .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?.expression_opcode;
+            let slot = &mut builder
+                .nodes
+                .get_mut(node.0 as usize)
+                .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
+                .expression_opcode;
             if slot.is_some_and(|installed| installed != SelectedTraceExpressionOpcode::Literal) {
                 return Err(SelectedTraceMatchCompileRejection::SourceProjection);
             }
@@ -2490,19 +2495,37 @@ fn validation_expansion(
             }
         }
         ValidationTask::Literal(_) => Ok(none),
-        ValidationTask::ExprMapChildren { next, remaining, key, scope } => {
+        ValidationTask::ExprMapChildren {
+            next,
+            remaining,
+            key,
+            scope,
+        } => {
             if remaining == 0 {
-                return if next.is_none() { Ok(none) } else {
+                return if next.is_none() {
+                    Ok(none)
+                } else {
                     Err(SelectedTraceMatchCompileRejection::SourceProjection)
                 };
             }
-            let edge = source_edge(builder, next.ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?)?;
+            let edge = source_edge(
+                builder,
+                next.ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?,
+            )?;
             Ok([
-                Some(if key { ValidationTask::Literal(edge.child) } else {
-                    ValidationTask::Expr { node: edge.child, scope }
+                Some(if key {
+                    ValidationTask::Literal(edge.child)
+                } else {
+                    ValidationTask::Expr {
+                        node: edge.child,
+                        scope,
+                    }
                 }),
                 Some(ValidationTask::ExprMapChildren {
-                    next: edge.next, remaining: remaining - 1, key: !key, scope,
+                    next: edge.next,
+                    remaining: remaining - 1,
+                    key: !key,
+                    scope,
                 }),
             ])
         }
@@ -2800,8 +2823,12 @@ impl SelectedTraceMatchCompileWorkspace {
                         self.validation_started = true;
                     }
                     if let Some(task) = self.validation.pop() {
-                        let expansion = match validation_expansion(&self.builder, self.target, self.ets_match_spec, task)
-                        {
+                        let expansion = match validation_expansion(
+                            &self.builder,
+                            self.target,
+                            self.ets_match_spec,
+                            task,
+                        ) {
                             Ok(expansion) => expansion,
                             Err(rejection) => {
                                 return Err(self.fail(rejection, work_charged + 1));
@@ -3334,7 +3361,9 @@ impl SelectedTraceMatchEvaluationWorkspace {
     /// Number of variable slots in the current evaluator-owned binding cohort.
     /// Unbound slots remain absent from the ordered all-variables result.
     #[must_use]
-    pub fn variable_slot_count(&self) -> usize { self.bindings.len() }
+    pub fn variable_slot_count(&self) -> usize {
+        self.bindings.len()
+    }
 
     /// Resolve one variable slot to its exact input path for the current
     /// clause. OTP accepts the canonical `$0` spelling as variable zero.
@@ -4643,7 +4672,8 @@ mod tests {
             }];
             while let Some(task) = tasks.pop() {
                 let expansion =
-                    validation_expansion(&builder, TraceMatchSpecTarget::Call, false, task).unwrap();
+                    validation_expansion(&builder, TraceMatchSpecTarget::Call, false, task)
+                        .unwrap();
                 install_validation_opcode(
                     &mut builder,
                     &mut bindings,

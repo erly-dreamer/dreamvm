@@ -62,20 +62,17 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistError, DistServer, DistTlsConfig};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{ProcessTable, SpawnOpts};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_resources::{DistEvent as DreamDistEvent, DistInbox};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 use dreamvm_term::{ExternalNodeLease, NodeIdentityReservation, Pid as DreamPid, VmIdentityDomain};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use dreamvm_term::{OwnedTerm, Ref as DreamRef};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_erldist::{PreencodedEtfTerm, PreparedDistSend, PreparedDistSendTarget};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_etf::Term as EtfTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_symbols::Ref as ErlRef;
 use erly_symbols::{NodeName, Pid as ErlPid};
 
@@ -226,137 +223,6 @@ async fn plaintext_live_ticktime_setter_mutates_both_established_peers() {
     }
 }
 
-/// Full mutual-TLS round-trip: DREAM dials DREAM over TLS, a SEND routes.
-///
-/// Multi-thread runtime: the initiator's TLS handshake (spawned task) and the
-/// acceptor's TLS handshake (this task) must make progress simultaneously --
-/// rustls drives both directions of the handshake concurrently -- and the
-/// initiator also runs a blocking EPMD `port_please` lookup. A current-thread
-/// runtime can starve one side; the multi-thread flavor matches how the real
-/// DREAM scheduler runs distribution.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tls_mutual_auth_roundtrip() {
-    const FINAL_CREATION: u32 = 0x0BAD_CAFE;
-
-    let (_daemon, epmd_addr) = start_epmd();
-
-    // One CA + node cert/key, shared by both ends (each is configured MutualAuth
-    // against this CA, so each end's cert chains to a CA the other trusts).
-    let certs = TlsCertFiles::generate("roundtrip");
-    let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
-
-    let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
-    let target_pid = proc_table.spawn(SpawnOpts::default());
-
-    // Acceptor: TLS, registered with the private epmd.
-    let mut server = DistServer::with_epmd(
-        "dream_tls_acc@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        epmd_addr,
-    )
-    .expect("valid acceptor node name")
-    .with_tls(tls.clone());
-    let mut listener = server
-        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-        .await
-        .expect("TLS bind + EPMD registration must succeed");
-    assert!(
-        listener.is_tls(),
-        "the bound listener must be a TLS listener"
-    );
-    listener.set_creation(FINAL_CREATION);
-    assert_eq!(listener.creation(), FINAL_CREATION);
-
-    // Initiator: TLS, same epmd so `port_please` resolves the acceptor's port.
-    let client = DistClient::with_epmd(
-        "dream_tls_init@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        epmd_addr,
-    )
-    .expect("valid initiator node name")
-    .with_tls(tls);
-
-    // Dial the acceptor concurrently with the acceptor handshake. The dialer
-    // returns the established initiator-side connection so the test can send
-    // over it; the acceptor stores its side in the server's map (`accept_one`)
-    // so `poll_all` drives it.
-    let dialer = tokio::spawn(async move {
-        let peer = client
-            .connect_peer(&erly_symbols::NodeName::parse("dream_tls_acc@127.0.0.1").unwrap())
-            .await
-            .expect("TLS initiator handshake must complete");
-        (client, peer)
-    });
-
-    let node_key = server
-        .accept_one(&mut listener)
-        .await
-        .expect("TLS acceptor handshake must complete");
-    assert_eq!(node_key.as_str(), "dream_tls_init@127.0.0.1");
-    assert!(
-        server.is_connected(&node_key),
-        "the acceptor must hold the established TLS peer"
-    );
-
-    let (_client, mut peer) = dialer.await.expect("dialer task must not panic");
-    assert_eq!(
-        peer.peer_creation, FINAL_CREATION,
-        "the registered TLS listener must advertise the pre-accept final creation"
-    );
-    assert!(
-        peer.is_tls(),
-        "the initiator's established connection must be TLS-protected"
-    );
-    assert_eq!(peer.net_ticktime(), Duration::from_secs(60));
-    assert_eq!(peer.tick_interval(), Duration::from_secs(15));
-    peer.set_net_ticktime(Duration::from_secs(20))
-        .expect("live TLS cadence change must reach the erly transport");
-    assert_eq!(peer.net_ticktime(), Duration::from_secs(20));
-    assert_eq!(peer.tick_interval(), Duration::from_secs(5));
-    let pending_before = peer.pending_write_bytes();
-    assert!(
-        peer.enqueue_aux_tick()
-            .expect("hidden TLS auxiliary tick queues without I/O")
-    );
-    assert_eq!(peer.pending_write_bytes(), pending_before + 4);
-    peer.backstop_flush()
-        .expect("non-blocking TLS backstop accepts queued tick");
-
-    // The initiator sends a SEND addressed to the acceptor's local pid; the
-    // acceptor's `poll_all` routes it into the mailbox via the same
-    // retained collect/apply path a plaintext peer uses.
-    let msg = Term::int(4242);
-    let msg = dreamvm_term::OffHeapTerm::detach(&msg);
-    peer.send_term(&target_pid.to_erly(), &msg, None, false, None)
-        .await
-        .expect("initiator TLS SEND must flush");
-
-    let mut routed = 0usize;
-    for _ in 0..50 {
-        routed += server.poll_all(&mut proc_table).await.expect("poll_all ok");
-        if routed > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    assert_eq!(routed, 1, "the inbound TLS SEND must route exactly once");
-    let proc = proc_table.get(&target_pid).expect("target alive");
-    assert_eq!(
-        proc.inbox.message_len(),
-        1,
-        "routed SEND lands in the mailbox"
-    );
-
-    let _ = peer.close().await;
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn preencoded(term: &EtfTerm) -> PreencodedEtfTerm {
     let mut body = Vec::new();
     erly_etf::encode_term(term, &mut body);
@@ -364,7 +230,6 @@ fn preencoded(term: &EtfTerm) -> PreencodedEtfTerm {
         .expect("one canonical ETF term body")
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn flush_selected_frame(peer: &mut dreamvm_distribution::PeerConnection) {
     for _ in 0..16 {
         if !peer.has_pending_selected_prepared_write() {
@@ -381,7 +246,7 @@ fn flush_selected_frame(peer: &mut dreamvm_distribution::PeerConnection) {
 
 /// The selected TLS route retains the inbound message as an ETF recipe in the
 /// typed FIFO while exercising the same authenticated real socket.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_mutual_auth_roundtrip() {
     const FINAL_CREATION: u32 = 0x0BAD_CAFE;
@@ -643,187 +508,9 @@ async fn tls_acceptor_rejects_ca_valid_cert_for_wrong_claimed_node() {
     );
 }
 
-/// A backed-up TLS peer suspends its sender via `busy_dist_port` (TRUE park),
-/// then resumes once it drains -- through the REAL accumulating producer path,
-/// now that TLS shares the plaintext enqueue / non-blocking `try_flush` seam.
-///
-/// # What this proves (the no-surprises question)
-///
-/// Before this, the TLS transport flushed each frame synchronously inside
-/// `send().await`, so a backed-up TLS peer could NOT suspend its sender the way
-/// plaintext does (`erts_dsig_send` suspends the caller + fires
-/// `monitor_busy_dist_port` on the `dep->qsize` busy up-crossing, `dist.c:3746`,
-/// and resumes below `+zdbbl / 2`, `dist.c:4718-4720`). A never-reading TLS peer
-/// would also have deadlocked the sender on a synchronous `write_all`. TLS now
-/// routes through the same accumulating producer as plaintext -- `enqueue` +
-/// non-blocking rustls `try_flush` -- so `send_term`:
-///
-/// 1. records a TRUE park on the busy up-crossing WITHOUT blocking (the residual
-///    stays queued in the rustls-backed write buffer, visible to `+zdbbl`), and
-/// 2. the serve-loop backstop reconciles below `+zdbbl / 2` and records the
-///    resume once the peer drains.
-///
-/// It also asserts the serve-loop READ step (`poll_events`) returns promptly on
-/// the stuck TLS peer -- the non-blocking pre-read flush must not wedge it (the
-/// TLS analogue of the plaintext `poll_inner` stuck-peer fix).
-///
-/// Fail-when-reverted: restore the `is_tls()` gate that kept TLS on the
-/// synchronous `send` path and no park is recorded -> the `parks.len() == 1`
-/// assertion fails. Restore a blocking rustls flush and the oversized send to
-/// the never-reading peer deadlocks -> the send-latency guard trips.
-///
-/// Real mutual-TLS handshake (rcgen certs), private in-process epmd.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tls_busy_dist_port_parks_then_resumes() {
-    let (_daemon, epmd_addr) = start_epmd();
-
-    let certs = TlsCertFiles::generate("busydist");
-    let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
-
-    let atom_table = Arc::new(AtomTable::default());
-    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
-
-    // Acceptor: TLS, registered with the private epmd.
-    let mut server = DistServer::with_epmd(
-        "dream_tls_busy_acc@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        false,
-        epmd_addr,
-    )
-    .expect("valid acceptor node name")
-    .with_tls(tls.clone());
-    let mut listener = server
-        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-        .await
-        .expect("TLS bind + EPMD registration must succeed");
-
-    // Initiator: TLS, same epmd + CA.
-    let client = DistClient::with_epmd(
-        "dream_tls_busy_init@127.0.0.1",
-        COOKIE,
-        Arc::clone(&atom_table),
-        epmd_addr,
-    )
-    .expect("valid initiator node name")
-    .with_tls(tls);
-
-    let dialer = tokio::spawn(async move {
-        let peer = client
-            .connect_peer(&erly_symbols::NodeName::parse("dream_tls_busy_acc@127.0.0.1").unwrap())
-            .await
-            .expect("TLS initiator handshake must complete");
-        (client, peer)
-    });
-
-    let node_key = server
-        .accept_one(&mut listener)
-        .await
-        .expect("TLS acceptor handshake must complete");
-    assert_eq!(node_key.as_str(), "dream_tls_busy_init@127.0.0.1");
-
-    let (_client, mut peer) = dialer.await.expect("dialer task must not panic");
-    assert!(
-        peer.is_tls(),
-        "the initiator's established connection must be TLS-protected"
-    );
-
-    let sender = DreamPid::external(ErlPid::new(
-        "dream_tls_busy_init@127.0.0.1".parse().unwrap(),
-        22,
-        0,
-        0,
-    ));
-    let target = ErlPid::new("dream_tls_busy_acc@127.0.0.1".parse().unwrap(), 200, 0, 0);
-    // Default 1 MiB +zdbbl; a 4 MiB payload -> a > 4 MiB wire frame, far above
-    // the limit AND any plausible loopback socket buffer, so the residual STAYS
-    // queued past the inline `try_flush` and the sender parks.
-    let big = Term::binary(vec![0xC3u8; 4 * 1024 * 1024]);
-    let big = dreamvm_term::OffHeapTerm::detach(&big);
-
-    // The acceptor is NOT polled yet -> it never reads. The old synchronous TLS
-    // send (`write_all`) would DEADLOCK on the full socket; the accumulating
-    // rustls path returns immediately having recorded the park.
-    let send_start = Instant::now();
-    peer.send_term(&target, &big, Some(&sender), false, None)
-        .await
-        .expect("oversized TLS send to a stalled peer must not error OR block");
-    let send_elapsed = send_start.elapsed();
-    assert!(
-        send_elapsed < Duration::from_secs(5),
-        "the accumulating TLS send must not block on a non-reading peer; took {send_elapsed:?}"
-    );
-
-    // SUSPEND: the busy up-crossing recorded exactly one TRUE park for the sender.
-    let parks = peer.take_busy_dist_parks();
-    assert_eq!(
-        parks.len(),
-        1,
-        "an oversized TLS frame that stays queued past +zdbbl must record exactly one park; \
-         got {parks:?}"
-    );
-    assert_eq!(
-        parks[0].0, sender,
-        "the park must name the sending process as SusPid"
-    );
-
-    // The residual is genuinely queued in the rustls-backed write buffer (visible
-    // to +zdbbl), not silently buffered inside rustls.
-    assert!(
-        peer.pending_write_bytes() > 0,
-        "a stalled TLS peer must hold a residual outbound queue for +zdbbl to see"
-    );
-
-    // Serve-loop READ step must NOT wedge on the stuck peer: `poll_events`
-    // (the concurrent multi-peer read the node drives) returns promptly despite
-    // the saturated, undrained write buffer.
-    let poll_res = tokio::time::timeout(
-        Duration::from_secs(2),
-        peer.poll_events(Duration::from_millis(50)),
-    )
-    .await;
-    assert!(
-        poll_res.is_ok(),
-        "poll_events on a stuck TLS peer must return promptly -- the non-blocking pre-read flush \
-         must not wedge the shared serve loop"
-    );
-
-    // RESUME: the acceptor now reads (draining the initiator's socket); the
-    // serve-loop backstop reconciles the watermark below +zdbbl/2 and records the
-    // resume. Bound by wall time -- draining 4 MiB over loopback is many rounds.
-    let mut resumed = false;
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(20) {
-        // Bound the acceptor read: the initiator's remaining backlog is only
-        // pushed by `backstop_flush` BELOW, so an unbounded `poll_all` would
-        // block waiting for bytes that cannot arrive until it returns. A short
-        // read window interleaves reading (drains the socket) with pushing
-        // (refills it). `poll_all` is cancel-safe -- cancelling only interrupts a
-        // pending read, no bytes are lost -- and the routed SEND targets a
-        // nonexistent pid, so dropping it on cancel is irrelevant here.
-        let _ = tokio::time::timeout(Duration::from_millis(100), server.poll_all(&mut proc_table))
-            .await;
-        peer.backstop_flush()
-            .expect("backstop_flush must not error");
-        if !peer.take_busy_dist_resumes().is_empty() {
-            resumed = true;
-            break;
-        }
-    }
-    assert!(
-        resumed,
-        "once the acceptor drains the TLS peer below +zdbbl/2 the backstop must record a resume \
-         (final pending={} bytes)",
-        peer.pending_write_bytes()
-    );
-
-    let _ = peer.close().await;
-}
-
 /// A selected prepared TLS frame preserves the sender identity across the busy
 /// watermark and records exactly one park and one resume while the peer drains.
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_busy_dist_port_parks_then_resumes() {
     let (_daemon, epmd_addr) = start_epmd();
@@ -930,7 +617,6 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     let _ = peer.close().await;
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tls_full_output_rejects_noproc_and_teardown_controls_atomically() {
     let (_daemon, epmd_addr) = start_epmd();

@@ -109,7 +109,7 @@ pub enum DistError {
     },
 
     /// A selected immutable carrier failed its sealed semantic projection.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     #[doc(hidden)]
     #[error("owned distribution term projection failed: {reason}")]
     OwnedTermProjection {

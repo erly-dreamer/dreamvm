@@ -1,7 +1,5 @@
 //! Selected inbound message recipe and sequence-token coverage.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

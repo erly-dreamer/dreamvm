@@ -133,7 +133,7 @@ impl DistLinkTable {
     /// A duplicate needs no seat. Callers invoke this immediately before the
     /// irreversible publication which calls [`Self::insert_prepared`], while
     /// retaining the same exclusive connection borrow.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn try_reserve_insert(
         &mut self,
         local_pid: &DreamPid,
@@ -146,7 +146,7 @@ impl DistLinkTable {
     }
 
     /// Publish one link after [`Self::try_reserve_insert`] succeeded.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn insert_prepared(&mut self, local_pid: DreamPid, remote_pid: ErlPid) {
         if self.contains(&local_pid, &remote_pid) {
             return;
@@ -340,7 +340,7 @@ impl DistMonitorTable {
     /// Reserve the exact storage needed to insert one monitor without
     /// allocating. An already-recorded reference is idempotent and needs no
     /// additional seat.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn try_reserve_insert(
         &mut self,
         ref_: &ErlRef,
@@ -352,7 +352,7 @@ impl DistMonitorTable {
     }
 
     /// Publish one monitor after [`Self::try_reserve_insert`] succeeded.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn insert_prepared(
         &mut self,
         ref_: ErlRef,
@@ -372,7 +372,7 @@ impl DistMonitorTable {
     }
 
     /// Reserve one registered-name monitor request without changing its order.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn try_reserve_named_insert(
         &mut self,
     ) -> Result<(), std::collections::TryReserveError> {
@@ -380,7 +380,7 @@ impl DistMonitorTable {
     }
 
     /// Commit one name monitor after reserving its reference seat.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn insert_named_prepared(
         &mut self,
         ref_: ErlRef,
@@ -874,7 +874,6 @@ mod tests {
         assert!(t.contains(&local, &remote));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_spawn_relationship_inserts_use_reserved_seats() {
         let domain = VmIdentityDomain::new();

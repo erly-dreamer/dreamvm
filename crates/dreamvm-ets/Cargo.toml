@@ -7,9 +7,7 @@ license.workspace = true
 description = "Erlang Term Storage tables, match specifications, and ownership lifecycle for DREAM"
 
 [features]
-default = ["term-heap-kernel-migration"]
-term-heap-kernel-migration = [
-]
+default = []
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

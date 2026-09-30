@@ -220,7 +220,7 @@ pub struct DistOutQueue {
     /// scheduler must resume ALL at once. Drained via
     /// [`crate::PeerConnection::take_busy_dist_resumes`].
     resumes: Vec<DreamPort>,
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     fail_next_prepared_notification_reservation: bool,
 }
 
@@ -233,7 +233,7 @@ impl DistOutQueue {
             suspends: Vec::new(),
             parks: Vec::new(),
             resumes: Vec::new(),
-            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+            #[cfg(test)]
             fail_next_prepared_notification_reservation: false,
         }
     }
@@ -280,7 +280,7 @@ impl DistOutQueue {
     /// The prepared-send commit path calls this before its irreversible caller
     /// publication. Later queue accounting is then allocation-free even when
     /// this frame opens and immediately closes a busy interval.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn reserve_prepared_frame_notifications(
         &mut self,
         from: Option<&DreamPid>,
@@ -300,7 +300,7 @@ impl DistOutQueue {
         Ok(())
     }
 
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     fn fail_next_prepared_notification_reservation(&mut self) {
         self.fail_next_prepared_notification_reservation = true;
     }
@@ -340,7 +340,7 @@ impl DistOutQueue {
     /// The current admission reserves the park, monitor, and resume storage
     /// before this callback-free terminal. OTP's group-leader control uses
     /// `no_suspend = 0`, so every caller of a busy queue joins its park list.
-    #[cfg(feature = "term-heap-kernel-migration")]
+
     pub(crate) fn note_group_leader_control_queued(&mut self, from: &DreamPid, len: u64) {
         self.shared.enqueue(len);
         if !self.shared.is_busy() {
@@ -494,7 +494,6 @@ mod tests {
     // (note_frame_flushed). The queue STAYS busy across sends until drained.
     // -----------------------------------------------------------------------
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn group_control_parks_its_caller_on_an_already_busy_queue() {
         let mut queue = DistOutQueue::new(1000, Some(dist_port()));
@@ -610,7 +609,6 @@ mod tests {
         assert!(q.take_suspends().is_empty());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn prepared_notification_reservation_failure_is_state_neutral() {
         let mut q = DistOutQueue::new(1000, Some(dist_port()));

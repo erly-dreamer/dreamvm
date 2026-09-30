@@ -80,10 +80,9 @@ idle scheduler keeps the full 50 ms window, capped by its nearest timer so
 earlier drive work cannot make a BEAM timeout late. Tick and dead-peer handling
 precede the bounded read in every case.
 
-The ordinary build selects the same C1 term authority through
-every feature-split node dependency, including the host runtime and its
-embedded VM facade. A selected node therefore cannot accidentally retain a
-default BIF dispatch table beside lexical provider registration.
+Node dependencies use the canonical owned-term boundary directly, including
+the host runtime and its embedded VM facade. There is no alternate owning-term
+callback or distribution envelope selected by a Cargo feature.
 
 Both directions of the listen flag are applied. Clearing it drops the listener;
 setting it again re-binds the address the node was last told to serve. That
@@ -646,20 +645,12 @@ distributed-origin monitor. Its process signal deliberately carries no local
 name claim; disconnect and remote exit recover `{Name, Peer}` from the
 connection table and deliver `noconnection` or the peer's exit reason.
 
-When a local process exits, `exit_local_process` performs local process-table
-cleanup and sends reverse exit and monitor signals to remote peers.
-`flush_local_link_exit` is the narrower form used when the scheduler already
-performed local cleanup. The daemon uses the narrower form: it holds a
-scheduler, so removal goes through `Scheduler::terminate_process` (which
-revokes resource-owner leases before the walk) and the driver drains the parked
-`pending_dist_link_exits` into `flush_local_link_exit`. The fused form is for a
-caller that owns a `ProcessTable` outright and has no scheduler to route
-through; it must not be used as a production scheduler-removal path, because
-the resource-owner registry is kernel-owned and the coordinator cannot revoke
-against it. Both carry the dying process's active sequential-trace token,
-captured and serial-bumped by the scheduler's exit path, onto the reverse
-link-death frames only; the reverse monitor-death frames stay tokenless because
-OTP defines no token-carrying monitor-exit opcode.
+When a local process exits, the scheduler performs process cleanup and revokes
+resource-owner leases before publishing reverse exit and monitor signals.
+The driver drains `pending_dist_link_exits` into `flush_local_link_exit`.
+The coordinator does not perform scheduler resident removal. The active
+sequential-trace token accompanies reverse link-death frames only; monitor-death
+frames stay tokenless because OTP defines no token-carrying monitor-exit opcode.
 
 The selected narrower form consumes one `OwnedTerm` reason and one optional
 `OwnedSeqTraceToken`. The latter keeps its arbitrary label owned beside scalar

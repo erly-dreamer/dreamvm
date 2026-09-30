@@ -3,11 +3,9 @@
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_distribution::apply_events_to_table;
+
 use dreamvm_distribution::{DistError, collect_dist_events};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{PendingDistRelationshipNoproc, ProcessTable};
+
 use dreamvm_resources::{DistEvent, DistInbox};
 use dreamvm_term::VmIdentityDomain;
 use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
@@ -174,57 +172,6 @@ fn otp_external_only_roles_reject_exact_current_identities() {
         ));
         assert!(rx.drain().is_empty());
     }
-}
-
-#[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn stale_local_link_target_queues_noproc_without_addressing_a_resident_pid() {
-    let domain = VmIdentityDomain::new();
-    let atoms = Arc::new(AtomTable::default());
-    let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
-    let resident = table.spawn(Default::default());
-    let current = domain.wire_identity();
-    let stale_creation = current.creation().wrapping_add(1);
-    let stale = Pid::new(
-        current.atom().clone(),
-        resident.id(),
-        resident.serial(),
-        stale_creation,
-    );
-    let remote = pid("peer@host", 41, 5);
-    let peer = NodeName::parse("peer@host").expect("valid peer node");
-    let (tx, rx) = DistInbox::new_in_domain(domain);
-
-    assert!(
-        collect_dist_events(
-            &DistMessage::Link {
-                from: remote.clone(),
-                to: stale.clone(),
-            },
-            &atoms,
-            &tx,
-            &peer,
-        )
-        .expect("stale local target is an admitted noproc case")
-    );
-    let events = rx.drain();
-    let [DistEvent::Link { to, .. }] = events.as_slice() else {
-        panic!("expected one link event");
-    };
-    assert!(
-        to.local_parts(table.identity_domain()).is_none(),
-        "stale target must not gain authority over the colliding resident"
-    );
-
-    apply_events_to_table(events, &mut table, &atoms);
-    assert!(table.get(&resident).is_some());
-    assert_eq!(
-        table.take_pending_dist_relationship_noprocs(),
-        vec![PendingDistRelationshipNoproc::Link {
-            local: dreamvm_term::Pid::external(stale),
-            remote: dreamvm_term::Pid::external(remote),
-        }]
-    );
 }
 
 #[test]

@@ -629,7 +629,7 @@ impl DistributionRuntime {
         if limit == 0 {
             return 0;
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if self.node.selected_dist_outbound_pending() {
             return 0;
         }
@@ -659,14 +659,14 @@ impl DistributionRuntime {
                 WorkerDistOp::Sends(batch) => {
                     let atom_table = scheduler.arc_atom_table();
                     crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     return drained;
                 }
                 WorkerDistOp::Demonitors(batch) => {
                     let inbox = scheduler.dist_inbox_sender();
                     crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 WorkerDistOp::GroupLeaders(batch) => {
                     crate::driver::flush_dist_group_leaders(&mut self.node, batch, scheduler).await;
                     return drained;
@@ -678,12 +678,12 @@ impl DistributionRuntime {
                 WorkerDistOp::SpawnRequests(batch) => {
                     crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)
                         .await;
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     return drained;
                 }
                 WorkerDistOp::SpawnReplies(batch) => {
                     crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     return drained;
                 }
                 WorkerDistOp::SpawnLinks(batch) => {
@@ -738,7 +738,7 @@ impl DistributionRuntime {
         coordinator: &DistributionWorkerCoordinatorLease,
         limit: usize,
     ) -> usize {
-        #[cfg(feature = "term-heap-kernel-migration")]
+
         if self.node.selected_dist_outbound_pending() {
             return 0;
         }
@@ -758,14 +758,14 @@ impl DistributionRuntime {
                 WorkerDistOp::Sends(batch) => {
                     let atom_table = scheduler.arc_atom_table();
                     crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     return drained;
                 }
                 WorkerDistOp::Demonitors(batch) => {
                     let inbox = scheduler.dist_inbox_sender();
                     crate::driver::flush_dist_demonitors(&mut self.node, batch, &inbox).await;
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
+
                 WorkerDistOp::GroupLeaders(batch) => {
                     crate::driver::flush_dist_group_leaders(&mut self.node, batch, scheduler).await;
                     return drained;
@@ -777,12 +777,12 @@ impl DistributionRuntime {
                 WorkerDistOp::SpawnRequests(batch) => {
                     crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)
                         .await;
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     return drained;
                 }
                 WorkerDistOp::SpawnReplies(batch) => {
                     crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;
-                    #[cfg(feature = "term-heap-kernel-migration")]
+
                     return drained;
                 }
                 WorkerDistOp::SpawnLinks(batch) => {
@@ -986,9 +986,6 @@ fn publish_worker_ops(
 
     let sends = scheduler.dist_outbox().take_sends();
     if !sends.is_empty() {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        publish!(WorkerDistOp::Sends(crate::driver::detach_dist_sends(sends)));
-        #[cfg(feature = "term-heap-kernel-migration")]
         publish!(WorkerDistOp::Sends(crate::driver::detach_owned_dist_sends(
             sends
         ),));
@@ -999,7 +996,6 @@ fn publish_worker_ops(
         publish!(WorkerDistOp::Demonitors(demonitors));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     {
         let controls = scheduler.dist_outbox().take_group_leaders();
         if !controls.is_empty() { publish!(WorkerDistOp::GroupLeaders(controls)); }
@@ -1088,234 +1084,5 @@ fn trace_listener_event(event: Option<InboundListenerEvent>) {
             tracing::warn!(%error, "embedded inbound listener task failed");
         }
         Some(InboundListenerEvent::Stopped) | None => {}
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use std::sync::mpsc;
-
-    use dreamvm_atom_table::AtomTable;
-    use dreamvm_process::{
-        DistMonitorTarget, DistSpawnLinkOutcome, ExitReason, OutgoingMonitorTarget,
-        PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSpawnLink,
-        PendingDistSpawnReply, PendingDistSpawnRequest, SpawnOpts,
-    };
-    use dreamvm_resources::DistEvent;
-    use dreamvm_sched::Scheduler;
-    use dreamvm_term::{OffHeapTerm, Term};
-    use erly_symbols::{Atom, NodeName};
-
-    use super::DistributionWorkerRuntime;
-    use crate::driver::WorkerDistOp;
-
-    /// Activate one test's own local distribution identity.
-    ///
-    /// The live node/creation registry behind `NodeIdentityReservation` is
-    /// process-global, and `cargo test` runs this module's tests as threads in
-    /// one process. Two tests reserving the same pair therefore collide, so
-    /// every test names its own node rather than sharing one and serialising.
-    fn activate_test_identity(scheduler: &Scheduler, node: &str, creation: u32) {
-        let token = scheduler
-            .vm_identity_domain()
-            .begin_distribution_incarnation()
-            .expect("reserve test distribution incarnation");
-        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
-            NodeName::parse(node).expect("valid test node name"),
-            creation,
-        )
-        .expect("reserve test wire identity");
-        scheduler
-            .vm_identity_domain()
-            .activate_distribution(&token, &mut reservation)
-            .expect("activate test distribution identity");
-    }
-
-    fn test_pid(scheduler: &Scheduler, node: &str, id: u32, creation: u32) -> dreamvm_term::Pid {
-        scheduler
-            .vm_identity_domain()
-            .classify_pid(
-                erly_symbols::Pid::new(node.parse().unwrap(), id, 0, creation),
-                None,
-            )
-            .expect("valid runtime test pid")
-    }
-
-    fn test_ref(scheduler: &Scheduler, node: &str, creation: u32, id: u32) -> dreamvm_term::Ref {
-        scheduler
-            .vm_identity_domain()
-            .classify_ref(
-                erly_symbols::Ref::new(node.parse().unwrap(), creation, &[id]).unwrap(),
-                None,
-            )
-            .expect("valid runtime test reference")
-    }
-
-    #[test]
-    fn watcher_exit_after_publication_queues_ordered_demonitor() {
-        let mut scheduler =
-            Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
-        activate_test_identity(&scheduler, "worker-demonitor@identity.test", 0);
-        let target = test_pid(&scheduler, "peer@host", 9, 1);
-        let ref_ = test_ref(&scheduler, "worker-demonitor@identity.test", 0, 71);
-        let watcher = scheduler.test_admit_resident(SpawnOpts::default());
-        scheduler
-            .test_with_resident_mut_preserving_membership(&watcher, |process| {
-                process
-                    .rare_mut()
-                    .monitors_out
-                    .insert(ref_.clone(), OutgoingMonitorTarget::Pid(target.clone()));
-            })
-            .expect("watcher remains resident");
-        scheduler.test_with_resident_ops(|residents| {
-            residents.queue_dist_monitor(PendingDistMonitor {
-                watcher: watcher.clone(),
-                target: DistMonitorTarget::Pid(target.clone()),
-                ref_: ref_.clone(),
-            });
-        });
-
-        let (ops, queued) = mpsc::channel();
-        let mut worker = DistributionWorkerRuntime {
-            ops,
-            coordinator_notify: None,
-            node_name: Some(NodeName::parse("worker-demonitor@identity.test").unwrap()),
-            identity_installed: true,
-        };
-        worker.publish_ops(&mut scheduler);
-
-        scheduler.terminate_process(&watcher, ExitReason::Normal);
-        worker.publish_ops(&mut scheduler);
-
-        let WorkerDistOp::Monitors(monitors) = queued.try_recv().unwrap() else {
-            panic!("monitor setup must stay first in the worker FIFO");
-        };
-        assert_eq!(monitors.len(), 1);
-        assert_eq!(monitors[0].ref_, ref_);
-        let WorkerDistOp::Demonitors(demonitors) = queued.try_recv().unwrap() else {
-            panic!("watcher cleanup must follow monitor setup in the worker FIFO");
-        };
-        assert_eq!(demonitors.len(), 1);
-        assert_eq!(demonitors[0].ref_, ref_);
-        assert_eq!(
-            demonitors[0].target,
-            dreamvm_process::DistMonitorTarget::Pid(target)
-        );
-        let WorkerDistOp::LinkExits(mut link_exits) = queued.try_recv().unwrap() else {
-            panic!("process link cleanup must follow monitor teardown in the worker FIFO");
-        };
-        assert_eq!(link_exits.len(), 1);
-        assert_eq!(link_exits.next().unwrap().pid, watcher);
-        assert!(queued.try_recv().is_err());
-    }
-
-    #[test]
-    fn worker_publishes_remote_monitor_setup_failure() {
-        let mut scheduler =
-            Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
-        activate_test_identity(&scheduler, "worker-noproc@identity.test", 0);
-        let local = test_pid(&scheduler, "worker-noproc@identity.test", 19, 0);
-        let watcher = test_pid(&scheduler, "peer@host", 7, 1);
-        let ref_ = test_ref(&scheduler, "peer@host", 1, 72);
-        scheduler.test_with_resident_ops(|residents| {
-            residents.queue_dist_relationship_noproc(PendingDistRelationshipNoproc::Monitor {
-                local: local.clone(),
-                watcher: watcher.clone(),
-                ref_: ref_.clone(),
-            });
-        });
-
-        let (ops, queued) = mpsc::channel();
-        let mut worker = DistributionWorkerRuntime {
-            ops,
-            coordinator_notify: None,
-            node_name: Some(NodeName::parse("worker-noproc@identity.test").unwrap()),
-            identity_installed: true,
-        };
-        worker.publish_ops(&mut scheduler);
-
-        let WorkerDistOp::RelationshipNoprocs(entries) = queued.try_recv().unwrap() else {
-            panic!("worker must publish the target-side monitor failure");
-        };
-        assert_eq!(
-            entries,
-            vec![PendingDistRelationshipNoproc::Monitor {
-                local,
-                watcher,
-                ref_,
-            }]
-        );
-    }
-
-    #[test]
-    fn worker_publishes_spawn_and_noproc_lifecycle_in_coordinator_order() {
-        let mut scheduler =
-            Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
-        activate_test_identity(&scheduler, "worker-spawn@identity.test", 0);
-        let peer = NodeName::parse("peer@host").unwrap();
-        let requester = test_pid(&scheduler, "worker-spawn@identity.test", 19, 0);
-        let child = test_pid(&scheduler, "peer@host", 7, 1);
-        let request_ref = test_ref(&scheduler, "worker-spawn@identity.test", 0, 73);
-        scheduler.test_queue_dist_spawn_request(PendingDistSpawnRequest {
-            target_node: peer.clone(),
-            from: requester.clone(),
-            group_leader: requester.clone(),
-            module: Atom::known("erlang"),
-            function: Atom::known("node"),
-            arity: 0,
-            args: OffHeapTerm::detach(&Term::nil()),
-            request_ref: request_ref.clone(),
-            options: OffHeapTerm::detach(&Term::cons(Term::atom(Atom::known("link")), Term::nil())),
-        });
-        scheduler.test_queue_dist_spawn_reply(PendingDistSpawnReply {
-            peer_node: peer.clone(),
-            to: child.clone(),
-            request_id: request_ref,
-            result: Some(requester.clone()),
-            error_reason: String::new(),
-            link_setup: true,
-            monitor_setup: false,
-        });
-        scheduler.test_queue_dist_spawn_link(PendingDistSpawnLink {
-            peer_node: peer.clone(),
-            requester,
-            child,
-            outcome: DistSpawnLinkOutcome::Exit(OffHeapTerm::detach(&Term::atom(Atom::known(
-                "abandoned",
-            )))),
-        });
-        scheduler.apply_dist_events(vec![DistEvent::MonitorP {
-            peer_node: peer,
-            to: test_pid(&scheduler, "worker-spawn@identity.test", 88, 0),
-            ref_: test_ref(&scheduler, "peer@host", 1, 91),
-            by: test_pid(&scheduler, "peer@host", 9, 1),
-        }]);
-
-        let (ops, queued) = mpsc::channel();
-        let mut worker = DistributionWorkerRuntime {
-            ops,
-            coordinator_notify: None,
-            node_name: Some(NodeName::parse("worker-spawn@identity.test").unwrap()),
-            identity_installed: true,
-        };
-        worker.publish_ops(&mut scheduler);
-
-        assert!(matches!(
-            queued.try_recv().unwrap(),
-            WorkerDistOp::SpawnRequests(_)
-        ));
-        assert!(matches!(
-            queued.try_recv().unwrap(),
-            WorkerDistOp::SpawnReplies(_)
-        ));
-        let WorkerDistOp::SpawnLinks(entries) = queued.try_recv().unwrap() else {
-            panic!("spawn link reconciliation must follow its reply");
-        };
-        assert_eq!(entries.len(), 1);
-        assert!(matches!(
-            queued.try_recv().unwrap(),
-            WorkerDistOp::NoprocReplies(_)
-        ));
-        assert!(queued.try_recv().is_err());
     }
 }

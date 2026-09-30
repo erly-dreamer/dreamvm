@@ -7,12 +7,7 @@ license.workspace = true
 description = "Runtime coordination and process routing for Erlang distribution"
 
 [features]
-default = ["term-heap-kernel-migration"]
 test-observability = ["dreamvm-process/test-observability"]
-term-heap-kernel-migration = [
-
-    "dreamvm-distribution/term-heap-kernel-migration",
-]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

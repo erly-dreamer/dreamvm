@@ -5,6 +5,8 @@ versions. The interpreter validates an ETS call; the scheduler settles it with
 complete process roots. This crate holds independently owned table terms and
 never accepts a live process word.
 
+The ordinary registry has no migration selector.
+
 ## Ownership
 
 `ResidentEtsRegistry` maps named-table atoms and anonymous payload-bearing

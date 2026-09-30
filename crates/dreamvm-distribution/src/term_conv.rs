@@ -18,14 +18,12 @@
 //! name before doing so. This prevents a flooding peer from exhausting the
 //! atom table silently.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 use erly_etf::Term as EtfTerm;
 
 use crate::error::DistError;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use dreamvm_etf::{SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession};
 
@@ -35,7 +33,7 @@ impl From<dreamvm_etf::EtfError> for DistError {
             dreamvm_etf::EtfError::UnsupportedTermShape { reason } => {
                 DistError::UnsupportedTermShape { reason }
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             dreamvm_etf::EtfError::OwnedTermProjection { reason } => {
                 DistError::OwnedTermProjection { reason }
             }
@@ -86,7 +84,7 @@ impl From<dreamvm_etf::EtfError> for DistError {
 /// Returns a typed distribution conversion error for unsupported wire shapes,
 /// MagicRef publication failures, or a rejected sealed semantic projection.
 #[doc(hidden)]
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub fn owned_to_etf(term: OwnedTerm) -> Result<EtfTerm, DistError> {
     Ok(dreamvm_etf::owned_to_etf(term)?)
 }

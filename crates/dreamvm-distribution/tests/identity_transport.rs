@@ -5,8 +5,6 @@
 //! not those identity fields. The selected router then retains one compiled
 //! destination recipe without materializing a raw DREAM term.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

@@ -95,7 +95,7 @@ pub mod tls_config;
 pub mod transport;
 
 pub use client::{DistClient, NodeDownCause, PeerConnection, PollOutcome, RouteEventsFailure};
-#[cfg(feature = "term-heap-kernel-migration")]
+
 #[doc(hidden)]
 pub use client::{SelectedPreparedSendCommitFailure, SelectedPreparedSpawnReplyCommitFailure};
 pub use dist_link_table::{

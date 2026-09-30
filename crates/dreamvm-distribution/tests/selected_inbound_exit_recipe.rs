@@ -1,7 +1,5 @@
 //! Selected inbound exit-reason and sequence-token ownership coverage.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

@@ -25,17 +25,15 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "term-heap-kernel-migration")]
 mod selected_ordered_store;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod selected_registry;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod selected_store;
-#[cfg(feature = "term-heap-kernel-migration")]
+
 mod selected_trace_match;
 mod types;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub use selected_ordered_store::{
     ResidentEtsOrderedCandidate, ResidentEtsOrderedCommitFailure, ResidentEtsOrderedCommitOutcome,
     ResidentEtsOrderedMissingRoute, ResidentEtsOrderedMutationKind, ResidentEtsOrderedObjectCursor,
@@ -47,7 +45,7 @@ pub use selected_ordered_store::{
     ResidentEtsOrderedTableQueryStep, ResidentEtsOrderedTableRouteFailure,
     ResidentEtsOrderedTableSnapshot,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use selected_registry::{
     ResidentAcTabApplicationMasters, ResidentAcTabApplicationMastersStep, ResidentAcTabHostKey,
     ResidentAcTabHostQuery, ResidentAcTabHostQueryRejection, ResidentAcTabHostQueryStep,
@@ -61,7 +59,7 @@ pub use selected_registry::{
     ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection, ResidentEtsRegistry, ResidentEtsTable,
     ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use selected_store::{
     ResidentEtsHashCommitFailure, ResidentEtsHashCommitOutcome, ResidentEtsHashMutationKind,
     ResidentEtsHashPreparedTableMutation, ResidentEtsHashTable, ResidentEtsHashTablePrepareFailure,
@@ -70,7 +68,7 @@ pub use selected_store::{
     ResidentEtsSetCommitOutcome, ResidentEtsSetCommitRejection, ResidentEtsSetMutationKind,
     ResidentEtsSetPreparedMutation, ResidentEtsSetTable, ResidentEtsSetTableSnapshot,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
+
 pub use selected_trace_match::{
     MAX_SELECTED_TRACE_PATTERN_NODES, SelectedEtsPatternMatchCapacity,
     SelectedEtsPatternMatchProgress, SelectedEtsPatternMatchRejection,

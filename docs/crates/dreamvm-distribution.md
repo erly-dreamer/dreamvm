@@ -294,6 +294,9 @@ tick enqueue.
 
 ## Ownership boundaries
 
+The canonical envelope and owned-source conversion paths are ordinary crate
+APIs. No Cargo selector retains an alternate owning-term decoder or callback.
+
 `dreamvm-distribution` owns:
 
 - handshake configuration and established transports;
@@ -302,7 +305,7 @@ tick enqueue.
 - bounded polling and transport-close reasons; and
 - the conversion between wire messages and scheduler-facing events.
 
-Under the selected term boundary, direct exit operations accept one move-only
+Direct exit operations accept one move-only
 `OwnedTerm` reason. A `PeerConnection` validates its routing and negotiated
 opcode support before consuming that owner, converts it through
 `dreamvm-etf`, and only then mutates relationship or output state. A missing
